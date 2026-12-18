@@ -54,7 +54,11 @@ volumes:
 
 - 点击跳转时，Slide 后端 `POST /api/monitoring/hertzbeat/sso-session` 会先检测 `slide-sso.html` 是否存在（含标记 `<!-- slide-hb-sso -->`），再以密码模式向 HertzBeat 签发新会话，并通过 URL fragment（`#t=...&r=...&u=...`，不会发送给 HTTP 服务端）交由 `slide-sso.html` 写入 `localStorage` 后 `location.replace` 至目标 `/monitors/<id>`。
 - 若未放置 `slide-sso.html`、处于静态 `token` 模式或请求失败，前端会自动回退到直接打开 `<uiOrigin>/monitors/<id>`。
-- **适用边界**：浏览器会拿到当前已配置 HertzBeat 账号的真实 JWT（若为 `admin` 账号则具备对应完整权限），仅建议用于互信的内网小团队。
+- **适用边界**：
+  - 浏览器会拿到当前已配置 HertzBeat 账号的真实 JWT（若为 `admin` 账号则具备对应完整权限），仅建议用于互信的内网小团队。
+  - `POST /api/monitoring/hertzbeat/sso-session` 会拒绝服务主体（`principalKind === 'service'`）与带 `resourceBoundary` 的委托上下文；但实例级 `instanceScopes` 不触发 `resourceBoundary`，因此任意持有查看权限（`metric:view` / `instance:view` / `servers:view` / `network_devices:view` / `config:view` / `admin:*`）的人类用户均可获取该共享 HertzBeat JWT。
+  - 后端探测的是 `apiOrigin/slide-sso.html`；在内外网分流（`uiOrigin !== apiOrigin`）部署时，`uiOrigin` 对应的反向代理也必须暴露 `/slide-sso.html`，否则浏览器会直接跳转至 `uiOrigin/slide-sso.html` 而不会自动回退。
+  - `slide-sso.html` 依赖默认规则 `/**/*.html===get` 免认证访问，会接受任意链接携带的 fragment 令牌（`#t=...`）；脚本仅保留 `user` 中的白名单字段（`name` / `avatar` / `email` / `role`），并将 `next` 严格限制为同源非自身路径。
 
 ## 飞书渠道回执
 

@@ -217,8 +217,14 @@ describe('hertzbeat-kpi-summary', () => {
     expect(el.shadowRoot?.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it('opens slide-sso.html with fragment tokens when sso-session succeeds and falls back to direct monitor URL on 409', async () => {
-    let ssoOk = true;
+  it('opens slide-sso.html with origin-bound fragment tokens and guards fallback and popup lifecycle', async () => {
+    let ssoCalls = 0;
+    let ssoHandler: () => Promise<ReturnType<typeof jsonRes>> = async () => jsonRes({
+      token: 'tok-abc',
+      refreshToken: 'ref-xyz',
+      uiOrigin: 'http://localhost:1157',
+      user: { name: 'admin', role: '["admin"]' },
+    });
     authFetch.mockImplementation(async (url: string) => {
       if (url === '/api/monitoring/hertzbeat/capabilities') {
         return jsonRes({ configured: true, managedInventory: true, uiOrigin: 'http://localhost:1157' });
@@ -227,9 +233,8 @@ describe('hertzbeat-kpi-summary', () => {
         return jsonRes({ source: 'hertzbeat', profileVersion: 1, monitor: { id: 202, name: 'db-b', intervalSeconds: 60, status: 'up' }, metrics: [] });
       }
       if (url === '/api/monitoring/hertzbeat/sso-session') {
-        return ssoOk
-          ? jsonRes({ token: 'tok-abc', refreshToken: 'ref-xyz', user: { name: 'admin', role: '["admin"]' } })
-          : jsonRes({ error: 'HERTZBEAT_SSO_BRIDGE_UNAVAILABLE' }, 409);
+        ssoCalls += 1;
+        return ssoHandler();
       }
       return jsonRes({}, 200);
     });
@@ -244,7 +249,8 @@ describe('hertzbeat-kpi-summary', () => {
 
     const link = el.shadowRoot!.querySelector<HTMLAnchorElement>('a[href]')!;
     const replace = vi.fn();
-    const popup = { closed: false, opener: window as unknown, location: { replace } };
+    const close = vi.fn();
+    const popup = { closed: false, opener: window as unknown, location: { replace }, close };
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
     try {
       link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
@@ -259,10 +265,59 @@ describe('hertzbeat-kpi-summary', () => {
       expect(hash.get('r')).toBe('ref-xyz');
       expect(JSON.parse(hash.get('u')!)).toEqual({ name: 'admin', role: '["admin"]' });
 
-      ssoOk = false;
+      // 409 falls back to direct monitor URL
+      ssoHandler = async () => jsonRes({ error: 'HERTZBEAT_SSO_BRIDGE_UNAVAILABLE' }, 409);
       link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
       await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
       expect(replace.mock.calls[1][0]).toBe('http://localhost:1157/monitors/202');
+
+      // Mismatched uiOrigin (e.g. HertzBeat rotated while tab stayed open) falls back without #t=
+      ssoHandler = async () => jsonRes({ token: 'tok-new', uiOrigin: 'http://hb-new:1157', user: { name: 'admin' } });
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(3));
+      expect(replace.mock.calls[2][0]).toBe('http://localhost:1157/monitors/202');
+      expect(replace.mock.calls[2][0]).not.toContain('#t=');
+
+      // Missing uiOrigin also falls back without #t=
+      ssoHandler = async () => jsonRes({ token: 'tok-no-origin', user: { name: 'admin' } });
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(4));
+      expect(replace.mock.calls[3][0]).toBe('http://localhost:1157/monitors/202');
+
+      // Blocked popup (window.open returns null) neither calls preventDefault nor mints a JWT
+      const callsBeforeBlocked = ssoCalls;
+      openSpy.mockReturnValueOnce(null);
+      const blockedEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+      link.dispatchEvent(blockedEvt);
+      expect(blockedEvt.defaultPrevented).toBe(false);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(ssoCalls).toBe(callsBeforeBlocked);
+
+      // Re-entrancy guard ignores double-click while in flight; closing popup mid-fetch does not reopen
+      let releaseFetch!: (res: ReturnType<typeof jsonRes>) => void;
+      ssoHandler = () => new Promise<ReturnType<typeof jsonRes>>((resolve) => { releaseFetch = resolve; });
+      const callsBeforeDouble = ssoCalls;
+      const opensBeforeDouble = openSpy.mock.calls.length;
+      const firstEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+      const secondEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+      link.dispatchEvent(firstEvt);
+      link.dispatchEvent(secondEvt);
+      expect(firstEvt.defaultPrevented).toBe(true);
+      expect(secondEvt.defaultPrevented).toBe(true);
+      expect(ssoCalls).toBe(callsBeforeDouble + 1);
+      expect(openSpy.mock.calls.length).toBe(opensBeforeDouble + 1);
+      popup.closed = true;
+      releaseFetch(jsonRes({ token: 'tok-late', uiOrigin: 'http://localhost:1157' }));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(replace).toHaveBeenCalledTimes(4);
+      expect(openSpy.mock.calls.length).toBe(opensBeforeDouble + 1);
+
+      // Cross-context replace failure is caught and closes the popup (after guard cleared)
+      popup.closed = false;
+      replace.mockImplementationOnce(() => { throw new Error('cross-context'); });
+      ssoHandler = async () => jsonRes({ token: 'tok-err', uiOrigin: 'http://localhost:1157' });
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
     } finally {
       openSpy.mockRestore();
     }

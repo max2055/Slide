@@ -117,6 +117,7 @@ export class HertzbeatKpiSummary extends LitElement {
   private loadedKey = '';
   private queriedForProfile = false;
   private capabilitiesFetched = false;
+  private openingExternal = false;
 
   static override styles = [sharedBtnStyles, css`
     :host { display: block; min-width: 0; }
@@ -566,20 +567,28 @@ export class HertzbeatKpiSummary extends LitElement {
     const monitorId = this.monitor?.id ?? this.hertzbeat?.monitorId ?? null;
     const origin = safeHttpOrigin(this.uiOrigin) ?? safeHttpOrigin(this.resolvedUiOrigin);
     if (!monitorId || !Number.isSafeInteger(monitorId) || monitorId <= 0 || !origin) return;
-
-    event.preventDefault();
-    const popup = window.open('about:blank', '_blank');
-    if (popup) {
-      try { popup.opener = null; } catch { /* ignore cross-context */ }
+    if (this.openingExternal) {
+      event.preventDefault();
+      return;
     }
+
+    // Open synchronously before preventDefault so a blocked popup lets the native <a target="_blank">
+    // handle navigation without minting an unused SSO session.
+    const popup = window.open('about:blank', '_blank');
+    if (!popup) return;
+    event.preventDefault();
+    try { popup.opener = null; } catch { /* ignore cross-context */ }
+
     const navigate = (url: string) => {
-      if (popup && !popup.closed) {
+      if (popup.closed) return;
+      try {
         popup.location.replace(url);
-      } else {
-        window.open(url, '_blank', 'noopener,noreferrer');
+      } catch {
+        try { popup.close(); } catch { /* ignore cross-context */ }
       }
     };
 
+    this.openingExternal = true;
     try {
       const res = await authFetch('/api/monitoring/hertzbeat/sso-session', {
         method: 'POST',
@@ -594,8 +603,10 @@ export class HertzbeatKpiSummary extends LitElement {
         token?: unknown;
         refreshToken?: unknown;
         user?: unknown;
+        uiOrigin?: unknown;
       } | null;
-      if (!data || typeof data.token !== 'string' || !data.token) {
+      const mintedOrigin = typeof data?.uiOrigin === 'string' ? safeHttpOrigin(data.uiOrigin) : null;
+      if (!data || typeof data.token !== 'string' || !data.token || !mintedOrigin || mintedOrigin !== origin) {
         navigate(fallbackUrl);
         return;
       }
@@ -608,9 +619,11 @@ export class HertzbeatKpiSummary extends LitElement {
         hash.set('u', JSON.stringify(data.user));
       }
       const next = `/monitors/${monitorId}`;
-      navigate(`${origin}/slide-sso.html?next=${encodeURIComponent(next)}#${hash.toString()}`);
+      navigate(`${mintedOrigin}/slide-sso.html?next=${encodeURIComponent(next)}#${hash.toString()}`);
     } catch {
       navigate(fallbackUrl);
+    } finally {
+      this.openingExternal = false;
     }
   }
 

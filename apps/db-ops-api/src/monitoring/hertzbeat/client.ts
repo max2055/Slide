@@ -101,7 +101,7 @@ async function cancelBody(response: Response): Promise<void> {
   }
 }
 
-async function readBoundedText(response: Response): Promise<string | null> {
+async function readBoundedText(response: Response, maxBytes: number = maxHertzBeatResponseBytes): Promise<string | null> {
   if (!response.body) return null;
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -112,7 +112,7 @@ async function readBoundedText(response: Response): Promise<string | null> {
       const { done, value } = await reader.read();
       if (done) return body + decoder.decode();
       size += value.byteLength;
-      if (size > maxHertzBeatResponseBytes) return null;
+      if (size > maxBytes) return null;
       body += decoder.decode(value, { stream: true });
     }
   } catch {
@@ -154,6 +154,7 @@ function hasOwnerLabel(labels: unknown, ownerKey: string): boolean {
  */
 const SSO_BRIDGE_MARKER = '<!-- slide-hb-sso -->';
 const SSO_BRIDGE_CACHE_TTL_MS = 60_000;
+const SSO_BRIDGE_MAX_BYTES = 65_536;
 
 export class HertzBeatClient {
   readonly origin: string;
@@ -198,11 +199,12 @@ export class HertzBeatClient {
         signal: combinedSignal(this.timeoutMs, signal),
         headers: { accept: 'text/html' },
       });
-      if (!response.ok) {
+      const mediaType = (response.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
+      if (!response.ok || mediaType !== 'text/html') {
         await cancelBody(response);
         return false;
       }
-      const text = await readBoundedText(response);
+      const text = await readBoundedText(response, SSO_BRIDGE_MAX_BYTES);
       if (text && text.includes(SSO_BRIDGE_MARKER)) {
         this.ssoBridgeVerifiedUntil = this.now() + SSO_BRIDGE_CACHE_TTL_MS;
         return true;

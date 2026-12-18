@@ -66,7 +66,7 @@ export function registerHertzBeatConfigRoutes(
   verifyToken: preHandlerHookHandler,
   service: Pick<HertzBeatConfigService, 'getPublic' | 'save' | 'testConnection'> = hertzBeatConfigService,
   alertRuleBindings: Pick<AlertRuleBindingsService, 'getPublic' | 'save' | 'reset'> = alertRuleBindingsService,
-  runtime: Pick<HertzBeatRuntimeManager, 'resolve'> = hertzBeatRuntime,
+  runtime: Pick<HertzBeatRuntimeManager, 'resolve'> & Partial<Pick<HertzBeatRuntimeManager, 'inspectConfigState'>> = hertzBeatRuntime,
 ): void {
   app.get(CONFIG_PATH, {
     onRequest: noStore,
@@ -235,8 +235,17 @@ export function registerHertzBeatConfigRoutes(
     config: { rateLimit: sensitiveOperationRateLimitConfig },
   }, async (request, reply) => {
     const actor = (request as AuthedRequest).user!;
-    const rt = await runtime.resolve().catch(() => null);
+    let rt: Awaited<ReturnType<typeof runtime.resolve>>;
+    try {
+      rt = await runtime.resolve();
+    } catch {
+      return reply.code(503).send({ error: 'HERTZBEAT_CONFIG_UNAVAILABLE' });
+    }
     if (!rt?.client) {
+      const state = await runtime.inspectConfigState?.().catch(() => 'error' as const);
+      if (state === 'error') {
+        return reply.code(503).send({ error: 'HERTZBEAT_CONFIG_UNAVAILABLE' });
+      }
       return reply.code(409).send({ error: 'HERTZBEAT_NOT_ENABLED' });
     }
     if (rt.client.authMode !== 'password') {
@@ -245,21 +254,28 @@ export function registerHertzBeatConfigRoutes(
     if (!(await rt.client.hasSsoBridge())) {
       return reply.code(409).send({ error: 'HERTZBEAT_SSO_BRIDGE_UNAVAILABLE' });
     }
-    const session = await rt.client.createSsoSession();
-    if (session.kind === 'auth_failed') {
-      return reply.code(502).send({ error: 'HERTZBEAT_AUTH_FAILED' });
-    }
-    if (session.kind !== 'found') {
-      return reply.code(503).send({ error: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' });
-    }
-    await auditLogManager.logConfigChange({
+    const logSsoAudit = (issued: boolean, errorMessage?: string) => auditLogManager.logConfigChange({
       userId: String(actor.userId),
       username: actor.username,
       configKey: 'hertzbeat.sso_session',
       oldValue: null,
-      newValue: { issued: true, sourceId: rt.sourceId },
+      newValue: { issued, sourceId: rt.sourceId },
       clientIp: request.ip,
-    }).catch(() => undefined);
-    return reply.send(session.data);
+      ...(errorMessage ? { result: 'failure' as const, errorMessage } : {}),
+    }).catch(() => request.log.error(
+      { reasonCode: 'HERTZBEAT_SSO_AUDIT_FAILED' },
+      'Failed to persist HertzBeat SSO session audit',
+    ));
+    const session = await rt.client.createSsoSession();
+    if (session.kind === 'auth_failed') {
+      await logSsoAudit(false, 'HERTZBEAT_AUTH_FAILED');
+      return reply.code(502).send({ error: 'HERTZBEAT_AUTH_FAILED' });
+    }
+    if (session.kind !== 'found') {
+      await logSsoAudit(false, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+      return reply.code(503).send({ error: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' });
+    }
+    await logSsoAudit(true);
+    return reply.send({ ...session.data, uiOrigin: rt.uiOrigin ?? rt.client.origin });
   });
 }
