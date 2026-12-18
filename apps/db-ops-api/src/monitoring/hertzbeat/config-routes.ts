@@ -15,10 +15,12 @@ import {
   hertzBeatConfigService,
   type HertzBeatConfigService,
 } from './config-service.js';
+import { hertzBeatRuntime, type HertzBeatRuntimeManager } from './runtime.js';
 
 const CONFIG_PATH = '/api/monitoring/hertzbeat/config';
 const TEST_PATH = '/api/monitoring/hertzbeat/config/test';
 const ALERT_RULE_BINDINGS_PATH = '/api/monitoring/hertzbeat/alert-rule-bindings';
+const SSO_SESSION_PATH = '/api/monitoring/hertzbeat/sso-session';
 const BODY_LIMIT = 32_768;
 
 type AuthedRequest = FastifyRequest & { user?: ActorContext };
@@ -64,6 +66,7 @@ export function registerHertzBeatConfigRoutes(
   verifyToken: preHandlerHookHandler,
   service: Pick<HertzBeatConfigService, 'getPublic' | 'save' | 'testConnection'> = hertzBeatConfigService,
   alertRuleBindings: Pick<AlertRuleBindingsService, 'getPublic' | 'save' | 'reset'> = alertRuleBindingsService,
+  runtime: Pick<HertzBeatRuntimeManager, 'resolve'> = hertzBeatRuntime,
 ): void {
   app.get(CONFIG_PATH, {
     onRequest: noStore,
@@ -219,5 +222,44 @@ export function registerHertzBeatConfigRoutes(
       }).catch(() => undefined);
       return sendAlertRuleBindingsError(reply, error);
     }
+  });
+
+  app.post(SSO_SESSION_PATH, {
+    onRequest: noStore,
+    bodyLimit: 1_024,
+    preHandler: [
+      verifyToken,
+      rejectServiceActor,
+      requirePermission('metric:view', 'instance:view', 'servers:view', 'network_devices:view', 'config:view', 'admin:*'),
+    ],
+    config: { rateLimit: sensitiveOperationRateLimitConfig },
+  }, async (request, reply) => {
+    const actor = (request as AuthedRequest).user!;
+    const rt = await runtime.resolve().catch(() => null);
+    if (!rt?.client) {
+      return reply.code(409).send({ error: 'HERTZBEAT_NOT_ENABLED' });
+    }
+    if (rt.client.authMode !== 'password') {
+      return reply.code(409).send({ error: 'HERTZBEAT_SSO_PASSWORD_MODE_REQUIRED' });
+    }
+    if (!(await rt.client.hasSsoBridge())) {
+      return reply.code(409).send({ error: 'HERTZBEAT_SSO_BRIDGE_UNAVAILABLE' });
+    }
+    const session = await rt.client.createSsoSession();
+    if (session.kind === 'auth_failed') {
+      return reply.code(502).send({ error: 'HERTZBEAT_AUTH_FAILED' });
+    }
+    if (session.kind !== 'found') {
+      return reply.code(503).send({ error: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' });
+    }
+    await auditLogManager.logConfigChange({
+      userId: String(actor.userId),
+      username: actor.username,
+      configKey: 'hertzbeat.sso_session',
+      oldValue: null,
+      newValue: { issued: true, sourceId: rt.sourceId },
+      clientIp: request.ip,
+    }).catch(() => undefined);
+    return reply.send(session.data);
   });
 }

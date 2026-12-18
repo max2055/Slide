@@ -491,4 +491,75 @@ describe('registerHertzBeatConfigRoutes', () => {
 
     await app.close();
   });
+
+  it('guards POST /api/monitoring/hertzbeat/sso-session and returns 200 without leaking tokens into audit logs', async () => {
+    const auditSpy = vi.spyOn(auditLogManager, 'logConfigChange').mockResolvedValue(undefined as never);
+    let currentActor: Record<string, unknown> = {
+      userId: 7, username: 'ops', roles: ['operator'], permissions: ['instance:view'], instanceScopes: {}, sessionVersion: 1, requestId: 'r',
+    };
+    let runtimeValue: any = null;
+    const app = Fastify();
+    await registerHttpSecurity(app, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
+    registerHertzBeatConfigRoutes(
+      app,
+      async (req) => { (req as any).user = currentActor; },
+      undefined,
+      undefined,
+      { resolve: async () => runtimeValue },
+    );
+    try {
+      const path = '/api/monitoring/hertzbeat/sso-session';
+      // 409 when disabled
+      const resDisabled = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resDisabled.statusCode).toBe(409);
+      expect(resDisabled.json()).toEqual({ error: 'HERTZBEAT_NOT_ENABLED' });
+      expect(resDisabled.headers['cache-control']).toBe('private, no-store');
+
+      // 409 when static token mode
+      runtimeValue = { mode: 'db', sourceId: 's1', client: { authMode: 'token', hasSsoBridge: async () => true, createSsoSession: async () => ({ kind: 'not_found' }) } };
+      expect((await app.inject({ method: 'POST', url: path, payload: {} })).json()).toEqual({ error: 'HERTZBEAT_SSO_PASSWORD_MODE_REQUIRED' });
+
+      // 409 when bridge HTML missing
+      runtimeValue = { mode: 'db', sourceId: 's1', client: { authMode: 'password', hasSsoBridge: async () => false, createSsoSession: vi.fn() } };
+      expect((await app.inject({ method: 'POST', url: path, payload: {} })).json()).toEqual({ error: 'HERTZBEAT_SSO_BRIDGE_UNAVAILABLE' });
+      expect(runtimeValue.client.createSsoSession).not.toHaveBeenCalled();
+
+      // 502 preserved through registerHttpSecurity on upstream auth failure
+      runtimeValue = { mode: 'db', sourceId: 's1', client: { authMode: 'password', hasSsoBridge: async () => true, createSsoSession: async () => ({ kind: 'auth_failed' }) } };
+      const resAuthFail = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resAuthFail.statusCode).toBe(502);
+      expect(resAuthFail.json()).toEqual({ error: 'HERTZBEAT_AUTH_FAILED' });
+
+      // 200 success; audit log must never contain token/refreshToken
+      runtimeValue = {
+        mode: 'db',
+        sourceId: 's1',
+        client: {
+          authMode: 'password',
+          hasSsoBridge: async () => true,
+          createSsoSession: async () => ({
+            kind: 'found',
+            data: { token: 'hb-secret-jwt', refreshToken: 'hb-secret-ref', user: { name: 'admin', avatar: './assets/img/avatar.svg', email: 'administrator', role: '["admin"]' } },
+          }),
+        },
+      };
+      auditSpy.mockClear();
+      const resOk = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resOk.statusCode).toBe(200);
+      expect(resOk.headers['cache-control']).toBe('private, no-store');
+      expect(resOk.json()).toMatchObject({ token: 'hb-secret-jwt', refreshToken: 'hb-secret-ref', user: { name: 'admin', role: '["admin"]' } });
+      expect(auditSpy).toHaveBeenCalledOnce();
+      expect(JSON.stringify(auditSpy.mock.calls[0])).not.toContain('hb-secret-jwt');
+      expect(JSON.stringify(auditSpy.mock.calls[0])).not.toContain('hb-secret-ref');
+
+      // 403 for service actor and unprivileged actor
+      currentActor = { ...currentActor, principalKind: 'service' };
+      expect((await app.inject({ method: 'POST', url: path, payload: {} })).statusCode).toBe(403);
+      currentActor = { userId: 8, username: 'viewer0', roles: [], permissions: [], instanceScopes: {}, sessionVersion: 1, requestId: 'r' };
+      expect((await app.inject({ method: 'POST', url: path, payload: {} })).statusCode).toBe(403);
+    } finally {
+      auditSpy.mockRestore();
+      await app.close();
+    }
+  });
 });

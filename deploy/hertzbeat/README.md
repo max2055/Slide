@@ -43,6 +43,19 @@ equals(__app__,"postgresql") && equals(__metrics__,"connection") && equals(__ins
 - 显式注入已退役开关 `SLIDE_HERTZBEAT_MONITORING_CUTOVER=false` 或 `METRICS_COLLECTION_ENABLED=true` 时，Slide API 仍会在启动阶段拒绝启动（`LEGACY_SLIDE_MONITORING_REMOVED`）。
 - 未配置 HertzBeat 时允许 Slide API 正常启动，待管理员在设置页完成配置后立即生效。
 
+## 从 Slide 免登跳转至 HertzBeat（可选）
+
+如果希望在资源详情页点击「在 HertzBeat 中查看完整图表」时自动携带认证（无需再次登录 HertzBeat），且 Slide 中 HertzBeat 认证方式为**账号密码（`password`）**，可将 [slide-sso.html](slide-sso.html) 放入或只读挂载到 HertzBeat 容器的 `/opt/hertzbeat/dist/slide-sso.html`（无需重启容器，无需修改 `sureness.yml`，该文件已命中默认放行规则 `/**/*.html===get`）：
+
+```yaml
+volumes:
+  - ./deploy/hertzbeat/slide-sso.html:/opt/hertzbeat/dist/slide-sso.html:ro
+```
+
+- 点击跳转时，Slide 后端 `POST /api/monitoring/hertzbeat/sso-session` 会先检测 `slide-sso.html` 是否存在（含标记 `<!-- slide-hb-sso -->`），再以密码模式向 HertzBeat 签发新会话，并通过 URL fragment（`#t=...&r=...&u=...`，不会发送给 HTTP 服务端）交由 `slide-sso.html` 写入 `localStorage` 后 `location.replace` 至目标 `/monitors/<id>`。
+- 若未放置 `slide-sso.html`、处于静态 `token` 模式或请求失败，前端会自动回退到直接打开 `<uiOrigin>/monitors/<id>`。
+- **适用边界**：浏览器会拿到当前已配置 HertzBeat 账号的真实 JWT（若为 `admin` 账号则具备对应完整权限），仅建议用于互信的内网小团队。
+
 ## 飞书渠道回执
 
 独立飞书接收端（`receipt-feishu.ts`）与 [回执 Compose 文件](receipts.overlay.yaml) 保持可用：

@@ -216,4 +216,55 @@ describe('hertzbeat-kpi-summary', () => {
     await el.updateComplete;
     expect(el.shadowRoot?.querySelector('[role="alert"]')).toBeNull();
   });
+
+  it('opens slide-sso.html with fragment tokens when sso-session succeeds and falls back to direct monitor URL on 409', async () => {
+    let ssoOk = true;
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/monitoring/hertzbeat/capabilities') {
+        return jsonRes({ configured: true, managedInventory: true, uiOrigin: 'http://localhost:1157' });
+      }
+      if (url === '/api/resources/instance/2/hertzbeat/metrics') {
+        return jsonRes({ source: 'hertzbeat', profileVersion: 1, monitor: { id: 202, name: 'db-b', intervalSeconds: 60, status: 'up' }, metrics: [] });
+      }
+      if (url === '/api/monitoring/hertzbeat/sso-session') {
+        return ssoOk
+          ? jsonRes({ token: 'tok-abc', refreshToken: 'ref-xyz', user: { name: 'admin', role: '["admin"]' } })
+          : jsonRes({ error: 'HERTZBEAT_SSO_BRIDGE_UNAVAILABLE' }, 409);
+      }
+      return jsonRes({}, 200);
+    });
+
+    const el = document.createElement('hertzbeat-kpi-summary') as HTMLElement & Record<string, unknown>;
+    el.resourceKind = 'instance';
+    el.resourceId = 2;
+    el.uiOrigin = 'http://localhost:1157';
+    el.hertzbeat = { monitorId: 202, app: 'mysql', syncStatus: 'synced', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
+    document.body.append(el);
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('a[href]')?.getAttribute('href')).toBe('http://localhost:1157/monitors/202'));
+
+    const link = el.shadowRoot!.querySelector<HTMLAnchorElement>('a[href]')!;
+    const replace = vi.fn();
+    const popup = { closed: false, opener: window as unknown, location: { replace } };
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    try {
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+      expect(popup.opener).toBeNull();
+      const ssoUrl = new URL(replace.mock.calls[0][0]);
+      expect(ssoUrl.origin).toBe('http://localhost:1157');
+      expect(ssoUrl.pathname).toBe('/slide-sso.html');
+      expect(ssoUrl.searchParams.get('next')).toBe('/monitors/202');
+      const hash = new URLSearchParams(ssoUrl.hash.slice(1));
+      expect(hash.get('t')).toBe('tok-abc');
+      expect(hash.get('r')).toBe('ref-xyz');
+      expect(JSON.parse(hash.get('u')!)).toEqual({ name: 'admin', role: '["admin"]' });
+
+      ssoOk = false;
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(2));
+      expect(replace.mock.calls[1][0]).toBe('http://localhost:1157/monitors/202');
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
 });

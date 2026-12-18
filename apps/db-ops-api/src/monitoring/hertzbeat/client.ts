@@ -18,6 +18,17 @@ export type HertzBeatResult<T> =
   | { kind: 'auth_failed' }
   | { kind: 'upstream_unavailable'; reason: string };
 
+export interface HertzBeatSsoSession {
+  token: string;
+  refreshToken?: string;
+  user: {
+    name: string;
+    avatar: string;
+    email: string;
+    role: unknown;
+  };
+}
+
 export interface HertzBeatSummaryEntry {
   app: string;
   size?: number;
@@ -141,6 +152,9 @@ function hasOwnerLabel(labels: unknown, ownerKey: string): boolean {
  * - Checks HTTP status BEFORE reading response bodies and cancels non-OK bodies.
  * - Uses single-concurrency refreshIfMatches() for password-mode JWT auth.
  */
+const SSO_BRIDGE_MARKER = '<!-- slide-hb-sso -->';
+const SSO_BRIDGE_CACHE_TTL_MS = 60_000;
+
 export class HertzBeatClient {
   readonly origin: string;
   private readonly auth: HertzBeatClientAuth;
@@ -151,6 +165,7 @@ export class HertzBeatClient {
   private cachedToken: string | null = null;
   private cachedExpiresAt = 0;
   private refreshPromise: Promise<HertzBeatResult<string>> | null = null;
+  private ssoBridgeVerifiedUntil = 0;
 
   constructor(options: HertzBeatClientOptions) {
     this.origin = options.origin;
@@ -161,13 +176,49 @@ export class HertzBeatClient {
     this.writeTimeoutMs = options.timeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS;
   }
 
+  get authMode(): 'password' | 'token' {
+    return this.auth.mode;
+  }
+
   clearToken(): void {
     this.cachedToken = null;
     this.cachedExpiresAt = 0;
   }
 
-  private async login(signal?: AbortSignal): Promise<HertzBeatResult<string>> {
-    if (this.auth.mode === 'token') return { kind: 'found', data: this.auth.token };
+  /**
+   * Check whether deploy/hertzbeat/slide-sso.html is mounted on this HertzBeat origin.
+   * Only positive detections are cached so dropping the file into dist/ works immediately.
+   */
+  async hasSsoBridge(signal?: AbortSignal): Promise<boolean> {
+    if (this.ssoBridgeVerifiedUntil > this.now()) return true;
+    try {
+      const response = await this.request(new URL('/slide-sso.html', this.origin), {
+        method: 'GET',
+        redirect: 'error',
+        signal: combinedSignal(this.timeoutMs, signal),
+        headers: { accept: 'text/html' },
+      });
+      if (!response.ok) {
+        await cancelBody(response);
+        return false;
+      }
+      const text = await readBoundedText(response);
+      if (text && text.includes(SSO_BRIDGE_MARKER)) {
+        this.ssoBridgeVerifiedUntil = this.now() + SSO_BRIDGE_CACHE_TTL_MS;
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Authenticate via password mode and return a fresh session payload for the browser
+   * SSO bridge without overwriting this client's own cached API token.
+   */
+  async createSsoSession(signal?: AbortSignal): Promise<HertzBeatResult<HertzBeatSsoSession>> {
+    if (this.auth.mode !== 'password') return { kind: 'not_found' };
     try {
       const response = await this.request(new URL('/api/account/auth/form', this.origin), {
         method: 'POST',
@@ -195,15 +246,35 @@ export class HertzBeatClient {
           ? { kind: 'auth_failed' }
           : { kind: 'upstream_unavailable', reason: 'LOGIN_PAYLOAD_INVALID' };
       }
-      const expMs = decodeJwtExpiryMs(data.token);
-      this.cachedToken = data.token;
-      this.cachedExpiresAt = expMs !== null
-        ? Math.max(this.now() + 1_000, expMs - TOKEN_REFRESH_LEAD_MS)
-        : this.now() + DEFAULT_TOKEN_TTL_MS;
-      return { kind: 'found', data: data.token };
+      return {
+        kind: 'found',
+        data: {
+          token: data.token,
+          ...(typeof data.refreshToken === 'string' && data.refreshToken ? { refreshToken: data.refreshToken } : {}),
+          user: {
+            name: this.auth.username,
+            avatar: './assets/img/avatar.svg',
+            email: 'administrator',
+            // Preserve HertzBeat's role payload verbatim (e.g. JSON-encoded string '["admin"]').
+            role: data.role ?? null,
+          },
+        },
+      };
     } catch {
       return { kind: 'upstream_unavailable', reason: 'LOGIN_REQUEST_FAILED' };
     }
+  }
+
+  private async login(signal?: AbortSignal): Promise<HertzBeatResult<string>> {
+    if (this.auth.mode === 'token') return { kind: 'found', data: this.auth.token };
+    const session = await this.createSsoSession(signal);
+    if (session.kind !== 'found') return session;
+    const expMs = decodeJwtExpiryMs(session.data.token);
+    this.cachedToken = session.data.token;
+    this.cachedExpiresAt = expMs !== null
+      ? Math.max(this.now() + 1_000, expMs - TOKEN_REFRESH_LEAD_MS)
+      : this.now() + DEFAULT_TOKEN_TTL_MS;
+    return { kind: 'found', data: session.data.token };
   }
 
   private async refreshIfMatches(usedToken: string | null): Promise<HertzBeatResult<string>> {

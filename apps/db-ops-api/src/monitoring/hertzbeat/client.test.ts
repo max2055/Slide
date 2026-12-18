@@ -194,4 +194,69 @@ describe('HertzBeatClient', () => {
       spy.mockRestore();
     }
   });
+
+  it('detects and caches positive slide-sso.html bridge checks and issues isolated password-mode SSO sessions', async () => {
+    let nowMs = 1_000;
+    let bridgeCalls = 0;
+    let bridgeReady = false;
+    let loginCount = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = input instanceof URL ? input.pathname : String(input);
+      if (url.endsWith('/slide-sso.html')) {
+        bridgeCalls += 1;
+        return bridgeReady
+          ? new Response('<!doctype html>\n<!-- slide-hb-sso -->\n', { status: 200, headers: { 'content-type': 'text/html' } })
+          : new Response('Not Found', { status: 404 });
+      }
+      if (url.endsWith('/api/account/auth/form')) {
+        loginCount += 1;
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { token: `jwt-${loginCount}`, refreshToken: `ref-${loginCount}`, role: '["admin"]' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.endsWith('/api/monitors/42')) {
+        return new Response(JSON.stringify({ code: 0, data: { monitor: { id: 42 }, params: [] } }), { status: 200 });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    };
+
+    const client = new HertzBeatClient({
+      origin: 'http://127.0.0.1:1157',
+      auth: { mode: 'password', username: 'admin', password: 'pw' },
+      request: mockFetch,
+      now: () => nowMs,
+    });
+    expect(client.authMode).toBe('password');
+    expect(await client.hasSsoBridge()).toBe(false);
+    bridgeReady = true;
+    // Negative result is not cached so dropping the file works immediately.
+    expect(await client.hasSsoBridge()).toBe(true);
+    expect(await client.hasSsoBridge()).toBe(true);
+    expect(bridgeCalls).toBe(2);
+    nowMs += 61_000;
+    expect(await client.hasSsoBridge()).toBe(true);
+    expect(bridgeCalls).toBe(3);
+
+    // Populate backend cachedToken first (jwt-1), then mint an SSO session (jwt-2).
+    await client.getMonitor(42);
+    const sso = await client.createSsoSession();
+    expect(sso).toEqual({
+      kind: 'found',
+      data: {
+        token: 'jwt-2',
+        refreshToken: 'ref-2',
+        user: { name: 'admin', avatar: './assets/img/avatar.svg', email: 'administrator', role: '["admin"]' },
+      },
+    });
+    expect((client as unknown as { cachedToken: string | null }).cachedToken).toBe('jwt-1');
+
+    const tokenClient = new HertzBeatClient({
+      origin: 'http://127.0.0.1:1157',
+      auth: { mode: 'token', token: 'static-tok' },
+      request: mockFetch,
+    });
+    expect(tokenClient.authMode).toBe('token');
+    expect(await tokenClient.createSsoSession()).toEqual({ kind: 'not_found' });
+  });
 });

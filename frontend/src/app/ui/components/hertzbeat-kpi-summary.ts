@@ -559,6 +559,61 @@ export class HertzbeatKpiSummary extends LitElement {
     return origin ? `${origin}/monitors/${monitorId}` : null;
   }
 
+  private async openExternalMonitor(event: MouseEvent, fallbackUrl: string): Promise<void> {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return;
+    }
+    const monitorId = this.monitor?.id ?? this.hertzbeat?.monitorId ?? null;
+    const origin = safeHttpOrigin(this.uiOrigin) ?? safeHttpOrigin(this.resolvedUiOrigin);
+    if (!monitorId || !Number.isSafeInteger(monitorId) || monitorId <= 0 || !origin) return;
+
+    event.preventDefault();
+    const popup = window.open('about:blank', '_blank');
+    if (popup) {
+      try { popup.opener = null; } catch { /* ignore cross-context */ }
+    }
+    const navigate = (url: string) => {
+      if (popup && !popup.closed) {
+        popup.location.replace(url);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    };
+
+    try {
+      const res = await authFetch('/api/monitoring/hertzbeat/sso-session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (!res.ok) {
+        navigate(fallbackUrl);
+        return;
+      }
+      const data = await res.json().catch(() => null) as {
+        token?: unknown;
+        refreshToken?: unknown;
+        user?: unknown;
+      } | null;
+      if (!data || typeof data.token !== 'string' || !data.token) {
+        navigate(fallbackUrl);
+        return;
+      }
+      const hash = new URLSearchParams();
+      hash.set('t', data.token);
+      if (typeof data.refreshToken === 'string' && data.refreshToken) {
+        hash.set('r', data.refreshToken);
+      }
+      if (data.user && typeof data.user === 'object' && !Array.isArray(data.user)) {
+        hash.set('u', JSON.stringify(data.user));
+      }
+      const next = `/monitors/${monitorId}`;
+      navigate(`${origin}/slide-sso.html?next=${encodeURIComponent(next)}#${hash.toString()}`);
+    } catch {
+      navigate(fallbackUrl);
+    }
+  }
+
   private get latestSampleTime(): number | null {
     let latest: number | null = null;
     for (const entry of Object.values(this.values)) {
@@ -751,7 +806,13 @@ export class HertzbeatKpiSummary extends LitElement {
           </button>
         ` : nothing}
         ${externalUrl ? html`
-          <a class="btn-primary btn-sm" href=${externalUrl} target="_blank" rel="noopener noreferrer">
+          <a
+            class="btn-primary btn-sm"
+            href=${externalUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            @click=${(e: MouseEvent) => void this.openExternalMonitor(e, externalUrl)}
+          >
             在 HertzBeat 中查看完整图表 ${icons['external-link']}
           </a>
         ` : nothing}
