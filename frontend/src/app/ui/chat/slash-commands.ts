@@ -75,7 +75,6 @@ const COMMAND_ICON_OVERRIDES: Partial<Record<string, IconName>> = {
   unfocus: "eye",
   models: "brain",
   agents: "monitor",
-  subagents: "folder",
   steer: "send",
 };
 
@@ -110,7 +109,6 @@ const CATEGORY_OVERRIDES: Partial<Record<string, SlashCommandCategory>> = {
   export_session: "tools",
   usage: "tools",
   agents: "agents",
-  subagents: "agents",
   steer: "agents",
   session: "session",
   reset: "session",

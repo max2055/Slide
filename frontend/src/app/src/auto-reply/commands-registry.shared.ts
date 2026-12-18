@@ -267,33 +267,6 @@ export function buildBuiltinChatCommands(): ChatCommandDefinition[] {
       argsMenu: "auto",
     }),
     defineChatCommand({
-      key: "subagents",
-      nativeName: "subagents",
-      description: "List, kill, log, spawn, or steer subagent runs for this session.",
-      textAlias: "/subagents",
-      category: "management",
-      args: [
-        {
-          name: "action",
-          description: "list | kill | log | info | send | steer | spawn",
-          type: "string",
-          choices: ["list", "kill", "log", "info", "send", "steer", "spawn"],
-        },
-        {
-          name: "target",
-          description: "Run id, index, or session key",
-          type: "string",
-        },
-        {
-          name: "value",
-          description: "Additional input (limit/message)",
-          type: "string",
-          captureRemaining: true,
-        },
-      ],
-      argsMenu: "auto",
-    }),
-    defineChatCommand({
       key: "acp",
       nativeName: "acp",
       description: "Manage ACP sessions and runtime options.",
@@ -343,7 +316,7 @@ export function buildBuiltinChatCommands(): ChatCommandDefinition[] {
       args: [
         {
           name: "target",
-          description: "Subagent label/index or session key/id/label",
+          description: "Session key, id, or label",
           type: "string",
           captureRemaining: true,
         },
@@ -381,7 +354,7 @@ export function buildBuiltinChatCommands(): ChatCommandDefinition[] {
     defineChatCommand({
       key: "steer",
       nativeName: "steer",
-      description: "Send guidance to a running subagent.",
+      description: "Send guidance to a running session.",
       textAlias: "/steer",
       category: "management",
       args: [

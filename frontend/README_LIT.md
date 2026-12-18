@@ -9,7 +9,7 @@
 
 ## 架构设计
 
-本前端系统采用 OpenClaw Control UI 的设计风格和技术架构：
+本前端系统基于 Lit Web Components 与 Slide 统一设计 token 构建：
 
 ### 设计特点
 
@@ -118,31 +118,6 @@ npm run build
 # 预览生产构建
 npm run preview
 ```
-
-## 与 OpenClaw 的集成
-
-### 设计风格继承
-
-- 导航布局：侧边栏 + 顶部栏的经典布局
-- 主题系统：暗色/亮色主题切换
-- 图标系统：Lucide 风格 SVG 图标
-- 组件模式：Lit Web Components
-
-### 功能菜单对比
-
-| OpenClaw 功能 | 数据库运维功能 |
-|--------------|---------------|
-| Chat | - |
-| Overview | 仪表盘 |
-| Instances | 数据库实例 |
-| Sessions | - |
-| Usage | 运维报表 |
-| Cron | 定时任务 |
-| Agents | - |
-| Skills | 技能执行 |
-| Nodes | - |
-| Config | 系统设置 |
-| Logs | 告警日志 |
 
 ## 后续开发计划
 

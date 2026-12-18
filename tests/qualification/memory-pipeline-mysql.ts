@@ -13,7 +13,7 @@ import { agentRunService } from '../../apps/db-ops-api/src/adapter/agent-run-ser
 import { BusinessMemoryService } from '../../apps/db-ops-api/src/adapter/memory-service.js';
 import { AnthropicProvider } from '../../apps/db-ops-api/src/adapter/llm-provider.js';
 import { resolveProviderConnection } from '../../apps/db-ops-api/src/llm/provider-connection.js';
-import { MemoryPipeline, ProviderMemoryExtractor, StructuredMemoryStore, OpenAIProvider, ToolRegistry } from '../../packages/agent-core/src/index.js';
+import { MemoryPipeline, ProviderMemoryExtractor, InMemoryMemoryStore, OpenAIProvider, ToolRegistry } from '../../packages/agent-core/src/index.js';
 import { DirectAdapter } from '../../apps/db-ops-api/src/adapter/direct-adapter.js';
 import type { ActorContext } from '../../apps/db-ops-api/src/auth/actor-context.js';
 const require = createRequire(new URL('../../apps/db-ops-api/package.json', import.meta.url));
@@ -58,7 +58,7 @@ try {
   results.push({ scenario: 'real-MySQL-committed-only-actor-owned-source-snapshot', passed: true, snapshot: source });
   const controlled: any = { getDefaultModel: () => 'controlled', chat: async () => { throw new Error('Unexpected business LLM call'); } };
   const scope = { workspaceId: 'qualification', actorId: String(actor.userId), sessionId: session.session_id };
-  pipeline = new MemoryPipeline(new StructuredMemoryStore(join(workspace, 'memory')), { extract: async inputs => ({ candidates: inputs.map(s => ({ kind: 'preference', subject: 'reply style', content: s.content, sources: [{ id: s.id, hash: s.hash, quote: s.content }], confidence: 1, operation: 'new' })), usage: { prompt_tokens: 10, completion_tokens: 5 } }) },
+  pipeline = new MemoryPipeline(new InMemoryMemoryStore(), { extract: async inputs => ({ candidates: inputs.map(s => ({ kind: 'preference', subject: 'reply style', content: s.content, sources: [{ id: s.id, hash: s.hash, quote: s.content }], confidence: 1, operation: 'new' })), usage: { prompt_tokens: 10, completion_tokens: 5 } }) },
     async (_scope, ids) => canonicalStore.getCommittedMemoryInputs(actor.userId, session.session_id, ids), true);
   adapter = new DirectAdapter({ workspace, tools: new ToolRegistry(), llmProvider: controlled, memoryWorkspaceId: 'qualification', memoryPipeline: pipeline });
   await adapter.extractCompletedMemory(actor, session.session_id, run.id); await adapter.extractCompletedMemory(actor, session.session_id, run.id);
@@ -76,7 +76,7 @@ try {
   results.push({ scenario: 'real-MySQL-business-entrance-replay-share-source-edit-delete-tombstone-chat-completion-preserved', passed: true });
   if (realProvider) {
     await chatDatabaseService.addMessage(actor, session.session_id, { messageId: id, role: 'user', content });
-    const paid = new MemoryPipeline(new StructuredMemoryStore(join(workspace, 'paid')), new ProviderMemoryExtractor(async () => realProvider),
+    const paid = new MemoryPipeline(new InMemoryMemoryStore(), new ProviderMemoryExtractor(async () => realProvider),
       async (_scope, ids) => canonicalStore.getCommittedMemoryInputs(actor.userId, session.session_id, ids), true,
       { maxProviderAttempts: 1, maxOutputTokens: 512, maxTotalTokens: 4096, deadlineMs: 15000 });
     const oldError = console.error; console.error = () => {}; // Provider errors may contain sensitive server text.

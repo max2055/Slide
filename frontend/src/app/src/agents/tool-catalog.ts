@@ -6,7 +6,6 @@ import {
   SESSIONS_HISTORY_TOOL_DISPLAY_SUMMARY,
   SESSIONS_LIST_TOOL_DISPLAY_SUMMARY,
   SESSIONS_SEND_TOOL_DISPLAY_SUMMARY,
-  SESSIONS_SPAWN_TOOL_DISPLAY_SUMMARY,
   SESSION_STATUS_TOOL_DISPLAY_SUMMARY,
   UPDATE_PLAN_TOOL_DISPLAY_SUMMARY,
 } from "./tool-description-presets.ts";
@@ -165,30 +164,6 @@ const CORE_TOOL_DEFINITIONS: CoreToolDefinition[] = [
     description: SESSIONS_SEND_TOOL_DISPLAY_SUMMARY,
     sectionId: "sessions",
     profiles: ["coding", "messaging"],
-    includeInSlideGroup: true,
-  },
-  {
-    id: "sessions_spawn",
-    label: "sessions_spawn",
-    description: SESSIONS_SPAWN_TOOL_DISPLAY_SUMMARY,
-    sectionId: "sessions",
-    profiles: ["coding"],
-    includeInSlideGroup: true,
-  },
-  {
-    id: "sessions_yield",
-    label: "sessions_yield",
-    description: "End turn to receive sub-agent results",
-    sectionId: "sessions",
-    profiles: ["coding"],
-    includeInSlideGroup: true,
-  },
-  {
-    id: "subagents",
-    label: "subagents",
-    description: "Manage sub-agents",
-    sectionId: "sessions",
-    profiles: ["coding"],
     includeInSlideGroup: true,
   },
   {

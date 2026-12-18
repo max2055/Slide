@@ -10,8 +10,8 @@
  *   Session — per-conversation state container
  *   InMemorySessionStore — zero-I/O detached session store (canonical store is MySQL)
  *   SkillsLoader — workspace skills discovery and loading
- *   MemoryStore — persistent memory context
- *   ContextBuilder — system prompt assembly from bootstrap files + memory + skills
+ *   InMemoryMemoryStore — zero-I/O detached structured memory store (canonical store is MySQL)
+ *   ContextBuilder — system prompt assembly from configured prompt + memory + skills
  *
  * Key mechanisms:
  *   1. Parallel tool execution (concurrency_safe tools batched)
@@ -57,7 +57,6 @@ export { checkpointFacts } from './runtime/checkpoint.js';
 export type { SessionEntry, SessionMetadata, SessionData, SessionStoreOptions, SessionStore, AutoCompactOptions } from "./session.js";
 export { SkillsLoader } from "./skills.js";
 export type { Skill, SkillMeta } from "./skills.js";
-export { MemoryStore } from "./memory.js";
 export { ContextBuilder } from "./context.js";
 export { OpenAIProvider, normalizeProviderError } from "./openai-provider.js";
 export type { NormalizedProviderError } from "./openai-provider.js";
@@ -97,7 +96,7 @@ export type { RuntimeEvent } from './runtime/events.js';
 export { projectContextBlocks, runtimeBlock, currentTime } from './context-block.js';
 export type { ContextBlock } from './context-block.js';
 
-export { StructuredMemoryStore, memoryHash, assertMemoryScope, scopeKey, subjectKey, recordKey, unsafeMemoryText, validateVersionedMemoryImport, MEMORY_KINDS } from './memory-record.js';
+export { InMemoryMemoryStore, memoryHash, assertMemoryScope, scopeKey, subjectKey, recordKey, unsafeMemoryText, validateVersionedMemoryImport, MEMORY_KINDS } from './memory-record.js';
 export type { MemoryKind, MemoryScope, MemorySource, MemoryRecord, MemoryCandidate, MemoryInput, MemoryJob, MemoryLimits, MemoryState, MemoryStoreBackend } from './memory-record.js';
 export { MemoryPipeline, ProviderMemoryExtractor, DEFAULT_MEMORY_LIMITS } from './memory-pipeline.js';
 export type { MemoryExtractor, CommittedMemorySnapshot, MemorySourceReader } from './memory-pipeline.js';

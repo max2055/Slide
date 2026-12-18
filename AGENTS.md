@@ -7,7 +7,7 @@ Slide：智能基础设施运维平台。本文记录当前架构和全仓执行
 - **前端**：Lit 3.3 + Vite（Web Components）。
 - **后端**：Fastify + TypeScript。
 - **Agent**：`@slide/agent-core`；DirectAdapter 自管理 WebSocket，不依赖外部 Gateway。
-- **平台存储**：MySQL 持久化平台业务数据与 Agent Session/Checkpoint（已迁入 MySQL；`memory*.ts` 文件实现留作 5C backlog）。
+- **平台存储**：MySQL 持久化平台业务数据及 Agent 记忆、Session 与 Checkpoint（旧文件版 `MemoryStore` / `MemoryHistory` / `StructuredMemoryStore` 与 `migrate-legacy-state-cli.ts` 已移除；`@slide/agent-core` 仅保留纯内存的 `InMemorySessionStore` 与 `InMemoryMemoryStore` 供独立/单元测试使用）。
 - **纳管对象与监控**：数据库、服务器、网络设备以 Slide 为单一写入入口，HertzBeat 作为独立内网监控组件通过进程内直连承担无 Agent 持续采集、时序存储与告警评估；Slide 详情页展示核心 KPI 摘要并支持跳转 HertzBeat 原生 UI 查看完整图表。这里的采集 Agent 与 Slide AI Agent 运行时不同。[数据库能力矩阵](apps/db-ops-api/src/adapters/capability-matrix.ts)标明可创建类型及各项能力状态。当前可新建 MySQL、PostgreSQL、Oracle、达梦实例。MongoDB、Redis、Elasticsearch 只保留历史配置的读取兼容。对外承诺某项能力时核对其验证状态。
 - **认证与模型**：JWT + 实时权限校验；模型通过 Provider 配置和场景路由选择，复用现有 Anthropic / OpenAI 兼容 / Ollama 接入。
 

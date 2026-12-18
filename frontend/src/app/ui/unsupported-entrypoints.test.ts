@@ -41,6 +41,12 @@ describe('DirectAdapter unsupported entrypoints', () => {
     expect(parseSlashCommand('/clear')?.command.description).toContain('不支持');
   });
 
+  it('does not register the retired /subagents command (#1185)', () => {
+    expect(SLASH_COMMANDS.some(command => command.name === 'subagents' || command.key === 'subagents')).toBe(false);
+    expect(parseSlashCommand('/subagents')).toBeNull();
+    expect(parseSlashCommand('/subagents list')).toBeNull();
+  });
+
   it('does not request an unavailable log stream or retain stale log lines', async () => {
     const request = vi.fn().mockResolvedValue({ sessions: [] });
     const host = {
