@@ -28,7 +28,6 @@ export interface HertzBeatConfigDto {
   passwordUnusable: boolean;
   tokenUnusable: boolean;
   allowedMonitorHosts: string[];
-  legacyEnvActive: boolean;
   hasHistoricalEvents: boolean;
 }
 

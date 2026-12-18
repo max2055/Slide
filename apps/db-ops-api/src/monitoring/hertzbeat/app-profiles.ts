@@ -333,6 +333,8 @@ export function mergeMonitorParams(
     if (isPasswordType) {
       if (options.updateSecrets && desired && typeof desired.paramValue === 'string' && desired.paramValue.length > 0 && !/^\*+$/u.test(desired.paramValue)) {
         merged.push({ ...existing, paramValue: desired.paramValue, type: existing.type ?? 2 });
+      } else if (options.updateSecrets && options.clearFields?.has(field)) {
+        merged.push({ ...existing, paramValue: null, type: existing.type ?? 2 });
       }
       // Otherwise omit untouched type=2 password completely (verified preserved on HertzBeat v2.0 PUT).
       continue;

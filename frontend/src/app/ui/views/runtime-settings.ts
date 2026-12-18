@@ -276,9 +276,13 @@ export class RuntimeSettingsPage extends LitElement {
   }
 
   private writeNumDraft(key: NumField, input: HTMLInputElement): void {
-    this[key] = input.value;
-    if (input.validity?.badInput) this.badInputs.add(key);
-    else this.badInputs.delete(key);
+    if (input.validity?.badInput) {
+      // Avoid writing input.value ("") back to the Lit property while typing partial input like "1e".
+      this.badInputs.add(key);
+    } else {
+      this[key] = input.value;
+      this.badInputs.delete(key);
+    }
     this.dirty.add(key);
     this.errorMessage = '';
   }

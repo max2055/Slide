@@ -237,11 +237,6 @@ export class HertzBeatRuntimeManager {
     }
   }
 
-  async isDbSingleSourceActive(): Promise<boolean> {
-    const state = await this.inspectConfigState();
-    return state === 'enabled' || state === 'disabled' || state === 'unusable';
-  }
-
   private getOrCreateClient(
     stored: StoredHertzBeatConfig,
     password: string | undefined,

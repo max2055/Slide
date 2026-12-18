@@ -186,4 +186,25 @@ describe('runtime-settings-page', () => {
     expect(retention.value).toBe('77');
     expect(root.querySelector<HTMLInputElement>('input[aria-label="模型请求超时（秒）"]')!.value).toBe('');
   });
+
+  it('does not overwrite numeric draft with empty string while browser reports badInput (e.g. typing 1e)', async () => {
+    mocks.authFetch.mockResolvedValueOnce(jsonResponse(200, baseSnapshot()));
+    const page = document.createElement('runtime-settings-page') as unknown as Page & { sessionRetentionDays: string };
+    page.permissions = new Set(['config:manage']);
+    document.body.append(page);
+    await flush(page);
+    const root = page.shadowRoot!;
+
+    const retention = root.querySelector<HTMLInputElement>('input[aria-label="会话保留天数"]')!;
+    retention.value = '1';
+    retention.dispatchEvent(new Event('input'));
+    await flush(page);
+    expect(page.sessionRetentionDays).toBe('1');
+
+    Object.defineProperty(retention, 'validity', { configurable: true, value: { badInput: true } });
+    Object.defineProperty(retention, 'value', { configurable: true, get: () => '', set: () => {} });
+    retention.dispatchEvent(new Event('input'));
+    await flush(page);
+    expect(page.sessionRetentionDays).toBe('1');
+  });
 });

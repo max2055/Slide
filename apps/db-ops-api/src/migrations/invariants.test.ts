@@ -234,6 +234,10 @@ describe('assertSchemaInvariants', () => {
     );
     await expect(assertSchemaInvariants(pool)).rejects.toThrow('missing network_devices.uk_network_device_physical_occupancy');
     indexes.push({ table_name: 'network_devices', index_name: 'uk_network_device_physical_occupancy' });
+    // Post-189 symmetry: once servers.lifecycle_state is present, require uk_server_physical_occupancy.
+    networkColumns.push({ table_name: 'servers', column_name: 'lifecycle_state' });
+    await expect(assertSchemaInvariants(pool)).rejects.toThrow('missing servers.uk_server_physical_occupancy');
+    indexes.push({ table_name: 'servers', index_name: 'uk_server_physical_occupancy' });
     await expect(assertSchemaInvariants(pool)).resolves.toBeUndefined();
   });
 });

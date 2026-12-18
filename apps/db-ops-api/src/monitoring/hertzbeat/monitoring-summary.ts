@@ -135,7 +135,7 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
       : bindings;
     const activePool = eventOptions?.pool ?? poolProvider;
     const activeEventOptions: Pick<HertzBeatEventOptions, 'sourceId' | 'pool' | 'rules' | 'env'> | undefined = resolveRuntime
-      ? (rt && activePool ? { sourceId: rt.sourceId, pool: activePool } : undefined)
+      ? (rt && activePool ? { sourceId: rt.sourceId, pool: activePool, ...(eventOptions?.env ? { env: eventOptions.env } : {}) } : undefined)
       : eventOptions;
     const configured = new Map<string, HertzBeatBinding>(current.map(binding => [`${binding.resourceKind}:${binding.resourceId}`, binding]));
     const budget = AbortSignal.timeout(10_000);

@@ -75,8 +75,7 @@
     "src/workflows/metric-retention-handler.test.ts": 11.4,
     "src/workflows/report-recovery.mysql.test.ts": 7.1,
     "tests/event-aggregation-admission.mysql.test.ts": 7.0,
-    "tests/operations-readiness.test.ts": 16.0,
-    "tests/schema-validator.test.ts": 16.1
+    "tests/operations-readiness.test.ts": 16.0
   },
   "executionRecovery": {
     "SIGKILL after committed length acknowledgement resumes terminal and survives two complete worker restarts without sends": 8.8,
@@ -287,7 +286,6 @@
     "tests/notification-service.test.ts": 5.0,
     "tests/operations-readiness.test.ts": 21.3,
     "tests/rotate-lost-encryption-key.test.ts": 1.8,
-    "tests/schema-validator.test.ts": 23.0,
     "tests/smoke-runner.test.ts": 3.0
   },
   "budgetCases": {

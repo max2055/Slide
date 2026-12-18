@@ -269,6 +269,20 @@ describe('runtime-settings HTTP routes', () => {
     await manager.close();
   });
 
+  it('reports legacy sub-5000ms env timeouts as env source while still enforcing >= 5000ms on DB save', async () => {
+    const { executor } = createMemoryExecutor();
+    const svc = new RuntimeSettingsService(() => executor, () => ({
+      AGENT_CHAT_RUN_TIMEOUT_MS: '2000',
+      AGENT_RUN_TIMEOUT_MS: '1500',
+    }));
+    const snap = await svc.getSnapshot();
+    expect(snap.effective.agentChatRunTimeoutMs).toBe(2000);
+    expect(snap.sources.agentChatRunTimeoutMs).toBe('env');
+    expect(snap.effective.agentRunTimeoutMs).toBe(1500);
+    expect(snap.sources.agentRunTimeoutMs).toBe('env');
+    await expect(svc.save({ agentChatRunTimeoutMs: 2000 }, 1)).rejects.toMatchObject({ status: 400, field: 'agentChatRunTimeoutMs' });
+  });
+
   it('preserves RUNTIME_SETTINGS_UNAVAILABLE 503 code through registerHttpSecurity (P1-2)', async () => {
     const app = Fastify();
     await registerHttpSecurity(app, { NODE_ENV: 'production', CORS_ORIGINS: 'http://localhost:5173' });

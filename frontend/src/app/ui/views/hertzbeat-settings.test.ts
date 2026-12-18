@@ -33,7 +33,6 @@ function baseDto(overrides: Partial<HertzBeatConfigDto> = {}): HertzBeatConfigDt
     passwordUnusable: false,
     tokenUnusable: false,
     allowedMonitorHosts: [],
-    legacyEnvActive: false,
     hasHistoricalEvents: true,
     ...overrides,
   };
@@ -110,7 +109,6 @@ describe('hertzbeat-settings-page', () => {
       username: 'admin',
       hasPassword: true,
       hasHistoricalEvents: false,
-      legacyEnvActive: false,
     });
     const root = page.shadowRoot!;
 
@@ -136,7 +134,6 @@ describe('hertzbeat-settings-page', () => {
       username: 'admin',
       hasPassword: true,
       hasHistoricalEvents: false,
-      legacyEnvActive: false,
     });
     mocks.authFetch.mockResolvedValueOnce(jsonResponse(200, updated));
     const uiInput = root.querySelector<HTMLInputElement>('input[aria-label="浏览器跳转地址"]')!;
@@ -161,7 +158,6 @@ describe('hertzbeat-settings-page', () => {
       authMode: 'password',
       username: 'admin',
       hasHistoricalEvents: false,
-      legacyEnvActive: false,
     });
     const root = page.shadowRoot!;
     expect(root.textContent).toContain('当前使用 HTTP');
@@ -187,7 +183,6 @@ describe('hertzbeat-settings-page', () => {
       authMode: 'token',
       hasToken: true,
       hasHistoricalEvents: false,
-      legacyEnvActive: false,
     })));
     root.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
     await flush(page);

@@ -103,6 +103,7 @@ export async function assertSchemaInvariants(pool: MigrationQuery): Promise<void
     ...tables,
     ...Object.keys(networkRequiredColumns),
     ...Object.keys(networkTargetColumns),
+    'servers',
   ])];
   const placeholders = inspectedTables.map(() => '?').join(', ');
   const [columns] = await pool.query<Array<{ table_name: string; column_name: string }>>(
@@ -132,6 +133,10 @@ export async function assertSchemaInvariants(pool: MigrationQuery): Promise<void
   );
   const presentIndexes = new Set(indexes.map((index) => `${index.table_name}.${index.index_name}`));
   const missingIndexes = requiredIndexes.filter(([table, index]) => !presentIndexes.has(`${table}.${index}`)).map(([table, index]) => `${table}.${index}`);
+  // Migration 189 installs servers.lifecycle_state and uk_server_physical_occupancy.
+  if (present.has('servers.lifecycle_state') && !presentIndexes.has('servers.uk_server_physical_occupancy')) {
+    missingIndexes.push('servers.uk_server_physical_occupancy');
+  }
   // Migration 189 replaces uq_network_device_host_snmp with the soft-delete occupancy
   // index uk_network_device_physical_occupancy. Keep pre-189 upgrade prefixes valid
   // until network_devices.lifecycle_state is installed.

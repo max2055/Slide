@@ -109,8 +109,7 @@ export function hertzbeatSyncBadge(summary?: HertzBeatResourceSummary | null): {
 
 const SYNC_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   MANAGED_MONITOR_IDENTITY_LOCKED: '该资源已绑定 HertzBeat 监控任务，主机、端口、类型/厂商或数据库名已锁定；如需变更目标请删除后重建。',
-  MANAGED_POSTGRES_CREATE_REQUIRED: '请通过 Slide 纳管入口创建并同步该数据库实例的 HertzBeat 监控任务。',
-  MANAGED_MONITOR_CREATE_REQUIRED: '请通过 Slide 纳管入口创建并同步该资源的 HertzBeat 监控任务。',
+  MANAGED_MONITOR_CREATE_REQUIRED: '请从 Slide 资源表单新增并同步该资源的 HertzBeat 监控任务。',
   MANAGED_MONITOR_RETIRE_REQUIRED: '请通过 Slide 资源删除流程退订并解绑对应的 HertzBeat 监控任务。',
   HERTZBEAT_NOT_ENABLED: 'HertzBeat 集成未启用或尚未在设置页保存数据库配置。',
   HERTZBEAT_DISABLED: 'HertzBeat 集成已禁用，未执行远端操作。',

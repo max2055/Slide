@@ -182,7 +182,6 @@ describe('HertzBeatConfigService', () => {
     }));
     const pub = await service.getPublic();
     expect(pub.sourceId).toBe('default');
-    expect(pub.legacyEnvActive).toBe(false);
     expect(pub.hasHistoricalEvents).toBe(true);
     expect(pub.enabled).toBe(false);
   });
