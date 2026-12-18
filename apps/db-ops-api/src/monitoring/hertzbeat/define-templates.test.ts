@@ -104,7 +104,10 @@ const EXPECTED_QPS_EXPR = '(uptime != null && uptime > 0 && questions != null) ?
 describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
   it.each(VERSIONED_APPS)('app-%s.yml parses cleanly and satisfies HertzBeat + parseAppDefineGroups contracts', (app) => {
     expect(ALLOWED_HERTZBEAT_APP_SET.has(app)).toBe(true);
-    const { doc } = loadDefine(app);
+    const { raw, doc } = loadDefine(app);
+
+    expect(raw).toContain('Licensed to the Apache Software Foundation');
+    expect(raw).toContain('Apache License, Version 2.0');
 
     expect(doc.app).toBe(app);
     expect(typeof doc.category).toBe('string');
@@ -113,10 +116,16 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
     expect(Array.isArray(doc.params)).toBe(true);
     expect(doc.params.some((param) => param.field === 'host')).toBe(true);
 
-    // Every template must retain exactly one availability metric at priority 0.
+    // Every template must retain exactly one availability metric at priority 0 with the expected protocol.
     const expectedAvail = app === 'huawei_switch' ? 'system' : 'basic';
+    const expectedProtocol = app === 'huawei_switch'
+      ? 'snmp'
+      : app === 'linux' || app === 'ubuntu' || app === 'centos'
+        ? 'ssh'
+        : 'jdbc';
     const priorityZero = doc.metrics.filter((metric) => metric.priority === 0);
     expect(priorityZero.map((metric) => metric.name)).toEqual([expectedAvail]);
+    expect(priorityZero[0].protocol).toBe(expectedProtocol);
 
     // All priorities must fit HertzBeat's signed byte scheduling range [0, 127].
     const groupNames = new Set<string>();
@@ -146,13 +155,19 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
     expect(parsed).not.toBeNull();
     expect(parsed!.length).toBe(doc.metrics.length);
 
-    // Every core metric-catalog entry for this app must still exist with matching group/field.
+    // Every core metric-catalog entry for this app must still exist with matching group/field/unit/label.
     for (const desc of describeHertzBeatMetrics(app, true)) {
       const def = findHertzBeatMetric(app, desc.id)!;
       const metric = findMetric(doc, def.group);
       const field = findField(metric, def.field);
       if (def.valueType === 'number') {
         expect(field.type).toBe(0);
+      }
+      if (def.numericType === 'percent' || def.numericType === 'duration') {
+        expect(field.unit).toBe(def.unit);
+      }
+      if (def.dimension) {
+        expect(findField(metric, def.dimension.id).label).toBe(true);
       }
     }
   });
@@ -282,6 +297,40 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
       expect(findField(interfaces, col).i18n?.['zh-CN']).toContain('（累计）');
     }
     expect(findField(interfaces, 'oper_status').i18n?.['zh-CN']).not.toContain('累计');
+  });
+
+  it('matches hertzbeat-list-metrics.ts unit and label expectations for all versioned templates', () => {
+    for (const app of ['mysql', 'postgresql', 'dm'] as const) {
+      const { doc } = loadDefine(app);
+      const size = findField(findMetric(doc, 'database_size'), 'size_bytes');
+      expect(size.type).toBe(0);
+      expect(size.unit).toBe('B');
+    }
+    const oracleTs = findMetric(loadDefine('oracle').doc, 'tablespace');
+    expect(findField(oracleTs, 'bytes')).toMatchObject({ type: 0, unit: 'MB' });
+    expect(findField(oracleTs, 'file_id')).toMatchObject({ type: 1, label: true });
+    expect(findField(oracleTs, 'tablespace_name').type).toBe(1);
+
+    for (const app of ['postgresql', 'oracle', 'dm'] as const) {
+      expect(findField(findMetric(loadDefine(app).doc, 'instance_uptime'), 'uptime_seconds')).toMatchObject({ type: 0, unit: 's' });
+    }
+    expect(findField(findMetric(loadDefine('mysql').doc, 'status'), 'uptime')).toMatchObject({ type: 0, unit: 's' });
+
+    for (const app of ['linux', 'ubuntu', 'centos'] as const) {
+      const { doc } = loadDefine(app);
+      const df = findMetric(doc, 'disk_free');
+      expect(findField(df, 'usage')).toMatchObject({ type: 0, unit: '%' });
+      expect(findField(df, 'mounted')).toMatchObject({ type: 1, label: true });
+      const iface = findMetric(doc, 'interface');
+      expect(findField(iface, 'interface_name')).toMatchObject({ type: 1, label: true });
+      expect(['MB', 'Mb']).toContain(findField(iface, 'receive_bytes').unit);
+      expect(['MB', 'Mb']).toContain(findField(iface, 'transmit_bytes').unit);
+    }
+
+    const hwIfaces = findMetric(loadDefine('huawei_switch').doc, 'interfaces');
+    expect(findField(hwIfaces, 'oper_status').type).toBe(1);
+    expect(findField(hwIfaces, 'oper_status').unit).toBeUndefined();
+    expect(findField(hwIfaces, 'descr')).toMatchObject({ type: 1, label: true });
   });
 
   it('keeps embedded internal snapshot/summary groups in sync with deploy/hertzbeat JSON specs', () => {

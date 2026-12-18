@@ -56,8 +56,9 @@ export type ListMetricCells = Partial<Record<ListMetricKey, ListMetricCell>>;
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
 
-function field(group: ViewerGroup, id: string, type: 'number' | 'text', unit: string | null) {
-  return group.columns.findIndex(column => column.id === id && column.type === type && column.unit === unit);
+function field(group: ViewerGroup, id: string, type: 'number' | 'text', unit: string | null | readonly (string | null)[]) {
+  return group.columns.findIndex(column => column.id === id && column.type === type
+    && (Array.isArray(unit) ? unit.includes(column.unit) : column.unit === unit));
 }
 function nonnegative(raw: unknown): number | null {
   const value = typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : raw;
@@ -137,7 +138,10 @@ function projection(key: ListMetricKey, groups: ViewerGroup[]): Projection | und
     } };
   }
   if (key === 'network') {
-    const received = field(group, 'receive-bytes', 'number', 'Mb'), sent = field(group, 'transmit-bytes', 'number', 'Mb');
+    // HertzBeat DataSizeConvert converts B->MB using binary 1024^2 (matching hertzbeat-metric-groups.ts);
+    // accept both versioned "MB" templates and upstream "Mb" templates / static fallback.
+    const received = field(group, 'receive-bytes', 'number', ['MB', 'Mb']);
+    const sent = field(group, 'transmit-bytes', 'number', ['MB', 'Mb']);
     if (received < 0 || sent < 0 || field(group, 'interface-name', 'text', null) < 0) return;
     return { group, summarize(rows) {
       const interfaces = rows.flatMap(row => {

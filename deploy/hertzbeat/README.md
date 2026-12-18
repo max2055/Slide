@@ -133,11 +133,22 @@ volumes:
 3. **持久化与生效**：
    - 只要 HertzBeat 容器的 `/opt/hertzbeat/data`（或外部元数据库）持久化保留，容器重建/升级后 `hzb_define` 中的覆盖记录不会丢失；若从空数据卷重建，重新执行步骤 2 即可。
    - Slide 后端对 `GET /api/apps/:app/define` 做了最长 60 秒内存缓存，等待 ≤60 秒后刷新详情页（或在「系统设置 → HertzBeat 集成」重新保存一次以立即清空缓存）即可生效。
-   - 如需回退到内置模板，在 HertzBeat Web UI 中对对应模板执行「删除自定义」或调用 `DELETE /api/apps/<app>/define/yml` 即可恢复 JAR 默认定义（请先确认无待保留的自定义采集组）。
+   - **回退方式**：推荐通过 HertzBeat Web UI 或 `PUT /api/apps/define/yml` 重新导入步骤 1 备份 JSON（`Message<String>`）中 `data` 字段里的原始 YAML（或直接导入上游 JAR 内的 `define/app-<app>.yml`），以在保留现有监控任务的前提下热恢复定义：
+
+     ```bash
+     node -e 'const fs = require("node:fs"); const { data } = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (typeof data !== "string" || !data) throw new Error("Missing define YAML in backup data field"); process.stdout.write(JSON.stringify({ define: data }));' /tmp/app-mysql.backup.json \
+       | curl -fsS -X PUT \
+         -H "Authorization: Bearer ${HERTZBEAT_TOKEN}" \
+         -H "Content-Type: application/json" \
+         --data-binary @- \
+         "${HERTZBEAT_ORIGIN}/api/apps/define/yml"
+     ```
+
+     > 注意：`DELETE /api/apps/<app>/define/yml` 在该 `<app>` 存在任意监控任务时会直接报错拒绝（`Can not delete define which has monitoring instances.`）；即使 `<app>` 下没有监控任务，`DatabaseAppDefineStoreImpl.delete` 与 `LocalFileAppDefineStoreImpl.delete` 也不会自动重新加载 `jarAppDefineStore`，`getAppDefine(app)` 会持续抛出 `IllegalArgumentException`，直到重启 HertzBeat 才会重新加载 JAR 默认模板。
 
 #### 方式二：单文件只读挂载（仅当 HertzBeat 模板存储显式切换为 `FILE` 时）
 
-若已将 HertzBeat 对象存储切换为本地文件模式（`ObjectStoreDTO.Type.FILE`），可按**单个文件**只读挂载至 `/opt/hertzbeat/define/` 并重启 HertzBeat（**切勿**挂载整个 `define/` 目录，否则会遮蔽其余内置模板）：
+若已将 HertzBeat 对象存储切换为本地文件模式（`ObjectStoreDTO.Type.FILE`），可按**单个文件**只读挂载至 `/opt/hertzbeat/define/` 并重启 HertzBeat（虽然 `AppServiceImpl.refreshStore()` 会先加载 `jarAppDefineStore` 再加载 `appDefineStore`，但仍建议按单文件只读挂载，避免挂载整个 `define/` 目录而遮蔽该目录下其余本地自定义文件）：
 
 ```yaml
 volumes:
