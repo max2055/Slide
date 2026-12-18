@@ -287,8 +287,8 @@ export function buildOpenApiDocument() {
           '200': { description: 'All cleanup settled; tombstone committed', content: { 'application/json': { schema: refSchema(PublicApiSchemas.InstanceRemovalResponse) } } },
           '400': { description: 'Invalid instance ID' }, '401': { description: 'Authentication required' },
           '403': { description: 'Permission or instance admin access denied' }, '404': { description: 'Instance absent' },
-          '409': { description: 'Access revoked; cleanup incomplete. Retry DELETE; never reconnect automatically.', content: { 'application/json': { schema: refSchema(PublicApiSchemas.InstanceRemovalResponse) } } },
-          '503': { description: 'Cleanup runtime or durable intent store unavailable' },
+          '409': { description: 'Pre-check blocked (lifecycle_state unchanged) or access revoked with incomplete cleanup. Retry DELETE after resolving; never reconnect automatically.', content: { 'application/json': { schema: refSchema(PublicApiSchemas.InstanceRemovalResponse) } } },
+          '503': { description: 'Cleanup runtime, durable intent store, or instance removal unavailable', content: { 'application/json': { schema: refSchema(PublicApiSchemas.ErrorResponse) } } },
         },
       } },
       '/api/ai/analysis/{id}/evidence': { get: { operationId: 'getAnalysisEvidenceSnapshot', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
@@ -760,6 +760,10 @@ export interface HealthResponse {`)
     .replace(
       "health_status: 'healthy' | 'warning' | 'critical' | 'unknown';",
       "health_status: 'healthy' | 'warning' | 'critical' | 'unknown' | 'error';",
+    )
+    .replace(
+      "lifecycle_state: 'deleting' | 'deleted';",
+      "lifecycle_state: 'available' | 'deleting' | 'deleted';",
     )
     .replace('export interface HealthResponse {', `${NETWORK_CLIENT_TYPES}export interface HealthResponse {`)
     .replace('export interface HealthResponse {', `${RESOURCE_CLIENT_TYPES}export interface HealthResponse {`)

@@ -414,7 +414,7 @@ export const DatabaseInstanceSchema = Type.Object({
 export const InstanceRemovalResponseSchema = Type.Object({
   message: Type.Optional(Type.String()),
   error: Type.Optional(Type.String()),
-  lifecycle_state: Type.Union([Type.Literal('deleting'), Type.Literal('deleted')]),
+  lifecycle_state: Type.Union([Type.Literal('available'), Type.Literal('deleting'), Type.Literal('deleted')]),
   reasons: Type.Optional(Type.Array(Type.String())),
 }, { $id: 'InstanceRemovalResponse', additionalProperties: false });
 

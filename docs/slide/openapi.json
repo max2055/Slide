@@ -8835,6 +8835,10 @@
           "lifecycle_state": {
             "anyOf": [
               {
+                "const": "available",
+                "type": "string"
+              },
+              {
                 "const": "deleting",
                 "type": "string"
               },
@@ -29184,10 +29188,17 @@
                 }
               }
             },
-            "description": "Access revoked; cleanup incomplete. Retry DELETE; never reconnect automatically."
+            "description": "Pre-check blocked (lifecycle_state unchanged) or access revoked with incomplete cleanup. Retry DELETE after resolving; never reconnect automatically."
           },
           "503": {
-            "description": "Cleanup runtime or durable intent store unavailable"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cleanup runtime, durable intent store, or instance removal unavailable"
           }
         },
         "security": [

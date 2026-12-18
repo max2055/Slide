@@ -225,7 +225,7 @@ describe('ManagedInventoryService', () => {
     expect(deleteMonitors).not.toHaveBeenCalled();
 
     const blocked = await svc.deleteInstance(5, { deleteRemote: true, forceLocal: false }, async () => ({ success: true, state: 'deleted' }));
-    expect(blocked).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_REMOTE_DELETE_FAILED', forceLocalAllowed: true });
+    expect(blocked).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_REMOTE_DELETE_FAILED', state: 'available', reasons: ['HERTZBEAT_REMOTE_DELETE_FAILED'], forceLocalAllowed: true });
 
     const forced = await svc.deleteInstance(5, { deleteRemote: true, forceLocal: true }, async () => ({ success: true, state: 'deleted' }));
     expect(forced).toMatchObject({ success: true, state: 'deleted' });
@@ -236,9 +236,41 @@ describe('ManagedInventoryService', () => {
       () => ({}),
     );
     expect(await svcDisabled.deleteInstance(5, { deleteRemote: true, forceLocal: false }, async () => ({ success: true, state: 'deleted' })))
-      .toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_REMOTE_DELETE_FAILED', forceLocalAllowed: true });
+      .toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_REMOTE_DELETE_FAILED', state: 'available', reasons: ['HERTZBEAT_REMOTE_DELETE_FAILED'], forceLocalAllowed: true });
     expect(await svcDisabled.deleteInstance(5, { deleteRemote: true, forceLocal: true }, async () => ({ success: true, state: 'deleted' })))
       .toMatchObject({ success: true, state: 'deleted' });
+  });
+
+  it('reports actual DB lifecycle_state when deleteInstance pre-check rejects or monitor binding changes (#1184)', async () => {
+    const makePool = (state: 'available' | 'deleting', failBindings = false) => ({
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes('SELECT id, lifecycle_state')) return [[{ id: 9, lifecycle_state: state, hertzbeat_monitor_id: 99 }], []];
+        if (failBindings && sql.includes('FROM system_config')) throw new Error('db unavailable');
+        return [[], []];
+      }),
+    }) as unknown as Pool;
+    const runtime = { resolve: async () => ({ mode: 'db', client: { getMonitor: vi.fn(), deleteMonitors: vi.fn() } } as never), inspectConfigState: async () => 'enabled' as const };
+    const boundEnv = () => ({
+      SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: JSON.stringify([{ ruleId: 1, monitorId: 99, metricId: 'mysql.availability', verifiedFromMs: 1 }]),
+    });
+
+    const deleteLocal = vi.fn(async () => ({ success: true, state: 'deleted' as const }));
+    const availableBound = await new ManagedInventoryService(runtime, () => makePool('available'), boundEnv).deleteInstance(9, {}, deleteLocal);
+    expect(availableBound).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BOUND', state: 'available', reasons: ['HERTZBEAT_ALERT_RULE_BOUND'] });
+
+    const deletingBound = await new ManagedInventoryService(runtime, () => makePool('deleting'), boundEnv).deleteInstance(9, {}, deleteLocal);
+    expect(deletingBound).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BOUND', state: 'deleting', reasons: ['HERTZBEAT_ALERT_RULE_BOUND'] });
+
+    const unavailableBindings = await new ManagedInventoryService(runtime, () => makePool('available', true), () => ({})).deleteInstance(9, {}, deleteLocal);
+    expect(unavailableBindings).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE', state: 'available', reasons: ['HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE'] });
+
+    let readCount = 0;
+    const shiftingPool = {
+      execute: vi.fn(async () => [[{ id: 9, lifecycle_state: 'available', hertzbeat_monitor_id: 100 + (++readCount) }], []]),
+    } as unknown as Pool;
+    const changed = await new ManagedInventoryService(runtime, () => shiftingPool, () => ({})).deleteInstance(9, {}, deleteLocal);
+    expect(changed).toEqual({ success: false, statusCode: 409, error: 'RESOURCE_STATE_CHANGED', state: 'available', reasons: ['RESOURCE_STATE_CHANGED'] });
+    expect(deleteLocal).not.toHaveBeenCalled();
   });
 
   it('re-pushes credentials on syncResource retry when CREDENTIAL_ error or Slide-owned (P1-4)', async () => {

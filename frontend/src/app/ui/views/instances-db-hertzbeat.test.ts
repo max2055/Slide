@@ -105,7 +105,7 @@ describe('instances-page HertzBeat v3 integration', () => {
         return jsonRes({ message: '删除成功', lifecycle_state: 'deleted' });
       }
       if (init?.method === 'DELETE' && url === '/api/database/instances/12') {
-        return jsonRes({ error: 'HERTZBEAT_REMOTE_DELETE_FAILED', lifecycle_state: 'deleting' }, 409);
+        return jsonRes({ error: 'HERTZBEAT_REMOTE_DELETE_FAILED', lifecycle_state: 'available' }, 409);
       }
       if (init?.method === 'DELETE' && url === '/api/database/instances/12?forceLocal=true') {
         return jsonRes({ message: '删除成功', lifecycle_state: 'deleted' });
