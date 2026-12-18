@@ -8,9 +8,8 @@ import {
   isCompatibleActorCacheToolFact,
   parseLegacyMessageTimestamp,
 } from '../legacy-state-migration-runner.js';
-import { parseLegacyMigrationCliArgs } from '../migrate-legacy-state-cli.js';
 
-describe('legacy state maintenance migration CLI & discovery (#1149)', () => {
+describe('legacy state maintenance migration runner & discovery (#1149)', () => {
   const dirs: string[] = [];
 
   afterEach(async () => {
@@ -24,41 +23,6 @@ describe('legacy state maintenance migration CLI & discovery (#1149)', () => {
     dirs.push(dir);
     return dir;
   }
-
-  it('parses valid CLI arguments and rejects unsafe or incomplete flags', () => {
-    const parsed = parseLegacyMigrationCliArgs([
-      '--',
-      '--workspace', '/tmp/ws',
-      '--workspace-id', 'ws-prod',
-      '--session-key', 'sess-a',
-      '--session-key', 'sess-b',
-      '--create-missing-sessions',
-      '--owner-user-id', '42',
-      '--allow-pending-tool-migration',
-      '--mark-migrated',
-    ], {});
-    expect(parsed).toEqual({
-      workspace: '/tmp/ws',
-      workspaceId: 'ws-prod',
-      sessionKeys: ['sess-a', 'sess-b'],
-      createMissingSessions: true,
-      ownerUserId: 42,
-      allowPendingToolMigration: true,
-      markMigrated: true,
-      skipMemory: false,
-      skipSessions: false,
-      help: false,
-    });
-
-    expect(parseLegacyMigrationCliArgs(['--help'], {}).help).toBe(true);
-    expect(() => parseLegacyMigrationCliArgs([], {})).toThrow(/Missing required --workspace/);
-    expect(() => parseLegacyMigrationCliArgs(['--workspace', '/tmp/ws', '--create-missing-sessions'], {}))
-      .toThrow(/requires --owner-user-id/);
-    expect(() => parseLegacyMigrationCliArgs(['--workspace', '/tmp/ws', '--owner-user-id', 'abc'], {}))
-      .toThrow(/Invalid --owner-user-id/);
-    expect(() => parseLegacyMigrationCliArgs(['--workspace', '/tmp/ws', '--bogus'], {}))
-      .toThrow(/Unknown argument/);
-  });
 
   it('discovers valid legacy session files and fails closed on corrupt, footerless, or hash-mismatched files', async () => {
     const ws = await makeWorkspace();

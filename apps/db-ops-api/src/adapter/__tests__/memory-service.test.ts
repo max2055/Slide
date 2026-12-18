@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
-import { ToolRegistry, MemoryPipeline, ProviderMemoryExtractor, StructuredMemoryStore, memoryHash, type MemoryInput, type MemoryExtractor, type LLMProvider } from '@slide/agent-core';
+import { ToolRegistry, MemoryPipeline, ProviderMemoryExtractor, InMemoryMemoryStore, memoryHash, type MemoryInput, type MemoryExtractor, type LLMProvider } from '@slide/agent-core';
 import { BusinessMemoryService } from '../memory-service.js';
 import { DirectAdapter } from '../direct-adapter.js';
 import { CanonicalStore, canonicalStore } from '../canonical-store.js';
@@ -35,7 +35,7 @@ afterEach(async () => {
   vi.restoreAllMocks(); vi.unstubAllEnvs(); await fs.rm(directory, { recursive: true, force: true });
 });
 function pipeline(extract: MemoryExtractor['extract'] = vi.fn(async (sources: readonly MemoryInput[]) => ({ candidates: sources.map(s => ({ kind: 'preference', subject: 'reply style', content: s.content, sources: [{ id: s.id, hash: s.hash, quote: s.content }], confidence: 1, operation: 'new' })), usage: { prompt_tokens: 10, completion_tokens: 5 } }))) {
-  const p = new MemoryPipeline(new StructuredMemoryStore(path.join(directory, 'structured-memory')), { extract }, async (_scope, ids) => inputs.filter(s => ids.includes(s.id)), true);
+  const p = new MemoryPipeline(new InMemoryMemoryStore(), { extract }, async (_scope, ids) => inputs.filter(s => ids.includes(s.id)), true);
   pipelines.push(p); return p;
 }
 it('default off causes no admission, canonical query or provider call', async () => {

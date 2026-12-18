@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import {
-  MemoryPipeline, ProviderMemoryExtractor, StructuredMemoryStore, memoryHash,
+  MemoryPipeline, ProviderMemoryExtractor, InMemoryMemoryStore, memoryHash,
   type MemoryCandidate, type MemoryExtractor, type MemoryInput, type MemoryKind, type MemoryScope, type LLMProvider,
 } from '../index.js';
 import type { CommittedMemorySnapshot } from '../memory-pipeline.js';
@@ -13,12 +13,12 @@ import { scopeKey } from '../memory-record.js';
 
 const scope: MemoryScope = { workspaceId: 'workspace', actorId: 'A', sessionId: 'session' };
 let directory: string;
-let store: StructuredMemoryStore;
+let store: InMemoryMemoryStore;
 let live: Map<string, MemoryInput>;
 let pipelines: MemoryPipeline[];
 beforeEach(async () => {
   directory = await fs.mkdtemp(path.join(os.tmpdir(), 'memory-pipeline-'));
-  store = new StructuredMemoryStore(directory); live = new Map(); pipelines = [];
+  store = new InMemoryMemoryStore(); live = new Map(); pipelines = [];
 });
 afterEach(async () => { await Promise.all(pipelines.map(p => p.close())); await fs.rm(directory, { recursive: true, force: true }); });
 function source(content: string, id = 'm1'): MemoryInput {
@@ -62,7 +62,7 @@ describe('fixed memory evidence corpus (45 cases)', () => {
   it.each(unsafe)('rejects sensitive/instruction input: %s', async content => {
     const input = source(content); const e = fake(inputs => inputs.map(i => candidate(i))); const p = make(e);
     expect((await p.run(snapshot(input)))?.state).toBe('succeeded'); expect(e.extract).not.toHaveBeenCalled(); expect(await p.list(scope)).toEqual([]);
-    expect(await fs.readFile(store.file, 'utf8')).not.toContain(content);
+    expect(JSON.stringify(await store.transaction(s => s))).not.toContain(content);
   });
   it.each([
     ['assistant', 'fact'], ['tool', 'fact'], ['system', 'fact'], ['user', 'derived'], ['user', 'runtime'], ['user', 'synthetic'], ['assistant', 'derived'], ['tool', 'synthetic'],
@@ -72,10 +72,12 @@ describe('fixed memory evidence corpus (45 cases)', () => {
     await p.run(snap); expect(e.extract).not.toHaveBeenCalled(); expect(await p.list(scope)).toEqual([]);
   });
 });
-it('default is disabled: no file, source read or paid call', async () => {
+it('default is disabled: no file, transaction, source read or paid call', async () => {
   const e = fake(inputs => inputs.map(i => candidate(i))); const p = make(e, false);
+  const transaction = vi.spyOn(store, 'transaction');
   expect(await p.run(snapshot(source('I prefer blue.')))).toBeNull(); expect(e.extract).not.toHaveBeenCalled();
-  await expect(fs.stat(store.file)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(transaction).not.toHaveBeenCalled();
+  expect(await fs.readdir(directory)).toEqual([]);
 });
 it('rejects snapshots not marked committed', async () => {
   const p = make(fake(inputs => inputs.map(i => candidate(i))));
@@ -244,14 +246,26 @@ it('MAX-465: real process exit retains unknown usage and forbids restart replay'
   const input = source('I prefer blue.');
   const corePath = fileURLToPath(new URL('../index.ts', import.meta.url));
   const loader = fileURLToPath(new URL('../../../../apps/db-ops-api/node_modules/tsx/dist/loader.mjs', import.meta.url));
+  const stateFile = path.join(directory, 'crash-state.json');
   const script = path.join(directory, 'crash.mts');
-  await fs.writeFile(script, `import { MemoryPipeline, StructuredMemoryStore } from ${JSON.stringify(corePath)};
+  await fs.writeFile(script, `import fs from 'node:fs/promises';
+import { MemoryPipeline, InMemoryMemoryStore } from ${JSON.stringify(corePath)};
 const scope = ${JSON.stringify(scope)}; const input = ${JSON.stringify(input)};
-const pipeline = new MemoryPipeline(new StructuredMemoryStore(${JSON.stringify(directory)}),
+const stateFile = ${JSON.stringify(stateFile)};
+const childStore = new InMemoryMemoryStore();
+const baseTx = childStore.transaction.bind(childStore);
+childStore.transaction = async action => baseTx(async s => {
+  const res = await action(s);
+  await fs.writeFile(stateFile, JSON.stringify(s));
+  return res;
+});
+const pipeline = new MemoryPipeline(childStore,
 { extract: async () => { process.exit(77); } }, async () => [input], true);
 await pipeline.run({ scope, boundary: input.id, completed: true, messages: [{...input, role:'user', source:'fact', timestamp:'2026-09-30'}] });`);
   try { execFileSync(process.execPath, ['--import', loader, script], { stdio: 'pipe', timeout: 10000 }); throw new Error('child should exit'); }
   catch (error) { expect((error as any).status).toBe(77); }
+  const persisted = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+  await store.transaction(s => { Object.assign(s, persisted); });
   const before = await store.transaction(s => s.jobs[0]); expect(before.state).toBe('running'); expect(before.attempts).toBe(1); expect(before.reservedTokens).toBeGreaterThan(0);
   const p = make(fake(inputs => inputs.map(i => candidate(i)))); const result = await p.run(snapshot(input));
   expect(result?.state).toBe('failed'); expect(result?.attempts).toBe(1); expect(result?.reservedTokens).toBe(before.reservedTokens);
@@ -292,7 +306,7 @@ it.each(['Maybe the migration succeeded.', 'I am not sure the backup exists.', '
 it('versioned restore preserves source evidence, strips imported grants, and respects existing tombstones', async () => {
   const p = make(fake(inputs => inputs.map(i => candidate(i)))); await p.run(snapshot(source('I prefer blue.')));
   const exported = JSON.parse(await store.export(scope)); exported.records[0].sharedWith = ['B'];
-  const imported = new StructuredMemoryStore(path.join(directory, 'restore')); await imported.importVersioned(scope, exported);
+  const imported = new InMemoryMemoryStore(); await imported.importVersioned(scope, exported);
   expect(await imported.list(scope)).toMatchObject([{ status: 'uncertain', sharedWith: [], sources: exported.records[0].sources }]);
   expect(await imported.list({ ...scope, actorId: 'B' })).toEqual([]);
   await expect(imported.importVersioned({ ...scope, actorId: 'B' }, exported)).rejects.toThrow('EXPORT_INVALID');
@@ -313,12 +327,9 @@ it('pipeline list with unchanged sources, including shared owners, performs no w
   const p = make(fake(inputs => inputs.map(i => candidate(i)))); await p.run(snapshot(input));
   const id = (await store.list(scope))[0].id; await store.share(scope, id, ['B']);
   const transaction = vi.spyOn(store, 'transaction');
-  await fs.utimes(store.file, 1, 1);
-  const before = await fs.stat(store.file);
   expect(await p.list(scope)).toHaveLength(1);
   expect(await p.list({ ...scope, actorId: 'B' })).toHaveLength(1);
   expect(transaction).not.toHaveBeenCalled();
-  expect((await fs.stat(store.file)).mtimeMs).toBe(before.mtimeMs);
 });
 
 // MAX-465 / #449: only adapter-certified preparation failures are refundable.
@@ -370,4 +381,36 @@ it('refunds proven late preparation failure after deadline without refunding oth
   reject(new Error('PROVIDER_CONFIG_UNAVAILABLE')); await p.close();
   expect(await store.transaction(s => s.jobs.find(j => j.boundary === input.id))).toMatchObject({ state: 'timed_out', attempts: 0, reservedTokens: 0 });
   expect(await store.transaction(s => s.budgets[scopeKey(scope)])).toEqual({ attempts: 1, tokens: 30 });
+});
+
+it('InMemoryMemoryStore has zero filesystem dependencies, rolls back failed transactions, isolates snapshots, and invalidates stale jobs (#1185)', async () => {
+  const src = await fs.readFile(new URL('../memory-record.ts', import.meta.url), 'utf8');
+  expect(src).not.toMatch(/node:fs|StructuredMemoryStore|memory-history/);
+  const input = source('The reporting region is Singapore.');
+  const p = make(fake(inputs => inputs.map(i => candidate(i))));
+  await p.run(snapshot(input));
+  const listed = await store.list(scope);
+  listed[0].scope.actorId = 'intruder';
+  listed[0].sharedWith.push('intruder');
+  expect((await store.list(scope))[0]).toMatchObject({ scope, sharedWith: [] });
+  await expect(store.transaction(s => { s.records = []; throw new Error('abort'); })).rejects.toThrow('abort');
+  expect(await store.list(scope)).toHaveLength(1);
+  let entered!: () => void; let release!: () => void;
+  const ready = new Promise<void>(r => { entered = r; });
+  const gate = new Promise<void>(r => { release = r; });
+  const writer = store.transaction(async s => { s.records = []; entered(); await gate; });
+  await ready;
+  try { expect(await store.list(scope)).toHaveLength(1); }
+  finally { release(); await writer; }
+  expect(await store.list(scope)).toEqual([]);
+  await store.transaction(s => {
+    s.jobs.push({
+      schemaVersion: 1, id: 'extract_' + memoryHash('stale'), scope, boundary: 'stale',
+      inputs: [{ id: input.id, hash: memoryHash('old'), content: 'old' }],
+      limits: { maxMessages: 1, maxCandidates: 1, maxInputBytes: 100, maxOutputTokens: 100, maxTotalTokens: 100, maxProviderAttempts: 1, deadlineMs: 1000 },
+      createdAt: 0, deadlineAt: 1000, state: 'succeeded', attempts: 1, usage: {}, reservedTokens: 0, requests: [],
+    });
+  });
+  await store.invalidate(scope, new Map([[input.id, input.hash]]), [input.id]);
+  expect((await store.transaction(s => s.jobs.find(j => j.boundary === 'stale')))).toMatchObject({ state: 'obsolete', errorCode: 'MEMORY_SOURCE_CHANGED' });
 });

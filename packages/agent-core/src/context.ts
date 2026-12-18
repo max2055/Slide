@@ -5,12 +5,11 @@
  * memory context, skills summaries, and runtime info.
  */
 
-import { MemoryStore } from './memory.js';
 import { SkillsLoader } from './skills.js';
 import type { SessionEntry } from './session.js';
 import type { Message } from './types.js';
 import { currentTime, projectContextBlocks, runtimeBlock, type ContextBlock } from './context-block.js';
-import { scopeKey, type MemoryScope } from './memory-record.js';
+import type { MemoryScope } from './memory-record.js';
 import { emptyRetrieval, memoryReferenceBlock, memoryReferenceTokens, retrievalLimits, type MemoryReference, type MemoryRetrievalLimits, type MemoryRetrievalResult } from './memory-retrieval.js';
 
 export interface ContextRequest { memoryScope?: MemoryScope; memory?: MemoryRetrievalResult; }
@@ -19,31 +18,25 @@ export interface ContextRequest { memoryScope?: MemoryScope; memory?: MemoryRetr
 
 export class ContextBuilder {
   private workspace: string;
-  private memoryStore?: MemoryStore;
   private skillsLoader: SkillsLoader;
   private disabledSkills: Set<string>;
   private systemPrompt?: string;
   private memoryRetrieval?: (scope: MemoryScope, query: string) => Promise<MemoryRetrievalResult>;
-  private legacyMemoryScope?: MemoryScope;
   private memoryLimits: MemoryRetrievalLimits;
 
   constructor(
     workspace: string,
     options?: {
       systemPrompt?: string;
-      memoryStore?: MemoryStore;
       skillsLoader?: SkillsLoader;
       disabledSkills?: string[];
       memoryRetrieval?: (scope: MemoryScope, query: string) => Promise<MemoryRetrievalResult>;
-      legacyMemoryScope?: MemoryScope;
       memoryRetrievalLimits?: Partial<MemoryRetrievalLimits>;
     },
   ) {
     this.workspace = workspace;
     this.systemPrompt = options?.systemPrompt?.trim() || undefined;
-    this.memoryStore = options?.memoryStore;
     this.memoryRetrieval = options?.memoryRetrieval;
-    this.legacyMemoryScope = options?.legacyMemoryScope;
     this.memoryLimits = retrievalLimits(options?.memoryRetrievalLimits);
     this.skillsLoader = options?.skillsLoader ?? new SkillsLoader(workspace, {
       disabledSkills: options?.disabledSkills,
@@ -84,10 +77,6 @@ export class ContextBuilder {
       try {
         if (request.memory) memory = request.memory;
         else if (this.memoryRetrieval) memory = await this.memoryRetrieval(request.memoryScope, userMessage);
-        else if (this.legacyMemoryScope && scopeKey(this.legacyMemoryScope) === scopeKey(request.memoryScope)) {
-          this.memoryStore ??= new MemoryStore(this.workspace);
-          memory = await this.memoryStore.retrieveLegacy(request.memoryScope, { text: userMessage }, this.memoryLimits);
-        }
       } catch { memory = emptyRetrieval(this.memoryLimits, 'degraded', 'MEMORY_RETRIEVAL_FAILED'); }
     }
     // Recompute at the projection boundary, including reference envelope/JSON escaping.

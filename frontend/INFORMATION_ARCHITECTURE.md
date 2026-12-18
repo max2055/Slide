@@ -174,30 +174,6 @@ Alerts（告警列表）
 └── 筛选实例 → 查看特定实例的告警
 ```
 
-## 与 OpenClaw 的对应关系
-
-OpenClaw Control UI 的设计也是以 Agent/Instance 为中心：
-
-```
-OpenClaw:
-/instances              → 实例列表
-/instances/:id          → 实例详情
-  - /overview           → 概览
-  - /sessions           → 会话历史
-  - /tools              → 工具配置
-  - /settings           → 设置
-
-我们的设计:
-/instances              → 实例列表
-/instances/:id          → 实例详情
-  - /overview           → 概览
-  - /health             → 健康检查
-  - /slow-queries       → 慢查询
-  - /faults             → 故障诊断
-  - /metrics            → 监控指标
-  - /settings           → 设置
-```
-
 ## 开发优先级
 
 ### P0 - 核心功能

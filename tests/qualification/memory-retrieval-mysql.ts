@@ -12,7 +12,7 @@ import { chatDatabaseService } from '../../apps/db-ops-api/src/chat-database-ser
 import { canonicalStore } from '../../apps/db-ops-api/src/adapter/canonical-store.js';
 import { agentRunService } from '../../apps/db-ops-api/src/adapter/agent-run-service.js';
 import { actorContextService, signAccessToken } from '../../apps/db-ops-api/src/auth/actor-context.js';
-import { MemoryPipeline, StructuredMemoryStore, ToolRegistry, memoryReferenceTokens, type LLMProvider, type Message } from '../../packages/agent-core/src/index.js';
+import { MemoryPipeline, InMemoryMemoryStore, ToolRegistry, memoryReferenceTokens, type LLMProvider, type Message } from '../../packages/agent-core/src/index.js';
 import { DirectAdapter } from '../../apps/db-ops-api/src/adapter/direct-adapter.js';
 const require = createRequire(new URL('../../apps/db-ops-api/package.json', import.meta.url));
 const mysql = require('mysql2/promise'); const WebSocket = require('ws');
@@ -36,7 +36,7 @@ try {
   const session = await chatDatabaseService.createSession(actor, { title: 'Retrieval qualification' });
   const otherSession = await chatDatabaseService.createSession(other, { title: 'Private foreign memory' });
   const text = 'Production MySQL backups retain fourteen days.';
-  pipeline = new MemoryPipeline(new StructuredMemoryStore(join(workspace, 'structured-memory')), { extract: async inputs => ({ candidates: inputs.filter(s => s.content === text).map(s => ({ kind: 'constraint', subject: 'MySQL backup retention', content: s.content, sources: [{ id: s.id, hash: s.hash, quote: s.content }], confidence: 1, operation: 'new' })), usage: { prompt_tokens: 20, completion_tokens: 10 } }) },
+  pipeline = new MemoryPipeline(new InMemoryMemoryStore(), { extract: async inputs => ({ candidates: inputs.filter(s => s.content === text).map(s => ({ kind: 'constraint', subject: 'MySQL backup retention', content: s.content, sources: [{ id: s.id, hash: s.hash, quote: s.content }], confidence: 1, operation: 'new' })), usage: { prompt_tokens: 20, completion_tokens: 10 } }) },
     async (scope, ids) => canonicalStore.getCommittedMemoryInputs(Number(scope.actorId), scope.sessionId, ids), true);
   async function seed(owner: typeof actor, sessionId: string) {
     const run = (await agentRunService.claim(owner.userId, sessionId, randomUUID(), randomUUID())).run;

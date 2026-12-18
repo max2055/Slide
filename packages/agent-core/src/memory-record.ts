@@ -1,8 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import os from 'node:os';
-import { withMemoryLock, writeMemoryFile } from './memory-history.js';
 
 export const MEMORY_KINDS = ['fact', 'preference', 'decision', 'constraint', 'task_state'] as const;
 export type MemoryKind = typeof MEMORY_KINDS[number];
@@ -135,65 +132,33 @@ export function applyCandidates(state: MemoryState, job: MemoryJob, candidates: 
   }
 }
 
-/** Single-host crash-recoverable file transactions. Stop older writers before upgrading the lock protocol. */
-export class StructuredMemoryStore implements MemoryStoreBackend {
-  readonly file: string;
-  constructor(directory: string) { this.file = path.resolve(directory, 'memory-v1.json'); }
-  /** One file open reads either inode around an atomic rename, never a partial write.
-   * A concurrent mutation may finish after this snapshot; the next read sees it.
-   * Reads neither recover locks nor initialize/persist a missing store.
-   */
-  private async readSnapshot(): Promise<MemoryState> {
-    let state: MemoryState;
-    try { state = JSON.parse(await fs.readFile(this.file, 'utf8')); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      return { schemaVersion: 1, records: [], jobs: [], tombstones: [], budgets: {} };
-    }
-    if (!state || state.schemaVersion !== 1 || !Array.isArray(state.records) || !Array.isArray(state.jobs) || !Array.isArray(state.tombstones) || !state.budgets) throw new Error('MEMORY_STORE_INVALID');
-    return state;
-  }
+/**
+ * Pure in-memory structured memory store for detached/unit runs; performs zero disk I/O.
+ * Canonical production persistence is backed exclusively by MySQL (`MySqlMemoryStore`).
+ */
+export class InMemoryMemoryStore implements MemoryStoreBackend {
+  private state: MemoryState = { schemaVersion: 1, records: [], jobs: [], tombstones: [], budgets: {} };
+  private queue: Promise<void> = Promise.resolve();
+
   async transaction<T>(action: (state: MemoryState) => T | Promise<T>): Promise<T> {
-    return withMemoryLock(this.file, async () => {
-      await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
-      const lock = this.file + '.lock';
-      const owner = { pid: process.pid, host: os.hostname(), token: crypto.randomUUID() };
-      const release = await acquireMemoryGuard(lock + '.owner', owner);
-      let handle;
-      try {
-        // All upgraded writers hold the guard even while this diagnostic file is
-        // empty/partial. Legacy empty/truncated files can therefore be recovered
-        // without an age heuristic. Mixed old/new writer versions are unsupported.
-        try {
-          const content = await fs.readFile(lock, 'utf8');
-          let old;
-          try { old = JSON.parse(content); } catch { /* interrupted legacy write */ }
-          if (old && ownerAlive(old)) throw new Error('MEMORY_STORE_BUSY');
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        }
-        handle = await fs.open(lock, 'w', 0o600);
-        await handle.chmod(0o600);
-        await handle.writeFile(JSON.stringify(owner)); await handle.sync();
-        const state = await this.readSnapshot();
-        const result = await action(state);
-        await writeMemoryFile(this.file, JSON.stringify(state), 0o600);
-        await fs.chmod(this.file, 0o600);
-        return structuredClone(result);
-      } finally {
-        try {
-          if (handle) {
-            try { await handle.close(); } finally { await fs.unlink(lock); }
-          }
-        } finally { await release(); }
-      }
-    });
+    const previous = this.queue;
+    let release!: () => void;
+    const ticket = new Promise<void>(resolve => { release = resolve; });
+    this.queue = previous.then(() => ticket);
+    await previous;
+    try {
+      const draft = structuredClone(this.state);
+      const result = await action(draft);
+      this.state = draft;
+      return structuredClone(result);
+    } finally {
+      release();
+    }
   }
   async list(scope: MemoryScope): Promise<MemoryRecord[]> {
     assertMemoryScope(scope);
-    const state = await this.readSnapshot();
-    return state.records.filter(r => r.scope.workspaceId === scope.workspaceId
-      && ((r.scope.actorId === scope.actorId && r.scope.sessionId === scope.sessionId) || r.sharedWith.includes(scope.actorId)));
+    return structuredClone(this.state.records.filter(r => r.scope.workspaceId === scope.workspaceId
+      && ((r.scope.actorId === scope.actorId && r.scope.sessionId === scope.sessionId) || r.sharedWith.includes(scope.actorId))));
   }
   async delete(scope: MemoryScope, id: string): Promise<void> {
     assertMemoryScope(scope);
@@ -217,20 +182,17 @@ export class StructuredMemoryStore implements MemoryStoreBackend {
   }
   async invalidate(scope: MemoryScope, live: Map<string, string>, ids: string[]): Promise<void> {
     assertMemoryScope(scope);
-    // Reconciliation with unchanged evidence is a read. Keep the transactional
-    // recheck below when either records or jobs need persistent invalidation.
-    const snapshot = await this.readSnapshot();
     const own = scopeKey(scope);
     const sourceChanged = (s: { id: string; hash: string }) => ids.includes(s.id) && live.get(s.id) !== s.hash;
-    if (!snapshot.records.some(r => scopeKey(r.scope) === own && r.sources.some(sourceChanged))
-      && !snapshot.jobs.some(j => scopeKey(j.scope) === own && j.inputs.some(sourceChanged))) return;
+    if (!this.state.records.some(r => scopeKey(r.scope) === own && r.sources.some(sourceChanged))
+      && !this.state.jobs.some(j => scopeKey(j.scope) === own && j.inputs.some(sourceChanged))) return;
     await this.transaction(state => {
-      for (const r of state.records.filter(r => scopeKey(r.scope) === scopeKey(scope))) {
-        const changed = r.sources.filter(s => ids.includes(s.id) && live.get(s.id) !== s.hash).map(s => s.id);
+      for (const r of state.records.filter(r => scopeKey(r.scope) === own)) {
+        const changed = r.sources.filter(sourceChanged).map(s => s.id);
         if (changed.length) { r.status = 'uncertain'; r.invalidSourceIds = [...new Set([...r.invalidSourceIds, ...changed])]; r.updatedAt = new Date().toISOString(); }
       }
-      for (const job of state.jobs.filter(j => scopeKey(j.scope) === scopeKey(scope))) {
-        if (job.inputs.some(s => ids.includes(s.id) && live.get(s.id) !== s.hash)) { job.state = 'obsolete'; job.errorCode = 'MEMORY_SOURCE_CHANGED'; }
+      for (const job of state.jobs.filter(j => scopeKey(j.scope) === own)) {
+        if (job.inputs.some(sourceChanged)) { job.state = 'obsolete'; job.errorCode = 'MEMORY_SOURCE_CHANGED'; }
       }
     });
   }
@@ -259,65 +221,9 @@ export class StructuredMemoryStore implements MemoryStoreBackend {
       const id = 'legacy_' + memoryHash([scopeKey(scope), text]);
       if (state.records.some(r => r.id === id) || state.tombstones.includes(subjectKey(scope, 'fact', 'legacy MEMORY.md'))) return;
       const now = new Date().toISOString();
-      state.records.push({ id, schemaVersion: 1, scope, kind: 'fact', subject: 'legacy MEMORY.md', content: text, sources: [], confidence: 0,
+      state.records.push({ id, schemaVersion: 1, scope: structuredClone(scope), kind: 'fact', subject: 'legacy MEMORY.md', content: text, sources: [], confidence: 0,
         operation: 'new', evidence: 'legacy/unknown', status: 'uncertain', createdAt: now, updatedAt: now, jobIds: [], supersedes: [], sharedWith: [], invalidSourceIds: [] });
     });
-  }
-}
-
-type MemoryLockOwner = { host: string; pid: number; token: string };
-
-/** Publish ownership together with the guard: rename never replaces a nonempty
- * directory. A stale remover addresses the unique marker, then uses rmdir,
- * which cannot remove a fresh owner's nonempty directory (including ABA races).
- * No age-based expiry and no reclaim lock that itself needs another lock.
- */
-async function acquireMemoryGuard(guard: string, owner: MemoryLockOwner): Promise<() => Promise<void>> {
-  const marker = Buffer.from(JSON.stringify(owner)).toString('base64url');
-  const staging = guard + '.' + owner.token;
-  await fs.mkdir(staging, { mode: 0o700 });
-  let published = false;
-  const removeEmpty = async (directory: string) => {
-    try { await fs.rmdir(directory); }
-    catch (error) {
-      if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-    }
-  };
-  try {
-    await fs.mkdir(path.join(staging, marker), { mode: 0o700 });
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        await fs.rename(staging, guard);
-        published = true;
-        return async () => {
-          await removeEmpty(path.join(guard, marker));
-          await removeEmpty(guard);
-        };
-      } catch (error) {
-        if (!['EEXIST', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-      }
-      let entries: string[];
-      try { entries = await fs.readdir(guard); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-        throw error;
-      }
-      if (entries.length) {
-        let previous: MemoryLockOwner;
-        try { previous = JSON.parse(Buffer.from(entries[0], 'base64url').toString('utf8')); }
-        catch { throw new Error('MEMORY_STORE_BUSY'); }
-        if (entries.length !== 1 || !previous || typeof previous.token !== 'string' || !previous.token
-          || ownerAlive(previous)) throw new Error('MEMORY_STORE_BUSY');
-        await removeEmpty(path.join(guard, entries[0]));
-      }
-      await removeEmpty(guard);
-    }
-    throw new Error('MEMORY_STORE_BUSY');
-  } finally {
-    if (!published) {
-      await removeEmpty(path.join(staging, marker));
-      await removeEmpty(staging);
-    }
   }
 }
 export function ownerAlive(owner: { host: string; pid: number } | undefined): boolean {

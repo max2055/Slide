@@ -138,21 +138,43 @@ describe("ContextBuilder", () => {
 });
 
 describe('bounded memory request projection', () => {
-  it('does not infer actor access from workspace; scoped legacy matching is low-authority and bounded', async () => {
+  it('never reads workspace MEMORY.md without an explicit memoryRetrieval callback or request memory', async () => {
     const directory = createTempDir();
     try {
-      writeFile(directory, 'MEMORY.md', '# Notes\nMySQL backups retain 14 days.\nRedis cache is disposable.\nMySQL password=fixture');
+      writeFile(directory, 'MEMORY.md', '# Notes\nMySQL backups retain 14 days.\nMySQL password=fixture');
       const scope = { workspaceId: 'w', actorId: 'A', sessionId: 's' };
-      const builder = new ContextBuilder(directory, { legacyMemoryScope: scope, memoryRetrievalLimits: { maxCount: 1, maxTokens: 1200 } });
-      expect((await builder.buildBlocks([], 'MySQL')).some(b => b.kind === 'memory')).toBe(false);
-      expect((await builder.buildBlocks([], 'MySQL', undefined, { memoryScope: { ...scope, actorId: 'B' } })).some(b => b.kind === 'memory')).toBe(false);
+      const plain = new ContextBuilder(directory, { memoryRetrievalLimits: { maxCount: 1, maxTokens: 1200 } });
+      expect((await plain.buildBlocks([], 'MySQL backup')).some(b => b.kind === 'memory')).toBe(false);
+      expect((await plain.buildBlocks([], 'MySQL backup', undefined, { memoryScope: scope })).some(b => b.kind === 'memory')).toBe(false);
+
+      const builder = new ContextBuilder(directory, {
+        memoryRetrievalLimits: { maxCount: 1, maxTokens: 1200 },
+        memoryRetrieval: async (requestedScope) => {
+          if (requestedScope.actorId !== 'A') {
+            return { status: 'empty', items: [], count: 0, tokens: 0, method: 'utf8-upper-bound', limits: { maxCount: 1, maxTokens: 1200, maxRecords: 1000, maxQueryBytes: 4096 } };
+          }
+          return {
+            status: 'ok',
+            items: [
+              { id: 'mem_1', kind: 'constraint', subject: 'backup', content: 'MySQL backups retain 14 days.', evidence: 'user_statement', status: 'active', sources: [{ id: 'src-1', hash: 'h1' }] },
+              { id: 'mem_2', kind: 'fact', subject: 'cache', content: 'Redis cache is disposable.', evidence: 'user_statement', status: 'active', sources: [{ id: 'src-2', hash: 'h2' }] },
+            ],
+            count: 2,
+            tokens: 100,
+            method: 'utf8-upper-bound',
+            limits: { maxCount: 1, maxTokens: 1200, maxRecords: 1000, maxQueryBytes: 4096 },
+          };
+        },
+      });
+      expect((await builder.buildBlocks([], 'MySQL backup')).some(b => b.kind === 'memory')).toBe(false);
+      expect((await builder.buildBlocks([], 'MySQL backup', undefined, { memoryScope: { ...scope, actorId: 'B' } })).some(b => b.kind === 'memory')).toBe(false);
       const blocks = await builder.buildBlocks([], 'MySQL backup', undefined, { memoryScope: scope });
-      expect(blocks.find(b => b.kind === 'memory')).toMatchObject({ authority: 'reference', lifetime: 'request', sourceIds: expect.arrayContaining(['MEMORY.md:L2']) });
+      const memoryBlock = blocks.find(b => b.kind === 'memory');
+      expect(memoryBlock).toMatchObject({ authority: 'reference', lifetime: 'request', sourceIds: expect.arrayContaining(['mem_1', 'src-1']) });
+      expect(JSON.stringify(memoryBlock)).not.toContain('mem_2');
       const messages = await builder.buildMessages([], 'MySQL backup', undefined, { memoryScope: scope });
       expect(messages.filter(m => m.role === 'system').some(m => String(m.content).includes('MySQL'))).toBe(false);
-      expect(messages.find(m => m.role === 'tool')).toMatchObject({ source: 'derived', content: expect.stringContaining('legacy/unknown') });
       expect(JSON.stringify(messages)).not.toContain('password=fixture');
-      expect((await builder.buildBlocks([], 'unmatched llama', undefined, { memoryScope: scope })).some(b => b.kind === 'memory')).toBe(false);
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   });
   it('retrieval failure returns no memory and never reads full MEMORY.md', async () => {
