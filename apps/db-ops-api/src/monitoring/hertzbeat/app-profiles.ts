@@ -301,9 +301,10 @@ export function buildNetworkMonitorParams(input: NetworkProfileInput): BuildPara
 
 /**
  * Merges desired monitor params onto existing GET /api/monitor/:id params while:
- * 1. Preserving existing param.id / monitorId / type metadata.
+ * 1. Preserving existing param.id / monitorId / type metadata (omitting id hits UK_HZB_PARAM_MONITOR_FIELD_INDEX_1).
  * 2. Omitting untouched type=2 secrets (password) so we never send '' or '******'.
- * 3. Preserving untouched type=1 plaintext secrets (community, authPassphrase, privPassphrase).
+ * 3. Preserving untouched type=1 plaintext secrets (community, authPassphrase, privPassphrase),
+ *    including already-null rows so active PUT jobs substitute null instead of raw ^_^field^_^ placeholders.
  */
 export function mergeMonitorParams(
   existingParams: readonly HertzBeatMonitorParam[],
@@ -345,12 +346,13 @@ export function mergeMonitorParams(
         if (desired && typeof desired.paramValue === 'string' && desired.paramValue.length > 0) {
           merged.push({ ...existing, paramValue: desired.paramValue, type: existing.type ?? desired.type ?? 1 });
         } else if (options.clearFields?.has(field)) {
-          // HertzBeat v2.0 PUT /api/monitor retains omitted hzb_param rows; send paramValue: null to clear.
+          // HertzBeat v2.0 PUT /api/monitor retains omitted hzb_param rows (ParamDao.saveAll);
+          // send paramValue: null with the existing row id (not '', which snmp4j treats as non-null).
           merged.push({ ...existing, paramValue: null, type: existing.type ?? 1 });
-        } else if (existing.paramValue !== null && existing.paramValue !== undefined) {
+        } else if (existing.paramValue !== undefined) {
           merged.push({ ...existing });
         }
-      } else if (existing.paramValue !== null && existing.paramValue !== undefined) {
+      } else if (existing.paramValue !== undefined) {
         merged.push({ ...existing });
       }
       continue;
