@@ -122,8 +122,10 @@ function resolveEnvAndDefaults(env: NodeJS.ProcessEnv): {
   const memTokensEnv = parseEnvInt(env.SLIDE_MEMORY_RETRIEVAL_MAX_TOKENS, 0, 32_768);
 
   const longChatEnv = parseEnvBool(env.AGENT_RUNTIME_LONG_CHAT);
-  const chatTimeoutEnv = parseEnvInt(env.AGENT_CHAT_RUN_TIMEOUT_MS, 5_000, 2_147_483_647);
-  const runTimeoutEnv = parseEnvInt(env.AGENT_RUN_TIMEOUT_MS, 5_000, 2_147_483_647);
+  // Match runtime-policy.ts positive() lower bound (1ms) when reflecting legacy env values;
+  // validateSingleField still enforces >= 5_000ms for new DB overrides.
+  const chatTimeoutEnv = parseEnvInt(env.AGENT_CHAT_RUN_TIMEOUT_MS, 1, 2_147_483_647);
+  const runTimeoutEnv = parseEnvInt(env.AGENT_RUN_TIMEOUT_MS, 1, 2_147_483_647);
   const maxIterEnv = parseEnvInt(env.AGENT_MAX_ITERATIONS, 1, MAX_AGENT_ITERATIONS);
   const loopEnv = parseEnvInt(env.AGENT_LOOP_THRESHOLD, 1, MAX_AGENT_LOOP_THRESHOLD);
   const llmTimeoutEnv = parseEnvInt(env.SLIDE_LLM_TIMEOUT_S, 1, MAX_LLM_TIMEOUT_S);

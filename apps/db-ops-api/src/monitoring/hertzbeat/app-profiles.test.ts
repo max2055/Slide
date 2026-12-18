@@ -152,5 +152,13 @@ describe('app-profiles', () => {
     expect(cleared.find((p) => p.field === 'username')).toMatchObject({ id: 5, monitorId: 10, paramValue: null });
     expect(cleared.find((p) => p.field === 'password')).toBeUndefined();
     expect(cleared.find((p) => p.field === 'authPassphrase')).toMatchObject({ id: 3, paramValue: 'rotated-auth' });
+
+    // type=2 password field listed in clearFields also emits paramValue: null when omitted.
+    const clearedType2 = mergeMonitorParams(
+      [{ id: 6, monitorId: 10, field: 'authPassphrase', type: 2, paramValue: '******' }],
+      [],
+      { updateSecrets: true, clearFields: SNMP_CREDENTIAL_PARAM_FIELDS },
+    );
+    expect(clearedType2).toEqual([{ id: 6, monitorId: 10, field: 'authPassphrase', type: 2, paramValue: null }]);
   });
 });

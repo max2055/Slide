@@ -183,7 +183,6 @@
     "tests/notification-service.test.ts": 6.4,
     "tests/operations-readiness.test.ts": 21.9,
     "tests/rotate-lost-encryption-key.test.ts": 3.5,
-    "tests/schema-validator.test.ts": 19.7,
     "tests/smoke-runner.test.ts": 3.1
   },
   "caseSeconds": {

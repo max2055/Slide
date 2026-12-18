@@ -112,7 +112,6 @@ export interface PublicHertzBeatConfig {
   passwordUnusable: boolean;
   tokenUnusable: boolean;
   allowedMonitorHosts: string[];
-  legacyEnvActive: boolean;
   hasHistoricalEvents: boolean;
 }
 
@@ -528,7 +527,6 @@ export class HertzBeatConfigService {
         passwordUnusable: false,
         tokenUnusable: false,
         allowedMonitorHosts: [],
-        legacyEnvActive: false,
         hasHistoricalEvents,
       };
     }
@@ -546,7 +544,6 @@ export class HertzBeatConfigService {
       passwordUnusable: pw.present && !pw.usable,
       tokenUnusable: tok.present && !tok.usable,
       allowedMonitorHosts: [...stored.allowedMonitorHosts],
-      legacyEnvActive: false,
       hasHistoricalEvents,
     };
   }

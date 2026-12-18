@@ -285,4 +285,49 @@ describe('ManagedInventoryService', () => {
     await expect(svc.adoptMonitor(adminActor, { monitorId: 12, mode: 'create', resourceKind: 'network-device', vendor: 'huawei' }))
       .rejects.toMatchObject({ status: 400 });
   });
+
+  it('sends detected: false on create and attaches monitorId to newly added params on update', async () => {
+    const pool = { execute: vi.fn(async () => [{ affectedRows: 1 }, []]) } as unknown as Pool;
+    const createMonitor = vi.fn(async () => ({ kind: 'found', data: 77 }));
+    const getMonitor = vi.fn(async () => ({
+      kind: 'found',
+      data: {
+        monitor: { id: 77, app: 'huawei_switch', name: 'sw', instance: '192.0.2.10:161', status: 1, intervals: 60 },
+        params: [{ id: 1, monitorId: 77, field: 'host', type: 1, paramValue: '192.0.2.10' }],
+      },
+    }));
+    const updateMonitor = vi.fn(async () => ({ kind: 'found', data: undefined }));
+    const client = {
+      findMonitorByOwnerKey: vi.fn(async () => ({ kind: 'found', data: null })),
+      createMonitor,
+      getMonitor,
+      updateMonitor,
+    };
+    const svc = new ManagedInventoryService({
+      resolve: async () => ({ mode: 'db', sourceId: 'default', allowedMonitorHosts: [], client } as never),
+      inspectConfigState: async () => 'enabled',
+    }, () => pool);
+
+    const created = await (svc as any).pushCreateOrDedup(
+      pool, client, 'network-device', 4, 'sw', 'owner-4', 'huawei_switch', '192.0.2.10', 161, 60,
+      [{ field: 'host', type: 1, paramValue: '192.0.2.10' }],
+    );
+    expect(created).toMatchObject({ synced: true, monitorId: 77 });
+    expect(createMonitor).toHaveBeenCalledWith('huawei_switch', expect.objectContaining({ detected: false }), 'owner-4', expect.any(String));
+
+    const updated = await (svc as any).pushUpdateExisting(
+      pool, client, 'network-device', 4, 77, '192.0.2.10', 161, 60,
+      [
+        { field: 'host', type: 1, paramValue: '192.0.2.10' },
+        { field: 'username', type: 1, paramValue: 'snmp-v3-user' },
+      ],
+      true,
+    );
+    expect(updated).toMatchObject({ synced: true, monitorId: 77 });
+    expect(updateMonitor).toHaveBeenCalledWith(expect.objectContaining({
+      params: expect.arrayContaining([
+        expect.objectContaining({ field: 'username', monitorId: 77, paramValue: 'snmp-v3-user' }),
+      ]),
+    }));
+  });
 });
