@@ -1,0 +1,38 @@
+FROM node:22-alpine@sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32 AS build
+
+RUN corepack enable
+WORKDIR /workspace
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/db-ops-api/package.json apps/db-ops-api/package.json
+COPY packages/agent-core/package.json packages/agent-core/package.json
+RUN pnpm install --frozen-lockfile --ignore-scripts --filter slide-api...
+COPY apps/db-ops-api/src/feishu-webhook.ts apps/db-ops-api/src/feishu-webhook.ts
+COPY apps/db-ops-api/src/security/outbound-policy.ts apps/db-ops-api/src/security/outbound-policy.ts
+COPY apps/db-ops-api/src/monitoring/hertzbeat/contract.ts apps/db-ops-api/src/monitoring/hertzbeat/contract.ts
+COPY apps/db-ops-api/src/monitoring/hertzbeat/transport.ts apps/db-ops-api/src/monitoring/hertzbeat/transport.ts
+COPY apps/db-ops-api/src/monitoring/hertzbeat/feishu-notice-window.ts apps/db-ops-api/src/monitoring/hertzbeat/feishu-notice-window.ts
+COPY apps/db-ops-api/src/monitoring/hertzbeat/receipt-feishu.ts apps/db-ops-api/src/monitoring/hertzbeat/receipt-feishu.ts
+RUN pnpm --filter slide-api exec tsc \
+    --target ES2023 \
+    --module NodeNext \
+    --moduleResolution NodeNext \
+    --rootDir src \
+    --outDir dist-receipt \
+    --skipLibCheck \
+    src/monitoring/hertzbeat/receipt-feishu.ts \
+  && rm -f apps/db-ops-api/dist-receipt/monitoring/hertzbeat/contract.js
+
+FROM node:22-alpine@sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32 AS production
+
+RUN apk add --no-cache tini ca-certificates \
+  && addgroup -S -g 10001 slide \
+  && adduser -S -D -H -u 10001 -G slide slide
+WORKDIR /app
+RUN printf '{"type":"module"}\n' > package.json
+COPY --from=build /workspace/apps/db-ops-api/dist-receipt ./dist
+
+ENV NODE_ENV=production HOME=/tmp
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["/sbin/tini", "--"]
+CMD ["node", "dist/monitoring/hertzbeat/receipt-feishu.js"]

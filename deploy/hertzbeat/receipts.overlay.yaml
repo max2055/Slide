@@ -11,14 +11,17 @@ services:
   hertzbeat-feishu-receipt:
     build:
       context: .
-      dockerfile: apps/db-ops-api/Dockerfile
-    command: [./node_modules/.bin/tsx, src/monitoring/hertzbeat/receipt-feishu.ts]
+      dockerfile: deploy/hertzbeat/Dockerfile.receipt-feishu
     restart: unless-stopped
+    user: "10001:10001"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    expose: ["8080"]
     environment:
-      TSX_DISABLE_CACHE: "1"
+      NODE_ENV: production
       RECEIPT_CHANNEL_ID: ${HERTZBEAT_FEISHU_CHANNEL_ID:?}
       SLIDE_RECEIPT_ORIGIN: http://api:3000
       RECEIPT_SPOOL: /var/lib/slide-receipts
@@ -36,6 +39,12 @@ services:
     networks:
       hertzbeat-receipts: {}
       hertzbeat-notifications: {}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:'+(process.env.RECEIPT_PORT||'8080')+'/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 networks:
   hertzbeat-receipts:

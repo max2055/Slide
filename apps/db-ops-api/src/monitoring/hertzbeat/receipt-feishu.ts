@@ -273,6 +273,10 @@ export function startFeishuReceiptReceiver(env: NodeJS.ProcessEnv) {
   let dispatchTail = Promise.resolve();
   let awaitingDispatch = 0;
   const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, async (request, reply) => {
+    if (request.method === 'GET' && request.url === '/health') {
+      reply.writeHead(200, { 'Content-Type': 'application/json' }).end('{"status":"ok"}');
+      return;
+    }
     if (request.method !== 'POST' || request.url !== '/webhook') { reply.writeHead(404).end(); return; }
     const header = /^Bearer ([a-f0-9]{64})$/u.exec(request.headers.authorization ?? '');
     if (!header || !timingSafeEqual(Buffer.from(header[1]), Buffer.from(webhookToken))) {

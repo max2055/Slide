@@ -169,10 +169,34 @@ requireInvariant(
   removedLegacyHertzBeatVars.every((key) => !(key in environment(api))),
   'production compose must not inject removed legacy HertzBeat reader/viewer/managed env vars (configured in system_config)',
 );
+const receiptOverlayPath = path.join(root, 'deploy/hertzbeat/receipts.overlay.yaml');
+const receiptOverlay = YAML.parse(await fs.readFile(receiptOverlayPath, 'utf8')) as Record<string, any>;
+const receiptReceiver = receiptOverlay.services?.['hertzbeat-feishu-receipt'] ?? {};
+requireInvariant(Boolean(receiptOverlay.services?.['hertzbeat-feishu-receipt']), 'HertzBeat receipt overlay must define hertzbeat-feishu-receipt');
 requireInvariant(
-  await fs.stat(path.join(root, 'deploy/hertzbeat/receipts.overlay.yaml')).then(() => true, () => false),
-  'HertzBeat receipt overlay must remain present',
+  receiptReceiver.build?.dockerfile === 'deploy/hertzbeat/Dockerfile.receipt-feishu',
+  'hertzbeat-feishu-receipt must build from its dedicated lightweight Dockerfile',
 );
+requireInvariant(
+  !JSON.stringify(receiptReceiver.command ?? '').includes('tsx') && !('TSX_DISABLE_CACHE' in environment(receiptReceiver)),
+  'hertzbeat-feishu-receipt must run compiled JS without tsx',
+);
+requireInvariant(String(receiptReceiver.user) === '10001:10001', 'hertzbeat-feishu-receipt must run as the dedicated non-root UID');
+requireInvariant(receiptReceiver.read_only === true, 'hertzbeat-feishu-receipt root filesystem must be read-only');
+requireInvariant(list(receiptReceiver.cap_drop).includes('ALL'), 'hertzbeat-feishu-receipt must drop all capabilities');
+requireInvariant(list(receiptReceiver.security_opt).includes('no-new-privileges:true'), 'hertzbeat-feishu-receipt must set no-new-privileges');
+requireInvariant(receiptReceiver.privileged !== true, 'hertzbeat-feishu-receipt must not be privileged');
+requireInvariant(!receiptReceiver.ports, 'hertzbeat-feishu-receipt must not publish a host port');
+requireInvariant(
+  list(receiptReceiver.tmpfs).some((entry) => entry.startsWith('/tmp:') && entry.includes('noexec') && entry.includes('nosuid') && entry.includes('nodev')),
+  'hertzbeat-feishu-receipt must mount /tmp as a restricted tmpfs',
+);
+requireInvariant(list(receiptReceiver.healthcheck?.test).length > 0, 'hertzbeat-feishu-receipt must define a healthcheck');
+const receiptDockerfile = await fs.readFile(path.join(root, 'deploy/hertzbeat/Dockerfile.receipt-feishu'), 'utf8');
+const receiptProdStage = receiptDockerfile.split('AS production')[1] ?? '';
+requireInvariant(receiptProdStage.length > 0, 'receipt receiver Dockerfile must define a production stage');
+requireInvariant(!/oracle|instantclient|\btsx\b|node_modules/i.test(receiptProdStage), 'receipt receiver production stage must not include Oracle client, tsx, or node_modules');
+requireInvariant(/^\s*USER\s+10001:10001\s*$/m.test(receiptProdStage), 'receipt receiver production stage must switch to non-root UID 10001:10001');
 requireInvariant(environment(controller).DOCKER_HOST === 'unix:///run/docker.sock', 'controller must use the mounted rootless socket');
 requireInvariant(String(environment(controller).SANDBOX_IMAGES).includes(':?'), 'SANDBOX_IMAGES must be required at deployment');
 requireInvariant(list(controller.volumes).some((volume) =>
@@ -183,7 +207,7 @@ requireInvariant(compose.networks?.control?.internal === true && compose.network
 for (const [name, service] of Object.entries(services) as Array<[string, any]>) {
   if (service.image) requireInvariant(String(service.image).includes('@sha256:'), `${name} image must be digest-pinned`);
 }
-for (const dockerfile of ['apps/db-ops-api/Dockerfile', 'apps/sandbox-controller/Dockerfile', 'frontend/Dockerfile']) {
+for (const dockerfile of ['apps/db-ops-api/Dockerfile', 'apps/sandbox-controller/Dockerfile', 'frontend/Dockerfile', 'deploy/hertzbeat/Dockerfile.receipt-feishu']) {
   const content = await fs.readFile(path.join(root, dockerfile), 'utf8');
   const fromLines = content.split('\n').filter((line) => line.trim().startsWith('FROM '));
   requireInvariant(fromLines.length > 0 && fromLines.every((line) => line.includes('@sha256:')), `${dockerfile} base images must be digest-pinned`);

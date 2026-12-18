@@ -1,11 +1,13 @@
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { readHertzBeatReceiptConfig } from './delivery-receipts.js';
 import { openFeishuNoticeWindow, type NoticeMember } from './feishu-notice-window.js';
-import { feishuResult } from './receipt-feishu.js';
+import { feishuResult, startFeishuReceiptReceiver } from './receipt-feishu.js';
 
 describe('formal monitoring receipt channel', () => {
   it.each([
@@ -66,5 +68,52 @@ describe('Feishu occurrence reminders and recovery', () => {
       expect(state.eligible({ ...reordered, status: 'firing' }, 2300)).toBe(false);
       expect(state.eligible({ ...initial, startAt: 3000 }, 3500)).toBe(true);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('serves GET /health on the standalone receiver without exposing other routes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'slide-feishu-health-'));
+    const probe = createServer();
+    probe.listen(0, '127.0.0.1');
+    await once(probe, 'listening');
+    const { port } = probe.address() as AddressInfo;
+    probe.close();
+    await once(probe, 'close');
+
+    let server: ReturnType<typeof startFeishuReceiptReceiver> | undefined;
+    try {
+      const webhookTokenFile = join(root, 'webhook.token');
+      const slideTokenFile = join(root, 'slide.token');
+      const feishuUrlFile = join(root, 'feishu.url');
+      const spool = join(root, 'spool');
+      writeFileSync(webhookTokenFile, randomBytes(32).toString('hex'));
+      writeFileSync(slideTokenFile, randomBytes(32).toString('hex'));
+      writeFileSync(feishuUrlFile, 'https://open.feishu.cn/open-apis/bot/v2/hook/fixture-health');
+      server = startFeishuReceiptReceiver({
+        RECEIPT_CHANNEL_ID: 'feishu-health',
+        RECEIPT_SPOOL: spool,
+        SLIDE_RECEIPT_ORIGIN: 'http://127.0.0.1:3000',
+        RECEIPT_LISTEN_HOST: '127.0.0.1',
+        RECEIPT_PORT: String(port),
+        HERTZBEAT_WEBHOOK_TOKEN_FILE: webhookTokenFile,
+        SLIDE_RECEIPT_TOKEN_FILE: slideTokenFile,
+        FEISHU_WEBHOOK_URL_FILE: feishuUrlFile,
+      });
+      await once(server, 'listening');
+
+      const health = await fetch(`http://127.0.0.1:${port}/health`);
+      expect(health.status).toBe(200);
+      expect(health.headers.get('content-type')).toBe('application/json');
+      expect(await health.json()).toEqual({ status: 'ok' });
+
+      expect((await fetch(`http://127.0.0.1:${port}/health`, { method: 'POST' })).status).toBe(404);
+      expect((await fetch(`http://127.0.0.1:${port}/webhook`)).status).toBe(404);
+      expect((await fetch(`http://127.0.0.1:${port}/webhook`, { method: 'POST' })).status).toBe(401);
+    } finally {
+      if (server) {
+        server.close();
+        await once(server, 'close');
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
