@@ -47,10 +47,9 @@ select:not([multiple]):not([size]) {
 /* Hide the extra disclosure triangle emitted by browsers/webviews using customizable select. */
 select:not([multiple]):not([size])::picker-icon {
   display: none;
-  content: "";
 }
 
-select:not([multiple]):not([size]):hover:not(:disabled) {
+select:not([multiple]):not([size]):hover:not(:disabled):not([aria-invalid="true"]) {
   border-color: var(--border-hover, var(--border-strong));
 }
 
@@ -65,11 +64,17 @@ select:not([multiple]):not([size]):focus-visible {
   box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-subtle));
 }
 
-select:not([multiple]):not([size]):disabled {
+/* Keep disabled opacity and cursor at zero specificity so intentionally hidden overlays
+   (e.g. .chat-composer-select select { opacity: 0 }) and specialized states (cursor: wait)
+   are not overridden when disabled. */
+:where(select:not([multiple]):not([size]):disabled) {
   opacity: var(--disabled-opacity, 0.45);
-  background-color: var(--bg-muted, var(--secondary));
   cursor: not-allowed;
   box-shadow: none;
+}
+
+select:not([multiple]):not([size]):disabled {
+  background-color: var(--bg-muted, var(--secondary));
 }
 
 @media (forced-colors: active) {

@@ -200,6 +200,7 @@
 }
 
 .chat-composer-select select:disabled {
+  opacity: 0;
   cursor: not-allowed;
 }
 

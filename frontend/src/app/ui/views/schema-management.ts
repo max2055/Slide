@@ -1,7 +1,6 @@
 import { ListBrowser, renderListBrowser, listBrowserStyles } from '../components/list-browser.js';
 import { LitElement, html, css, type PropertyValues } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
-import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { customElement, state, property } from "lit/decorators.js";
 import "../components/app-card.js";
 import "../components/app-empty-state.js";
@@ -64,7 +63,7 @@ interface SchemaChange {
 
 @customElement("schema-management-page")
 export class SchemaManagementPage extends LitElement {
-  static styles = [listBrowserStyles, sharedBtnStyles, sharedFieldStyles, css`
+  static styles = [listBrowserStyles, sharedBtnStyles, css`
     :host {
       display: block;
       animation: fade-in 0.25s var(--ease-out);

@@ -301,10 +301,10 @@ export class SettingsShell extends LitElement {
       .settings-select {
         width: 100%;
         min-width: 0;
-        padding: var(--space-sm) var(--space-md);
+        padding: var(--space-sm) 34px var(--space-sm) var(--space-md);
         border: 1px solid var(--border);
         border-radius: var(--radius-sm);
-        background: var(--card);
+        background-color: var(--input-bg, var(--card));
         color: var(--text);
         font: inherit;
       }
