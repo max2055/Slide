@@ -19,7 +19,7 @@ type ChatRouteService = Pick<
   | 'deleteSession'
   | 'enforceMessageCap'
   | 'getSessionMetadata'
->;
+> & Partial<Pick<ChatDatabaseService, 'getSession'>>;
 
 type ChatSendHandler = (
   actor: ActorContext,
@@ -40,6 +40,12 @@ export interface ChatRouteDependencies {
 function authenticatedActor(request: { user?: ActorContext }): ActorContext {
   if (!request.user) throw new Error('Authenticated actor is unavailable');
   return request.user;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function isNotFound(error: unknown): error is ChatSessionNotFoundError {
@@ -83,14 +89,22 @@ export async function registerChatRoutes(
   fastify.addHook('preSerialization', async (request, reply, payload) => {
     if (!['/api/chat/send', '/api/chat/history', '/api/chat/greeting', '/api/sessions', '/api/sessions/:key', '/api/sessions/:key/cap'].includes(request.routeOptions.url ?? '') || reply.statusCode >= 400) return payload;
     try {
-      await requireChat(authenticatedActor(request as any));
+      const actor = authenticatedActor(request as any);
+      await requireChat(actor);
+      const hasSessionCheck = typeof deps.service.getSession === 'function'
+        || typeof deps.service.getSessionMetadata === 'function';
+      const verifySessionReadable = (sessionId: string) => (
+        typeof deps.service.getSession === 'function'
+          ? deps.service.getSession(actor, sessionId)
+          : deps.service.getSessionMetadata(actor, sessionId)
+      );
       const key = (request.query as any)?.sessionKey;
-      if (key && typeof deps.service.getSessionMetadata === 'function') await deps.service.getSessionMetadata(authenticatedActor(request as any), key);
+      if (key && hasSessionCheck) await verifySessionReadable(key);
       const sessions = (payload as { sessions?: Array<{ key: string }> })?.sessions;
-      if (sessions && typeof deps.service.getSessionMetadata === 'function') {
+      if (sessions && hasSessionCheck) {
         const visible = [];
         for (const session of sessions) {
-          try { await deps.service.getSessionMetadata(authenticatedActor(request as any), session.key); visible.push(session); }
+          try { await verifySessionReadable(session.key); visible.push(session); }
           catch (error) { if (!isNotFound(error)) throw error; }
         }
         return { ...(payload as object), sessions: visible };
@@ -213,16 +227,14 @@ export async function registerChatRoutes(
             if (typeof session.metadata === 'string') {
               try {
                 const parsed: unknown = JSON.parse(session.metadata);
-                metadata = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-                  ? parsed as Record<string, unknown>
-                  : null;
+                metadata = isPlainObject(parsed) ? parsed : null;
               } catch {
                 request.log.warn(
                   { code: 'CHAT_SESSION_METADATA_INVALID', sessionId: session.session_id },
                   'Chat session metadata is invalid JSON',
                 );
               }
-            } else {
+            } else if (isPlainObject(session.metadata)) {
               metadata = session.metadata;
             }
           }
