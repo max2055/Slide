@@ -85,6 +85,7 @@ describe.skipIf(!port)('workflow_jobs retention cleanup on isolated MySQL (#1192
   });
 
   beforeEach(async () => {
+    await pool.query('DELETE FROM agent_runs');
     await pool.query('DELETE FROM investigation_requests');
     await pool.query('DELETE FROM investigations');
     await pool.query("DELETE FROM chat_sessions WHERE session_id LIKE 'wf-ret-%'");
@@ -320,29 +321,50 @@ describe.skipIf(!port)('workflow_jobs retention cleanup on isolated MySQL (#1192
         );
       }
 
-      // 5. investigation_requests + investigations (utf8mb4_unicode_ci cross-collation)
-      for (const lifecycle of ['open', 'waiting', 'closed', 'archived'] as const) {
+      // 5. investigation_requests + investigations + agent_runs (utf8mb4_unicode_ci cross-collation)
+      const invCases: Array<{
+        key: string;
+        lifecycle: 'open' | 'waiting' | 'closed' | 'archived';
+        runState?: 'completed' | 'partial';
+      }> = [
+        { key: 'open', lifecycle: 'open' },
+        { key: 'waiting', lifecycle: 'waiting' },
+        { key: 'closed', lifecycle: 'closed' },
+        { key: 'closed-completed', lifecycle: 'closed', runState: 'completed' },
+        { key: 'closed-partial', lifecycle: 'closed', runState: 'partial' },
+        { key: 'archived', lifecycle: 'archived' },
+        { key: 'archived-partial', lifecycle: 'archived', runState: 'partial' },
+      ];
+      for (const item of invCases) {
         const invId = randomUUID();
         const reqId = randomUUID();
-        const jobId = `done-inv-${lifecycle}`;
-        const sessionId = `wf-ret-${lifecycle}`;
+        const jobId = `done-inv-${item.key}`;
+        const sessionId = `wf-ret-${item.key}`;
         await seedJob({ id: jobId, jobType: 'investigation.execute', state: 'completed', updatedAt: oldAt });
         await pool.execute(
           'INSERT INTO chat_sessions (session_id, user_id, title, last_message_at) VALUES (?, ?, ?, NOW())',
-          [sessionId, ownerUserId, lifecycle],
+          [sessionId, ownerUserId, item.key],
         );
         await pool.execute(
           `INSERT INTO investigations
             (id, title, goal, profile_id, profile_version, session_id, owner_kind, owner_id, scope_version, lifecycle)
            VALUES (?, ?, 'fixture', 'ops', 1, ?, 'user', ?, ?, ?)`,
-          [invId, lifecycle, sessionId, ownerUserId, 'e'.repeat(64), lifecycle],
+          [invId, item.key, sessionId, ownerUserId, 'e'.repeat(64), item.lifecycle],
         );
         await pool.execute(
           `INSERT INTO investigation_requests
             (id, investigation_id, actor_kind, actor_id, idempotency_key, request_hash, request_snapshot, job_id, accepted_version)
            VALUES (?, ?, 'user', ?, ?, ?, '{}', ?, 1)`,
-          [reqId, invId, ownerUserId, Buffer.from(`k-${lifecycle}`), 'f'.repeat(64), jobId],
+          [reqId, invId, ownerUserId, Buffer.from(`k-${item.key}`), 'f'.repeat(64), jobId],
         );
+        if (item.runState) {
+          await pool.execute(
+            `INSERT INTO agent_runs
+              (id, actor_id, session_id, message_id, idempotency_key, state, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 1 DAY))`,
+            [randomUUID(), ownerUserId, sessionId, `msg-${item.key}`, `investigation:${reqId}`, item.runState],
+          );
+        }
       }
 
       // 6. metric_collect_requests (ascii_bin cross-collation)
@@ -366,8 +388,8 @@ describe.skipIf(!port)('workflow_jobs retention cleanup on isolated MySQL (#1192
         now: () => fixedNow,
       });
 
-      expect(summary.deleted).toEqual({ completed: 10, cancelled: 0, dead_letter: 4 });
-      expect(summary.retained).toEqual({ completed: 11, cancelled: 0, dead_letter: 2 });
+      expect(summary.deleted).toEqual({ completed: 11, cancelled: 0, dead_letter: 4 });
+      expect(summary.retained).toEqual({ completed: 13, cancelled: 0, dead_letter: 2 });
       expect(await remainingIds()).toEqual([
         'dl-notif-sending',
         'dl-notif-unknown',
@@ -377,6 +399,8 @@ describe.skipIf(!port)('workflow_jobs retention cleanup on isolated MySQL (#1192
         'done-collect-running',
         'done-cron-queued',
         'done-cron-running',
+        'done-inv-archived-partial',
+        'done-inv-closed-partial',
         'done-inv-open',
         'done-inv-waiting',
         'done-repocc-queued',
@@ -450,5 +474,35 @@ describe.skipIf(!port)('workflow_jobs retention cleanup on isolated MySQL (#1192
       "SELECT state FROM workflow_jobs WHERE id = 'dl-45d'",
     );
     expect(replayed[0].state).toBe('queued');
+  });
+
+  it('allocates zero server-side prepared statements across varying IN-list arities', async () => {
+    const oldAt = '2026-09-01 00:00:00';
+    for (let i = 0; i < 6; i++) {
+      await seedJob({
+        id: `stmt-${i}`,
+        jobType: i % 2 === 0 ? 'report.notify' : 'investigation.execute',
+        state: 'completed',
+        updatedAt: oldAt,
+      });
+    }
+    const conn = await pool.getConnection();
+    try {
+      await conn.query("SET time_zone = '+00:00'");
+      const connStore = new MysqlWorkflowJobRetentionStore(() => conn);
+      const readPrepares = async () => {
+        const [rows] = await conn.query<RowDataPacket[]>("SHOW SESSION STATUS LIKE 'Com_stmt_prepare'");
+        return Number(rows[0].Value);
+      };
+      const before = await readPrepares();
+      await runWorkflowJobCleanup({ ...baseConfig, batchSize: 1, maxBatches: 1 }, { store: connStore, now: () => fixedNow });
+      await runWorkflowJobCleanup({ ...baseConfig, batchSize: 2, maxBatches: 1 }, { store: connStore, now: () => fixedNow });
+      await runWorkflowJobCleanup({ ...baseConfig, batchSize: 3, maxBatches: 1 }, { store: connStore, now: () => fixedNow });
+      const after = await readPrepares();
+      expect(after - before).toBe(0);
+      expect(await remainingIds()).toEqual([]);
+    } finally {
+      conn.release();
+    }
   });
 });

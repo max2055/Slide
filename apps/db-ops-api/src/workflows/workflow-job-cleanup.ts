@@ -68,8 +68,10 @@ export interface WorkflowJobRetentionStore {
   ): Promise<number>;
 }
 
+// Use text-protocol query() so dynamic-arity IN (...) clauses never allocate or
+// cache server-side prepared statements against MySQL's max_prepared_stmt_count.
 interface SqlExecutor {
-  execute(sql: string, values?: string[]): Promise<[unknown, unknown?]>;
+  query(sql: string, values?: string[]): Promise<[unknown, unknown?]>;
 }
 
 function assertPositiveIntRange(value: number, min: number, max: number, label: string): void {
@@ -248,7 +250,7 @@ export class MysqlWorkflowJobRetentionStore implements WorkflowJobRetentionStore
     const values = cursor
       ? [state, cutoffSql, cursor.updatedAt, cursor.id, cutoffSql, nowSql]
       : [state, cutoffSql, cutoffSql, nowSql];
-    const [rawRows] = await this.pool().execute(sql, values);
+    const [rawRows] = await this.pool().query(sql, values);
     const rows = rawRows as Array<{ id: string; jobType: string; updatedAt: string }>;
     return rows.map((row) => ({
       id: String(row.id),
@@ -291,7 +293,7 @@ export class MysqlWorkflowJobRetentionStore implements WorkflowJobRetentionStore
 
     const collect = async (sql: string, ids: string[]) => {
       if (ids.length === 0) return;
-      const [rawRows] = await this.pool().execute(sql, ids);
+      const [rawRows] = await this.pool().query(sql, ids);
       const rows = rawRows as Array<{ id: string }>;
       for (const row of rows) {
         retained.add(String(row.id).toLowerCase());
@@ -325,11 +327,17 @@ export class MysqlWorkflowJobRetentionStore implements WorkflowJobRetentionStore
          AND state IN ('queued', 'running')`,
       reportOccurrenceIds,
     );
+    // Also preserve partial runs on closed/archived investigations: reopening one
+    // requires continuation via assertKnownPartial, which reads workflow_jobs.
     await collect(
       `SELECT r.job_id AS id FROM investigation_requests r
        JOIN investigations i ON i.id = r.investigation_id
+       LEFT JOIN agent_runs ar
+         ON ar.actor_id = r.actor_id
+         AND ar.session_id = i.session_id
+         AND ar.idempotency_key = CONCAT('investigation:', r.id)
        WHERE r.job_id IN (${placeholders(investigationIds.length)})
-         AND (i.active_request_id = r.id OR i.lifecycle IN ('open', 'waiting'))`,
+         AND (i.active_request_id = r.id OR i.lifecycle IN ('open', 'waiting') OR ar.state = 'partial')`,
       investigationIds,
     );
     await collect(
@@ -355,7 +363,7 @@ export class MysqlWorkflowJobRetentionStore implements WorkflowJobRetentionStore
     const nowSql = toMysqlUtcDateTime(now);
     // Re-fence state, timestamps, and lease expiry on the exact primary keys so a concurrent
     // replay/recover transitioning dead_letter -> queued cannot be deleted.
-    const [rawResult] = await this.pool().execute(
+    const [rawResult] = await this.pool().query(
       `DELETE FROM workflow_jobs
        WHERE id IN (${placeholders(sortedIds.length)})
          AND state = ?
@@ -606,8 +614,10 @@ export function startWorkflowJobCleanup(options: StartWorkflowJobCleanupOptions 
   };
 
   tick();
-  cleanupTimer = setInterval(tick, intervalMs);
-  cleanupTimer.unref?.();
+  if (!combinedSignal.aborted && cleanupController === controller) {
+    cleanupTimer = setInterval(tick, intervalMs);
+    cleanupTimer.unref?.();
+  }
 }
 
 /**

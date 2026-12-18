@@ -343,8 +343,8 @@ describe('runWorkflowJobCleanup', () => {
 
 describe('MysqlWorkflowJobRetentionStore', () => {
   it('refuses non-terminal states before touching the pool', async () => {
-    const execute = vi.fn();
-    const store = new MysqlWorkflowJobRetentionStore(() => ({ execute }));
+    const query = vi.fn();
+    const store = new MysqlWorkflowJobRetentionStore(() => ({ query }));
     const now = new Date('2026-12-19T00:00:00.000Z');
     const cutoff = computeRetentionCutoff(now, 30);
 
@@ -356,7 +356,7 @@ describe('MysqlWorkflowJobRetentionStore', () => {
         /non-terminal/i,
       );
     }
-    expect(execute).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
   });
 
   it('throws a stable error code when the pool is unavailable', async () => {
@@ -367,48 +367,55 @@ describe('MysqlWorkflowJobRetentionStore', () => {
     ).rejects.toThrow('WORKFLOW_JOB_CLEANUP_STORE_UNAVAILABLE');
   });
 
-  it('skips all guard queries for unguarded job types and queries only present guarded types', async () => {
-    const execute = vi.fn<(sql: string, values?: string[]) => Promise<[unknown, unknown?]>>(
+  it('skips all guard queries for unguarded job types and queries only present guarded types via text protocol', async () => {
+    const query = vi.fn<(sql: string, values?: string[]) => Promise<[unknown, unknown?]>>(
       async () => [[], []],
     );
-    const store = new MysqlWorkflowJobRetentionStore(() => ({ execute }));
+    const execute = vi.fn();
+    const executor = { query, execute };
+    const store = new MysqlWorkflowJobRetentionStore(() => executor);
 
     await store.findRetainedJobIds([
       { id: '1', jobType: 'analysis.recover', updatedAt: '2026-10-01 00:00:00' },
       { id: '2', jobType: 'report.schedule', updatedAt: '2026-10-01 00:00:00' },
     ]);
-    expect(execute).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
 
-    execute.mockResolvedValueOnce([[{ id: 'DEL-1' }], []]);
-    execute.mockResolvedValueOnce([[{ id: 'INV-1' }], []]);
+    query.mockResolvedValueOnce([[{ id: 'DEL-1' }], []]);
+    query.mockResolvedValueOnce([[{ id: 'INV-1' }], []]);
     const retained = await store.findRetainedJobIds([
       { id: 'del-1', jobType: 'notification.deliver', updatedAt: '2026-10-01 00:00:00' },
       { id: 'del-2', jobType: 'report.notify', updatedAt: '2026-10-01 00:00:00' },
       { id: 'inv-1', jobType: 'investigation.execute', updatedAt: '2026-10-01 00:00:00' },
     ]);
-    expect(execute).toHaveBeenCalledTimes(2);
-    expect(String(execute.mock.calls[0][0])).toContain('notification_delivery_states');
-    expect(String(execute.mock.calls[0][0])).toContain("state IN ('sending', 'unknown')");
-    expect(execute.mock.calls[0][1]).toEqual(['del-1', 'del-2']);
-    expect(String(execute.mock.calls[1][0])).toContain('investigation_requests');
-    expect(execute.mock.calls[1][1]).toEqual(['inv-1']);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(String(query.mock.calls[0][0])).toContain('notification_delivery_states');
+    expect(String(query.mock.calls[0][0])).toContain("state IN ('sending', 'unknown')");
+    expect(query.mock.calls[0][1]).toEqual(['del-1', 'del-2']);
+    expect(String(query.mock.calls[1][0])).toContain('investigation_requests');
+    expect(String(query.mock.calls[1][0])).toContain('LEFT JOIN agent_runs');
+    expect(String(query.mock.calls[1][0])).toContain("ar.state = 'partial'");
+    expect(query.mock.calls[1][1]).toEqual(['inv-1']);
     expect(retained).toEqual(new Set(['del-1', 'inv-1']));
+    expect(execute).not.toHaveBeenCalled();
   });
 
-  it('sorts and deduplicates IDs when deleting and skips query for empty list', async () => {
-    const execute = vi.fn<(sql: string, values?: string[]) => Promise<[unknown, unknown?]>>(
+  it('sorts and deduplicates IDs when deleting via query() and skips query for empty list', async () => {
+    const query = vi.fn<(sql: string, values?: string[]) => Promise<[unknown, unknown?]>>(
       async () => [{ affectedRows: 2 }, []],
     );
-    const store = new MysqlWorkflowJobRetentionStore(() => ({ execute }));
+    const execute = vi.fn();
+    const executor = { query, execute };
+    const store = new MysqlWorkflowJobRetentionStore(() => executor);
     const now = new Date('2026-12-19T00:00:00.000Z');
     const cutoff = computeRetentionCutoff(now, 30);
 
     expect(await store.deleteExpiredJobs('completed', [], cutoff, now)).toBe(0);
-    expect(execute).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
 
     expect(await store.deleteExpiredJobs('completed', ['b', 'a', 'b'], cutoff, now)).toBe(2);
-    expect(execute).toHaveBeenCalledTimes(1);
-    expect(execute.mock.calls[0][1]).toEqual([
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0][1]).toEqual([
       'a',
       'b',
       'completed',
@@ -416,6 +423,7 @@ describe('MysqlWorkflowJobRetentionStore', () => {
       '2026-11-19 00:00:00',
       '2026-12-19 00:00:00',
     ]);
+    expect(execute).not.toHaveBeenCalled();
   });
 });
 
@@ -524,5 +532,22 @@ describe('workflow_jobs cleanup scheduler lifecycle', () => {
 
     external.abort();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not register an interval timer if the external signal aborts synchronously during the initial tick', () => {
+    const external = new AbortController();
+    const { store, selectExpiredCandidates } = createMockStore();
+    startWorkflowJobCleanup({
+      store,
+      env: {},
+      intervalMs: 1_000,
+      signal: external.signal,
+      now: () => {
+        external.abort();
+        return new Date('2026-12-19T00:00:00.000Z');
+      },
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(selectExpiredCandidates).not.toHaveBeenCalled();
   });
 });
