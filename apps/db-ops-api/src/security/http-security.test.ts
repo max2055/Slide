@@ -99,6 +99,22 @@ describe('HTTP security boundary', () => {
     } finally { await fastify.close(); }
   });
 
+  it('preserves allowlisted instance removal 503 codes and masks unknown removal errors in production (#1184)', async () => {
+    const fastify = Fastify();
+    await registerHttpSecurity(fastify, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
+    fastify.delete<{ Params: { code: string } }>('/remove-failure/:code', async (request, reply) =>
+      reply.code(503).send({ error: request.params.code, lifecycle_state: 'deleting', stack: 'internal' }));
+    const publicCodes = ['INSTANCE_REMOVAL_FAILED', 'INSTANCE_CLEANUP_UNAVAILABLE', 'INSTANCE_REMOVAL_INTENT_FAILED'];
+    try {
+      for (const code of [...publicCodes, 'INSTANCE_REMOVAL_SECRET']) {
+        const response = await fastify.inject({ method: 'DELETE', url: `/remove-failure/${code}` });
+        expect(response.statusCode).toBe(503);
+        expect(response.json()).toEqual({ error: publicCodes.includes(code) ? code : 'INTERNAL_ERROR' });
+        expect(response.body).not.toContain('internal');
+      }
+    } finally { await fastify.close(); }
+  });
+
   it('enforces the explicit body limit', async () => {
     const fastify = await app();
     const response = await fastify.inject({ method: 'POST', url: '/echo', payload: { value: 'x'.repeat(API_BODY_LIMIT) } });

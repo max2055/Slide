@@ -83,7 +83,7 @@ export interface DeleteOutcome {
   success: boolean;
   statusCode?: number;
   error?: string;
-  state?: 'deleting' | 'deleted';
+  state?: 'available' | 'deleting' | 'deleted';
   reasons?: string[];
   forceLocalAllowed?: boolean;
 }
@@ -982,7 +982,7 @@ export class ManagedInventoryService {
     if (!boundRuleMonitors.ok) {
       if (boundRuleMonitors.reason === 'unavailable') {
         // Keep 409 to match all other removeRemoteMonitorIfNeeded precheck denials
-        // and avoid http-security stripping required lifecycle_state on 5xx responses.
+        // and preserve lifecycle_state/reasons outside http-security's 5xx { error } contract.
         return { ok: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' };
       }
       return { ok: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID' };
@@ -1023,6 +1023,9 @@ export class ManagedInventoryService {
     deleteLocal: (instanceId: number) => ReturnType<typeof instanceDatabaseService.deleteInstance> = (instanceId) => instanceDatabaseService.deleteInstance(instanceId),
   ): Promise<DeleteOutcome> {
     const pool = this.requirePool();
+    const toLifecycleState = (value: unknown): 'available' | 'deleting' | 'deleted' =>
+      value === 'available' || value === 'deleting' || value === 'deleted' ? value : 'deleting';
+    let lastObservedState: 'available' | 'deleting' | 'deleted' = 'deleting';
     for (let attempt = 0; attempt < 2; attempt++) {
       const [[peek]] = await pool.execute<RowDataPacket[]>(
         'SELECT id, lifecycle_state, hertzbeat_monitor_id FROM database_instances WHERE id = ? LIMIT 1',
@@ -1035,6 +1038,7 @@ export class ManagedInventoryService {
           'SELECT id, lifecycle_state, hertzbeat_monitor_id FROM database_instances WHERE id = ? LIMIT 1',
           [id],
         );
+        if (row) lastObservedState = toLifecycleState(row.lifecycle_state);
         const monitorId = row?.hertzbeat_monitor_id != null ? Number(row.hertzbeat_monitor_id) : null;
         if (monitorId !== null && monitorId !== peekMonitorId) return 'retry';
         if (monitorId !== null) {
@@ -1051,7 +1055,7 @@ export class ManagedInventoryService {
                 success: false,
                 statusCode: remote.statusCode,
                 error: remote.error,
-                state: 'deleting',
+                state: lastObservedState,
                 reasons: [remote.error],
                 forceLocalAllowed: remote.forceLocalAllowed,
               };
@@ -1069,7 +1073,7 @@ export class ManagedInventoryService {
       });
       if (outcome !== 'retry') return outcome;
     }
-    return { success: false, statusCode: 409, error: 'RESOURCE_STATE_CHANGED', state: 'deleting', reasons: ['RESOURCE_STATE_CHANGED'] };
+    return { success: false, statusCode: 409, error: 'RESOURCE_STATE_CHANGED', state: lastObservedState, reasons: ['RESOURCE_STATE_CHANGED'] };
   }
 
   async deleteServer(

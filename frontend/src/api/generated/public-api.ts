@@ -239,7 +239,7 @@ export interface DatabaseInstance {
 export interface InstanceRemovalResponse {
   message?: string;
   error?: string;
-  lifecycle_state: 'deleting' | 'deleted';
+  lifecycle_state: 'available' | 'deleting' | 'deleted';
   reasons?: string[];
 }
 

@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { ToolRegistry } from '@slide/agent-core';
 import { MigrationRunner } from '../migrations/runner.js';
 import type { MigrationPool } from '../migrations/types.js';
-import { InstanceRemovalResponseSchema } from '../contracts/public-api.js';
+import { ErrorResponseSchema, InstanceRemovalResponseSchema } from '../contracts/public-api.js';
 import { requireInstanceAccess, type AccessLevel } from '../auth/require-instance-access.js';
 import { requirePermission } from '../auth/require-permission.js';
 
@@ -100,10 +100,10 @@ describe.skipIf(!port)('instance removal / isolated MySQL', () => {
       source.indexOf("  fastify.delete('/api/database/instances/:id'"),
       source.indexOf("  fastify.post('/api/database/instances/:id/reload'"),
     );
-    const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireInstanceAccess', 'instanceDatabaseService', 'InstanceRemovalResponseSchema', 'managedInventoryService', transpileModule(routes, {}).outputText);
+    const register = new Function('fastify', 'verifyToken', 'requirePermission', 'requireInstanceAccess', 'instanceDatabaseService', 'InstanceRemovalResponseSchema', 'ErrorResponseSchema', 'managedInventoryService', transpileModule(routes, {}).outputText);
     register(app, async (request: { user?: unknown }) => {
       request.user = { permissions: ['instance:delete'], instanceScopes: { [instanceId]: level } };
-    }, requirePermission, requireInstanceAccess, service, InstanceRemovalResponseSchema,
+    }, requirePermission, requireInstanceAccess, service, InstanceRemovalResponseSchema, ErrorResponseSchema,
     { deleteInstance: (id: number, _opts: unknown, del: (x: number) => unknown) => del(id) });
     return app;
   }
@@ -178,7 +178,7 @@ describe.skipIf(!port)('instance removal / isolated MySQL', () => {
       expect(available.lifecycle_state).toBe('available');
       const first = await app.inject(request);
       expect(first.statusCode).toBe(503);
-      expect(first.json()).toEqual({ error: 'INSTANCE_CLEANUP_UNAVAILABLE', lifecycle_state: 'deleting', reasons: [] });
+      expect(first.json()).toEqual({ error: 'INSTANCE_CLEANUP_UNAVAILABLE' });
       expect(await snapshot()).toEqual(available);
 
       await instanceRemovalStore.begin(instanceId);

@@ -1430,7 +1430,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   });
 
   // 删除实例
-  fastify.delete('/api/database/instances/:id', { preHandler: [verifyToken, requirePermission('instance:delete'), requireInstanceAccess('admin')], schema: { response: { 200: InstanceRemovalResponseSchema, 400: InstanceRemovalResponseSchema, 404: InstanceRemovalResponseSchema, 409: InstanceRemovalResponseSchema, 503: InstanceRemovalResponseSchema } } }, async (request, reply) => {
+  fastify.delete('/api/database/instances/:id', { preHandler: [verifyToken, requirePermission('instance:delete'), requireInstanceAccess('admin')], schema: { response: { 200: InstanceRemovalResponseSchema, 400: InstanceRemovalResponseSchema, 404: InstanceRemovalResponseSchema, 409: InstanceRemovalResponseSchema, 503: ErrorResponseSchema } } }, async (request, reply) => {
     try {
       const instId = Number((request.params as any).id);
       const query = (request.query ?? {}) as { deleteRemote?: string; forceLocal?: string };
@@ -1445,10 +1445,13 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
         return reply.send({ message: '删除成功', lifecycle_state: result.state ?? 'deleted' });
       } else {
         const code = result.statusCode === 400 || result.statusCode === 404 || result.statusCode === 409 || result.statusCode === 503 ? result.statusCode : 409;
+        if (code === 503) {
+          return reply.code(503).send({ error: result.error || 'INSTANCE_REMOVAL_FAILED' });
+        }
         return reply.code(code).send({ error: result.error, lifecycle_state: result.state ?? 'deleting', reasons: result.reasons ?? [] });
       }
-    } catch (error: any) {
-      return reply.code(503).send({ error: 'INSTANCE_REMOVAL_FAILED', lifecycle_state: 'deleting' });
+    } catch {
+      return reply.code(503).send({ error: 'INSTANCE_REMOVAL_FAILED' });
     }
   });
 

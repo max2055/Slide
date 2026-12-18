@@ -12,6 +12,7 @@ import {
   HostedInstancesResponseSchema,
   InstanceHostEvidenceResponseSchema,
   InstanceHostsResponseSchema,
+  InstanceRemovalResponseSchema,
   OkResponseSchema,
   ReplaceInstanceHostsBodySchema,
   ReplaceInstanceHostsResponseSchema,
@@ -227,6 +228,8 @@ describe('generated public API contract', () => {
     expect(buildClientTypes()).toContain('export interface InfrastructureReadiness { ready: boolean; }');
     expect(buildClientTypes()).toContain('export interface DatabaseInstance');
     expect(buildClientTypes()).toContain("health_status: 'healthy' | 'warning' | 'critical' | 'unknown' | 'error';");
+    expect(buildClientTypes()).toContain("lifecycle_state: 'available' | 'deleting' | 'deleted';");
+    expect(document.paths['/api/database/instances/{id}'].delete.responses['503'].content['application/json'].schema.$ref).toBe('#/components/schemas/ErrorResponse');
     expect(buildClientTypes()).toContain('export interface InstanceHostEvidenceResponse');
     expect(buildClientTypes()).toContain('export interface FilesystemEvidence');
     expect(buildClientTypes()).toContain('export interface JournalEvidence');
@@ -236,6 +239,10 @@ describe('generated public API contract', () => {
     expect(buildClientTypes()).toContain('export interface CollectServerDiagnosticsResponse');
     expect(buildClientTypes()).toContain('export interface LLMConnectionTestRequest');
     expect(buildClientTypes()).toContain('export interface LLMModelDiscoveryRequest');
+    expect(Value.Check(InstanceRemovalResponseSchema, { error: 'HERTZBEAT_ALERT_RULE_BOUND', lifecycle_state: 'available', reasons: ['HERTZBEAT_ALERT_RULE_BOUND'] })).toBe(true);
+    expect(Value.Check(InstanceRemovalResponseSchema, { error: 'INSTANCE_REMOVAL_PENDING', lifecycle_state: 'deleting', reasons: [] })).toBe(true);
+    expect(Value.Check(InstanceRemovalResponseSchema, { message: '删除成功', lifecycle_state: 'deleted' })).toBe(true);
+    expect(Value.Check(InstanceRemovalResponseSchema, { error: 'BAD', lifecycle_state: 'unknown' })).toBe(false);
     expect(buildClientTypes()).toBe(buildClientTypes());
   });
 
