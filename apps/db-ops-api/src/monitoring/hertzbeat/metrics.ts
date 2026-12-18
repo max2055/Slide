@@ -447,9 +447,12 @@ export function createHertzBeatMetricReader(reader: HertzBeatReader, now: () => 
       await readBoundMonitor(binding);
     },
 
-    async catalog(binding: HertzBeatBinding, reauthorize: Reauthorize) {
+    async catalog(binding: HertzBeatBinding, reauthorize: Reauthorize, options?: { approvedOnly?: true }) {
       const { data, catalogRevision, summary } = await readDisplay(reauthorize, () =>
-        reader.read('displayCatalog', { monitorId: binding.monitorId }));
+        reader.read('displayCatalog', {
+          monitorId: binding.monitorId,
+          ...(options?.approvedOnly ? { approvedOnly: true } : {}),
+        }));
       if (!Value.Check(HertzBeatMonitorCard, summary) || summary.id !== binding.monitorId) return unavailable();
       return { ...describeNativeDisplay(array(data).map(displayGroupMetadata)), catalogRevision, monitor: summary };
     },

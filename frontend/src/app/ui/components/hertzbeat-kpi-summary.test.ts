@@ -8,11 +8,18 @@ import './hertzbeat-kpi-summary.js';
 import type { HertzbeatKpiSummary } from './hertzbeat-kpi-summary.js';
 import { normalizeDetailTab, safeHttpOrigin } from './hertzbeat-resource-helpers.js';
 
+const REV_A = 'a'.repeat(64);
+const REV_B = 'b'.repeat(64);
+
 const jsonRes = (body: unknown, status = 200) => ({
   ok: status >= 200 && status < 300,
   status,
   json: async () => body,
 });
+
+function groupsRoot(el: HertzbeatKpiSummary): ShadowRoot | null {
+  return el.shadowRoot?.querySelector('hertzbeat-metric-groups')?.shadowRoot ?? null;
+}
 
 describe('hertzbeat-kpi-summary', () => {
   beforeEach(() => {
@@ -53,72 +60,145 @@ describe('hertzbeat-kpi-summary', () => {
     expect(authFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('renders all metric families honestly without fabricating 0 or 100% for missing/empty/unknown', async () => {
+  it('expands visible groups via latest-group, hides internal/sensitive groups including slow-sql and account-expiry, and rejects unsafe uiOrigin', async () => {
     const now = Date.now() - 10_000;
-    const metrics = [
-      { id: 'linux.cpu.usage', label: 'CPU 使用率', unit: '%', valueType: 'number', dimension: null, history: true },
-      { id: 'linux.memory.usage', label: '内存使用率', unit: '%', valueType: 'number', dimension: null, history: true },
-      { id: 'linux.disk.usage-by-mount', label: '按挂载点使用率', unit: '%', valueType: 'number', dimension: { id: 'mounted', label: '挂载点' }, history: true },
-      { id: 'dm.instance.state', label: '实例状态', unit: null, valueType: 'state', dimension: null, history: false },
-      { id: 'snmp.huawei.interface-oper-state', label: '接口当前状态', unit: null, valueType: 'state', dimension: { id: 'descr', label: '接口' }, history: false },
-      { id: 'postgresql.connections.by-database', label: '按库连接数', unit: '个', valueType: 'number', dimension: { id: 'db_name', label: '数据库' }, history: true },
-      { id: 'mysql.threads.connected', label: '当前连接线程数', unit: '个', valueType: 'number', dimension: null, history: true },
+    const queriedGroups: Array<{ metricId: string; operation: string; catalogRevision?: string }> = [];
+    const groups = [
+      { id: 'status', label: '状态信息', columns: [{ id: 'uptime', label: '运行时间', unit: 's', type: 'number' }, { id: 'threads', label: '连接线程', unit: null, type: 'number' }] },
+      { id: 'process-state', label: '进程状态', columns: [{ id: 'state', label: '状态', unit: null, type: 'text' }, { id: 'num', label: '数量', unit: null, type: 'number' }] },
+      { id: 'empty-group', label: '空指标组', columns: [{ id: 'hits', label: '命中数', unit: null, type: 'number' }] },
+      { id: 'slow-sql', label: '慢查询', columns: [{ id: 'calls', label: '调用次数', unit: null, type: 'number' }] },
+      { id: 'slow-query', label: 'Oracle慢查询', columns: [{ id: 'sql-id', label: 'ID', unit: null, type: 'text' }] },
+      { id: 'account-expiry', label: '账号有效期', columns: [{ id: 'days-left', label: '剩余天数', unit: null, type: 'number' }] },
+      { id: 'session-snapshot', label: '活跃会话快照', columns: [{ id: 'session-id', label: '会话ID', unit: null, type: 'text' }] },
+      { id: 'workload-rank', label: '高耗时SQL排行', columns: [{ id: 'statement-id', label: '指纹', unit: null, type: 'text' }] },
+      { id: 'database-size', label: '数据库大小', columns: [{ id: 'size-bytes', label: '大小', unit: 'B', type: 'number' }] },
     ];
     authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (url.endsWith('/hertzbeat/metrics')) {
+      if (url === '/api/resources/instance/9/hertzbeat/metrics') {
         return jsonRes({
           source: 'hertzbeat',
           profileVersion: 1,
-          monitor: { id: 42, name: 'node-1', intervalSeconds: 60, status: 'up', instance: '10.0.0.1:22' },
-          metrics,
+          catalogRevision: REV_A,
+          monitor: { id: 42, name: 'orders-db', intervalSeconds: 60, status: 'up', instance: '10.0.0.1:3306' },
+          metrics: [],
+          groups,
         });
       }
       if (url === '/api/monitoring/hertzbeat/capabilities') {
         return jsonRes({ configured: true, managedInventory: true, uiOrigin: 'javascript:alert(1)' });
       }
-      if (url.endsWith('/hertzbeat/metrics/query')) {
-        const body = JSON.parse(String(init?.body)) as { metricId: string };
-        switch (body.metricId) {
-          case 'linux.cpu.usage':
-            return jsonRes({ code: 0, data: { operation: 'latest', metricId: body.metricId, status: 'available', time: now, staleAfterMs: 180000, rows: [{ dimension: null, value: 37.5 }] } });
-          case 'linux.memory.usage':
-            return jsonRes({ code: 0, data: { operation: 'latest', metricId: body.metricId, status: 'empty', time: null, staleAfterMs: null, rows: [] } });
-          case 'linux.disk.usage-by-mount':
-            return jsonRes({ code: 0, data: { operation: 'latest', metricId: body.metricId, status: 'stale', time: now - 300_000, staleAfterMs: 60_000, rows: [{ dimension: '/', value: 42 }, { dimension: '/data', value: 85.2 }] } });
-          case 'dm.instance.state':
-            return jsonRes({ code: 0, data: { operation: 'latest', metricId: body.metricId, status: 'available', time: now, staleAfterMs: null, rows: [{ dimension: null, value: 'OPEN' }] } });
-          case 'snmp.huawei.interface-oper-state':
-            return jsonRes({ code: 0, data: { operation: 'latest', metricId: body.metricId, status: 'available', time: now, staleAfterMs: null, rows: [{ dimension: 'GE0/0/1', value: 'up' }, { dimension: 'GE0/0/2', value: 'down' }] } });
-          case 'postgresql.connections.by-database':
-            return jsonRes({ code: 0, data: { operation: 'latest', metricId: body.metricId, status: 'available', time: now, staleAfterMs: null, rows: [{ dimension: 'app', value: 5 }, { dimension: 'postgres', value: 2 }] } });
-          case 'mysql.threads.connected':
-            return jsonRes({ code: 0, data: { operation: 'latest', metricId: body.metricId, status: 'available', time: now, staleAfterMs: null, rows: [{ dimension: null, value: null }] } });
+      if (url === '/api/resources/instance/9/hertzbeat/metrics/query') {
+        const body = JSON.parse(String(init?.body)) as { metricId: string; operation: string; catalogRevision?: string };
+        queriedGroups.push(body);
+        if (body.metricId === 'status') {
+          return jsonRes({ code: 0, data: { operation: 'latest-group', metricId: 'status', status: 'available', time: now, staleAfterMs: 180_000, rows: [{ dimension: null, values: [3660, 0] }] } });
         }
+        if (body.metricId === 'process-state') {
+          return jsonRes({
+            code: 0,
+            data: {
+              operation: 'latest-group', metricId: 'process-state', status: 'stale', time: now - 300_000, staleAfterMs: 60_000,
+              rows: [{ dimension: 'Sleep', values: ['Sleep', 5] }, { dimension: 'Query', values: ['Query', 2] }],
+            },
+          });
+        }
+        return jsonRes({ code: 0, data: { operation: 'latest-group', metricId: body.metricId, status: 'empty', time: null, staleAfterMs: null, rows: [] } });
       }
       return jsonRes({}, 500);
     });
 
     const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
-    el.resourceKind = 'server';
+    el.resourceKind = 'instance';
     el.resourceId = 9;
     el.canManage = true;
     document.body.append(el);
 
-    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-metric-id="linux.cpu.usage"]')?.textContent).toContain('37.5'));
-    const tile = (id: string) => el.shadowRoot?.querySelector(`[data-metric-id="${id}"]`)?.textContent ?? '';
-    const tileVal = (id: string) => el.shadowRoot?.querySelector(`[data-metric-id="${id}"] .kpi-value`)?.textContent?.trim() ?? '';
-    expect(tile('linux.memory.usage')).toContain('未采集');
-    expect(tileVal('linux.memory.usage')).not.toMatch(/\b0\b|100%/);
-    expect(tile('linux.disk.usage-by-mount')).toContain('85.2');
-    expect(tile('linux.disk.usage-by-mount')).toContain('已过期');
-    expect(tile('dm.instance.state')).toContain('OPEN');
-    expect(tile('snmp.huawei.interface-oper-state')).toContain('1 / 2');
-    expect(tile('snmp.huawei.interface-oper-state')).toContain('1 断开');
-    expect(tile('postgresql.connections.by-database')).toContain('7');
-    expect(tile('postgresql.connections.by-database')).toContain('app');
-    expect(tileVal('mysql.threads.connected')).toBe('未知');
-    // Unsafe javascript: uiOrigin must not produce a link
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="status"]')?.textContent).toContain('1 小时 1 分'));
+    expect(groupsRoot(el)?.querySelector('[data-group-id="status"] [data-column-id="threads"] .kv-value')?.textContent).toBe('0');
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="process-state"] app-data-table')?.textContent).toContain('Sleep'));
+    expect(groupsRoot(el)?.querySelector('[data-group-id="process-state"]')?.textContent).toContain('已过期');
+    expect(groupsRoot(el)?.querySelector('[data-group-id="empty-group"]')?.textContent).toContain('未采集');
+    expect(groupsRoot(el)?.querySelector('[data-group-id="empty-group"] .group-body')?.textContent).not.toMatch(/\b0\b|100%/);
+
+    // Hidden internal/sensitive groups are neither rendered nor queried.
+    for (const hidden of ['slow-sql', 'slow-query', 'account-expiry', 'session-snapshot', 'workload-rank', 'database-size']) {
+      expect(groupsRoot(el)?.querySelector(`[data-group-id="${hidden}"]`), hidden).toBeNull();
+    }
+    expect(queriedGroups.map((q) => q.metricId).sort()).toEqual(['empty-group', 'process-state', 'status']);
+    expect(queriedGroups.every((q) => q.operation === 'latest-group' && q.catalogRevision === REV_A)).toBe(true);
+    expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).toContain('最近采样');
     expect(el.shadowRoot?.querySelector('a[href]')).toBeNull();
+  });
+
+  it('refetches profile at most once on catalogChanged (409) to prevent infinite loops', async () => {
+    let profileCalls = 0;
+    let queryCalls = 0;
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/resources/server/3/hertzbeat/metrics') {
+        profileCalls += 1;
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          catalogRevision: profileCalls === 1 ? REV_A : REV_B,
+          monitor: { id: 30, name: 'host-3', intervalSeconds: 60, status: 'up' },
+          metrics: [],
+          groups: [{ id: 'cpu', label: 'CPU', columns: [{ id: 'usage', label: '使用率', unit: '%', type: 'number' }] }],
+        });
+      }
+      if (url === '/api/resources/server/3/hertzbeat/metrics/query') {
+        queryCalls += 1;
+        const body = JSON.parse(String(init?.body)) as { catalogRevision?: string };
+        // Always reply 409 HERTZBEAT_CATALOG_CHANGED to verify retry cap of 1.
+        return jsonRes({ error: 'HERTZBEAT_CATALOG_CHANGED', revision: body.catalogRevision }, 409);
+      }
+      return jsonRes({ configured: false, managedInventory: false });
+    });
+
+    const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+    el.resourceKind = 'server';
+    el.resourceId = 3;
+    document.body.append(el);
+
+    await vi.waitFor(() => expect(el.shadowRoot?.textContent).toContain('监控模板发生变更'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(profileCalls).toBe(2);
+    expect(queryCalls).toBe(2);
+  });
+
+  it('recovers smoothly when the single catalogChanged refetch returns an updated catalog', async () => {
+    let profileCalls = 0;
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/resources/server/4/hertzbeat/metrics') {
+        profileCalls += 1;
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          catalogRevision: profileCalls === 1 ? REV_A : REV_B,
+          monitor: { id: 40, name: 'host-4', intervalSeconds: 60, status: 'up' },
+          metrics: [],
+          groups: [{ id: 'cpu', label: profileCalls === 1 ? 'CPU 旧' : 'CPU 新', columns: [{ id: 'usage', label: '使用率', unit: '%', type: 'number' }] }],
+        });
+      }
+      if (url === '/api/resources/server/4/hertzbeat/metrics/query') {
+        const body = JSON.parse(String(init?.body)) as { catalogRevision?: string };
+        if (body.catalogRevision === REV_A) {
+          return jsonRes({ catalogChanged: true }, 200);
+        }
+        return jsonRes({ code: 0, data: { operation: 'latest-group', metricId: 'cpu', status: 'available', time: Date.now() - 500, staleAfterMs: 60_000, rows: [{ dimension: null, values: [24.5] }] } });
+      }
+      return jsonRes({ configured: false, managedInventory: false });
+    });
+
+    const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+    el.resourceKind = 'server';
+    el.resourceId = 4;
+    document.body.append(el);
+
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="cpu"]')?.textContent).toContain('24.5%'));
+    expect(groupsRoot(el)?.querySelector('[data-group-id="cpu"]')?.textContent).toContain('CPU 新');
+    expect(profileCalls).toBe(2);
+    expect(el.shadowRoot?.querySelector('[role="alert"]')).toBeNull();
   });
 
   it('triggers sync and rebuild actions and renders safe external monitor link', async () => {
@@ -147,39 +227,37 @@ describe('hertzbeat-kpi-summary', () => {
     await vi.waitFor(() => expect(authFetch).toHaveBeenCalledWith('/api/monitoring/hertzbeat/resources/instance/5/rebuild', expect.objectContaining({ method: 'POST' })));
   });
 
-  it('filters out native.* display-catalog metrics, clears state on resource switch, ignores stale action, and retries failed capabilities', async () => {
+  it('clears state on resource switch, ignores stale action, and retries failed capabilities', async () => {
     let capsAttempts = 0;
     let resolveSyncA!: (v: unknown) => void;
-    const queriedIds: string[] = [];
     authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === '/api/monitoring/hertzbeat/capabilities') {
-        capsAttempts++;
+        capsAttempts += 1;
         return capsAttempts === 1 ? jsonRes({}, 503) : jsonRes({ configured: true, managedInventory: true, uiOrigin: 'http://127.0.0.1:1157' });
       }
       if (url === '/api/resources/instance/1/hertzbeat/metrics') {
         return jsonRes({
           source: 'hertzbeat',
           profileVersion: 1,
+          catalogRevision: REV_A,
           monitor: { id: 101, name: 'db-a', intervalSeconds: 60, status: 'up' },
-          metrics: [
-            { id: 'mysql.threads.connected', label: '连接线程', unit: '个', valueType: 'number', dimension: null, history: true },
-            { id: 'native.status.uptime', label: '原生uptime', unit: 's', valueType: 'number', dimension: null, history: true },
-            { id: 'native.innodb.reads', label: '原生reads', unit: '次', valueType: 'number', dimension: null, history: true },
-          ],
+          metrics: [],
+          groups: [{ id: 'thread', label: '线程信息', columns: [{ id: 'connected', label: '连接线程', unit: null, type: 'number' }] }],
         });
       }
       if (url === '/api/resources/instance/2/hertzbeat/metrics') {
         return jsonRes({
           source: 'hertzbeat',
           profileVersion: 1,
+          catalogRevision: REV_B,
           monitor: { id: 202, name: 'db-b', intervalSeconds: 60, status: 'up' },
-          metrics: [{ id: 'postgresql.connections.total', label: '连接总数', unit: '个', valueType: 'number', dimension: null, history: true }],
+          metrics: [],
+          groups: [{ id: 'connection', label: '连接信息', columns: [{ id: 'active', label: '活动连接', unit: null, type: 'number' }] }],
         });
       }
       if (url.endsWith('/hertzbeat/metrics/query')) {
         const body = JSON.parse(String(init?.body)) as { metricId: string };
-        queriedIds.push(body.metricId);
-        return jsonRes({ code: 0, data: { operation: 'latest', metricId: body.metricId, status: 'available', time: Date.now() - 1000, staleAfterMs: 60000, rows: [{ dimension: null, value: body.metricId.startsWith('mysql') ? 11 : 22 }] } });
+        return jsonRes({ code: 0, data: { operation: 'latest-group', metricId: body.metricId, status: 'available', time: Date.now() - 1000, staleAfterMs: 60_000, rows: [{ dimension: null, values: [body.metricId === 'thread' ? 11 : 22] }] } });
       }
       if (url === '/api/monitoring/hertzbeat/resources/instance/1/sync') {
         return new Promise((resolve) => { resolveSyncA = resolve; });
@@ -194,38 +272,42 @@ describe('hertzbeat-kpi-summary', () => {
     el.hertzbeat = { monitorId: 101, app: 'mysql', syncStatus: 'synced', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
     document.body.append(el);
 
-    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-metric-id="mysql.threads.connected"]')?.textContent).toContain('11'));
-    expect(queriedIds).toEqual(['mysql.threads.connected']);
-    expect(el.shadowRoot?.querySelector('[data-metric-id^="native."]')).toBeNull();
-    // Capabilities failed with 503 on first attempt, so no link yet
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="thread"]')?.textContent).toContain('11'));
     expect(el.shadowRoot?.querySelector('a[href]')).toBeNull();
 
-    // Start sync on resource 1, then immediately switch to resource 2
     const syncBtn = [...el.shadowRoot!.querySelectorAll('button')].find((b) => b.textContent?.includes('核对状态'))!;
     syncBtn.click();
     await vi.waitFor(() => expect(resolveSyncA).toBeTypeOf('function'));
 
     el.resourceId = 2;
     el.hertzbeat = { monitorId: 202, app: 'postgresql', syncStatus: 'synced', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
-    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-metric-id="postgresql.connections.total"]')?.textContent).toContain('22'));
-    // Old MySQL tile must be gone, and capabilities retry on attempt 2 must render link for 202
-    expect(el.shadowRoot?.querySelector('[data-metric-id="mysql.threads.connected"]')).toBeNull();
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="connection"]')?.textContent).toContain('22'));
+    expect(groupsRoot(el)?.querySelector('[data-group-id="thread"]')).toBeNull();
     await vi.waitFor(() => expect(el.shadowRoot?.querySelector('a[href]')?.getAttribute('href')).toBe('/hertzbeat-jump?monitorId=202&expectedOrigin=http%3A%2F%2F127.0.0.1%3A1157'));
 
-    // Resolve stale sync from resource 1 with an error; must NOT pollute resource 2
     resolveSyncA(jsonRes({ error: 'HERTZBEAT_AUTH_FAILED' }, 502));
     await new Promise((r) => setTimeout(r, 10));
     await el.updateComplete;
     expect(el.shadowRoot?.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it('renders native same-origin /hertzbeat-jump link respecting configured basePath without calling window.open or sso-session on click', async () => {
+  it('defers group queries while inactive and preserves native /hertzbeat-jump link with basePath', async () => {
     const win = window as { __SLIDE_CONTROL_UI_BASE_PATH__?: string };
     const prevBase = win.__SLIDE_CONTROL_UI_BASE_PATH__;
     win.__SLIDE_CONTROL_UI_BASE_PATH__ = '/ops';
     authFetch.mockImplementation(async (url: string) => {
       if (url === '/api/resources/instance/2/hertzbeat/metrics') {
-        return jsonRes({ source: 'hertzbeat', profileVersion: 1, monitor: { id: 202, name: 'db-b', intervalSeconds: 60, status: 'up' }, metrics: [] });
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          catalogRevision: REV_A,
+          monitor: { id: 202, name: 'db-b', intervalSeconds: 60, status: 'up' },
+          metrics: [],
+          groups: [{ id: 'basic', label: '基础信息', columns: [{ id: 'version', label: '版本', unit: null, type: 'text' }] }],
+        });
+      }
+      if (url.endsWith('/hertzbeat/metrics/query')) {
+        return jsonRes({ code: 0, data: { operation: 'latest-group', metricId: 'basic', status: 'available', time: Date.now() - 500, staleAfterMs: 60_000, rows: [{ dimension: null, values: ['8.4.0'] }] } });
       }
       return jsonRes({}, 200);
     });
@@ -235,10 +317,15 @@ describe('hertzbeat-kpi-summary', () => {
       const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
       el.resourceKind = 'instance';
       el.resourceId = 2;
+      el.active = false;
       el.uiOrigin = 'http://localhost:1157';
       el.hertzbeat = { monitorId: 202, app: 'mysql', syncStatus: 'synced', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
       document.body.append(el);
       await vi.waitFor(() => expect(el.shadowRoot?.querySelector('a[href]')).not.toBeNull());
+      expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/query'))).toBe(false);
+
+      el.active = true;
+      await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="basic"]')?.textContent).toContain('8.4.0'));
 
       const link = el.shadowRoot!.querySelector<HTMLAnchorElement>('a[href]')!;
       expect(link.getAttribute('href')).toBe('/ops/hertzbeat-jump?monitorId=202&expectedOrigin=http%3A%2F%2Flocalhost%3A1157');
@@ -256,5 +343,73 @@ describe('hertzbeat-kpi-summary', () => {
       if (prevBase === undefined) delete win.__SLIDE_CONTROL_UI_BASE_PATH__;
       else win.__SLIDE_CONTROL_UI_BASE_PATH__ = prevBase;
     }
+  });
+
+  it('shows honest empty state and sanitized sync error when no visible groups exist', async () => {
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/resources/instance/8/hertzbeat/metrics') {
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          catalogRevision: REV_A,
+          monitor: { id: 88, name: 'db-empty', intervalSeconds: 60, status: 'down' },
+          metrics: [],
+          groups: [],
+        });
+      }
+      return jsonRes({ configured: false, managedInventory: false });
+    });
+    const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+    el.resourceKind = 'instance';
+    el.resourceId = 8;
+    el.hertzbeat = { monitorId: 88, app: 'mysql', syncStatus: 'sync_failed', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: 'HERTZBEAT_AUTH_FAILED' };
+    document.body.append(el);
+
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('app-empty-state')).toBeTruthy());
+    expect(el.shadowRoot?.textContent).toContain('目标不可达');
+    expect(el.shadowRoot?.textContent).toContain('HertzBeat 认证失败');
+  });
+
+  it('resets displayed metric values and sample time during refresh when monitor.id changes for the same resourceId', async () => {
+    let monitorId = 101;
+    let resolveSecondQuery!: (v: unknown) => void;
+    const t1 = Date.now() - 10_000;
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/resources/instance/6/hertzbeat/metrics') {
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          catalogRevision: REV_A,
+          monitor: { id: monitorId, name: `db-${monitorId}`, intervalSeconds: 60, status: 'up' },
+          metrics: [],
+          groups: [{ id: 'status', label: '状态', columns: [{ id: 'threads', label: '连接', unit: null, type: 'number' }] }],
+        });
+      }
+      if (url === '/api/resources/instance/6/hertzbeat/metrics/query') {
+        if (monitorId === 101) {
+          return jsonRes({ code: 0, data: { operation: 'latest-group', metricId: 'status', status: 'available', time: t1, staleAfterMs: 60_000, rows: [{ dimension: null, values: [77] }] } });
+        }
+        return new Promise((resolve) => { resolveSecondQuery = resolve; });
+      }
+      return jsonRes({ configured: false, managedInventory: false });
+    });
+
+    const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+    el.resourceKind = 'instance';
+    el.resourceId = 6;
+    document.body.append(el);
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="status"]')?.textContent).toContain('77'));
+    expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).toContain('最近采样');
+
+    // Simulate monitor rebuild (same resourceId, same catalogRevision, new monitor.id) during soft refresh.
+    monitorId = 202;
+    await el.refresh(true);
+    await vi.waitFor(() => expect(resolveSecondQuery).toBeTypeOf('function'));
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="status"] [role="status"]')).toBeTruthy());
+    expect(groupsRoot(el)?.querySelector('[data-group-id="status"]')?.textContent).not.toContain('77');
+    expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).not.toContain('最近采样');
+
+    resolveSecondQuery(jsonRes({ code: 0, data: { operation: 'latest-group', metricId: 'status', status: 'available', time: t1 + 5000, staleAfterMs: 60_000, rows: [{ dimension: null, values: [5] }] } }));
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="status"]')?.textContent).toContain('5'));
   });
 });

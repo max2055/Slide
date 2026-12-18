@@ -60,7 +60,7 @@ export async function readDatabaseSnapshot(id: number, kind: SnapshotKind, actor
     const { app } = binding;
     const groupId = kind === 'capacity' && app === 'oracle' ? 'tablespace'
       : { sessions: 'session-snapshot', topsql: 'workload-rank', capacity: 'database-size' }[kind];
-    const profile = await reader.catalog(binding, reauthorize);
+    const profile = await reader.catalog(binding, reauthorize, { approvedOnly: true });
     const group = profile.groups?.find(group => group.id === groupId);
     if (!group) throw new Error('SOURCE_NOT_COLLECTED');
     const sample = await reader.query(binding, {

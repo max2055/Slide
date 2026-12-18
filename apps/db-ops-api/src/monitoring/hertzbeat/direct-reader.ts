@@ -2,9 +2,15 @@ import { createHash } from 'node:crypto';
 import type { HertzBeatBinding, HertzBeatMetricApp } from './bindings.js';
 import {
   catalogApp,
+  isAllowedHertzBeatApp,
   isServerApp,
 } from './app-profiles.js';
-import type { HertzBeatClient, HertzBeatMonitorDetail, HertzBeatResult } from './client.js';
+import {
+  isSafeHertzBeatAppName,
+  type HertzBeatClient,
+  type HertzBeatMonitorDetail,
+  type HertzBeatResult,
+} from './client.js';
 import { hertzBeatMetricRanges, type HertzBeatMetricRange, type HertzBeatMonitorCard } from './contract.js';
 import { readAlertRuleBindings, type AlertRuleBinding } from './events-source.js';
 import { describeHertzBeatMetrics, findHertzBeatAlertMetric, findHertzBeatMetric, type MetricDefinition } from './metric-catalog.js';
@@ -30,14 +36,125 @@ const RETAINED_NATIVE_ALERTS = ['id', 'fingerprint', 'status', 'startAt', 'activ
 const DAY_MS = 24 * 60 * 60_000;
 const RAW_HISTORY_LIMIT = 20_000;
 const DUCKDB_ROLLUP_TARGET_POINTS = 800;
+export const APP_DEFINE_CACHE_TTL_MS = 60_000;
+export const MONITOR_DETAIL_CACHE_TTL_MS = 3_000;
+const MAX_DEFINE_CACHE_ENTRIES = 256;
+const MAX_DETAIL_CACHE_ENTRIES = 1_024;
+const MAX_DEFINE_RAW_GROUPS = 256;
+const MAX_DEFINE_RAW_FIELDS = 256;
+const MAX_DEFINE_GROUPS = 96;
+const MAX_DEFINE_COLUMNS = 96;
+const SAFE_TEMPLATE_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u;
+const SENSITIVE_FIELD_SUBSTRING = /password|passwd|passphrase|authentication|authstring|credential|secret|token|apikey|accesskey|privatekey|authorization|cookie|community|command|cmdline|argv|sqltext|sqlfulltext|digesttext|sqlquery|querytext|processargs|statementtext|payload/iu;
+const SENSITIVE_FIELD_EXACT = /^(?:access|auth|bearer|cmd|command|dsn|hash|jwt|key|pwd|query|sql|statement|text|userpassword)$/iu;
 
-interface DirectNativeColumn extends NativeColumn {
+/**
+ * Internal/sensitive groups excluded from Tier 1 detail-page display catalogs by default.
+ * Internal callers (database-snapshots.ts, report-monitoring.ts) pass `approvedOnly: true`
+ * to read the stable static native-display-catalog.ts contract without being filtered here.
+ */
+export const HIDDEN_DISPLAY_GROUP_IDS: ReadonlySet<string> = new Set([
+  'session-snapshot',
+  'workload-rank',
+  'slow-sql',
+  'slow-query',
+  'account-expiry',
+]);
+
+export interface DirectNativeColumn extends NativeColumn {
   history: boolean;
 }
-interface DirectNativeGroup {
+export interface DirectNativeGroup {
   name: string;
   label: string;
   columns: DirectNativeColumn[];
+}
+export interface ParsedDefineGroup extends NativeGroup {
+  priority: number;
+  visible: boolean;
+}
+
+interface TtlEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+interface ClientCacheBucket {
+  defineValues: Map<string, TtlEntry<readonly ParsedDefineGroup[]>>;
+  defineInFlight: Map<string, Promise<HertzBeatResult<readonly ParsedDefineGroup[]>>>;
+  detailValues: Map<number, TtlEntry<HertzBeatMonitorDetail>>;
+  detailInFlight: Map<number, Promise<HertzBeatResult<HertzBeatMonitorDetail>>>;
+}
+
+interface ReaderCacheState {
+  generation: number;
+  buckets: WeakMap<HertzBeatClient, ClientCacheBucket>;
+}
+
+const cacheStates = new WeakMap<DirectHertzBeatReaderCache, ReaderCacheState>();
+
+export interface DirectHertzBeatReaderCache {
+  clear(): void;
+}
+
+export function createDirectHertzBeatReaderCache(): DirectHertzBeatReaderCache {
+  const state: ReaderCacheState = {
+    generation: 0,
+    buckets: new WeakMap(),
+  };
+  const cache: DirectHertzBeatReaderCache = {
+    clear() {
+      state.generation += 1;
+      state.buckets = new WeakMap();
+    },
+  };
+  cacheStates.set(cache, state);
+  return cache;
+}
+
+function getCacheState(cache: DirectHertzBeatReaderCache): ReaderCacheState {
+  const state = cacheStates.get(cache);
+  if (!state) throw new Error('HERTZBEAT_CACHE_INVALID');
+  return state;
+}
+
+function getClientBucket(state: ReaderCacheState, client: HertzBeatClient): ClientCacheBucket {
+  let bucket = state.buckets.get(client);
+  if (!bucket) {
+    bucket = {
+      defineValues: new Map(),
+      defineInFlight: new Map(),
+      detailValues: new Map(),
+      detailInFlight: new Map(),
+    };
+    state.buckets.set(client, bucket);
+  }
+  return bucket;
+}
+
+function pruneTtlMap<K, V>(map: Map<K, TtlEntry<V>>, currentTime: number, maxEntries: number): void {
+  if (map.size < maxEntries) return;
+  for (const [key, entry] of map) {
+    if (entry.expiresAt <= currentTime) map.delete(key);
+  }
+  while (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('ABORTED'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => { reject(signal.reason ?? new Error('ABORTED')); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
 }
 
 function list(value: unknown): unknown[] {
@@ -157,9 +274,214 @@ function jdbcValue(raw: unknown, binding: HertzBeatBinding): '' | 'verified' | '
   return target === `${expectedHost}:${binding.monitorPort}/${binding.database}` ? 'verified' : 'configured';
 }
 
-function staticCatalog(app: HertzBeatMetricApp, historyEnabled: boolean): { groups: DirectNativeGroup[]; revision: string } {
-  const template = nativeDisplayTemplate(catalogApp(app));
-  const groups: DirectNativeGroup[] = template.groups.map((group) => ({
+function isSensitiveFieldName(name: string): boolean {
+  return SENSITIVE_FIELD_SUBSTRING.test(name.replace(/[_-]/gu, '')) || SENSITIVE_FIELD_EXACT.test(name.toLowerCase());
+}
+
+function resolveI18nLabel(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  for (const key of ['zh-CN', 'zh_CN', 'en-US', 'en_US', 'en']) {
+    const candidate = textValue(record[key], 128)?.trim();
+    if (candidate) return candidate;
+  }
+  return undefined;
+}
+
+function uniqueDisplayIds(entries: readonly Record<string, unknown>[], key: string): Set<string> {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    const rawName = entry[key];
+    if (typeof rawName !== 'string' || !SAFE_TEMPLATE_IDENTIFIER.test(rawName)) continue;
+    const id = displayId(rawName);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  const unique = new Set<string>();
+  for (const [id, count] of counts) {
+    if (count === 1) unique.add(id);
+  }
+  return unique;
+}
+
+/**
+ * Parses a HertzBeat `/api/apps/:app/define` payload into validated, priority-sorted groups.
+ * Returns `null` when the payload is malformed or does not match `expectedApp`.
+ */
+export function parseAppDefineGroups(
+  raw: unknown,
+  expectedApp: string,
+  fallbackGroups: readonly NativeGroup[] = [],
+): ParsedDefineGroup[] | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const definition = raw as Record<string, unknown>;
+  if (definition.app !== expectedApp) return null;
+  if (!Array.isArray(definition.metrics) || definition.metrics.length === 0 || definition.metrics.length > MAX_DEFINE_RAW_GROUPS) {
+    return null;
+  }
+  const rawMetrics: Record<string, unknown>[] = [];
+  for (const entry of definition.metrics) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    rawMetrics.push(entry as Record<string, unknown>);
+  }
+  const fallbackByName = new Map(fallbackGroups.map((group) => [group.name, group]));
+  const uniqueGroups = uniqueDisplayIds(rawMetrics, 'name');
+  const parsed: Array<{ group: ParsedDefineGroup; index: number }> = [];
+
+  for (let index = 0; index < rawMetrics.length; index++) {
+    const metric = rawMetrics[index];
+    const name = metric.name;
+    if (typeof name !== 'string' || !SAFE_TEMPLATE_IDENTIFIER.test(name)) continue;
+    const groupId = displayId(name);
+    if (!nativeDisplayGroupIdPattern.test(groupId) || !uniqueGroups.has(groupId)) continue;
+    if (!Array.isArray(metric.fields) || metric.fields.length === 0 || metric.fields.length > MAX_DEFINE_RAW_FIELDS) continue;
+
+    const rawFields: Record<string, unknown>[] = [];
+    for (const entry of metric.fields) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      rawFields.push(entry as Record<string, unknown>);
+    }
+    const uniqueFields = uniqueDisplayIds(rawFields, 'field');
+    const fallbackGroup = fallbackByName.get(name);
+    const fallbackCols = fallbackGroup ? new Map(fallbackGroup.columns.map((col) => [col.name, col])) : undefined;
+    const columns: NativeColumn[] = [];
+
+    for (const field of rawFields) {
+      const fieldName = field.field;
+      if (typeof fieldName !== 'string' || !SAFE_TEMPLATE_IDENTIFIER.test(fieldName)) continue;
+      if (isSensitiveFieldName(fieldName)) continue;
+      const colId = displayId(fieldName);
+      if (!nativeDisplayGroupIdPattern.test(colId) || !uniqueFields.has(colId)) continue;
+      const type = typeof field.type === 'number' && Number.isInteger(field.type) ? field.type : 1;
+      if (type === 0 && nativeMetricId(name, fieldName).length > 64) continue;
+      const dimension = field.label === true;
+      const unit = typeof field.unit === 'string' ? (textValue(field.unit.trim(), 32) || null) : null;
+      const label = resolveI18nLabel(field.i18n) ?? fallbackCols?.get(fieldName)?.label ?? fieldName;
+      columns.push({ name: fieldName, label, type, dimension, unit });
+      if (columns.length >= MAX_DEFINE_COLUMNS) break;
+    }
+    if (columns.length === 0) continue;
+
+    const priority = typeof metric.priority === 'number' && Number.isFinite(metric.priority)
+      ? metric.priority
+      : Number.MAX_SAFE_INTEGER;
+    const visible = metric.visible !== false;
+    const label = resolveI18nLabel(metric.i18n) ?? fallbackGroup?.label ?? name;
+    parsed.push({ group: { name, label, columns, priority, visible }, index });
+  }
+
+  if (parsed.length === 0) return null;
+  parsed.sort((left, right) => left.group.priority - right.group.priority || left.index - right.index);
+  return parsed.map((entry) => entry.group);
+}
+
+/**
+ * Fetches and caches parsed template groups for `app` (default 60s TTL + in-flight dedup).
+ * Only validates identifier safety so Tier 2 (#1196) can reuse it; Tier 1 callers must enforce
+ * `isAllowedHertzBeatApp(app)` before invoking.
+ */
+export async function getAppDefineGroups(
+  client: HertzBeatClient,
+  app: string,
+  options: {
+    cache: DirectHertzBeatReaderCache;
+    now?: () => number;
+    ttlMs?: number;
+    signal?: AbortSignal;
+    fallbackGroups?: readonly NativeGroup[];
+  },
+): Promise<HertzBeatResult<readonly ParsedDefineGroup[]>> {
+  if (!isSafeHertzBeatAppName(app)) {
+    return { kind: 'upstream_unavailable', reason: 'INVALID_APP_NAME' };
+  }
+  const { cache, now = Date.now, ttlMs = APP_DEFINE_CACHE_TTL_MS, signal, fallbackGroups } = options;
+  if (signal?.aborted) throw signal.reason ?? new Error('ABORTED');
+  const state = getCacheState(cache);
+  const bucket = getClientBucket(state, client);
+  const currentTime = now();
+  const cached = bucket.defineValues.get(app);
+  if (cached && cached.expiresAt > currentTime) {
+    return { kind: 'found', data: cached.value };
+  }
+  if (cached) bucket.defineValues.delete(app);
+
+  let pending = bucket.defineInFlight.get(app);
+  if (!pending) {
+    const generation = state.generation;
+    // Do not bind a single caller's AbortSignal to the shared upstream request.
+    pending = client.getAppDefine(app).then<HertzBeatResult<readonly ParsedDefineGroup[]>>((result) => {
+      if (result.kind !== 'found') return result;
+      const groups = parseAppDefineGroups(result.data, app, fallbackGroups);
+      if (!groups) return { kind: 'upstream_unavailable', reason: 'DEFINE_INVALID' };
+      if (state.generation === generation && state.buckets.get(client) === bucket && ttlMs > 0) {
+        const storedAt = now();
+        pruneTtlMap(bucket.defineValues, storedAt, MAX_DEFINE_CACHE_ENTRIES);
+        bucket.defineValues.set(app, { value: groups, expiresAt: storedAt + ttlMs });
+      }
+      return { kind: 'found', data: groups };
+    }).finally(() => {
+      if (bucket.defineInFlight.get(app) === pending) {
+        bucket.defineInFlight.delete(app);
+      }
+    });
+    bucket.defineInFlight.set(app, pending);
+    void pending.catch(() => undefined);
+  }
+  return awaitWithSignal(pending, signal);
+}
+
+/**
+ * Fetches and caches `GET /api/monitor/:id` by `monitorId` (default 3s TTL + in-flight dedup).
+ * Reusable by Tier 2 (#1196) without requiring a Tier 1 `HertzBeatBinding`.
+ * Failures (including `not_found`) are never cached.
+ */
+export async function getCachedMonitorDetail(
+  client: HertzBeatClient,
+  monitorId: number,
+  options: {
+    cache: DirectHertzBeatReaderCache;
+    now?: () => number;
+    ttlMs?: number;
+    signal?: AbortSignal;
+  },
+): Promise<HertzBeatResult<HertzBeatMonitorDetail>> {
+  const { cache, now = Date.now, ttlMs = MONITOR_DETAIL_CACHE_TTL_MS, signal } = options;
+  if (signal?.aborted) throw signal.reason ?? new Error('ABORTED');
+  const state = getCacheState(cache);
+  const bucket = getClientBucket(state, client);
+  const currentTime = now();
+  const cached = bucket.detailValues.get(monitorId);
+  if (cached && cached.expiresAt > currentTime) {
+    return { kind: 'found', data: cached.value };
+  }
+  if (cached) bucket.detailValues.delete(monitorId);
+
+  let pending = bucket.detailInFlight.get(monitorId);
+  if (!pending) {
+    const generation = state.generation;
+    pending = client.getMonitor(monitorId).then((result) => {
+      if (result.kind === 'found' && state.generation === generation && state.buckets.get(client) === bucket && ttlMs > 0) {
+        const storedAt = now();
+        pruneTtlMap(bucket.detailValues, storedAt, MAX_DETAIL_CACHE_ENTRIES);
+        bucket.detailValues.set(monitorId, { value: result.data, expiresAt: storedAt + ttlMs });
+      }
+      return result;
+    }).finally(() => {
+      if (bucket.detailInFlight.get(monitorId) === pending) {
+        bucket.detailInFlight.delete(monitorId);
+      }
+    });
+    bucket.detailInFlight.set(monitorId, pending);
+    void pending.catch(() => undefined);
+  }
+  return awaitWithSignal(pending, signal);
+}
+
+export function computeCatalogRevision(app: string, groups: readonly DirectNativeGroup[]): string {
+  return createHash('sha256').update(JSON.stringify({ app, groups })).digest('hex');
+}
+
+export function stampCatalogHistory(groups: readonly NativeGroup[], historyEnabled: boolean): DirectNativeGroup[] {
+  return groups.map((group) => ({
     name: group.name,
     label: group.label,
     columns: group.columns.map((column) => ({
@@ -167,8 +489,19 @@ function staticCatalog(app: HertzBeatMetricApp, historyEnabled: boolean): { grou
       history: column.type === 0 && historyEnabled,
     })),
   }));
-  const revision = createHash('sha256').update(JSON.stringify({ app, groups })).digest('hex');
-  return { groups, revision };
+}
+
+function staticCatalog(
+  app: HertzBeatMetricApp,
+  historyEnabled: boolean,
+  includeHidden = true,
+): { groups: DirectNativeGroup[]; revision: string } {
+  const template = nativeDisplayTemplate(catalogApp(app));
+  const selected = includeHidden
+    ? template.groups
+    : template.groups.filter((group) => !HIDDEN_DISPLAY_GROUP_IDS.has(displayId(group.name)));
+  const groups = stampCatalogHistory(selected, historyEnabled);
+  return { groups, revision: computeCatalogRevision(app, groups) };
 }
 
 function unwrap<T>(result: HertzBeatResult<T>, onNotFound?: () => void): T {
@@ -190,6 +523,9 @@ export interface DirectHertzBeatReaderOptions {
   onMonitorNotFound?: (monitorId: number) => void;
   readAlertRules?: (bindings: readonly HertzBeatBinding[]) => Promise<readonly AlertRuleBinding[]>;
   env?: NodeJS.ProcessEnv;
+  cache?: DirectHertzBeatReaderCache;
+  defineCacheTtlMs?: number;
+  monitorDetailCacheTtlMs?: number;
 }
 
 /**
@@ -198,7 +534,16 @@ export interface DirectHertzBeatReaderOptions {
  * SHA-256 /define fingerprint lock, or strict gmtUpdate pinning.
  */
 export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOptions): HertzBeatReader {
-  const { client, sourceId, signal, now = Date.now, onMonitorNotFound } = options;
+  const {
+    client,
+    sourceId,
+    signal,
+    now = Date.now,
+    onMonitorNotFound,
+    defineCacheTtlMs = APP_DEFINE_CACHE_TTL_MS,
+    monitorDetailCacheTtlMs = MONITOR_DETAIL_CACHE_TTL_MS,
+  } = options;
+  const cache = options.cache ?? createDirectHertzBeatReaderCache();
   const env = options.env ?? process.env;
 
   async function currentBindings(): Promise<readonly HertzBeatBinding[]> {
@@ -213,11 +558,45 @@ export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOption
     return binding;
   }
 
-  async function fetchMonitorDetail(binding: HertzBeatBinding): Promise<HertzBeatMonitorDetail> {
-    return unwrap(
-      await client.getMonitor(binding.monitorId, signal),
-      () => onMonitorNotFound?.(binding.monitorId),
-    );
+  async function fetchMonitorDetail(binding: HertzBeatBinding, useCache = true): Promise<HertzBeatMonitorDetail> {
+    const result = useCache
+      ? await getCachedMonitorDetail(client, binding.monitorId, {
+        cache,
+        now,
+        ttlMs: monitorDetailCacheTtlMs,
+        signal,
+      })
+      : await client.getMonitor(binding.monitorId, signal);
+    return unwrap(result, () => onMonitorNotFound?.(binding.monitorId));
+  }
+
+  async function resolveCatalog(
+    binding: HertzBeatBinding,
+    approvedOnly: boolean,
+  ): Promise<{ groups: DirectNativeGroup[]; revision: string }> {
+    const historyEnabled = binding.historyFromMs !== undefined;
+    if (approvedOnly) {
+      return staticCatalog(binding.app, historyEnabled, true);
+    }
+    if (!isAllowedHertzBeatApp(binding.app)) {
+      throw new Error('HERTZBEAT_READ_INVALID');
+    }
+    const fallbackGroups = nativeDisplayTemplate(catalogApp(binding.app)).groups;
+    const defined = await getAppDefineGroups(client, binding.app, {
+      cache,
+      now,
+      ttlMs: defineCacheTtlMs,
+      signal,
+      fallbackGroups,
+    });
+    if (defined.kind === 'found') {
+      const visible = defined.data
+        .filter((group) => group.visible && !HIDDEN_DISPLAY_GROUP_IDS.has(displayId(group.name)))
+        .slice(0, MAX_DEFINE_GROUPS);
+      const groups = stampCatalogHistory(visible, historyEnabled);
+      return { groups, revision: computeCatalogRevision(binding.app, groups) };
+    }
+    return staticCatalog(binding.app, historyEnabled, false);
   }
 
   function snapshotFromDetail(detail: HertzBeatMonitorDetail) {
@@ -373,7 +752,7 @@ export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOption
           case 'monitor': {
             const { monitorId } = args as HertzBeatReadArguments['monitor'];
             const binding = await requireBindingByMonitor(monitorId);
-            const detail = await fetchMonitorDetail(binding);
+            const detail = await fetchMonitorDetail(binding, false);
             return projectSafeMonitor(detail, binding);
           }
           case 'monitorsByApp': {
@@ -406,10 +785,10 @@ export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOption
             };
           }
           case 'displayCatalog': {
-            const { monitorId } = args as HertzBeatReadArguments['displayCatalog'];
+            const { monitorId, approvedOnly } = args as HertzBeatReadArguments['displayCatalog'];
             const binding = await requireBindingByMonitor(monitorId);
             const detail = await fetchMonitorDetail(binding);
-            const { groups, revision } = staticCatalog(binding.app, binding.historyFromMs !== undefined);
+            const { groups, revision } = await resolveCatalog(binding, approvedOnly === true);
             return {
               catalogRevision: revision,
               monitor: snapshotFromDetail(detail),
@@ -418,11 +797,11 @@ export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOption
             };
           }
           case 'latestGroup': {
-            const { monitorId, group: groupId, catalogRevision } = args as HertzBeatReadArguments['latestGroup'];
+            const { monitorId, group: groupId, catalogRevision, approvedOnly } = args as HertzBeatReadArguments['latestGroup'];
             if (!nativeDisplayGroupIdPattern.test(groupId)) throw new Error('HERTZBEAT_READ_INVALID');
             const binding = await requireBindingByMonitor(monitorId);
             const detail = await fetchMonitorDetail(binding);
-            const { groups, revision } = staticCatalog(binding.app, binding.historyFromMs !== undefined);
+            const { groups, revision } = await resolveCatalog(binding, approvedOnly === true);
             if (catalogRevision !== undefined && catalogRevision !== revision) {
               return { catalogChanged: true };
             }
@@ -475,12 +854,12 @@ export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOption
             return { catalogRevision: revision, monitor, data: { group, sample } };
           }
           case 'historyColumn': {
-            const { monitorId, metricId, range, catalogRevision } = args as HertzBeatReadArguments['historyColumn'];
+            const { monitorId, metricId, range, catalogRevision, approvedOnly } = args as HertzBeatReadArguments['historyColumn'];
             if (!nativeDisplayMetricIdPattern.test(metricId)) throw new Error('HERTZBEAT_READ_INVALID');
             const binding = await requireBindingByMonitor(monitorId);
             if (binding.historyFromMs === undefined) throw new Error('HERTZBEAT_READ_INVALID');
             const detail = await fetchMonitorDetail(binding);
-            const { groups, revision } = staticCatalog(binding.app, true);
+            const { groups, revision } = await resolveCatalog(binding, approvedOnly === true);
             if (catalogRevision !== undefined && catalogRevision !== revision) {
               return { catalogChanged: true };
             }
@@ -612,6 +991,7 @@ export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOption
             });
             if (!candidate) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
             if (candidate.metricId === `${candidate.binding.app}.availability`) {
+              if (!isAllowedHertzBeatApp(candidate.binding.app)) throw new Error('HERTZBEAT_READ_INVALID');
               const define = object(unwrap(await client.getAppDefine(candidate.binding.app, signal)));
               const expectedProtocol = isServerApp(candidate.binding.app) ? 'ssh'
                 : candidate.binding.resourceKind === 'network-device' ? 'snmp'

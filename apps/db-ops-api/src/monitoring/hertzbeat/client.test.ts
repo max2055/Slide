@@ -3,7 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
-import { HertzBeatClient } from './client.js';
+import { APP_DEFINE_MAX_BYTES, HertzBeatClient, isSafeHertzBeatAppName } from './client.js';
 
 function makeJwt(expSeconds: number, marker: string): string {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
@@ -379,5 +379,49 @@ describe('HertzBeatClient', () => {
     const resBadJson = runBridge('/', '#t=tok5&u=%7Bbad', { user: '{"name":"stale"}' });
     expect(resBadJson.storage.get('Authorization')).toBe('tok5');
     expect(resBadJson.storage.has('user')).toBe(false);
+  });
+
+  it('validates getAppDefine app identifiers, sends Accept-Language zh-CN with redirect error, and bounds response size', async () => {
+    const calls: Array<{ url: string; acceptLanguage: string | null; redirect: string | undefined }> = [];
+    const mockFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({ url, acceptLanguage: headers.get('accept-language'), redirect: init?.redirect });
+      if (url.endsWith('/api/apps/oversized/define')) {
+        return new Response(
+          JSON.stringify({ code: 0, data: { app: 'oversized', pad: 'x'.repeat(APP_DEFINE_MAX_BYTES + 128) } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      const app = url.split('/')[5];
+      return jsonResponse({ code: 0, data: { app, metrics: [] } });
+    });
+
+    const client = new HertzBeatClient({
+      origin: 'http://127.0.0.1:1157',
+      auth: { mode: 'token', token: 'fixture-val' },
+      request: mockFetch,
+    });
+
+    for (const badApp of ['', '.', '..', '../monitor', 'mysql/../secret', 'a/b', 'a\\b', 'MySQL', 'a%2fb', 'a?x=1', 'a#x', '-mysql', '.mysql', 'a..b', 'a'.repeat(65)]) {
+      expect(isSafeHertzBeatAppName(badApp), `badApp=${badApp}`).toBe(false);
+      expect(await client.getAppDefine(badApp)).toEqual({ kind: 'upstream_unavailable', reason: 'INVALID_APP_NAME' });
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    // Non-Tier-1 safe identifiers are accepted at the client layer for Tier 2 (#1196) reuse.
+    const tier1 = await client.getAppDefine('huawei_switch');
+    const tier2 = await client.getAppDefine('spring-boot.v3');
+    expect(tier1).toEqual({ kind: 'found', data: { app: 'huawei_switch', metrics: [] } });
+    expect(tier2).toEqual({ kind: 'found', data: { app: 'spring-boot.v3', metrics: [] } });
+    expect(calls[0]).toEqual({
+      url: 'http://127.0.0.1:1157/api/apps/huawei_switch/define',
+      acceptLanguage: 'zh-CN',
+      redirect: 'error',
+    });
+    expect(calls[1].url).toBe('http://127.0.0.1:1157/api/apps/spring-boot.v3/define');
+
+    // Oversized define responses are rejected without parsing.
+    expect(await client.getAppDefine('oversized')).toEqual({ kind: 'upstream_unavailable', reason: 'BODY_UNREADABLE' });
   });
 });

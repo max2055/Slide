@@ -4,11 +4,19 @@ import { authFetch } from '../../../api/index.js';
 import { icons } from '../../../icons.js';
 import type { HertzBeatResourceSummary } from '../../../api/generated/public-api.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
+import { sharedSkeletonStyles } from '../../styles/shared-skeleton-styles.ts';
 import './app-badge.ts';
 import './app-card.js';
 import './app-empty-state.js';
 import { showToast } from './app-toast-container.js';
 import { buildHertzBeatJumpPath } from '../hertzbeat-jump-path.js';
+import {
+  formatMetricTimestamp,
+  type HertzBeatMetricColumn,
+  type HertzBeatMetricGroup,
+  type HertzBeatMetricGroupFetcher,
+} from './hertzbeat-metric-groups.js';
+import './hertzbeat-metric-groups.js';
 import {
   fetchHertzBeatCapabilities,
   formatHertzBeatSyncError,
@@ -16,15 +24,6 @@ import {
   safeHttpOrigin,
   type HertzBeatResourceKind,
 } from './hertzbeat-resource-helpers.js';
-
-interface ProfileMetric {
-  id: string;
-  label: string;
-  unit: string | null;
-  valueType: 'number' | 'state';
-  dimension: { id: string; label: string } | null;
-  history: boolean;
-}
 
 interface ProfileMonitor {
   id: number;
@@ -35,36 +34,33 @@ interface ProfileMonitor {
   instance?: string | null;
 }
 
-interface MetricRow {
-  dimension: string | null;
-  value: number | string | null;
-}
+const CATALOG_REVISION_PATTERN = /^[a-f0-9]{64}$/u;
+const MAX_CATALOG_RETRIES = 1;
+const GROUP_FETCH_CONCURRENCY = 5;
 
-interface LatestMetricState {
-  status: 'available' | 'empty' | 'stale' | 'unknown' | 'error';
-  time: number | null;
-  rows: MetricRow[];
-  reason?: string;
-}
+/**
+ * Default hidden detail-page groups:
+ * - `slow-sql`, `slow-query`, `account-expiry`: sensitive / verbose groups hidden by default.
+ * - `session-snapshot`, `workload-rank`: internal operational snapshot groups duplicated by the
+ *   database "SQL 与会话" tab (backend `latestGroup` with `approvedOnly: true` remains intact).
+ * - `database-size`: duplicated by the database "结构与容量明细" tab on `instance` detail pages
+ *   (kept in backend `displayCatalog` so resource list columns and reports can still read it).
+ */
+export const DEFAULT_HIDDEN_DETAIL_GROUPS: ReadonlySet<string> = new Set([
+  'session-snapshot',
+  'workload-rank',
+  'slow-sql',
+  'slow-query',
+  'account-expiry',
+]);
 
-const numberFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+export const INSTANCE_HIDDEN_DETAIL_GROUPS: ReadonlySet<string> = new Set([
+  ...DEFAULT_HIDDEN_DETAIL_GROUPS,
+  'database-size',
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function toFiniteNumber(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-  if (typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/u.test(raw.trim())) {
-    const parsed = Number(raw.trim());
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-function formatTimestamp(ms: number | null): string {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '未知';
-  return new Date(ms).toLocaleString('zh-CN', { hour12: false });
 }
 
 function taskStatusBadge(status: ProfileMonitor['status']): { variant: 'ok' | 'danger' | 'muted' | 'warn'; label: string } {
@@ -76,20 +72,41 @@ function taskStatusBadge(status: ProfileMonitor['status']): { variant: 'ok' | 'd
   }
 }
 
-function interfaceStateLabel(raw: unknown): 'up' | 'down' | 'unknown' {
-  const normalized = String(raw ?? '').trim().toLowerCase();
-  if (normalized === '1' || normalized === 'up') return 'up';
-  if (normalized === '2' || normalized === 'down' || normalized === 'lowerlayerdown' || normalized === 'notpresent') return 'down';
-  return 'unknown';
-}
-
-function dmStateVariant(stateText: string): 'ok' | 'info' | 'warn' | 'danger' | 'muted' {
-  const upper = stateText.toUpperCase();
-  if (upper === 'OPEN') return 'ok';
-  if (upper === 'MOUNT' || upper === 'STARTUP') return 'info';
-  if (upper === 'SUSPEND') return 'warn';
-  if (upper === 'SHUTDOWN') return 'danger';
-  return 'muted';
+function parseProfileGroups(raw: unknown): HertzBeatMetricGroup[] {
+  if (!Array.isArray(raw)) return [];
+  const groups: HertzBeatMetricGroup[] = [];
+  const seenGroupIds = new Set<string>();
+  for (const entry of raw) {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.label !== 'string') continue;
+    const id = entry.id.trim();
+    if (!id || id.length > 128 || seenGroupIds.has(id) || !Array.isArray(entry.columns)) continue;
+    const columns: HertzBeatMetricColumn[] = [];
+    const seenColumnIds = new Set<string>();
+    for (const col of entry.columns) {
+      if (!isRecord(col) || typeof col.id !== 'string' || typeof col.label !== 'string') continue;
+      if (!col.id || seenColumnIds.has(col.id)) continue;
+      if (col.type !== 'number' && col.type !== 'text') continue;
+      if (col.unit !== null && typeof col.unit !== 'string') continue;
+      seenColumnIds.add(col.id);
+      columns.push({
+        id: col.id,
+        label: col.label,
+        unit: typeof col.unit === 'string' ? col.unit : null,
+        type: col.type,
+        ...(typeof col.historyMetricId === 'string' ? { historyMetricId: col.historyMetricId } : {}),
+      });
+    }
+    if (columns.length === 0) continue;
+    seenGroupIds.add(id);
+    groups.push({
+      id,
+      label: entry.label,
+      columns,
+      ...(typeof entry.priority === 'number' && Number.isFinite(entry.priority) ? { priority: entry.priority } : {}),
+      ...(typeof entry.visible === 'boolean' ? { visible: entry.visible } : {}),
+    });
+  }
+  return groups;
 }
 
 @customElement('hertzbeat-kpi-summary')
@@ -104,11 +121,15 @@ export class HertzbeatKpiSummary extends LitElement {
 
   @state() private loadState: 'idle' | 'loading' | 'bound' | 'unbound' | 'forbidden' | 'error' = 'idle';
   @state() private loadError = '';
-  @state() private metrics: ProfileMetric[] = [];
+  @state() private groups: HertzBeatMetricGroup[] = [];
+  @state() private catalogRevision: string | undefined = undefined;
   @state() private monitor: ProfileMonitor | null = null;
   @state() private resolvedUiOrigin: string | null = null;
-  @state() private values: Record<string, LatestMetricState> = {};
-  @state() private querying = false;
+  @state() private latestSampleTime: number | null = null;
+  @state() private groupFetcher: HertzBeatMetricGroupFetcher | undefined = undefined;
+  @state() private groupFetchKey = 0;
+  @state() private groupResetKey = 0;
+  @state() private catalogChangedNotice = '';
   @state() private actionBusy: '' | 'sync' | 'rebuild' = '';
   @state() private actionError = '';
 
@@ -116,11 +137,12 @@ export class HertzbeatKpiSummary extends LitElement {
   private actionSeq = 0;
   private abortController: AbortController | null = null;
   private loadedKey = '';
-  private queriedForProfile = false;
   private capabilitiesFetched = false;
+  private catalogRetryCount = 0;
+  private lastRefreshAccess = true;
 
-  static override styles = [sharedBtnStyles, css`
-    :host { display: block; min-width: 0; }
+  static override styles = [sharedBtnStyles, sharedSkeletonStyles, css`
+    :host { display: block; min-width: 0; max-width: 100%; }
     :host(:not([active])) { display: none; }
     .header-bar {
       display: flex;
@@ -183,94 +205,6 @@ export class HertzbeatKpiSummary extends LitElement {
       background: var(--warn-subtle);
       color: var(--warn);
     }
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-      gap: var(--space-md);
-    }
-    .kpi-tile {
-      display: flex;
-      flex-direction: column;
-      gap: var(--space-xs);
-      padding: var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      background: var(--bg-elevated);
-      min-width: 0;
-    }
-    .kpi-label-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: var(--space-xs);
-    }
-    .kpi-label {
-      font-size: var(--text-xs);
-      color: var(--muted);
-      font-weight: 500;
-      overflow-wrap: anywhere;
-    }
-    .kpi-value {
-      font-size: var(--text-xl);
-      font-weight: 700;
-      color: var(--text-strong);
-      line-height: 1.25;
-      display: flex;
-      align-items: baseline;
-      gap: 4px;
-      flex-wrap: wrap;
-    }
-    .kpi-value--muted {
-      font-size: var(--text-md);
-      font-weight: 500;
-      color: var(--muted);
-    }
-    .kpi-unit { font-size: var(--text-xs); font-weight: 500; color: var(--muted); }
-    .kpi-bar {
-      height: 6px;
-      border-radius: var(--radius-full);
-      background: var(--border);
-      overflow: hidden;
-      margin-top: 2px;
-    }
-    .kpi-bar__fill {
-      height: 100%;
-      border-radius: var(--radius-full);
-      background: var(--accent-solid);
-      transition: width 0.2s ease;
-    }
-    .kpi-bar__fill--warn { background: var(--warn); }
-    .kpi-bar__fill--danger { background: var(--danger); }
-    .kpi-sub {
-      margin: var(--space-xs) 0 0;
-      padding: var(--space-xs) 0 0;
-      border-top: 1px dashed var(--border);
-      list-style: none;
-      display: grid;
-      gap: 4px;
-      font-size: var(--text-xs);
-      color: var(--text);
-    }
-    .kpi-sub li {
-      display: flex;
-      justify-content: space-between;
-      gap: var(--space-sm);
-      min-width: 0;
-    }
-    .kpi-sub__key {
-      color: var(--muted);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      min-width: 0;
-    }
-    .kpi-sub__val { font-weight: 500; white-space: nowrap; flex-shrink: 0; }
-    .kpi-foot {
-      margin-top: auto;
-      padding-top: var(--space-xs);
-      font-size: 11px;
-      color: var(--muted);
-    }
     .empty-actions {
       display: flex;
       justify-content: center;
@@ -278,28 +212,20 @@ export class HertzbeatKpiSummary extends LitElement {
       flex-wrap: wrap;
       margin-top: var(--space-md);
     }
-    .loading-state {
-      padding: var(--space-xl);
-      text-align: center;
-      color: var(--muted);
-      font-size: var(--text-sm);
-    }
-    .skeleton-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    .skeleton-stack {
+      display: flex;
+      flex-direction: column;
       gap: var(--space-md);
     }
-    .skeleton-tile {
-      height: 104px;
+    .skeleton-group {
+      height: 112px;
       border-radius: var(--radius-md);
-      background: var(--border);
-      opacity: 0.35;
     }
   `];
 
   override disconnectedCallback(): void {
-    this.requestSeq++;
-    this.actionSeq++;
+    this.requestSeq += 1;
+    this.actionSeq += 1;
     this.abortController?.abort();
     this.abortController = null;
     super.disconnectedCallback();
@@ -310,26 +236,30 @@ export class HertzbeatKpiSummary extends LitElement {
       const nextKey = `${this.resourceKind}:${this.resourceId ?? ''}`;
       if (nextKey !== this.loadedKey) {
         this.loadedKey = nextKey;
-        this.actionSeq++;
-        this.queriedForProfile = false;
+        this.actionSeq += 1;
+        this.catalogRetryCount = 0;
         this.loadState = this.resourceId ? 'loading' : 'idle';
         this.loadError = '';
-        this.metrics = [];
+        this.groups = [];
+        this.catalogRevision = undefined;
         this.monitor = null;
-        this.values = {};
-        this.querying = false;
+        this.latestSampleTime = null;
+        this.groupFetcher = undefined;
+        this.groupResetKey += 1;
+        this.groupFetchKey += 1;
+        this.catalogChangedNotice = '';
         this.actionBusy = '';
         this.actionError = '';
-        void this.loadProfile(true, true);
+        void this.loadProfile(true, true, false);
       }
-    } else if (changed.has('active') && this.active && this.loadState === 'bound' && !this.queriedForProfile) {
-      void this.queryLatestMetrics(this.requestSeq, this.abortController?.signal, true, true);
     }
   }
 
   async refresh(refreshAccess = true): Promise<void> {
+    this.catalogRetryCount = 0;
+    this.catalogChangedNotice = '';
     if (!this.resolvedUiOrigin) this.capabilitiesFetched = false;
-    await this.loadProfile(refreshAccess, false);
+    await this.loadProfile(refreshAccess, false, false);
   }
 
   private emitBinding(bound: boolean): void {
@@ -348,17 +278,75 @@ export class HertzbeatKpiSummary extends LitElement {
     this.resolvedUiOrigin = caps.uiOrigin;
   }
 
-  private async loadProfile(refreshAccess: boolean, resetValues: boolean): Promise<void> {
+  private createGroupFetcher(kind: HertzBeatResourceKind, id: number, refreshAccess: boolean): HertzBeatMetricGroupFetcher {
+    return async (groupId, { catalogRevision, signal }) => {
+      const payload: Record<string, unknown> = { operation: 'latest-group', metricId: groupId };
+      if (catalogRevision) payload.catalogRevision = catalogRevision;
+      const response = await authFetch(`/api/resources/${kind}/${id}/hertzbeat/metrics/query`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        cache: 'no-store',
+        redirect: 'error',
+        body: JSON.stringify(payload),
+        ...(refreshAccess ? {} : { refreshAccess: false }),
+      } as RequestInit);
+      const body = await response.json().catch(() => null);
+      if (
+        (response.status === 409 && isRecord(body) && (body.error === 'HERTZBEAT_CATALOG_CHANGED' || body.catalogChanged === true))
+        || (isRecord(body) && (body.catalogChanged === true || (isRecord(body.data) && body.data.catalogChanged === true)))
+      ) {
+        return { catalogChanged: true };
+      }
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const data = isRecord(body) && body.code === 0 && isRecord(body.data) ? body.data : null;
+      if (!data || data.operation !== 'latest-group' || !Array.isArray(data.rows)) {
+        throw new Error('响应格式无效');
+      }
+      const status = data.status === 'available' || data.status === 'stale' || data.status === 'empty'
+        ? data.status
+        : 'unknown';
+      const time = typeof data.time === 'number' && Number.isFinite(data.time) ? data.time : null;
+      const staleAfterMs = typeof data.staleAfterMs === 'number' && Number.isFinite(data.staleAfterMs) ? data.staleAfterMs : null;
+      const rows = data.rows
+        .filter((row): row is Record<string, unknown> => isRecord(row) && Array.isArray(row.values))
+        .map((row) => ({
+          dimension: typeof row.dimension === 'string' ? row.dimension : null,
+          values: (row.values as unknown[]).map((cell) =>
+            typeof cell === 'number' || typeof cell === 'string' ? cell : null),
+        }));
+      return { status, time, staleAfterMs, rows };
+    };
+  }
+
+  private handleCatalogChanged(): void {
+    if (this.catalogRetryCount < MAX_CATALOG_RETRIES) {
+      this.catalogRetryCount += 1;
+      void this.loadProfile(this.lastRefreshAccess, true, true);
+      return;
+    }
+    this.catalogChangedNotice = '监控模板发生变更，自动刷新后仍不一致，请点击刷新重试。';
+  }
+
+  private async loadProfile(refreshAccess: boolean, resetValues: boolean, isCatalogRetry: boolean): Promise<void> {
     this.abortController?.abort();
     const id = this.resourceId;
     const kind = this.resourceKind;
     const seq = ++this.requestSeq;
+    this.lastRefreshAccess = refreshAccess;
+    if (!isCatalogRetry) {
+      this.catalogRetryCount = 0;
+      this.catalogChangedNotice = '';
+    }
     if (!id || !Number.isSafeInteger(id) || id <= 0) {
       this.loadState = 'idle';
-      this.metrics = [];
+      this.groups = [];
+      this.catalogRevision = undefined;
       this.monitor = null;
-      this.values = {};
-      this.querying = false;
+      this.latestSampleTime = null;
+      this.groupFetcher = undefined;
       return;
     }
     const controller = new AbortController();
@@ -375,17 +363,21 @@ export class HertzbeatKpiSummary extends LitElement {
       if (seq !== this.requestSeq) return;
       if (response.status === 404) {
         this.loadState = 'unbound';
-        this.metrics = [];
+        this.groups = [];
+        this.catalogRevision = undefined;
         this.monitor = null;
-        this.values = {};
+        this.latestSampleTime = null;
+        this.groupFetcher = undefined;
         this.emitBinding(false);
         return;
       }
       if (response.status === 401 || response.status === 403) {
         this.loadState = 'forbidden';
-        this.metrics = [];
+        this.groups = [];
+        this.catalogRevision = undefined;
         this.monitor = null;
-        this.values = {};
+        this.latestSampleTime = null;
+        this.groupFetcher = undefined;
         this.emitBinding(false);
         return;
       }
@@ -401,27 +393,13 @@ export class HertzbeatKpiSummary extends LitElement {
         this.loadError = '监控配置响应格式无效';
         return;
       }
-      const parsedMetrics: ProfileMetric[] = [];
-      const seenIds = new Set<string>();
-      for (const entry of body.metrics) {
-        if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.label !== 'string') continue;
-        // Skip native display catalog entries (not registered for operation:'latest' in metric-catalog.ts).
-        if (entry.id.startsWith('native.') || seenIds.has(entry.id)) continue;
-        seenIds.add(entry.id);
-        parsedMetrics.push({
-          id: entry.id,
-          label: entry.label,
-          unit: typeof entry.unit === 'string' ? entry.unit : null,
-          valueType: entry.valueType === 'state' ? 'state' : 'number',
-          dimension: isRecord(entry.dimension) && typeof entry.dimension.id === 'string' && typeof entry.dimension.label === 'string'
-            ? { id: entry.dimension.id, label: entry.dimension.label }
-            : null,
-          history: entry.history === true,
-        });
-      }
+
+      const previousMonitorId = this.monitor?.id ?? null;
+      const wasBound = this.loadState === 'bound';
       const rawMonitor = isRecord(body.monitor) ? body.monitor : null;
       const monitorId = rawMonitor && typeof rawMonitor.id === 'number' && Number.isSafeInteger(rawMonitor.id) && rawMonitor.id > 0
-        ? rawMonitor.id : null;
+        ? rawMonitor.id
+        : null;
       this.monitor = monitorId !== null ? {
         id: monitorId,
         name: typeof rawMonitor?.name === 'string' ? rawMonitor.name : null,
@@ -430,7 +408,19 @@ export class HertzbeatKpiSummary extends LitElement {
         status: rawMonitor?.status === 'up' || rawMonitor?.status === 'down' || rawMonitor?.status === 'paused' ? rawMonitor.status : 'unknown',
         instance: typeof rawMonitor?.instance === 'string' ? rawMonitor.instance : null,
       } : null;
-      this.metrics = parsedMetrics;
+
+      this.groups = parseProfileGroups(body.groups);
+      this.catalogRevision = typeof body.catalogRevision === 'string' && CATALOG_REVISION_PATTERN.test(body.catalogRevision)
+        ? body.catalogRevision
+        : undefined;
+      this.groupFetcher = this.createGroupFetcher(kind, id, refreshAccess);
+      const monitorChanged = (previousMonitorId !== null && monitorId !== previousMonitorId)
+        || (wasBound && previousMonitorId !== monitorId);
+      if (resetValues || monitorChanged) {
+        this.latestSampleTime = null;
+        this.groupResetKey += 1;
+      }
+      this.groupFetchKey += 1;
       this.loadState = 'bound';
       this.emitBinding(true);
 
@@ -438,77 +428,11 @@ export class HertzbeatKpiSummary extends LitElement {
       if (effectiveMonitorId !== null) {
         void this.ensureUiOrigin(seq, controller.signal);
       }
-      if (this.active) {
-        await this.queryLatestMetrics(seq, controller.signal, refreshAccess, resetValues);
-      } else {
-        if (resetValues) this.values = {};
-        this.queriedForProfile = false;
-      }
     } catch {
       if (seq !== this.requestSeq || controller.signal.aborted) return;
       this.loadState = 'error';
       this.loadError = '无法连接 Slide 监控接口，请稍后重试';
-      this.querying = false;
     }
-  }
-
-  private async queryLatestMetrics(seq: number, signal: AbortSignal | undefined, refreshAccess: boolean, resetValues: boolean): Promise<void> {
-    const id = this.resourceId;
-    const kind = this.resourceKind;
-    if (!id || !this.metrics.length) {
-      this.values = {};
-      this.querying = false;
-      this.queriedForProfile = true;
-      return;
-    }
-    this.querying = true;
-    this.queriedForProfile = true;
-    const nextValues: Record<string, LatestMetricState> = {};
-    if (!resetValues) {
-      for (const metric of this.metrics) {
-        if (Object.hasOwn(this.values, metric.id)) nextValues[metric.id] = this.values[metric.id];
-      }
-    }
-    await Promise.allSettled(this.metrics.map(async (metric) => {
-      try {
-        const response = await authFetch(`/api/resources/${kind}/${id}/hertzbeat/metrics/query`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal,
-          cache: 'no-store',
-          redirect: 'error',
-          body: JSON.stringify({ operation: 'latest', metricId: metric.id }),
-          ...(refreshAccess ? {} : { refreshAccess: false }),
-        } as RequestInit);
-        if (seq !== this.requestSeq) return;
-        if (!response.ok) {
-          nextValues[metric.id] = { status: 'error', time: null, rows: [], reason: `HTTP ${response.status}` };
-          return;
-        }
-        const body = await response.json().catch(() => null);
-        const data = isRecord(body) && body.code === 0 && isRecord(body.data) ? body.data : null;
-        if (!data || data.operation !== 'latest' || !Array.isArray(data.rows)) {
-          nextValues[metric.id] = { status: 'unknown', time: null, rows: [], reason: '响应格式无效' };
-          return;
-        }
-        const status = data.status === 'available' || data.status === 'stale' || data.status === 'empty'
-          ? data.status : 'unknown';
-        const time = typeof data.time === 'number' && Number.isFinite(data.time) ? data.time : null;
-        const rows: MetricRow[] = data.rows
-          .filter((row): row is Record<string, unknown> => isRecord(row))
-          .map((row) => ({
-            dimension: typeof row.dimension === 'string' ? row.dimension : null,
-            value: typeof row.value === 'number' || typeof row.value === 'string' ? row.value : null,
-          }));
-        nextValues[metric.id] = { status, time, rows };
-      } catch {
-        if (seq !== this.requestSeq || signal?.aborted) return;
-        nextValues[metric.id] = { status: 'error', time: null, rows: [], reason: '读取失败' };
-      }
-    }));
-    if (seq !== this.requestSeq) return;
-    this.values = nextValues;
-    this.querying = false;
   }
 
   private async runResourceAction(action: 'sync' | 'rebuild'): Promise<void> {
@@ -542,7 +466,7 @@ export class HertzbeatKpiSummary extends LitElement {
       const event = new CustomEvent('hertzbeat-updated', { bubbles: true, composed: true, cancelable: true });
       this.dispatchEvent(event);
       if (!event.defaultPrevented && isCurrent()) {
-        await this.loadProfile(true, false);
+        await this.loadProfile(true, false, false);
       }
     } catch {
       if (!isCurrent()) return;
@@ -565,171 +489,8 @@ export class HertzbeatKpiSummary extends LitElement {
     };
   }
 
-  private get latestSampleTime(): number | null {
-    let latest: number | null = null;
-    for (const entry of Object.values(this.values)) {
-      if (entry.time !== null && (latest === null || entry.time > latest)) {
-        latest = entry.time;
-      }
-    }
-    return latest;
-  }
-
-  private renderMetricTile(metric: ProfileMetric) {
-    const entry = this.values[metric.id];
-    if (!entry) {
-      return html`
-        <div class="kpi-tile" data-metric-id=${metric.id}>
-          <div class="kpi-label-row"><span class="kpi-label">${metric.label}</span></div>
-          <div class="kpi-value kpi-value--muted">${this.querying ? '读取中…' : '待读取'}</div>
-        </div>
-      `;
-    }
-
-    if (entry.status === 'empty') {
-      return html`
-        <div class="kpi-tile" data-metric-id=${metric.id}>
-          <div class="kpi-label-row">
-            <span class="kpi-label">${metric.label}</span>
-            <app-badge variant="muted">未采集</app-badge>
-          </div>
-          <div class="kpi-value kpi-value--muted">暂无样本</div>
-          <div class="kpi-foot">尚未收到有效采集数据</div>
-        </div>
-      `;
-    }
-
-    if (entry.status === 'unknown' || entry.status === 'error') {
-      return html`
-        <div class="kpi-tile" data-metric-id=${metric.id} title=${entry.reason ?? '样本状态未知'}>
-          <div class="kpi-label-row">
-            <span class="kpi-label">${metric.label}</span>
-            <app-badge variant="warn">未知</app-badge>
-          </div>
-          <div class="kpi-value kpi-value--muted">未知</div>
-          <div class="kpi-foot">${entry.reason ?? '无法确认当前指标值'}</div>
-        </div>
-      `;
-    }
-
-    const staleBadge = entry.status === 'stale' ? html`<app-badge variant="warn">已过期</app-badge>` : nothing;
-    const foot = html`<div class="kpi-foot">${entry.status === 'stale' ? '最后采样：' : '采样时间：'}${formatTimestamp(entry.time)}</div>`;
-
-    // Disk usage by mount
-    if (metric.id === 'linux.disk.usage-by-mount') {
-      const mounts = entry.rows
-        .map((row) => ({ mount: row.dimension, pct: toFiniteNumber(row.value) }))
-        .filter((item): item is { mount: string; pct: number } => Boolean(item.mount) && item.pct !== null)
-        .sort((a, b) => b.pct - a.pct);
-      if (!mounts.length) return this.renderUnknownTile(metric, '无有效挂载点样本', entry.time);
-      const top = mounts[0];
-      const clamped = Math.max(0, Math.min(100, top.pct));
-      const fillClass = clamped >= 90 ? 'kpi-bar__fill--danger' : clamped >= 80 ? 'kpi-bar__fill--warn' : '';
-      return html`
-        <div class="kpi-tile" data-metric-id=${metric.id}>
-          <div class="kpi-label-row"><span class="kpi-label">${metric.label}</span>${staleBadge}</div>
-          <div class="kpi-value">${numberFormat.format(top.pct)}<span class="kpi-unit">%（最高 ${top.mount}）</span></div>
-          <div class="kpi-bar" aria-hidden="true"><div class="kpi-bar__fill ${fillClass}" style=${`width:${clamped}%`}></div></div>
-          <ul class="kpi-sub">
-            ${mounts.slice(0, 5).map((item) => html`<li><span class="kpi-sub__key" title=${item.mount}>${item.mount}</span><span class="kpi-sub__val">${numberFormat.format(item.pct)}%</span></li>`)}
-          </ul>
-          ${foot}
-        </div>
-      `;
-    }
-
-    // SNMP interface oper state
-    if (metric.id === 'snmp.huawei.interface-oper-state' || metric.id === 'snmp.if-mib.interface-oper-state') {
-      const parsed = entry.rows
-        .filter((row) => row.dimension !== null)
-        .map((row) => ({ name: row.dimension!, state: interfaceStateLabel(row.value), raw: String(row.value ?? '') }));
-      if (!parsed.length) return this.renderUnknownTile(metric, '无接口状态样本', entry.time);
-      const up = parsed.filter((item) => item.state === 'up').length;
-      const down = parsed.filter((item) => item.state === 'down').length;
-      const unknown = parsed.length - up - down;
-      const preview = [...parsed.filter((item) => item.state !== 'up'), ...parsed.filter((item) => item.state === 'up')].slice(0, 5);
-      return html`
-        <div class="kpi-tile" data-metric-id=${metric.id}>
-          <div class="kpi-label-row"><span class="kpi-label">${metric.label}</span>${staleBadge}</div>
-          <div class="kpi-value">
-            ${unknown === parsed.length ? html`<span class="kpi-value--muted">${parsed.length} 个接口 · 未知</span>`
-              : html`${up} / ${parsed.length}<span class="kpi-unit">在线${down > 0 ? ` · ${down} 断开` : ''}${unknown > 0 ? ` · ${unknown} 未知` : ''}</span>`}
-          </div>
-          <ul class="kpi-sub">
-            ${preview.map((item) => html`<li><span class="kpi-sub__key" title=${item.name}>${metric.id === 'snmp.if-mib.interface-oper-state' ? `#${item.name}` : item.name}</span><span class="kpi-sub__val">${item.state === 'up' ? '正常' : item.state === 'down' ? '断开' : '未知'}</span></li>`)}
-          </ul>
-          ${foot}
-        </div>
-      `;
-    }
-
-    // Multi-row dimensioned numeric breakdown (e.g., postgresql.connections.by-database / by-state)
-    if (metric.dimension !== null) {
-      const items = entry.rows
-        .filter((row) => row.dimension !== null)
-        .map((row) => ({ key: row.dimension!, num: toFiniteNumber(row.value), raw: row.value }))
-        .sort((a, b) => (b.num ?? -1) - (a.num ?? -1));
-      if (!items.length) return this.renderUnknownTile(metric, '无有效分组样本', entry.time);
-      const allNumeric = items.every((item) => item.num !== null);
-      const total = allNumeric ? items.reduce((sum, item) => sum + (item.num ?? 0), 0) : null;
-      return html`
-        <div class="kpi-tile" data-metric-id=${metric.id}>
-          <div class="kpi-label-row"><span class="kpi-label">${metric.label}</span>${staleBadge}</div>
-          <div class="kpi-value">
-            ${total !== null ? html`${numberFormat.format(total)}${metric.unit ? html`<span class="kpi-unit">${metric.unit}</span>` : nothing}`
-              : html`${items.length}<span class="kpi-unit">项</span>`}
-          </div>
-          <ul class="kpi-sub">
-            ${items.slice(0, 6).map((item) => html`<li><span class="kpi-sub__key" title=${item.key}>${item.key || '（空）'}</span><span class="kpi-sub__val">${item.num !== null ? `${numberFormat.format(item.num)}${metric.unit ? ` ${metric.unit}` : ''}` : item.raw === null ? '未知' : String(item.raw)}</span></li>`)}
-          </ul>
-          ${foot}
-        </div>
-      `;
-    }
-
-    // Scalar state metric (e.g. dm.instance.state)
-    const first = entry.rows[0];
-    if (metric.valueType === 'state') {
-      const text = first && first.value !== null ? String(first.value).trim() : '';
-      if (!text) return this.renderUnknownTile(metric, '状态值缺失', entry.time);
-      return html`
-        <div class="kpi-tile" data-metric-id=${metric.id}>
-          <div class="kpi-label-row"><span class="kpi-label">${metric.label}</span>${staleBadge}</div>
-          <div class="kpi-value">
-            <app-badge variant=${metric.id === 'dm.instance.state' ? dmStateVariant(text) : 'info'}>${text}</app-badge>
-          </div>
-          ${foot}
-        </div>
-      `;
-    }
-
-    // Scalar numeric metric
-    const numeric = first ? toFiniteNumber(first.value) : null;
-    if (numeric === null) return this.renderUnknownTile(metric, '数值缺失或无效', entry.time);
-    const isPercent = metric.unit === '%';
-    const clamped = isPercent ? Math.max(0, Math.min(100, numeric)) : 0;
-    const fillClass = clamped >= 90 ? 'kpi-bar__fill--danger' : clamped >= 80 ? 'kpi-bar__fill--warn' : '';
-    return html`
-      <div class="kpi-tile" data-metric-id=${metric.id}>
-        <div class="kpi-label-row"><span class="kpi-label">${metric.label}</span>${staleBadge}</div>
-        <div class="kpi-value">${numberFormat.format(numeric)}${metric.unit ? html`<span class="kpi-unit">${metric.unit}</span>` : nothing}</div>
-        ${isPercent ? html`<div class="kpi-bar" aria-hidden="true"><div class="kpi-bar__fill ${fillClass}" style=${`width:${clamped}%`}></div></div>` : nothing}
-        ${foot}
-      </div>
-    `;
-  }
-
-  private renderUnknownTile(metric: ProfileMetric, reason: string, time: number | null) {
-    return html`
-      <div class="kpi-tile" data-metric-id=${metric.id}>
-        <div class="kpi-label-row">
-          <span class="kpi-label">${metric.label}</span>
-          <app-badge variant="warn">未知</app-badge>
-        </div>
-        <div class="kpi-value kpi-value--muted">未知</div>
-        <div class="kpi-foot">${reason}${time ? ` · ${formatTimestamp(time)}` : ''}</div>
-      </div>
-    `;
+  private get hiddenGroupIds(): ReadonlySet<string> {
+    return this.resourceKind === 'instance' ? INSTANCE_HIDDEN_DETAIL_GROUPS : DEFAULT_HIDDEN_DETAIL_GROUPS;
   }
 
   private renderSyncActions() {
@@ -776,11 +537,10 @@ export class HertzbeatKpiSummary extends LitElement {
     if (this.loadState === 'loading') {
       return html`
         <app-card>
-          <span slot="header">监控数据摘要</span>
-          <div class="skeleton-grid" role="status" aria-label="正在加载监控数据">
-            <div class="skeleton-tile"></div>
-            <div class="skeleton-tile"></div>
-            <div class="skeleton-tile"></div>
+          <span slot="header">实时监控数据</span>
+          <div class="skeleton-stack" role="status" aria-label="正在加载监控数据">
+            <div class="skeleton skeleton-group"></div>
+            <div class="skeleton skeleton-group"></div>
           </div>
         </app-card>
       `;
@@ -788,7 +548,7 @@ export class HertzbeatKpiSummary extends LitElement {
     if (this.loadState === 'forbidden') {
       return html`
         <app-card>
-          <span slot="header">监控数据摘要</span>
+          <span slot="header">实时监控数据</span>
           <app-empty-state title="无权查看监控数据" description="当前账号缺少读取该资源监控指标的权限。"></app-empty-state>
         </app-card>
       `;
@@ -796,7 +556,7 @@ export class HertzbeatKpiSummary extends LitElement {
     if (this.loadState === 'error') {
       return html`
         <app-card>
-          <span slot="header">监控数据摘要</span>
+          <span slot="header">实时监控数据</span>
           <div class="notice notice--danger" role="alert">${this.loadError || '读取监控数据失败'}</div>
           <div class="empty-actions">
             <button type="button" class="btn btn-refresh" @click=${() => void this.refresh(true)}>重试</button>
@@ -812,10 +572,10 @@ export class HertzbeatKpiSummary extends LitElement {
         ? (this.hertzbeat?.syncStatus === 'remote_missing'
             ? 'HertzBeat 中未找到对应监控任务，资产记录仍保留。可点击下方按钮核对状态或重建监控。'
             : '当前资源已保存但尚未完成 HertzBeat 监控同步。')
-        : '关联或导入 HertzBeat 监控任务后可在此查看关键指标摘要并跳转完整图表。';
+        : '关联或导入 HertzBeat 监控任务后可在此查看实时指标并跳转完整图表。';
       return html`
         <app-card>
-          <span slot="header">监控数据摘要</span>
+          <span slot="header">实时监控数据</span>
           ${this.hertzbeat?.lastError ? html`<div class="notice notice--danger" role="alert">${formatHertzBeatSyncError(this.hertzbeat.lastError)}</div>` : nothing}
           ${this.actionError ? html`<div class="notice notice--danger" role="alert">${this.actionError}</div>` : nothing}
           <app-empty-state title="未关联监控" description=${description}></app-empty-state>
@@ -832,7 +592,7 @@ export class HertzbeatKpiSummary extends LitElement {
       monitorId !== null ? `任务 #${monitorId}` : '',
       interval !== null ? `采集周期 ${interval}s` : this.monitor?.cronExpression ? `Cron ${this.monitor.cronExpression}` : '',
       this.monitor?.instance ? `采集目标 ${this.monitor.instance}` : '',
-      latest !== null ? `最近采样 ${formatTimestamp(latest)}` : '',
+      latest !== null ? `最近采样 ${formatMetricTimestamp(latest)}` : '',
     ].filter(Boolean);
 
     return html`
@@ -840,7 +600,7 @@ export class HertzbeatKpiSummary extends LitElement {
         <div slot="header" class="header-bar">
           <div class="header-left">
             <div class="header-title">
-              <span>监控数据摘要</span>
+              <span>实时监控数据</span>
               ${badge ? html`<app-badge variant=${badge.variant}>${badge.label}</app-badge>` : nothing}
               ${syncBadge ? html`<app-badge variant=${syncBadge.variant} title=${syncBadge.title}>${syncBadge.label}</app-badge>` : nothing}
             </div>
@@ -850,6 +610,7 @@ export class HertzbeatKpiSummary extends LitElement {
         </div>
 
         ${this.note ? html`<div class="notice notice--warn" role="note">${this.note}</div>` : nothing}
+        ${this.catalogChangedNotice ? html`<div class="notice notice--warn" role="alert">${this.catalogChangedNotice}</div>` : nothing}
         ${this.hertzbeat?.syncStatus === 'remote_missing' ? html`
           <div class="notice notice--warn" role="alert">HertzBeat 中未找到对应监控任务（资产保留）；可点击「重建监控」重新推送。</div>
         ` : nothing}
@@ -858,9 +619,19 @@ export class HertzbeatKpiSummary extends LitElement {
         ` : nothing}
         ${this.actionError ? html`<div class="notice notice--danger" role="alert">${this.actionError}</div>` : nothing}
 
-        ${this.metrics.length
-          ? html`<div class="kpi-grid">${this.metrics.map((metric) => this.renderMetricTile(metric))}</div>`
-          : html`<div class="loading-state">该监控任务暂无可展示的已注册核心指标，请点击右上角在 HertzBeat 中查看完整图表。</div>`}
+        <hertzbeat-metric-groups
+          .groups=${this.groups}
+          .catalogRevision=${this.catalogRevision}
+          .fetcher=${this.groupFetcher}
+          .hiddenGroupIds=${this.hiddenGroupIds}
+          .concurrency=${GROUP_FETCH_CONCURRENCY}
+          .active=${this.active}
+          .fetchKey=${this.groupFetchKey}
+          .resetKey=${this.groupResetKey}
+          emptyMessage="该监控任务暂无可展示的实时指标组，请点击右上角在 HertzBeat 中查看完整图表。"
+          @catalog-changed=${() => this.handleCatalogChanged()}
+          @sample-time-change=${(event: CustomEvent<number | null>) => { this.latestSampleTime = event.detail; }}
+        ></hertzbeat-metric-groups>
       </app-card>
     `;
   }

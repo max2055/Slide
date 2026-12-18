@@ -145,7 +145,9 @@ it('keeps scoped audits on the filtered system view instead of widening into age
 
 const monitor = {
   source: 'hertzbeat', profileVersion: 1, viewerOrigin: 'https://hertzbeat.example',
+  catalogRevision: 'a'.repeat(64),
   metrics: [{ id: 'activity.total', label: '活动总量', unit: '个', valueType: 'number', dimension: null, history: true }],
+  groups: [{ id: 'activity', label: '活动信息', columns: [{ id: 'total', label: '活动总量', unit: '个', type: 'number' }] }],
 };
 
 function mockDetails(bound = true) {
@@ -192,7 +194,7 @@ it('ignores legacy native metric deep links in favor of HertzBeat KPI summary an
   const summary = await vi.waitFor(() => {
     const component = linked.shadowRoot?.querySelector<HertzbeatKpiSummary>('hertzbeat-kpi-summary');
     expect(component?.active).toBe(true);
-    expect(component?.shadowRoot?.querySelector('[data-metric-id="activity.total"]')).not.toBeNull();
+    expect(component?.shadowRoot?.querySelector('hertzbeat-metric-groups')?.shadowRoot?.querySelector('[data-group-id="activity"]')).not.toBeNull();
     return component!;
   });
   expect(summary.shadowRoot!.querySelector('iframe')).toBeNull();

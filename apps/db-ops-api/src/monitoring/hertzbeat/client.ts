@@ -155,6 +155,12 @@ function hasOwnerLabel(labels: unknown, ownerKey: string): boolean {
 const SSO_BRIDGE_MARKER = '<!-- slide-hb-sso -->';
 const SSO_BRIDGE_CACHE_TTL_MS = 60_000;
 const SSO_BRIDGE_MAX_BYTES = 65_536;
+export const APP_DEFINE_MAX_BYTES = 2 * 1024 * 1024;
+export const SAFE_HERTZBEAT_APP_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,63}$/u;
+
+export function isSafeHertzBeatAppName(app: unknown): app is string {
+  return typeof app === 'string' && SAFE_HERTZBEAT_APP_PATTERN.test(app) && !app.includes('..');
+}
 
 export class HertzBeatClient {
   readonly origin: string;
@@ -310,6 +316,8 @@ export class HertzBeatClient {
       body?: unknown;
       signal?: AbortSignal;
       timeoutMs?: number;
+      headers?: Record<string, string>;
+      maxResponseBytes?: number;
     } = {},
   ): Promise<HertzBeatResult<T>> {
     const method = options.method ?? 'GET';
@@ -322,10 +330,17 @@ export class HertzBeatClient {
       if (tokenRes.kind !== 'found') return tokenRes;
       const usedToken = tokenRes.data;
       try {
-        const headers: Record<string, string> = {
-          authorization: `Bearer ${usedToken}`,
-          accept: 'application/json',
-        };
+        const headers: Record<string, string> = {};
+        if (options.headers) {
+          for (const [key, value] of Object.entries(options.headers)) {
+            const lower = key.toLowerCase();
+            if (lower !== 'authorization' && lower !== 'accept' && lower !== 'content-type') {
+              headers[lower] = value;
+            }
+          }
+        }
+        headers.authorization = `Bearer ${usedToken}`;
+        headers.accept = 'application/json';
         const init: RequestInit = {
           method,
           redirect: 'error',
@@ -358,7 +373,7 @@ export class HertzBeatClient {
           await cancelBody(response);
           return { kind: 'upstream_unavailable', reason: `HTTP_${response.status}` };
         }
-        const text = await readBoundedText(response);
+        const text = await readBoundedText(response, options.maxResponseBytes ?? maxHertzBeatResponseBytes);
         if (text === null) return { kind: 'upstream_unavailable', reason: 'BODY_UNREADABLE' };
         const parsed = object(JSON.parse(text));
         if (parsed.code === 3) return { kind: 'not_found' };
@@ -538,8 +553,19 @@ export class HertzBeatClient {
     return this.requestEnvelope(`/api/alert/define/${id}`, { signal });
   }
 
+  /**
+   * Read an app template definition. Enforces strict identifier safety (no path traversal),
+   * while leaving Tier 1 ALLOWED_HERTZBEAT_APPS allowlisting to callers so Tier 2 can reuse it.
+   */
   getAppDefine(app: string, signal?: AbortSignal): Promise<HertzBeatResult<unknown>> {
-    return this.requestEnvelope(`/api/apps/${encodeURIComponent(app)}/define`, { signal });
+    if (!isSafeHertzBeatAppName(app)) {
+      return Promise.resolve({ kind: 'upstream_unavailable', reason: 'INVALID_APP_NAME' });
+    }
+    return this.requestEnvelope(`/api/apps/${encodeURIComponent(app)}/define`, {
+      signal,
+      headers: { 'accept-language': 'zh-CN' },
+      maxResponseBytes: APP_DEFINE_MAX_BYTES,
+    });
   }
 
   listAlerts(query: Record<string, string>, signal?: AbortSignal): Promise<HertzBeatResult<unknown>> {
