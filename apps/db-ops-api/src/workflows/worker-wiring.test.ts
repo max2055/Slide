@@ -43,6 +43,7 @@ it('retains server lifecycle ownership and orders assembly before runtime creati
     'clearInterval(workflowTimer)', 'waitForDrain(stopWorkflow)',
     'configBackupScheduler.stop()',
     'stopSessionCleanup()',
+    'stopWorkflowJobCleanup()',
     'promptManager.stopWatch()', 'cronManager?.stop()', 'disposeAgentEngine()',
     'maintenanceWindowService.stopCacheRefresh()',
   ]) expect(close).toContain(marker);

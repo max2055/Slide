@@ -44,7 +44,7 @@ async function startWorkers(pool: Pick<Pool, 'execute'>) {
       return { dbConnection: { getPool: () => pool } };
     },
     resumeAgentEngine: vi.fn(), stopWorkersPromise: undefined, stopWorkflow: undefined, cronManager: undefined, engine: undefined,
-    initializeLeaderConnections: vi.fn(), startSessionCleanup: vi.fn(),
+    initializeLeaderConnections: vi.fn(), startSessionCleanup: vi.fn(), startWorkflowJobCleanup: vi.fn(),
     startup: { signal: new AbortController().signal, assertOwned: vi.fn(async () => {}), step: async (operation: () => Promise<unknown>) => operation() },
     process: { env: { PROMPT_HOT_RELOAD: 'false' } }, promptManager: { startWatch: vi.fn() },
     getAgentEngine: vi.fn(async () => service),
@@ -85,6 +85,7 @@ describe('metric quality at worker startup', () => {
     const pool = { execute: vi.fn(async () => [{ affectedRows: 0 }, []]) as any };
     const { service, context } = await startWorkers(pool);
     expect(context.registerWorkflowHandlers).toHaveBeenCalledOnce();
+    expect(context.startWorkflowJobCleanup).toHaveBeenCalledOnce();
     expect(service.syncRulesFromRegistry).not.toHaveBeenCalled();
     expect(service.startEvaluationLoop).not.toHaveBeenCalled();
     expect(context.createAnalysisRecoveryJob).toHaveBeenCalled();
