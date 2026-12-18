@@ -19,7 +19,7 @@ export interface HertzBeatReadArguments {
   monitor: { monitorId: number };
   monitorsByApp: { app: string };
   latest: { monitorId: number; group: string };
-  displayCatalog: { monitorId: number };
+  displayCatalog: { monitorId: number; approvedOnly?: true };
   latestGroup: { monitorId: number; group: string; catalogRevision?: string; approvedOnly?: true };
   history: MetricRoute & { range: HertzBeatMetricRange };
   historyColumn: { monitorId: number; metricId: string; range: HertzBeatMetricRange; catalogRevision?: string; approvedOnly?: true };

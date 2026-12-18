@@ -11,7 +11,11 @@ import {
   type HertzBeatConfigService,
   type StoredHertzBeatConfig,
 } from './config-service.js';
-import { createDirectHertzBeatReader } from './direct-reader.js';
+import {
+  createDirectHertzBeatReader,
+  createDirectHertzBeatReaderCache,
+  type DirectHertzBeatReaderCache,
+} from './direct-reader.js';
 import { resolveAlertRuleBindings } from './events-source.js';
 import type { HertzBeatReader } from './transport.js';
 
@@ -25,6 +29,7 @@ export interface ActiveHertzBeatRuntime {
   viewerOrigin?: string;
   allowedMonitorHosts: readonly string[];
   client?: HertzBeatClient;
+  readonly readCache?: DirectHertzBeatReaderCache;
   reader: HertzBeatReader;
   createReader(signal?: AbortSignal): HertzBeatReader;
   bindings(executor?: HertzBeatConfigExecutor): Promise<readonly HertzBeatBinding[]>;
@@ -193,6 +198,7 @@ function clientFingerprint(stored: StoredHertzBeatConfig): string {
 
 export class HertzBeatRuntimeManager {
   private cachedClient: { fingerprint: string; client: HertzBeatClient } | null = null;
+  private readonly readerCache = createDirectHertzBeatReaderCache();
   private readonly listeners = new Set<() => void>();
 
   constructor(
@@ -214,6 +220,7 @@ export class HertzBeatRuntimeManager {
   invalidate(): void {
     this.cachedClient?.client.clearToken();
     this.cachedClient = null;
+    this.readerCache.clear();
     for (const listener of this.listeners) {
       try { listener(); } catch { /* Isolate listener errors. */ }
     }
@@ -249,6 +256,7 @@ export class HertzBeatRuntimeManager {
     const fp = clientFingerprint(stored);
     if (this.cachedClient?.fingerprint === fp) return this.cachedClient.client;
     this.cachedClient?.client.clearToken();
+    this.readerCache.clear();
     const client = new HertzBeatClient({ origin: stored.apiOrigin, auth, request: this.request });
     this.cachedClient = { fingerprint: fp, client };
     return client;
@@ -288,6 +296,7 @@ export class HertzBeatRuntimeManager {
         sourceId,
         bindings: () => loadBindings(),
         signal,
+        cache: this.readerCache,
         allowMappedAlerts: true,
         env,
         readAlertRules: async (currentBindings) => {
@@ -305,6 +314,7 @@ export class HertzBeatRuntimeManager {
         viewerOrigin: undefined,
         allowedMonitorHosts,
         client,
+        readCache: this.readerCache,
         reader: createReader(),
         createReader,
         bindings: loadBindings,

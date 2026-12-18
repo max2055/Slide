@@ -99,7 +99,7 @@ export async function readReportMonitoring(ref: ResourceRef, type: SnapshotType,
   const signal = job ? AbortSignal.any([job, timeout]) : timeout;
   try {
     const { binding, reauthorize, reader } = await openBoundMetrics(ref, actor, signal);
-    const profile = await reader.catalog(binding, reauthorize);
+    const profile = await reader.catalog(binding, reauthorize, { approvedOnly: true });
     const fields = type === 'server_health' ? serverFields : databaseFields[binding.app]?.[type];
     if (!fields) return emptyResult('unsupported', profile.monitor.status);
     const results = await Promise.all(Object.entries(fields).map(async ([groupId, columns]) => {
