@@ -180,6 +180,7 @@ import { DirectAdapter } from './src/adapter/direct-adapter.js';
 import { AgentRunner } from '@slide/agent-core';
 import { agentManagementService } from './src/agent-management-service.js';
 import { startSessionCleanup, stopSessionCleanup } from './src/session-cleanup.js';
+import { startWorkflowJobCleanup, stopWorkflowJobCleanup } from './src/workflows/workflow-job-cleanup.js';
 import { loadPredefinedSkills, skillRegistry } from './src/skills/loader.js';
 import { promptManager } from './src/prompts/prompt-manager.js';
 import { optimizePromptContent } from './src/prompts/optimize.js';
@@ -342,6 +343,7 @@ async function start() {
     await drainWorkers([
       { name: 'hertzbeat-events', stop: () => hertzBeatRun },
       { name: 'session-cleanup', stop: () => stopSessionCleanup() },
+      { name: 'workflow-job-cleanup', stop: () => stopWorkflowJobCleanup() },
       { name: 'prompt-watch', stop: () => promptManager.stopWatch() },
       { name: 'maintenance', stop: () => maintenanceWindowService.stopCacheRefresh() },
       { name: 'config-backup', stop: () => configBackupScheduler.stop() },
@@ -4280,6 +4282,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   if (process.env.PROMPT_HOT_RELOAD !== 'false') promptManager.startWatch();
   await startup.assertOwned();
   startSessionCleanup();
+  startWorkflowJobCleanup({ assertOwned: () => startup.assertOwned(), signal: startup.signal });
   // 初始化 Agent Engine 并启动 WS 传输层
   console.log('🚀 正在启动 Agent Engine...');
   engine = await startup.step(() => getAgentEngine(), resource => resource.dispose?.() ?? Promise.resolve());
