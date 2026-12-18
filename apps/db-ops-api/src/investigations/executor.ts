@@ -51,6 +51,7 @@ import { redactSensitiveData } from '../security/sensitive-data.js';
 import { investigationToolContract, investigationToolPolicy } from './tool-contract.js';
 import { systemInvestigationHistory } from './system-tools.js';
 import { investigationStop, type InvestigationStop } from './execution-summary.js';
+import { watchExecutionAuthority } from './execution-wake.js';
 import { analysisProviderIdentity } from '../analysis/analysis-execution.js';
 
 const decode = (v: any) => (typeof v === 'string' ? JSON.parse(v) : v);
@@ -897,19 +898,15 @@ export class InvestigationExecutor {
     const abort = () => control.abort(context.signal.reason);
     context.signal.addEventListener('abort', abort, { once: true });
     if (context.signal.aborted) abort();
-    let checking = false;
-    let pendingCheck: Promise<unknown> | undefined;
-    // Browser lifecycle never owns this controller. Persisted cancel/live ACL
-    // are checked during I/O as well as at every dispatch/checkpoint boundary.
-    const timer = setInterval(() => {
-      if (checking || control.signal.aborted) return;
-      checking = true;
-      pendingCheck = this.transaction((c) => this.canonical.lockInvestigationExecution(c, actor, binding))
-        .catch((error) => control.abort(error))
-        .finally(() => {
-          checking = false;
-        });
-    }, 250);
+    // Browser lifecycle never owns this controller. In-process cancel wakes this
+    // watcher immediately; bounded backoff fallback still rechecks cancel, live
+    // ACL, and lease during I/O for cross-process updates, alongside boundary checks.
+    const watcher = watchExecutionAuthority({
+      requestId,
+      signal: control.signal,
+      check: () => this.transaction((c) => this.canonical.lockInvestigationExecution(c, actor, binding)),
+      onFailure: (error) => control.abort(error),
+    });
     const operations = new Set<Promise<unknown>>();
     const observe = (p: Promise<unknown>) => {
       operations.add(p);
@@ -1633,9 +1630,8 @@ export class InvestigationExecutor {
       await this.settle(terminal, base);
       return terminal;
     } finally {
-      clearInterval(timer);
       context.signal.removeEventListener('abort', abort);
-      await pendingCheck;
+      await watcher.stop();
       // Provider/tool I/O can outlive the Runtime boundary. Collect them before
       // handing off; late writes re-check signal and the current SQL fence.
       await Promise.allSettled(operations);

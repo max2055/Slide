@@ -11,6 +11,7 @@ import mysql from 'mysql2/promise';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { trackBootstrapProcess } from './bootstrap-process.js';
+import { eventPageSize } from '../src/monitoring/hertzbeat/events-source.js';
 const scenario = process.argv[2] ?? 'all';
 assert(process.argv.length <= 3 && ['all', 'invalid-config', 'fresh-install', 'legacy-upgrade', 'legacy-takeover'].includes(scenario),
   'Expected one bootstrap scenario: all, invalid-config, fresh-install, legacy-upgrade, or legacy-takeover');
@@ -48,7 +49,8 @@ const hertzBeatReader = createHttpServer((req, res) => {
   if (parsedUrl.pathname === '/api/alerts' || parsedUrl.pathname === '/api/alerts/group') {
     hertzBeatOps.add(parsedUrl.pathname === '/api/alerts' ? 'alerts' : 'groups');
     const pageIndex = Number(parsedUrl.searchParams.get('pageIndex') ?? '0');
-    return send({ content: [], size: 25, number: pageIndex, totalPages: 0, last: true, totalElements: 0 });
+    const pageSize = Number(parsedUrl.searchParams.get('pageSize') ?? String(eventPageSize));
+    return send({ content: [], size: pageSize, number: pageIndex, totalPages: 0, last: true, totalElements: 0 });
   }
   const summaryMatch = /^\/api\/monitor\/(\d+)\/metrics\/summary$/.exec(parsedUrl.pathname);
   if (summaryMatch) {

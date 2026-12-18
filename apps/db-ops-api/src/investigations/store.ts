@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { INVESTIGATION_ERROR_STATUS, type InvestigationSubject } from './contracts.js';
 import { OutboxService, type TransactionConnection, type TransactionPool, type OutboxInput } from '../workflows/outbox-service.js';
+import { notifyInvestigationRequestWake } from './execution-wake.js';
 
 type ErrorCode = keyof typeof INVESTIGATION_ERROR_STATUS;
 export class InvestigationStoreError extends Error {
@@ -449,7 +450,7 @@ export class MysqlInvestigationStore {
    * owns Run termination; queued jobs can be cancelled without an executor. */
   async cancel(actor: InvestigationActor, id: string, requestId: string): Promise<{ accepted: true }> {
     if (!validActor(actor) || !uuid.test(id) || !uuid.test(requestId)) throw invalid();
-    return this.cancelTransaction(async connection => {
+    const result = await this.cancelTransaction(async connection => {
       const [binding] = await select(connection, 'SELECT session_id FROM investigations WHERE id = ?', [id]);
       if (!binding) throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND');
       await connection.execute('SELECT id FROM chat_sessions WHERE session_id = ? FOR UPDATE', [binding.session_id]);
@@ -470,8 +471,10 @@ export class MysqlInvestigationStore {
         if (record.activeRequestId === requestId) await connection.execute(`UPDATE investigations
           SET active_request_id = NULL, lifecycle = 'waiting', version = version + 1 WHERE id = ?`, [id]);
       }
-      return { accepted: true };
+      return { accepted: true as const };
     });
+    notifyInvestigationRequestWake(requestId);
+    return result;
   }
 
   private async cancelTransaction<T>(work: (connection: TransactionConnection) => Promise<T>): Promise<T> {
