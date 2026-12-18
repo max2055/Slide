@@ -43,6 +43,23 @@ equals(__app__,"postgresql") && equals(__metrics__,"connection") && equals(__ins
 - 显式注入已退役开关 `SLIDE_HERTZBEAT_MONITORING_CUTOVER=false` 或 `METRICS_COLLECTION_ENABLED=true` 时，Slide API 仍会在启动阶段拒绝启动（`LEGACY_SLIDE_MONITORING_REMOVED`）。
 - 未配置 HertzBeat 时允许 Slide API 正常启动，待管理员在设置页完成配置后立即生效。
 
+## 从 Slide 免登跳转至 HertzBeat（可选）
+
+如果希望在资源详情页点击「在 HertzBeat 中查看完整图表」时自动携带认证（无需再次登录 HertzBeat），且 Slide 中 HertzBeat 认证方式为**账号密码（`password`）**，可将 [slide-sso.html](slide-sso.html) 放入或只读挂载到 HertzBeat 容器的 `/opt/hertzbeat/dist/slide-sso.html`（无需重启容器，无需修改 `sureness.yml`，该文件已命中默认放行规则 `/**/*.html===get`）：
+
+```yaml
+volumes:
+  - ./deploy/hertzbeat/slide-sso.html:/opt/hertzbeat/dist/slide-sso.html:ro
+```
+
+- 点击跳转时，前端通过原生 `<a target="_blank" rel="noopener noreferrer">` 在新标签页打开同源轻量中转页 `/hertzbeat-jump?monitorId=<id>&expectedOrigin=<uiOrigin>`（避免 `window.open` 在嵌入式 WebView 中被打开为独立弹窗，且不启动主应用壳与 WebSocket）。中转页调用 `POST /api/monitoring/hertzbeat/sso-session`：后端先检测 `slide-sso.html` 是否存在（含标记 `<!-- slide-hb-sso -->`），再以密码模式向 HertzBeat 签发新会话并返回 `uiOrigin`；中转页核对 `expectedOrigin` 一致后，通过 `location.replace` 将 URL fragment（`#t=...&r=...&u=...`，不会发送给 HTTP 服务端）交由 `slide-sso.html` 写入 `localStorage` 后跳转至目标 `/monitors/<id>`。
+- 若未放置 `slide-sso.html`、处于静态 `token` 模式或 `sso-session` 失败，中转页会查询 `GET /api/monitoring/hertzbeat/capabilities` 获取服务端 `uiOrigin` 并自动回退至 `<uiOrigin>/monitors/<id>`；若 `expectedOrigin` 与服务端最新 `uiOrigin` 不一致，则停止跳转并提示返回 Slide 刷新。
+- **适用边界**：
+  - 浏览器会拿到当前已配置 HertzBeat 账号的真实 JWT（若为 `admin` 账号则具备对应完整权限），仅建议用于互信的内网小团队。
+  - `POST /api/monitoring/hertzbeat/sso-session` 会拒绝服务主体（`principalKind === 'service'`）与带 `resourceBoundary` 的委托上下文；但实例级 `instanceScopes` 不触发 `resourceBoundary`，因此任意持有查看权限（`metric:view` / `instance:view` / `servers:view` / `network_devices:view` / `config:view` / `admin:*`）的人类用户均可获取该共享 HertzBeat JWT。
+  - 后端探测的是 `apiOrigin/slide-sso.html`；在内外网分流（`uiOrigin !== apiOrigin`）部署时，`uiOrigin` 对应的反向代理也必须暴露 `/slide-sso.html`，否则浏览器会直接跳转至 `uiOrigin/slide-sso.html` 而不会自动回退。
+  - `slide-sso.html` 依赖默认规则 `/**/*.html===get` 免认证访问，会接受任意链接携带的 fragment 令牌（`#t=...`）；脚本仅保留 `user` 中的白名单字段（`name` / `avatar` / `email` / `role`），并将 `next` 严格限制为同源非自身路径。
+
 ## 飞书渠道回执
 
 独立飞书接收端（`receipt-feishu.ts`）与 [回执 Compose 文件](receipts.overlay.yaml) 保持可用：

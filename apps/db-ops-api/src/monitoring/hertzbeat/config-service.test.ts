@@ -491,4 +491,139 @@ describe('registerHertzBeatConfigRoutes', () => {
 
     await app.close();
   });
+
+  it('guards POST /api/monitoring/hertzbeat/sso-session and returns 200 without leaking tokens into audit logs', async () => {
+    const auditSpy = vi.spyOn(auditLogManager, 'logConfigChange').mockResolvedValue(undefined as never);
+    let currentActor: Record<string, unknown> = {
+      userId: 7, username: 'ops', roles: ['operator'], permissions: ['instance:view'], instanceScopes: {}, sessionVersion: 1, requestId: 'r',
+    };
+    let runtimeValue: any = null;
+    let runtimeError: Error | null = null;
+    let configState: 'enabled' | 'disabled' | 'unusable' | 'absent' | 'error' = 'disabled';
+    const app = Fastify();
+    await registerHttpSecurity(app, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
+    registerHertzBeatConfigRoutes(
+      app,
+      async (req) => { (req as any).user = currentActor; },
+      undefined,
+      undefined,
+      {
+        resolve: async () => {
+          if (runtimeError) throw runtimeError;
+          return runtimeValue;
+        },
+        inspectConfigState: async () => configState,
+      },
+    );
+    try {
+      const path = '/api/monitoring/hertzbeat/sso-session';
+      // 409 when disabled
+      const resDisabled = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resDisabled.statusCode).toBe(409);
+      expect(resDisabled.json()).toEqual({ error: 'HERTZBEAT_NOT_ENABLED' });
+      expect(resDisabled.headers['cache-control']).toBe('private, no-store');
+
+      // 503 when runtime resolution throws or inspectConfigState reports transient DB error
+      runtimeError = new Error('db timeout');
+      const resThrow = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resThrow.statusCode).toBe(503);
+      expect(resThrow.json()).toEqual({ error: 'HERTZBEAT_CONFIG_UNAVAILABLE' });
+      runtimeError = null;
+      configState = 'error';
+      const resStateErr = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resStateErr.statusCode).toBe(503);
+      expect(resStateErr.json()).toEqual({ error: 'HERTZBEAT_CONFIG_UNAVAILABLE' });
+      configState = 'enabled';
+
+      // 409 when static token mode
+      runtimeValue = { mode: 'db', sourceId: 's1', client: { origin: 'http://127.0.0.1:1157', authMode: 'token', hasSsoBridge: async () => true, createSsoSession: async () => ({ kind: 'not_found' }) } };
+      expect((await app.inject({ method: 'POST', url: path, payload: {} })).json()).toEqual({ error: 'HERTZBEAT_SSO_PASSWORD_MODE_REQUIRED' });
+
+      // 409 when bridge HTML missing
+      runtimeValue = { mode: 'db', sourceId: 's1', client: { origin: 'http://127.0.0.1:1157', authMode: 'password', hasSsoBridge: async () => false, createSsoSession: vi.fn() } };
+      expect((await app.inject({ method: 'POST', url: path, payload: {} })).json()).toEqual({ error: 'HERTZBEAT_SSO_BRIDGE_UNAVAILABLE' });
+      expect(runtimeValue.client.createSsoSession).not.toHaveBeenCalled();
+
+      // 502 preserved through registerHttpSecurity on upstream auth failure + failure audited
+      runtimeValue = { mode: 'db', sourceId: 's1', client: { origin: 'http://127.0.0.1:1157', authMode: 'password', hasSsoBridge: async () => true, createSsoSession: async () => ({ kind: 'auth_failed' }) } };
+      auditSpy.mockClear();
+      const resAuthFail = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resAuthFail.statusCode).toBe(502);
+      expect(resAuthFail.json()).toEqual({ error: 'HERTZBEAT_AUTH_FAILED' });
+      expect(auditSpy).toHaveBeenCalledWith(expect.objectContaining({
+        configKey: 'hertzbeat.sso_session',
+        newValue: { issued: false, sourceId: 's1' },
+        result: 'failure',
+        errorMessage: 'HERTZBEAT_AUTH_FAILED',
+      }));
+
+      // 503 preserved through registerHttpSecurity on upstream unavailable + failure audited
+      runtimeValue = { mode: 'db', sourceId: 's1', client: { origin: 'http://127.0.0.1:1157', authMode: 'password', hasSsoBridge: async () => true, createSsoSession: async () => ({ kind: 'upstream_unavailable', reason: 'HTTP_503' }) } };
+      auditSpy.mockClear();
+      const resUpstream = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resUpstream.statusCode).toBe(503);
+      expect(resUpstream.json()).toEqual({ error: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' });
+      expect(auditSpy).toHaveBeenCalledWith(expect.objectContaining({
+        configKey: 'hertzbeat.sso_session',
+        result: 'failure',
+        errorMessage: 'HERTZBEAT_UPSTREAM_UNAVAILABLE',
+      }));
+
+      // 200 success binds uiOrigin; audit log must never contain token/refreshToken
+      runtimeValue = {
+        mode: 'db',
+        sourceId: 's1',
+        uiOrigin: 'http://localhost:1157',
+        client: {
+          origin: 'http://127.0.0.1:1157',
+          authMode: 'password',
+          hasSsoBridge: async () => true,
+          createSsoSession: async () => ({
+            kind: 'found',
+            data: { token: 'hb-secret-jwt', refreshToken: 'hb-secret-ref', user: { name: 'admin', avatar: './assets/img/avatar.svg', email: 'administrator', role: '["admin"]' } },
+          }),
+        },
+      };
+      auditSpy.mockClear();
+      const resOk = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resOk.statusCode).toBe(200);
+      expect(resOk.headers['cache-control']).toBe('private, no-store');
+      expect(resOk.json()).toMatchObject({
+        token: 'hb-secret-jwt',
+        refreshToken: 'hb-secret-ref',
+        uiOrigin: 'http://localhost:1157',
+        user: { name: 'admin', role: '["admin"]' },
+      });
+      expect(auditSpy).toHaveBeenCalledOnce();
+      expect(JSON.stringify(auditSpy.mock.calls[0])).not.toContain('hb-secret-jwt');
+      expect(JSON.stringify(auditSpy.mock.calls[0])).not.toContain('hb-secret-ref');
+
+      // Falls back uiOrigin to client.origin when rt.uiOrigin is absent; audit rejection is logged not fatal
+      runtimeValue = { ...runtimeValue, uiOrigin: undefined };
+      auditSpy.mockRejectedValueOnce(new Error('audit down'));
+      const logErrSpy = vi.spyOn(app.log, 'error').mockImplementation(() => undefined);
+      const resFallbackOrigin = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(resFallbackOrigin.statusCode).toBe(200);
+      expect(resFallbackOrigin.json().uiOrigin).toBe('http://127.0.0.1:1157');
+      expect(logErrSpy).toHaveBeenCalledWith(
+        { reasonCode: 'HERTZBEAT_SSO_AUDIT_FAILED' },
+        'Failed to persist HertzBeat SSO session audit',
+      );
+      logErrSpy.mockRestore();
+
+      // 403 for service actor, resourceBoundary actor, and unprivileged actor
+      currentActor = { ...currentActor, principalKind: 'service' };
+      expect((await app.inject({ method: 'POST', url: path, payload: {} })).statusCode).toBe(403);
+      currentActor = {
+        userId: 7, username: 'ops', roles: ['operator'], permissions: ['instance:view'], instanceScopes: {}, sessionVersion: 1, requestId: 'r',
+        resourceBoundary: { instanceIds: [1], serverIds: [], networkDeviceIds: [] },
+      };
+      expect((await app.inject({ method: 'POST', url: path, payload: {} })).statusCode).toBe(403);
+      currentActor = { userId: 8, username: 'viewer0', roles: [], permissions: [], instanceScopes: {}, sessionVersion: 1, requestId: 'r' };
+      expect((await app.inject({ method: 'POST', url: path, payload: {} })).statusCode).toBe(403);
+    } finally {
+      auditSpy.mockRestore();
+      await app.close();
+    }
+  });
 });

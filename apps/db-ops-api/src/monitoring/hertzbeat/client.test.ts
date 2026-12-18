@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import { HertzBeatClient } from './client.js';
 
@@ -193,5 +197,187 @@ describe('HertzBeatClient', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('detects and caches positive slide-sso.html bridge checks and issues isolated password-mode SSO sessions', async () => {
+    let nowMs = 1_000;
+    let bridgeCalls = 0;
+    let bridgeState: 'missing' | 'wrong-type' | 'oversized' | 'ready' = 'missing';
+    let loginCount = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = input instanceof URL ? input.pathname : String(input);
+      if (url.endsWith('/slide-sso.html')) {
+        bridgeCalls += 1;
+        if (bridgeState === 'missing') return new Response('Not Found', { status: 404 });
+        if (bridgeState === 'wrong-type') {
+          return new Response('<!-- slide-hb-sso -->', { status: 200, headers: { 'content-type': 'application/json; note="text/html"' } });
+        }
+        if (bridgeState === 'oversized') {
+          return new Response(`<!-- slide-hb-sso -->${'a'.repeat(70_000)}`, { status: 200, headers: { 'content-type': 'text/html' } });
+        }
+        return new Response('<!doctype html>\n<!-- slide-hb-sso -->\n', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      if (url.endsWith('/api/account/auth/form')) {
+        loginCount += 1;
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { token: `jwt-${loginCount}`, refreshToken: `ref-${loginCount}`, role: '["admin"]' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.endsWith('/api/monitors/42')) {
+        return new Response(JSON.stringify({ code: 0, data: { monitor: { id: 42 }, params: [] } }), { status: 200 });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    };
+
+    const client = new HertzBeatClient({
+      origin: 'http://127.0.0.1:1157',
+      auth: { mode: 'password', username: 'admin', password: 'pw' },
+      request: mockFetch,
+      now: () => nowMs,
+    });
+    expect(client.authMode).toBe('password');
+    expect(await client.hasSsoBridge()).toBe(false);
+    bridgeState = 'wrong-type';
+    expect(await client.hasSsoBridge()).toBe(false);
+    bridgeState = 'oversized';
+    expect(await client.hasSsoBridge()).toBe(false);
+    bridgeState = 'ready';
+    // Negative results are not cached so dropping the valid HTML file works immediately.
+    expect(await client.hasSsoBridge()).toBe(true);
+    expect(await client.hasSsoBridge()).toBe(true);
+    expect(bridgeCalls).toBe(4);
+    nowMs += 61_000;
+    expect(await client.hasSsoBridge()).toBe(true);
+    expect(bridgeCalls).toBe(5);
+
+    // Populate backend cachedToken first (jwt-1), then mint an SSO session (jwt-2).
+    await client.getMonitor(42);
+    const sso = await client.createSsoSession();
+    expect(sso).toEqual({
+      kind: 'found',
+      data: {
+        token: 'jwt-2',
+        refreshToken: 'ref-2',
+        user: { name: 'admin', avatar: './assets/img/avatar.svg', email: 'administrator', role: '["admin"]' },
+      },
+    });
+    expect((client as unknown as { cachedToken: string | null }).cachedToken).toBe('jwt-1');
+
+    const tokenClient = new HertzBeatClient({
+      origin: 'http://127.0.0.1:1157',
+      auth: { mode: 'token', token: 'static-tok' },
+      request: mockFetch,
+    });
+    expect(tokenClient.authMode).toBe('token');
+    expect(await tokenClient.createSsoSession()).toEqual({ kind: 'not_found' });
+  });
+
+  it('validates slide-sso.html next redirect target and allowlists localStorage.user', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const html = readFileSync(resolve(here, '../../../../../deploy/hertzbeat/slide-sso.html'), 'utf8');
+    expect(html).toContain('<meta name="referrer" content="no-referrer">');
+    const match = html.match(/<script>([\s\S]*?)<\/script>/);
+    expect(match).not.toBeNull();
+    const script = match![1];
+
+    const runBridge = (rawNext: string | null, hash: string, seedStorage: Record<string, string> = {}) => {
+      const storage = new Map(Object.entries(seedStorage));
+      const events: string[] = [];
+      let redirectedTo: string | null = null;
+      let replacedUrl: string | null = null;
+      const search = rawNext === null ? '' : `?next=${encodeURIComponent(rawNext)}`;
+      const location = {
+        origin: 'http://localhost:1157',
+        pathname: '/slide-sso.html',
+        search,
+        hash,
+        replace: (url: string) => {
+          events.push('location.replace');
+          redirectedTo = url;
+        },
+      };
+      const history = {
+        replaceState: (_s: unknown, _t: string, url: string) => {
+          events.push('history.replaceState');
+          replacedUrl = url;
+          location.hash = '';
+        },
+      };
+      const localStorage = {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => { storage.set(k, String(v)); },
+        removeItem: (k: string) => { storage.delete(k); },
+      };
+      vm.runInNewContext(script, { location, history, localStorage, URL, URLSearchParams });
+      return { redirectedTo, replacedUrl, storage, events };
+    };
+
+    for (const badNext of [
+      null,
+      '/\t/evil.example',
+      '/\t\\evil.example',
+      '//evil.example',
+      '///evil.example',
+      '/\\evil.example',
+      'javascript:alert(1)',
+      'https://evil.example/x',
+      '/slide-sso.html',
+      '/./slide-sso.html',
+      '/slide-sso.html?next=/',
+      '/monitors/\u00001',
+    ]) {
+      expect(runBridge(badNext, '').redirectedTo, `rawNext=${JSON.stringify(badNext)}`).toBe('/');
+    }
+
+    expect(runBridge('/monitors/202', '').redirectedTo).toBe('/monitors/202');
+    expect(runBridge('/monitors/202?tab=1#top', '').redirectedTo).toBe('/monitors/202?tab=1#top');
+
+    // Allowlists user keys, rejects unsafe avatar, and scrubs hash before redirect.
+    const unsafeUser = JSON.stringify({
+      name: 'admin',
+      avatar: 'javascript:alert(1)',
+      email: 'ops@example.com',
+      role: '["admin"]',
+      isAdmin: true,
+      extra: 'drop-me',
+    });
+    const res1 = runBridge('/monitors/42', `#t=tok1&r=ref1&u=${encodeURIComponent(unsafeUser)}`);
+    expect(res1.events).toEqual(['history.replaceState', 'location.replace']);
+    expect(res1.replacedUrl).toBe('/slide-sso.html?next=%2Fmonitors%2F42');
+    expect(res1.storage.get('Authorization')).toBe('tok1');
+    expect(res1.storage.get('refresh-token')).toBe('ref1');
+    expect(JSON.parse(res1.storage.get('user')!)).toEqual({
+      name: 'admin',
+      avatar: './assets/img/avatar.svg',
+      email: 'ops@example.com',
+      role: '["admin"]',
+    });
+
+    // Preserves safe relative avatar and string-filtered array role; rejects dot-dot avatar.
+    const safeUser = JSON.stringify({ name: 'u', avatar: './assets/img/custom.svg', role: ['viewer', 123, null] });
+    expect(JSON.parse(runBridge('/', `#t=tok2&u=${encodeURIComponent(safeUser)}`).storage.get('user')!)).toEqual({
+      name: 'u',
+      avatar: './assets/img/custom.svg',
+      email: '',
+      role: ['viewer'],
+    });
+    const traversalUser = JSON.stringify({ name: 'u', avatar: './../secret.svg', role: { nested: true } });
+    expect(JSON.parse(runBridge('/', `#t=tok3&u=${encodeURIComponent(traversalUser)}`).storage.get('user')!)).toEqual({
+      name: 'u',
+      avatar: './assets/img/avatar.svg',
+      email: '',
+      role: null,
+    });
+
+    // Removes stale user and refresh-token when omitted or invalid JSON.
+    const resNoUser = runBridge('/', '#t=tok4', { user: '{"name":"stale"}', 'refresh-token': 'old-ref' });
+    expect(resNoUser.storage.get('Authorization')).toBe('tok4');
+    expect(resNoUser.storage.has('user')).toBe(false);
+    expect(resNoUser.storage.has('refresh-token')).toBe(false);
+
+    const resBadJson = runBridge('/', '#t=tok5&u=%7Bbad', { user: '{"name":"stale"}' });
+    expect(resBadJson.storage.get('Authorization')).toBe('tok5');
+    expect(resBadJson.storage.has('user')).toBe(false);
   });
 });

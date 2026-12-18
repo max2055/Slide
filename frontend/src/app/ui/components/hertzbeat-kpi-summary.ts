@@ -8,6 +8,7 @@ import './app-badge.ts';
 import './app-card.js';
 import './app-empty-state.js';
 import { showToast } from './app-toast-container.js';
+import { buildHertzBeatJumpPath } from '../hertzbeat-jump-path.js';
 import {
   fetchHertzBeatCapabilities,
   formatHertzBeatSyncError,
@@ -552,11 +553,16 @@ export class HertzbeatKpiSummary extends LitElement {
     }
   }
 
-  private get externalMonitorUrl(): string | null {
+  private get externalMonitorTarget(): { directUrl: string; jumpUrl: string } | null {
     const monitorId = this.monitor?.id ?? this.hertzbeat?.monitorId ?? null;
     if (!monitorId || !Number.isSafeInteger(monitorId) || monitorId <= 0) return null;
     const origin = safeHttpOrigin(this.uiOrigin) ?? safeHttpOrigin(this.resolvedUiOrigin);
-    return origin ? `${origin}/monitors/${monitorId}` : null;
+    if (!origin) return null;
+    const basePath = (window as { __SLIDE_CONTROL_UI_BASE_PATH__?: string }).__SLIDE_CONTROL_UI_BASE_PATH__;
+    return {
+      directUrl: `${origin}/monitors/${monitorId}`,
+      jumpUrl: buildHertzBeatJumpPath(monitorId, origin, basePath),
+    };
   }
 
   private get latestSampleTime(): number | null {
@@ -728,11 +734,11 @@ export class HertzbeatKpiSummary extends LitElement {
 
   private renderSyncActions() {
     const syncStatus = this.hertzbeat?.syncStatus;
-    const externalUrl = this.externalMonitorUrl;
+    const externalTarget = this.externalMonitorTarget;
     const showRetry = this.canManage && (syncStatus === 'sync_failed' || syncStatus === 'creating');
     const showRebuild = this.canManage && syncStatus === 'remote_missing';
     const showVerify = this.canManage && (syncStatus === 'synced' || syncStatus === 'remote_missing');
-    if (!showRetry && !showRebuild && !showVerify && !externalUrl) return nothing;
+    if (!showRetry && !showRebuild && !showVerify && !externalTarget) return nothing;
     return html`
       <div class="header-actions">
         ${showRetry ? html`
@@ -750,8 +756,14 @@ export class HertzbeatKpiSummary extends LitElement {
             ${this.actionBusy === 'sync' ? '核对中…' : '核对状态'}
           </button>
         ` : nothing}
-        ${externalUrl ? html`
-          <a class="btn-primary btn-sm" href=${externalUrl} target="_blank" rel="noopener noreferrer">
+        ${externalTarget ? html`
+          <a
+            class="btn-primary btn-sm"
+            href=${externalTarget.jumpUrl}
+            title=${externalTarget.directUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
             在 HertzBeat 中查看完整图表 ${icons['external-link']}
           </a>
         ` : nothing}

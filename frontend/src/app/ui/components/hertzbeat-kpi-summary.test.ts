@@ -137,7 +137,9 @@ describe('hertzbeat-kpi-summary', () => {
 
     await vi.waitFor(() => expect(el.shadowRoot?.textContent).toContain('重建监控'));
     const link = el.shadowRoot?.querySelector<HTMLAnchorElement>('a[href]');
-    expect(link?.getAttribute('href')).toBe('http://localhost:1157/monitors/12');
+    expect(link?.getAttribute('href')).toBe('/hertzbeat-jump?monitorId=12&expectedOrigin=http%3A%2F%2Flocalhost%3A1157');
+    expect(link?.getAttribute('title')).toBe('http://localhost:1157/monitors/12');
+    expect(link?.getAttribute('target')).toBe('_blank');
     expect(link?.getAttribute('rel')).toBe('noopener noreferrer');
 
     const rebuildBtn = [...el.shadowRoot!.querySelectorAll('button')].find((b) => b.textContent?.includes('重建监控'))!;
@@ -208,12 +210,51 @@ describe('hertzbeat-kpi-summary', () => {
     await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-metric-id="postgresql.connections.total"]')?.textContent).toContain('22'));
     // Old MySQL tile must be gone, and capabilities retry on attempt 2 must render link for 202
     expect(el.shadowRoot?.querySelector('[data-metric-id="mysql.threads.connected"]')).toBeNull();
-    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('a[href]')?.getAttribute('href')).toBe('http://127.0.0.1:1157/monitors/202'));
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('a[href]')?.getAttribute('href')).toBe('/hertzbeat-jump?monitorId=202&expectedOrigin=http%3A%2F%2F127.0.0.1%3A1157'));
 
     // Resolve stale sync from resource 1 with an error; must NOT pollute resource 2
     resolveSyncA(jsonRes({ error: 'HERTZBEAT_AUTH_FAILED' }, 502));
     await new Promise((r) => setTimeout(r, 10));
     await el.updateComplete;
     expect(el.shadowRoot?.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('renders native same-origin /hertzbeat-jump link respecting configured basePath without calling window.open or sso-session on click', async () => {
+    const win = window as { __SLIDE_CONTROL_UI_BASE_PATH__?: string };
+    const prevBase = win.__SLIDE_CONTROL_UI_BASE_PATH__;
+    win.__SLIDE_CONTROL_UI_BASE_PATH__ = '/ops';
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/resources/instance/2/hertzbeat/metrics') {
+        return jsonRes({ source: 'hertzbeat', profileVersion: 1, monitor: { id: 202, name: 'db-b', intervalSeconds: 60, status: 'up' }, metrics: [] });
+      }
+      return jsonRes({}, 200);
+    });
+
+    const openSpy = vi.spyOn(window, 'open');
+    try {
+      const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+      el.resourceKind = 'instance';
+      el.resourceId = 2;
+      el.uiOrigin = 'http://localhost:1157';
+      el.hertzbeat = { monitorId: 202, app: 'mysql', syncStatus: 'synced', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
+      document.body.append(el);
+      await vi.waitFor(() => expect(el.shadowRoot?.querySelector('a[href]')).not.toBeNull());
+
+      const link = el.shadowRoot!.querySelector<HTMLAnchorElement>('a[href]')!;
+      expect(link.getAttribute('href')).toBe('/ops/hertzbeat-jump?monitorId=202&expectedOrigin=http%3A%2F%2Flocalhost%3A1157');
+      expect(link.getAttribute('title')).toBe('http://localhost:1157/monitors/202');
+      expect(link.getAttribute('target')).toBe('_blank');
+      expect(link.getAttribute('rel')).toBe('noopener noreferrer');
+
+      const clickEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+      link.dispatchEvent(clickEvt);
+      expect(clickEvt.defaultPrevented).toBe(false);
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(authFetch).not.toHaveBeenCalledWith('/api/monitoring/hertzbeat/sso-session', expect.anything());
+    } finally {
+      openSpy.mockRestore();
+      if (prevBase === undefined) delete win.__SLIDE_CONTROL_UI_BASE_PATH__;
+      else win.__SLIDE_CONTROL_UI_BASE_PATH__ = prevBase;
+    }
   });
 });
