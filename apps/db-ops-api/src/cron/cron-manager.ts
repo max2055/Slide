@@ -27,6 +27,11 @@ import { cronJobRetirementReason, DATABASE_INVESTIGATION_ONLY } from '../monitor
 
 export interface WorkflowEnqueuer { enqueue(input: { id: string; type: string; schemaVersion: number; payload: Record<string, unknown>; idempotencyKey: string; maxAttempts?: number; availableAt?: Date }): Promise<void>; }
 
+// Scope advisory locks to DATABASE() within MySQL's 64-character GET_LOCK limit.
+// SHA-256 (matching agent-tool-approval-service.ts) prevents LEFT(..., 64) from
+// truncating run.jobId on long schema names; COALESCE guards unset default schemas.
+export const CRON_LOCK_NAME_SQL = "SHA2(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 256)";
+
 export class CronManager {
   /** 数据库服务 */
   private jobService: CronJobDatabaseService;
@@ -322,7 +327,7 @@ export class CronManager {
       lockExecutor ? cronRunStore.finish(runId, status, errorCode, lockExecutor) : cronRunStore.finish(runId, status, errorCode)
     );
     try {
-      const [rows] = await lock.query<any[]>('SELECT GET_LOCK(?, 0) AS acquired', [lockName]);
+      const [rows] = await lock.query<any[]>(`SELECT GET_LOCK(${CRON_LOCK_NAME_SQL}, 0) AS acquired`, [lockName]);
       if (!rows[0].acquired || this.runningFlags.has(run.jobId)) {
         if (await startRun()) await finishRun('cancelled', 'CRON_JOB_BUSY');
         return;
@@ -340,7 +345,7 @@ export class CronManager {
     } finally {
       const release = async () => {
         try {
-          await lock.query('SELECT RELEASE_LOCK(?)', [lockName]);
+          await lock.query(`SELECT RELEASE_LOCK(${CRON_LOCK_NAME_SQL})`, [lockName]);
           lock.release();
         } catch (err) {
           if (typeof lock.destroy === 'function') lock.destroy();
