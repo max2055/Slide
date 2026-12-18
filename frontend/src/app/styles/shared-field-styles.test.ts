@@ -34,6 +34,11 @@ describe("shared select styling contract", () => {
     const highSpecDisabled = css.match(/(?<!:where\()select:not\(\[multiple\]\):not\(\[size\]\):disabled\s*\{([^}]*)\}/);
     expect(highSpecDisabled?.[1] ?? "").not.toMatch(/\bopacity\s*:/);
     expect(highSpecDisabled?.[1] ?? "").not.toMatch(/\bcursor\s*:/);
+
+    const whereBase = css.match(/:where\(select:not\(\[multiple\]\):not\(\[size\]\)\)\s*\{([^}]*)\}/);
+    expect(whereBase?.[1]).toContain("cursor: pointer;");
+    const highSpecBase = css.match(/(?<!:where\()select:not\(\[multiple\]\):not\(\[size\]\)\s*\{([^}]*)\}/);
+    expect(highSpecBase?.[1] ?? "").not.toMatch(/\bcursor\s*:/);
   });
 
   it("wires sharedFieldStyles into static styles of every Shadow DOM LitElement that renders <select>", () => {

@@ -16,6 +16,7 @@ textarea::placeholder {
   font-family: inherit;
   font-size: var(--text-base, 13px);
   line-height: 1.4;
+  cursor: pointer;
   box-shadow: var(--shadow-sm, none);
 }
 
@@ -37,7 +38,6 @@ select:not([multiple]):not([size]) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  cursor: pointer;
   transition:
     border-color var(--duration-fast, 100ms) ease,
     background-color var(--duration-fast, 100ms) ease,
