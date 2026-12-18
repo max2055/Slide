@@ -140,10 +140,10 @@ class ChatAclPool {
       return [messages.length > 0 ? messages : [{ id: null, message_id: null, authorized_session_id: item.id }]];
     }
 
-    if (compact.startsWith('SELECT cs.*') && compact.includes('ORDER BY')) {
+    if (compact.startsWith('SELECT cs.session_id') && compact.includes('ORDER BY')) {
       const actorId = Number(values[0]);
       const limit = compact.includes('LIMIT') ? Number(values.at(-1)) : this.sessions.length;
-      return [this.sessions.filter((item) => this.canRead(item, actorId)).slice(0, limit)];
+      return [this.sessions.filter((item) => this.canRead(item, actorId)).slice(0, limit).map((item) => ({ session_id: item.session_id }))];
     }
 
     if (compact.startsWith('SELECT cs.*') && compact.includes('WHERE cs.session_id')) {
@@ -256,10 +256,20 @@ describe('chat ownership repository boundary', () => {
     pool.reset();
   });
 
-  it('lists only sessions owned by or read-shared with the actor', async () => {
+  it('lists only sessions owned by or read-shared with the actor and hydrates metadata outside ORDER BY', async () => {
+    const bigMeta = { model: 'test-model', payload: 'x'.repeat(1024) };
+    pool.sessions[0].metadata = bigMeta;
+    pool.query.mockClear();
     await expect(service.getSessions(owner, 20)).resolves.toMatchObject([
-      { session_id: 'owner-session', user_id: 7 },
+      { session_id: 'owner-session', user_id: 7, metadata: bigMeta },
     ]);
+    const orderBySql = pool.query.mock.calls
+      .map((call) => String(call[0]))
+      .find((sql) => sql.includes('FROM chat_sessions') && sql.includes('ORDER BY'));
+    expect(orderBySql).toBeDefined();
+    expect(orderBySql).toContain('SELECT cs.session_id');
+    expect(orderBySql).not.toContain('cs.*');
+    expect(orderBySql).not.toContain('metadata');
     await expect(service.getSessions(reader, 20)).resolves.toMatchObject([
       { session_id: 'owner-session', user_id: 7 },
     ]);

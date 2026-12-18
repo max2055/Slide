@@ -3,6 +3,7 @@ import { customElement, state } from 'lit/decorators.js';
 import { live } from 'lit/directives/live.js';
 import { authFetch } from '../../../api/index.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
+import { sharedFieldStyles } from '../../styles/shared-field-styles.js';
 import '../components/app-card.js';
 import '../components/app-badge.js';
 import '../components/app-data-table.js';
@@ -73,7 +74,7 @@ export class PlatformObservationsPage extends LitElement {
   private connectedPath = '';
   private observedScope = '';
 
-  static styles = [sharedBtnStyles, css`
+  static styles = [sharedBtnStyles, sharedFieldStyles, css`
     :host { display: block; min-width: 0; max-width: 1200px; }
     header, .filters { display: flex; align-items: center; gap: var(--space-md); flex-wrap: wrap; }
     header { justify-content: space-between; margin-bottom: var(--space-lg); }

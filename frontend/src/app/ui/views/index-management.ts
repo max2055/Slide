@@ -110,11 +110,11 @@ export class IndexManagementPage extends LitElement {
     }
 
     .select {
-      padding: var(--space-sm) var(--space-md);
+      padding: var(--space-sm) 34px var(--space-sm) var(--space-md);
       border-radius: var(--radius-sm);
       font-size: var(--text-sm);
       border: 1px solid var(--border);
-      background: var(--secondary);
+      background-color: var(--input-bg, var(--card));
       color: var(--text);
       min-width: 200px;
     }

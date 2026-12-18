@@ -222,17 +222,20 @@ export class ChatDatabaseService {
 
   async getSessions(actor: ActorContext, limit = 20): Promise<ChatSessionRecord[]> {
     await this.chatAccess.require(actor, { execute: (sql, values) => this.getPool().query(sql, values) });
+    // Project only cs.session_id during ORDER BY so large JSON metadata columns
+    // never enter MySQL's sort buffer (ER_OUT_OF_SORTMEMORY when metadata > sort_buffer_size).
     const [rows] = await this.authorityRead<RowDataPacket[]>(this.getPool(),
-      `SELECT cs.* FROM chat_sessions cs
+      `SELECT cs.session_id FROM chat_sessions cs
        WHERE ${this.accessPredicate('read')}
        ORDER BY cs.last_message_at DESC, cs.created_at DESC`,
       this.accessValues(actor, 'read'),
     );
     const visible: ChatSessionRecord[] = [];
     for (const row of rows) {
-      try { await this.authorizeSession(actor, row.session_id, 'read'); }
+      let authorized: ChatSessionRecord;
+      try { authorized = await this.authorizeSession(actor, row.session_id, 'read'); }
       catch (error) { if (error instanceof ChatSessionNotFoundError) continue; throw error; }
-      visible.push(this.mapSessionRow(row));
+      visible.push(authorized);
       if (visible.length >= limit) break;
     }
     return visible;
