@@ -11,7 +11,7 @@ export type SourceStatus = 'firing' | 'resolved' | 'unknown';
 // MySQL stores verification_pending as TINYINT. Missing/replaced occurrences
 // remain readable (1). An observed association conflict is quarantined (2).
 export const alertAssociationBlocked = 2;
-export const eventPageSize = 25;
+export const eventPageSize = 100;
 export const maxEventPage = 10_000;
 export const eventPollIntervalMs = 30_000;
 export const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest();

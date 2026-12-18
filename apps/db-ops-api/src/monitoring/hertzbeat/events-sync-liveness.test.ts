@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'mysql2/promise';
 import type { HertzBeatBinding } from './bindings.js';
+import { eventPageSize, parseEventPage } from './events-source.js';
 import { createHertzBeatEventSync } from './events-sync.js';
 import { monitoringSummaryCacheKey } from './monitoring-summary.js';
 
@@ -102,29 +103,31 @@ function createInMemorySyncPool() {
 }
 
 describe('2A HertzBeat event sync liveness under continuous head churn', () => {
-  it('reads tail sentinel #1 under 51-item continuous 30s head replacement without falsely claiming full completion', async () => {
+  it('reads tail sentinel #1 under multi-page continuous 30s head replacement without falsely claiming full completion', async () => {
     let clock = 1_700_000_000_000;
-    let nextId = 52;
+    const total = eventPageSize * 2 + 1;
+    let nextId = total + 1;
     const alerts = [
-      ...Array.from({ length: 50 }, (_, i) => makeAlert(51 - i, clock - (i + 1) * 1000)),
-      makeAlert(1, clock - 60_000), // tail sentinel at index 50 (page 2)
+      ...Array.from({ length: total - 1 }, (_, i) => makeAlert(total - i, clock - (i + 1) * 1000)),
+      makeAlert(1, clock - (total + 10) * 1000), // tail sentinel at index eventPageSize * 2 (page 2)
     ];
 
     const { pool, checkpoints, seenAlertIds } = createInMemorySyncPool();
     const reader = {
       read: vi.fn(async (op: string, args: any) => {
+        const pageSize = Number(args.pageSize ?? eventPageSize);
         if (op === 'groups') {
-          return { content: [], size: 25, number: args.page, totalElements: 0, last: true };
+          return { content: [], size: pageSize, number: args.page, totalElements: 0, last: true };
         }
         const page = Number(args.page ?? 0);
-        const start = page * 25;
-        const slice = alerts.slice(start, start + 25);
+        const start = page * pageSize;
+        const slice = alerts.slice(start, start + pageSize);
         return {
           content: slice,
-          size: 25,
+          size: pageSize,
           number: page,
           totalElements: alerts.length,
-          last: (page + 1) * 25 >= alerts.length,
+          last: (page + 1) * pageSize >= alerts.length,
         };
       }),
     };
@@ -146,6 +149,7 @@ describe('2A HertzBeat event sync liveness under continuous head churn', () => {
       alerts.unshift(makeAlert(nextId++, clock - 500));
     }
 
+    expect(reader.read).toHaveBeenCalledWith('alerts', expect.objectContaining({ pageSize: 100 }));
     // Tail sentinel #1 MUST have been read even though every poll saw a new head
     expect(seenAlertIds.has(1)).toBe(true);
     // Coverage honesty: last_complete_ms remains null during uninterrupted head churn
@@ -159,17 +163,18 @@ describe('2A HertzBeat event sync liveness under continuous head churn', () => {
     const { pool, seenAlertIds } = createInMemorySyncPool();
     const reader = {
       read: vi.fn(async (op: string, args: any) => {
+        const pageSize = Number(args.pageSize ?? eventPageSize);
         if (op === 'groups') {
-          return { content: [], size: 25, number: args.page, totalElements: 0, last: true };
+          return { content: [], size: pageSize, number: args.page, totalElements: 0, last: true };
         }
         const page = Number(args.page ?? 0);
-        const slice = alerts.slice(page * 25, page * 25 + 25);
+        const slice = alerts.slice(page * pageSize, page * pageSize + pageSize);
         return {
           content: slice,
-          size: 25,
+          size: pageSize,
           number: page,
           totalElements: alerts.length,
-          last: (page + 1) * 25 >= alerts.length,
+          last: (page + 1) * pageSize >= alerts.length,
         };
       }),
     };
@@ -191,6 +196,19 @@ describe('2A HertzBeat event sync liveness under continuous head churn', () => {
 
     expect(seenAlertIds.has(1)).toBe(true);
     expect(seenAlertIds.has(520)).toBe(true);
+  });
+
+  it('uses eventPageSize=100 and rejects mismatched upstream page sizes in parseEventPage', () => {
+    const now = 1_700_000_000_000;
+    expect(eventPageSize).toBe(100);
+    const fullPage = Array.from({ length: 100 }, (_, i) => makeAlert(200 - i, now - (i + 1) * 1000));
+    const parsed = parseEventPage('alert', { content: fullPage, size: 100, number: 0, totalElements: 101, last: false }, 0, now);
+    expect(parsed.items).toHaveLength(100);
+    expect(parsed.last).toBe(false);
+    expect(() => parseEventPage('alert', { content: fullPage.slice(0, 25), size: 25, number: 0, totalElements: 25, last: true }, 0, now))
+      .toThrow('HERTZBEAT_EVENT_PAGE_INVALID');
+    expect(() => parseEventPage('alert', { content: fullPage, size: 100, number: 0, totalElements: 100, last: false }, 0, now))
+      .toThrow('HERTZBEAT_EVENT_PAGE_INVALID');
   });
 });
 

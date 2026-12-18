@@ -166,7 +166,7 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
 
   it('persists bounded progress, overlaps after process restart, and never treats disappearances as recovery', async () => {
     const oldest = alert(1, since, bindings[0]);
-    const middle = Array.from({ length: eventPageSize * 2 }, (_, idx) => alert(idx + 2, since, {
+    const middle = Array.from({ length: eventPageSize * 2 }, (_, idx) => alert(1_000 + idx, since, {
       ...bindings[0], resourceId: 888888,
     }));
     upstream.set([oldest, ...middle], []);
@@ -217,8 +217,10 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
   }, 30_000);
 
   it('abandons a shifted durable offset without marking an existing occurrence missing', async () => {
-    const target = alert(5_025, since + 160_000, bindings[0]);
-    const dataset = Array.from({ length: 100 }, (_, n) => n === 24 ? target
+    const total = eventPageSize * 4;
+    const targetIndex = eventPageSize - 1;
+    const target = alert(5_001 + targetIndex, since + 160_000, bindings[0]);
+    const dataset = Array.from({ length: total }, (_, n) => n === targetIndex ? target
       : alert(5_001 + n, since, { ...bindings[0], resourceId: 888888 }));
     upstream.set(dataset, []);
     const sync = createHertzBeatEventSync(options);
@@ -232,7 +234,8 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     expect(interrupted.next_page).toBe(3);
     // The retained occurrence moves into the gap between the new head and
     // the old overlapping page. Only a new generation can prove coverage.
-    upstream.set(dataset.slice(0, 70), []);
+    const narrowed = eventPageSize * 2 + Math.floor((eventPageSize * 4) / 5);
+    upstream.set(dataset.slice(0, narrowed), []);
     checkedAt += 1000;
     const restarted = createHertzBeatEventSync(options);
     expect((await restarted.run()).upstreamStatus).toBe('stale');
@@ -245,7 +248,7 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
 
     await restarted.run();
     const sameCount = await readCheckpoint();
-    upstream.set([...dataset.slice(0, 69), alert(6_000, since, { ...bindings[0], resourceId: 888888 })], []);
+    upstream.set([...dataset.slice(0, narrowed - 1), alert(5_001 + total + 1_000, since, { ...bindings[0], resourceId: 888888 })], []);
     expect((await restarted.run()).upstreamStatus).toBe('stale');
     expect(await readCheckpoint()).toMatchObject({ generation: Number(sameCount.generation) + 1, next_page: 1, last_complete_ms: null });
   }, 30_000);
