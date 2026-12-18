@@ -1,6 +1,7 @@
 import { ListBrowser, renderListBrowser, listBrowserStyles } from '../components/list-browser.js';
 import { LitElement, html, css } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
+import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { customElement, state, property } from "lit/decorators.js";
 import { showToast } from "../components/app-toast-container.js";
 import { authFetch } from '../../../api/index.js';
@@ -60,7 +61,7 @@ const indexIdentity = (row: IndexRow) => JSON.stringify([row.table_name, row.ind
 
 @customElement("index-management-page")
 export class IndexManagementPage extends LitElement {
-  static styles = [listBrowserStyles, sharedBtnStyles, css`
+  static styles = [listBrowserStyles, sharedBtnStyles, sharedFieldStyles, css`
     :host {
       display: block;
       animation: fade-in 0.25s var(--ease-out);
@@ -110,11 +111,11 @@ export class IndexManagementPage extends LitElement {
     }
 
     .select {
-      padding: var(--space-sm) var(--space-md);
+      padding: var(--space-sm) 34px var(--space-sm) var(--space-md);
       border-radius: var(--radius-sm);
       font-size: var(--text-sm);
       border: 1px solid var(--border);
-      background: var(--secondary);
+      background-color: var(--input-bg, var(--card));
       color: var(--text);
       min-width: 200px;
     }

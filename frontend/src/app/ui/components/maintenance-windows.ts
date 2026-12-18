@@ -3,6 +3,7 @@ import { customElement, state } from "lit/decorators.js";
 import { authFetch } from "../../../api/index.js";
 import { generateUUID } from "../uuid.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
+import { sharedFieldStyles } from "../../styles/shared-field-styles.js";
 import "./app-dialog.js";
 import "./app-form-field.js";
 type Resource = { type: string; id: number; name: string };
@@ -10,6 +11,7 @@ type Resource = { type: string; id: number; name: string };
 export class MaintenanceWindows extends LitElement {
   static styles = [
     sharedBtnStyles,
+    sharedFieldStyles,
     css`
       :host {
         display: block;

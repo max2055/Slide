@@ -1,7 +1,8 @@
 import { css } from 'lit';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
+import { sharedFieldStyles } from '../../styles/shared-field-styles.ts';
 
-export const operationsStyles = css`${sharedBtnStyles}
+export const operationsStyles = css`${sharedBtnStyles}${sharedFieldStyles}
   :host { display:block; min-width:0; color:var(--text); font-size:var(--text-md); line-height:1.65; }
   .heading,.toolbar,.row-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:var(--space-sm); }
   .heading { margin-bottom:var(--space-lg); }

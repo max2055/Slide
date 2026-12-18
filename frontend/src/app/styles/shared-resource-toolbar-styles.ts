@@ -56,17 +56,20 @@ export const sharedResourceToolbarStyles = css`
 
   .resource-toolbar .filter-select,
   .resource-toolbar .resource-filter {
-    flex: 0 1 140px;
-    width: 140px;
+    flex: 0 1 auto;
+    width: auto;
     min-width: 128px;
+    max-width: 248px;
     height: var(--control-height, 40px);
     box-sizing: border-box;
-    padding: var(--space-sm) var(--space-md);
+    padding: var(--space-sm) 34px var(--space-sm) var(--space-md);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     font-size: var(--text-sm);
     color: var(--text);
-    background: var(--card);
+    background-color: var(--input-bg, var(--card));
+    box-shadow: var(--shadow-sm);
+    white-space: nowrap;
   }
 
   .resource-toolbar .filter-select:focus,

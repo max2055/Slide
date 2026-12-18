@@ -1,6 +1,7 @@
 import { ListBrowser, renderListBrowser, listBrowserStyles } from '../components/list-browser.js';
 import { LitElement, html, css, type PropertyValues } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
+import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { customElement, state, property } from "lit/decorators.js";
 import "../components/app-card.js";
 import "../components/app-empty-state.js";
@@ -63,7 +64,7 @@ interface SchemaChange {
 
 @customElement("schema-management-page")
 export class SchemaManagementPage extends LitElement {
-  static styles = [listBrowserStyles, sharedBtnStyles, css`
+  static styles = [listBrowserStyles, sharedBtnStyles, sharedFieldStyles, css`
     :host {
       display: block;
       animation: fade-in 0.25s var(--ease-out);
@@ -87,11 +88,11 @@ export class SchemaManagementPage extends LitElement {
     }
 
     .select {
-      padding: var(--space-sm) var(--space-md);
+      padding: var(--space-sm) 34px var(--space-sm) var(--space-md);
       border-radius: var(--radius-sm);
       font-size: var(--text-sm);
       border: 1px solid var(--border);
-      background: var(--secondary);
+      background-color: var(--input-bg, var(--card));
       color: var(--text);
       min-width: 200px;
     }
