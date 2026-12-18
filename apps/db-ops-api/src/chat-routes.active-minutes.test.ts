@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { ActorContext } from './auth/actor-context.js';
 import { ChatForbiddenError } from './auth/chat-authorization.js';
+import { ChatSessionNotFoundError } from './chat-database-service.js';
 import { registerChatRoutes, type ChatRouteDependencies } from './chat-routes.js';
 
 const actor: ActorContext = {
@@ -10,8 +11,17 @@ const actor: ActorContext = {
 };
 const now = Date.parse('2026-11-11T00:00:00Z');
 
-async function setup(overrides: Pick<ChatRouteDependencies, 'getModelDefaults' | 'authorizeChat'> = {}) {
+async function setup(overrides: Pick<ChatRouteDependencies, 'getModelDefaults' | 'authorizeChat'> & {
+  service?: Partial<ChatRouteDependencies['service']>;
+} = {}) {
+  const { service: serviceOverrides, ...restOverrides } = overrides;
   const app = Fastify();
+  const warnCalls: unknown[][] = [];
+  app.addHook('onRequest', async (request) => {
+    vi.spyOn(request.log, 'warn').mockImplementation(((...args: unknown[]) => {
+      warnCalls.push(args);
+    }) as typeof request.log.warn);
+  });
   const getSessions = vi.fn<ChatRouteDependencies['service']['getSessions']>()
     .mockResolvedValue([
       { session_id: 'recent', last_message_at: new Date(now - 60_000) },
@@ -26,14 +36,15 @@ async function setup(overrides: Pick<ChatRouteDependencies, 'getModelDefaults' |
       getSessions, getMessages: vi.fn(), getMessagePage: vi.fn(),
       getSessionMetadata: vi.fn(), updateSessionSettings: vi.fn(),
       deleteSession: vi.fn(), enforceMessageCap: vi.fn(),
+      ...serviceOverrides,
     },
     handleChatSend: vi.fn(),
-    ...overrides,
+    ...restOverrides,
   };
   await registerChatRoutes(app, deps);
   vi.spyOn(Date, 'now').mockReturnValue(now);
   onTestFinished(() => app.close());
-  return { app, getSessions };
+  return { app, getSessions, service: deps.service, warnCalls };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -131,5 +142,157 @@ describe('GET /api/sessions chat model defaults', () => {
     expect(revoked.statusCode).toBe(403);
     expect(revoked.json()).toEqual({ error: '权限不足', code: 'CHAT_FORBIDDEN' });
     expect(getModelDefaults).toHaveBeenCalledOnce();
+  });
+});
+
+describe('GET /api/sessions metadata parsing (#1192)', () => {
+  it('degrades malformed metadata JSON to null for a single row and logs without sensitive content', async () => {
+    const { app, getSessions, warnCalls } = await setup();
+    getSessions.mockResolvedValueOnce([
+      {
+        session_id: 'valid-string',
+        last_message_at: new Date(now - 10_000),
+        metadata: JSON.stringify({
+          status: 'archived',
+          model: 'model-str',
+          thinkingLevel: 'high',
+          thinkingDefault: 'medium',
+          thinkingLevels: ['low', 'high'],
+        }),
+      },
+      {
+        session_id: 'corrupt-row',
+        last_message_at: new Date(now - 20_000),
+        metadata: '{"token":"super-secret-value',
+      },
+      {
+        session_id: 'non-object-json',
+        last_message_at: new Date(now - 30_000),
+        metadata: '[1,2,3]',
+      },
+      {
+        session_id: 'decoded-array',
+        last_message_at: new Date(now - 35_000),
+        metadata: [1, 2, 3],
+      },
+      {
+        session_id: 'valid-object',
+        last_message_at: new Date(now - 40_000),
+        metadata: { status: 'paused', model: 'model-obj' },
+      },
+    ] as Awaited<ReturnType<ChatRouteDependencies['service']['getSessions']>>);
+
+    const response = await app.inject('/api/sessions');
+    expect(response.statusCode).toBe(200);
+    expect(response.body).not.toContain('super-secret-value');
+    const body = response.json();
+    expect(body.ok).toBe(true);
+    expect(body.sessions).toMatchObject([
+      {
+        key: 'valid-string',
+        status: 'archived',
+        model: 'model-str',
+        thinkingLevel: 'high',
+        thinkingDefault: 'medium',
+        thinkingLevels: ['low', 'high'],
+      },
+      {
+        key: 'corrupt-row',
+        status: 'active',
+        model: null,
+        thinkingLevel: null,
+        thinkingDefault: null,
+      },
+      {
+        key: 'non-object-json',
+        status: 'active',
+        model: null,
+        thinkingLevel: null,
+        thinkingDefault: null,
+      },
+      {
+        key: 'decoded-array',
+        status: 'active',
+        model: null,
+        thinkingLevel: null,
+        thinkingDefault: null,
+      },
+      {
+        key: 'valid-object',
+        status: 'paused',
+        model: 'model-obj',
+      },
+    ]);
+    expect(body.sessions[1]).not.toHaveProperty('thinkingLevels');
+    expect(warnCalls).toEqual([[
+      { code: 'CHAT_SESSION_METADATA_INVALID', sessionId: 'corrupt-row' },
+      'Chat session metadata is invalid JSON',
+    ]]);
+    expect(JSON.stringify(warnCalls)).not.toContain('super-secret-value');
+  });
+
+  it('prefers getSession over getSessionMetadata in preSerialization to keep corrupt rows readable and filter revoked rows', async () => {
+    const getSessionMetadata = vi.fn(async (_actor: ActorContext, sessionId: string) => {
+      if (sessionId === 'corrupt-row') {
+        throw new SyntaxError('Unexpected token in JSON: super-secret-value');
+      }
+      return null;
+    });
+    const receivers: unknown[] = [];
+    const getSession = vi.fn(async function (this: unknown, _actor: ActorContext, sessionId: string) {
+      receivers.push(this);
+      if (sessionId === 'revoked-row') throw new ChatSessionNotFoundError();
+      return { session_id: sessionId } as Awaited<ReturnType<NonNullable<ChatRouteDependencies['service']['getSession']>>>;
+    });
+    const { app, getSessions, service, warnCalls } = await setup({
+      service: { getSession, getSessionMetadata },
+    });
+    getSessions.mockResolvedValue([
+      {
+        session_id: 'corrupt-row',
+        last_message_at: new Date(now - 10_000),
+        metadata: '{"token":"super-secret-value',
+      },
+      {
+        session_id: 'revoked-row',
+        last_message_at: new Date(now - 20_000),
+        metadata: { status: 'active', model: 'secret-model' },
+      },
+      {
+        session_id: 'healthy-row',
+        last_message_at: new Date(now - 30_000),
+        metadata: { status: 'paused', model: 'model-ok' },
+      },
+    ] as Awaited<ReturnType<ChatRouteDependencies['service']['getSessions']>>);
+
+    const response = await app.inject('/api/sessions');
+    expect(response.statusCode).toBe(200);
+    expect(response.body).not.toContain('super-secret-value');
+    expect(response.body).not.toContain('secret-model');
+    expect(response.json()).toMatchObject({
+      ok: true,
+      sessions: [
+        { key: 'corrupt-row', status: 'active', model: null, thinkingLevel: null, thinkingDefault: null },
+        { key: 'healthy-row', status: 'paused', model: 'model-ok' },
+      ],
+    });
+    expect(response.json().sessions[0]).not.toHaveProperty('thinkingLevels');
+    expect(getSession).toHaveBeenCalledTimes(3);
+    expect(receivers.every((receiver) => receiver === service)).toBe(true);
+    expect(getSessionMetadata).not.toHaveBeenCalled();
+    expect(warnCalls).toEqual([[
+      { code: 'CHAT_SESSION_METADATA_INVALID', sessionId: 'corrupt-row' },
+      'Chat session metadata is invalid JSON',
+    ]]);
+    expect(JSON.stringify(warnCalls)).not.toContain('super-secret-value');
+
+    const queryCorrupt = await app.inject('/api/sessions?sessionKey=corrupt-row');
+    expect(queryCorrupt.statusCode).toBe(200);
+    expect(getSessionMetadata).not.toHaveBeenCalled();
+
+    const queryRevoked = await app.inject('/api/sessions?sessionKey=revoked-row');
+    expect(queryRevoked.statusCode).toBe(404);
+    expect(queryRevoked.json()).toEqual({ error: 'Session not found', code: 'CHAT_SESSION_NOT_FOUND' });
+    expect(getSessionMetadata).not.toHaveBeenCalled();
   });
 });

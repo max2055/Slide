@@ -570,3 +570,46 @@ it('preserves metric snapshots and degrades alert counts to unknown when alert r
     task: 'unbound', sample: 'empty', sampleAt: null, alertCount: null, alertSeverity: null, alertId: null,
   });
 });
+
+it('preserves metric snapshots without querying alert sync when configuredRules() DB lookup rejects', async () => {
+  const app = Fastify();
+  appFixtures.push(app);
+  const readSnapshot = vi.fn(async () => ({ task: 'up', sample: 'fresh', sampleAt: time } as const));
+  const execute = vi.fn()
+    .mockRejectedValueOnce(new Error('system_config unavailable'))
+    .mockResolvedValue([[
+      { last_success_ms: time, last_failure_ms: null, last_complete_ms: time },
+      { last_success_ms: time, last_failure_ms: null, last_complete_ms: time },
+    ]]);
+  const pool = { execute } as unknown as Pool;
+  const read = registerHertzBeatMonitoringSummary(app, async () => {}, {
+    bindings: [bindings[1]],
+    available: async () => true,
+    now: () => time + 1,
+    sourceId,
+    readSnapshot,
+    eventOptions: {
+      sourceId,
+      bindings: [bindings[1]],
+      reader: { read: vi.fn() },
+      pool: () => pool,
+    },
+  });
+  const actor: ActorContext = {
+    userId: 1, username: 'fixture', permissions: ['servers:view', 'alert:view'],
+    roles: [], sessionVersion: 1, requestId: 'fixture', instanceScopes: {},
+  };
+  const overview = await read(actor, [
+    { type: 'server', id: bindings[1].resourceId },
+    { type: 'server', id: 999 },
+  ]);
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(String(execute.mock.calls[0]?.[0])).toContain('system_config');
+  expect(readSnapshot).toHaveBeenCalledTimes(1);
+  expect(overview.get(`server:${bindings[1].resourceId}`)).toEqual({
+    task: 'up', sample: 'fresh', sampleAt: time, alertCount: null, alertSeverity: null, alertId: null,
+  });
+  expect(overview.get('server:999')).toEqual({
+    task: 'unbound', sample: 'empty', sampleAt: null, alertCount: null, alertSeverity: null, alertId: null,
+  });
+});

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildHertzBeatJumpPath,
   isHertzBeatJumpPath,
+  normalizeJumpBasePath,
   parseHertzBeatMonitorId,
 } from './hertzbeat-jump-path.js';
 import { runHertzBeatJump } from './hertzbeat-jump.js';
@@ -41,6 +42,23 @@ describe('hertzbeat-jump-path', () => {
     expect(isHertzBeatJumpPath('/hertzbeat-jump', '/ops')).toBe(false);
     expect(isHertzBeatJumpPath('/hertzbeat-jump/extra')).toBe(false);
     expect(isHertzBeatJumpPath('/instance-detail')).toBe(false);
+  });
+
+  it('normalizes basePath by collapsing repeated leading and trailing slashes', () => {
+    expect(normalizeJumpBasePath(undefined)).toBe('');
+    expect(normalizeJumpBasePath('')).toBe('');
+    expect(normalizeJumpBasePath('   ')).toBe('');
+    expect(normalizeJumpBasePath('/')).toBe('');
+    expect(normalizeJumpBasePath('//')).toBe('');
+    expect(normalizeJumpBasePath('///')).toBe('');
+    expect(normalizeJumpBasePath('ops')).toBe('/ops');
+    expect(normalizeJumpBasePath('//ops')).toBe('/ops');
+    expect(normalizeJumpBasePath('  ///ops/sub///  ')).toBe('/ops/sub');
+    expect(normalizeJumpBasePath('//evil.example')).toBe('/evil.example');
+    expect(isHertzBeatJumpPath('/ops/hertzbeat-jump', '//ops//')).toBe(true);
+    expect(isHertzBeatJumpPath('/hertzbeat-jump', '///')).toBe(true);
+    expect(buildHertzBeatJumpPath(42, null, '//ops///')).toBe('/ops/hertzbeat-jump?monitorId=42');
+    expect(buildHertzBeatJumpPath(42, null, '///')).toBe('/hertzbeat-jump?monitorId=42');
   });
 
   it('validates positive safe-integer monitor IDs', () => {

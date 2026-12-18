@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import mysql from 'mysql2/promise';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { CronManager } from './cron-manager.js';
+import { CRON_LOCK_NAME_SQL, CronManager } from './cron-manager.js';
 import { cronRunStore } from './cron-run-store.js';
 
 const state = vi.hoisted(() => ({ pool: null as any }));
@@ -30,6 +30,7 @@ describe.each(mysqlConfig ? ['mock', 'mysql'] : ['mock'])('Cron lock ownership (
   let acquired: number;
   let releaseError: boolean;
   let connections: Set<any>;
+  let queries: Array<{ sql: string; params: unknown[] }>;
   let manager: CronManager;
   let blocked: ReturnType<typeof gate>;
   let executor: { execute: ReturnType<typeof vi.fn> };
@@ -39,7 +40,7 @@ describe.each(mysqlConfig ? ['mock', 'mysql'] : ['mock'])('Cron lock ownership (
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    borrowed = 0; acquired = 1; releaseError = false; connections = new Set(); owner = undefined;
+    borrowed = 0; acquired = 1; releaseError = false; connections = new Set(); queries = []; owner = undefined;
     blocked = gate();
     if (mode === 'mysql') realPool = mysql.createPool({ ...JSON.parse(mysqlConfig!), connectionLimit: 3 });
     state.pool = { getConnection: async () => {
@@ -47,6 +48,7 @@ describe.each(mysqlConfig ? ['mock', 'mysql'] : ['mock'])('Cron lock ownership (
       borrowed++;
       const connection = {
         query: async (sql: string, params: unknown[]) => {
+          queries.push({ sql, params });
           if (sql.includes('RELEASE_LOCK') && releaseError) throw new Error('release failed');
           return real ? real.query(sql, params) : [[{ acquired }]];
         },
@@ -82,10 +84,10 @@ describe.each(mysqlConfig ? ['mock', 'mysql'] : ['mock'])('Cron lock ownership (
     if (realPool) {
       const contender = await realPool.getConnection();
       try {
-        const [rows] = await contender.query<any[]>('SELECT GET_LOCK(?, 0) AS acquired', [`slide:cron:${jobId}`]);
+        const [rows] = await contender.query<any[]>(`SELECT GET_LOCK(${CRON_LOCK_NAME_SQL}, 0) AS acquired`, [`slide:cron:${jobId}`]);
         expect(rows[0].acquired).toBe(0);
       } finally {
-        await contender.query('SELECT RELEASE_LOCK(?)', [`slide:cron:${jobId}`]);
+        await contender.query(`SELECT RELEASE_LOCK(${CRON_LOCK_NAME_SQL})`, [`slide:cron:${jobId}`]);
         contender.release();
       }
     }
@@ -135,11 +137,11 @@ describe.each(mysqlConfig ? ['mock', 'mysql'] : ['mock'])('Cron lock ownership (
       import { once } from 'node:events';
       const connection = await mysql.createConnection(JSON.parse(process.env.CRON_LOCK_MYSQL_CONFIG));
       try {
-        const [rows] = await connection.query('SELECT GET_LOCK(?, 0) AS acquired', [${JSON.stringify(`slide:cron:${jobId}`)}]);
+        const [rows] = await connection.query(${JSON.stringify(`SELECT GET_LOCK(${CRON_LOCK_NAME_SQL}, 0) AS acquired`)}, [${JSON.stringify(`slide:cron:${jobId}`)}]);
         if (!rows[0].acquired) throw new Error('Test lock already occupied');
         process.stdout.write('ready');
         await once(process.stdin, 'data');
-        await connection.query('SELECT RELEASE_LOCK(?)', [${JSON.stringify(`slide:cron:${jobId}`)}]);
+        await connection.query(${JSON.stringify(`SELECT RELEASE_LOCK(${CRON_LOCK_NAME_SQL})`)}, [${JSON.stringify(`slide:cron:${jobId}`)}]);
       } finally { await connection.end(); }
     `], { stdio: ['pipe', 'pipe', 'pipe'] }) : undefined;
     const exited = other ? once(other, 'exit') : undefined;
@@ -207,5 +209,31 @@ describe.each(mysqlConfig ? ['mock', 'mysql'] : ['mock'])('Cron lock ownership (
     vi.mocked(cronRunStore.start).mockResolvedValueOnce(false);
     await expect(manager.executeRun('not-started')).rejects.toThrow('release failed');
     expect(borrowed).toBe(0);
+  });
+
+  it('scopes GET_LOCK and RELEASE_LOCK to DATABASE() within the 64-character limit', async () => {
+    vi.mocked(cronRunStore.start).mockResolvedValueOnce(false);
+    await manager.executeRun('scoped-lock');
+    const lockName = `slide:cron:${jobId}`;
+    const expectedExpr = "SHA2(CONCAT(COALESCE(DATABASE(), ''), ':', ?), 256)";
+    expect(CRON_LOCK_NAME_SQL).toBe(expectedExpr);
+    expect(queries).toEqual([
+      { sql: `SELECT GET_LOCK(${expectedExpr}, 0) AS acquired`, params: [lockName] },
+      { sql: `SELECT RELEASE_LOCK(${expectedExpr})`, params: [lockName] },
+    ]);
+    if (realPool) {
+      const [rows] = await realPool.query<any[]>(
+        `SELECT ${CRON_LOCK_NAME_SQL} AS first_lock, CHAR_LENGTH(${CRON_LOCK_NAME_SQL}) AS first_len,
+                SHA2(CONCAT(COALESCE('other_schema', ''), ':', ?), 256) AS other_schema_lock,
+                SHA2(CONCAT(COALESCE(REPEAT('s', 64), ''), ':', ?), 256) AS long_a,
+                SHA2(CONCAT(COALESCE(REPEAT('s', 64), ''), ':', ?), 256) AS long_b`,
+        [lockName, lockName, lockName, 'slide:cron:1', 'slide:cron:2'],
+      );
+      expect(rows[0].first_len).toBe(64);
+      expect(rows[0].first_lock).not.toBe(lockName);
+      expect(rows[0].first_lock).not.toBe(rows[0].other_schema_lock);
+      expect(rows[0].long_a).not.toBe(rows[0].long_b);
+      expect(rows[0].long_a.length).toBe(64);
+    }
   });
 });
