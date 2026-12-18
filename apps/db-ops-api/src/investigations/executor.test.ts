@@ -1,5 +1,14 @@
-import { describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_AUTHORITY_WATCH_INITIAL_MS,
+  DEFAULT_AUTHORITY_WATCH_MAX_MS,
+  notifyInvestigationRequestWake,
+  onInvestigationRequestWake,
+  watchExecutionAuthority,
+} from './execution-wake.js';
 import { boundedInvestigationArguments } from './executor.js';
+import { MysqlInvestigationStore } from './store.js';
 import { createInvestigationWorkflowHandler } from './workflow-handler.js';
 const now = Date.parse('2026-10-12T12:00:00Z'),
   budget = { maxBytes: 128_000, maxRows: 200, maxWindowMs: 3_600_000 };
@@ -101,6 +110,212 @@ describe('manual investigation default profile resolution', () => {
       expect(await oracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 2 }])).toBe(1);
     } finally {
       spy.mockRestore();
+    }
+  });
+});
+
+describe('investigation execution authority watcher', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const flushMicrotasks = async (turns = 6) => {
+    for (let i = 0; i < turns; i++) await Promise.resolve();
+  };
+
+  it('wakes immediately on in-process request notification without waking unrelated requests', async () => {
+    vi.useFakeTimers();
+    const requestId = randomUUID();
+    const otherId = randomUUID();
+    const control = new AbortController();
+    const check = vi.fn(async () => 'ok');
+    const onFailure = vi.fn();
+    const throwUnsub = onInvestigationRequestWake(requestId, () => {
+      throw new Error('listener boom');
+    });
+    const watcher = watchExecutionAuthority({ requestId, signal: control.signal, check, onFailure });
+    try {
+      notifyInvestigationRequestWake(otherId);
+      await flushMicrotasks();
+      expect(check).toHaveBeenCalledTimes(0);
+
+      notifyInvestigationRequestWake(requestId);
+      await flushMicrotasks();
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(onFailure).not.toHaveBeenCalled();
+
+      // Wake resets the fallback timer rather than firing an extra duplicate immediately.
+      await vi.advanceTimersByTimeAsync(DEFAULT_AUTHORITY_WATCH_INITIAL_MS - 1);
+      expect(check).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(check).toHaveBeenCalledTimes(2);
+    } finally {
+      throwUnsub();
+      await watcher.stop();
+    }
+  });
+
+  it('coalesces multiple wakes arriving during an in-flight check into one immediate follow-up check', async () => {
+    vi.useFakeTimers();
+    const requestId = randomUUID();
+    const control = new AbortController();
+    let releaseFirst!: () => void;
+    let calls = 0;
+    const check = vi.fn(() => {
+      calls++;
+      if (calls === 1) {
+        return new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return Promise.reject(new Error('INVESTIGATION_CANCELLED'));
+    });
+    const onFailure = vi.fn((error: unknown) => control.abort(error));
+    const watcher = watchExecutionAuthority({ requestId, signal: control.signal, check, onFailure });
+    try {
+      await vi.advanceTimersByTimeAsync(DEFAULT_AUTHORITY_WATCH_INITIAL_MS);
+      expect(check).toHaveBeenCalledTimes(1);
+
+      notifyInvestigationRequestWake(requestId);
+      notifyInvestigationRequestWake(requestId);
+      notifyInvestigationRequestWake(requestId);
+      await flushMicrotasks();
+      expect(check).toHaveBeenCalledTimes(1);
+
+      releaseFirst();
+      await flushMicrotasks();
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(control.signal.aborted).toBe(true);
+      expect((control.signal.reason as Error).message).toBe('INVESTIGATION_CANCELLED');
+      expect(onFailure).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(check).toHaveBeenCalledTimes(2);
+    } finally {
+      await watcher.stop();
+    }
+  });
+
+  it('backs off fallback polling exponentially up to the bounded cap for cross-process updates', async () => {
+    vi.useFakeTimers();
+    expect(DEFAULT_AUTHORITY_WATCH_INITIAL_MS).toBe(250);
+    expect(DEFAULT_AUTHORITY_WATCH_MAX_MS).toBe(2_000);
+    const requestId = randomUUID();
+    const control = new AbortController();
+    const observedAt: number[] = [];
+    const check = vi.fn(async () => {
+      observedAt.push(Date.now());
+    });
+    const start = Date.now();
+    const watcher = watchExecutionAuthority({ requestId, signal: control.signal, check, onFailure: vi.fn() });
+    try {
+      for (const step of [250, 500, 1_000, 2_000, 2_000]) {
+        const before = observedAt.length;
+        await vi.advanceTimersByTimeAsync(step - 1);
+        expect(observedAt).toHaveLength(before);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(observedAt).toHaveLength(before + 1);
+      }
+      expect(observedAt.map((t) => t - start)).toEqual([250, 750, 1_750, 3_750, 5_750]);
+    } finally {
+      await watcher.stop();
+    }
+  });
+
+  it('stops scheduling and ignores wakes on pre-aborted or externally aborted signals', async () => {
+    vi.useFakeTimers();
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('WORKFLOW_SHUTDOWN'));
+    const preCheck = vi.fn(async () => {});
+    const preId = randomUUID();
+    const preWatcher = watchExecutionAuthority({ requestId: preId, signal: preAborted.signal, check: preCheck, onFailure: vi.fn() });
+    notifyInvestigationRequestWake(preId);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(preCheck).not.toHaveBeenCalled();
+    await preWatcher.stop();
+
+    const control = new AbortController();
+    const check = vi.fn(async () => {});
+    const id = randomUUID();
+    const watcher = watchExecutionAuthority({ requestId: id, signal: control.signal, check, onFailure: vi.fn() });
+    control.abort(new Error('WORKFLOW_LEASE_LOST'));
+    notifyInvestigationRequestWake(id);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(check).not.toHaveBeenCalled();
+    await watcher.stop();
+  });
+
+  it('waits for an in-flight check on stop() and suppresses late failure notifications', async () => {
+    vi.useFakeTimers();
+    const requestId = randomUUID();
+    const control = new AbortController();
+    let rejectCheck!: (error: Error) => void;
+    const check = vi.fn(() => new Promise<void>((_resolve, reject) => { rejectCheck = reject; }));
+    const onFailure = vi.fn();
+    const watcher = watchExecutionAuthority({ requestId, signal: control.signal, check, onFailure });
+
+    notifyInvestigationRequestWake(requestId);
+    await flushMicrotasks();
+    expect(check).toHaveBeenCalledTimes(1);
+
+    let stopResolved = false;
+    const stopping = watcher.stop().then(() => { stopResolved = true; });
+    await flushMicrotasks();
+    expect(stopResolved).toBe(false);
+
+    rejectCheck(new Error('INVESTIGATION_RUN_INVALID'));
+    await stopping;
+    expect(stopResolved).toBe(true);
+    expect(onFailure).not.toHaveBeenCalled();
+
+    notifyInvestigationRequestWake(requestId);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(check).toHaveBeenCalledTimes(1);
+  });
+
+  it('emits request wake from MysqlInvestigationStore.cancel() only after commit', async () => {
+    const id = randomUUID();
+    const requestId = randomUUID();
+    const jobId = randomUUID();
+    const events: string[] = [];
+    const unsubscribe = onInvestigationRequestWake(requestId, () => events.push('wake'));
+    const store = Object.create(MysqlInvestigationStore.prototype) as MysqlInvestigationStore;
+    const internals = store as unknown as {
+      authorize: (...args: unknown[]) => Promise<void>;
+      load: (...args: unknown[]) => Promise<Record<string, unknown>>;
+      transaction: <T>(work: (connection: unknown) => Promise<T>) => Promise<T>;
+    };
+    let shouldFailCommit = false;
+    internals.authorize = async () => {};
+    internals.load = async () => ({ id, activeRequestId: requestId });
+    internals.transaction = async (work) => {
+      const conn = {
+        execute: async (sql: string) => {
+          if (sql.includes('SELECT session_id FROM investigations')) return [[{ session_id: 'sess-1' }]];
+          if (sql.includes('FROM investigation_requests')) {
+            return [[{ id: requestId, investigation_id: id, job_id: jobId, actor_kind: 'user', actor_id: 1, message_id: 'm1', request_snapshot: {} }]];
+          }
+          if (sql.includes('FROM workflow_jobs')) {
+            return [[{ id: jobId, state: 'running', attempts: 1, fencing_token: 1, lease_active: 1 }]];
+          }
+          return [{ affectedRows: 1 }];
+        },
+      };
+      const value = await work(conn);
+      events.push('commit');
+      if (shouldFailCommit) throw new Error('COMMIT_FAILED');
+      return value;
+    };
+    try {
+      await store.cancel({ kind: 'user', id: 1 }, id, requestId);
+      expect(events).toEqual(['commit', 'wake']);
+
+      events.length = 0;
+      shouldFailCommit = true;
+      await expect(store.cancel({ kind: 'user', id: 1 }, id, requestId)).rejects.toThrow('COMMIT_FAILED');
+      expect(events).toEqual(['commit']);
+    } finally {
+      unsubscribe();
     }
   });
 });
