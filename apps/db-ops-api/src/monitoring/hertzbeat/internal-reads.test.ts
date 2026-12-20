@@ -434,5 +434,9 @@ describe('database-snapshots and report-monitoring approvedOnly isolation', () =
     expect(() => projectDatabaseRanking([
       { 'statement-id': 'short', calls: 5, 'avg-time-ms': 1, 'total-time-ms': 5 },
     ])).toThrow('SOURCE_UNAVAILABLE');
+    // Oracle SQL_ID Base32 excludes e/i/l/o, so 13-char prose like 'selectfromtbl' is rejected.
+    expect(() => projectDatabaseRanking([
+      { 'statement-id': 'selectfromtbl', calls: 5, 'avg-time-ms': 1, 'total-time-ms': 5 },
+    ])).toThrow('SOURCE_UNAVAILABLE');
   });
 });

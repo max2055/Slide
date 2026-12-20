@@ -139,8 +139,8 @@ export function projectDatabaseSessions(rows: Awaited<ReturnType<typeof readData
 // - PostgreSQL queryid: signed 64-bit integer (-?[0-9]{1,20})
 // - MySQL performance_schema DIGEST: 64-char hex ([a-fA-F0-9]{64})
 // - Dameng DM8 V$SQL_HISTORY MD5 digest: 32-char hex ([a-fA-F0-9]{32})
-// - Oracle v$sqlstats SQL_ID: 13-char lowercase base-32 ([0-9a-z]{13})
-const STATEMENT_FINGERPRINT_PATTERN = /^(?:-?[0-9]{1,20}|[a-fA-F0-9]{64}|[a-fA-F0-9]{32}|[0-9a-z]{13})$/u;
+// - Oracle v$sqlstats SQL_ID: 13-char lowercase Base32 excluding e/i/l/o ([0-9a-df-hj-km-np-z]{13})
+const STATEMENT_FINGERPRINT_PATTERN = /^(?:-?[0-9]{1,20}|[a-fA-F0-9]{64}|[a-fA-F0-9]{32}|[0-9a-df-hj-km-np-z]{13})$/u;
 
 export function projectDatabaseRanking(rows: Awaited<ReturnType<typeof readDatabaseSnapshot>>['rows']) {
   return rows.flatMap(row => {
