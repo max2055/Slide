@@ -103,6 +103,41 @@ interface ChatPool extends QueryExecutor {
   getConnection?(): Promise<TransactionConnection>;
 }
 
+export const CHAT_SESSION_METADATA_INVALID_CODE = 'CHAT_SESSION_METADATA_INVALID' as const;
+
+export interface SessionMetadataWarnLogger {
+  warn(payload: { code: typeof CHAT_SESSION_METADATA_INVALID_CODE; sessionId: string }, message: string): void;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function parseSessionMetadata(
+  raw: unknown,
+  sessionId: string,
+  logger?: SessionMetadataWarnLogger,
+): Record<string, unknown> | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return isPlainObject(parsed) ? parsed : null;
+    } catch {
+      const payload = { code: CHAT_SESSION_METADATA_INVALID_CODE, sessionId };
+      if (logger) {
+        logger.warn(payload, 'Chat session metadata is invalid JSON');
+      } else {
+        console.warn('Chat session metadata is invalid JSON', payload);
+      }
+      return null;
+    }
+  }
+  return isPlainObject(raw) ? raw : null;
+}
+
 const READ_ACTIONS = new Set<ChatAction>(['read', 'history', 'watch']);
 
 export class ChatDatabaseService {
@@ -257,12 +292,14 @@ export class ChatDatabaseService {
     return this.authorizeSession(actor, sessionId, 'read');
   }
 
-  async getSessionMetadata(actor: ActorContext, sessionId: string, action: 'read' | 'append' = 'read'): Promise<Record<string, unknown> | null> {
+  async getSessionMetadata(
+    actor: ActorContext,
+    sessionId: string,
+    action: 'read' | 'append' = 'read',
+    logger?: SessionMetadataWarnLogger,
+  ): Promise<Record<string, unknown> | null> {
     const session = await this.authorizeSession(actor, sessionId, action);
-    if (!session.metadata) return null;
-    return typeof session.metadata === 'string'
-      ? JSON.parse(session.metadata) as Record<string, unknown>
-      : session.metadata;
+    return parseSessionMetadata(session.metadata, session.session_id, logger);
   }
 
   async getMessages(
@@ -655,10 +692,11 @@ export class ChatDatabaseService {
     if (!boundary) return 0;
     const [checkpointRows] = await connection.query<RowDataPacket[]>(
       "SELECT metadata FROM chat_sessions WHERE session_id = ?", [sessionId]);
-    const metadata = typeof checkpointRows[0]?.metadata === 'string' ? JSON.parse(checkpointRows[0].metadata) : checkpointRows[0]?.metadata;
-    const cp = metadata?.canonicalRuntimeCheckpoint;
-    if ((cp?.pendingToolCalls ?? cp?.pending_tool_calls ?? []).length) throw new ChatRetentionDeniedError('UNSETTLED_INTENT_RETENTION_DENIED');
-    const prior = metadata?.canonicalRetentionBoundaries ?? [];
+    const metadata = parseSessionMetadata(checkpointRows[0]?.metadata, sessionId);
+    const cp = isPlainObject(metadata?.canonicalRuntimeCheckpoint) ? metadata.canonicalRuntimeCheckpoint : null;
+    const pendingToolCalls = cp?.pendingToolCalls ?? cp?.pending_tool_calls;
+    if (Array.isArray(pendingToolCalls) && pendingToolCalls.length) throw new ChatRetentionDeniedError('UNSETTLED_INTENT_RETENTION_DENIED');
+    const prior = Array.isArray(metadata?.canonicalRetentionBoundaries) ? metadata.canonicalRetentionBoundaries : [];
     if (prior.length >= 1000) throw new ChatRetentionDeniedError('RETENTION_AUDIT_CAPACITY_EXCEEDED');
     await connection.query(
       "UPDATE chat_sessions SET metadata = JSON_SET(COALESCE(metadata, JSON_OBJECT()), '$.canonicalRetentionBoundaries', CAST(? AS JSON)) WHERE session_id = ?",

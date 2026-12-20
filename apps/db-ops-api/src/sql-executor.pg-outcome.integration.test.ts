@@ -91,7 +91,11 @@ describe.skipIf(!enabled)('MAX-374 real PostgreSQL outcome receipts', () => {
 
   function bind(client: Client) {
     mocks.getConnection.mockReturnValue({
-      id: 3740, name: 'pg-test', db_type: 'postgresql', pgClient: client,
+      id: 3740,
+      name: 'pg-test',
+      db_type: 'postgresql',
+      config: { database: config!.database },
+      pgClient: client,
     });
   }
 
@@ -133,10 +137,10 @@ describe.skipIf(!enabled)('MAX-374 real PostgreSQL outcome receipts', () => {
     const schema = await ownedSchema();
     const client = await open();
     bind(client);
-    const sql = "INSERT INTO probe (id, note) VALUES (1, 'a'), (1, 'b')";
+    const sql = `INSERT INTO ${quoteIdent(schema)}.probe (id, note) VALUES (1, 'a'), (1, 'b')`;
     const result = await sqlExecutor.executeSql(3740, sql, {
       approvalGrant: { approvalRequestId: 374, reviewerId: 2, operationId: 'max374-rollback' },
-      database: schema,
+      database: config!.database,
     });
 
     expect(result).toMatchObject({
@@ -145,6 +149,7 @@ describe.skipIf(!enabled)('MAX-374 real PostgreSQL outcome receipts', () => {
       retryable: true,
       operationId: 'max374-rollback',
     });
+    expect(result.error).toMatch(/duplicate key/i);
     expect(result.error).not.toContain('SQL_OUTCOME_REQUIRES_RECONCILIATION');
     expect(await count(schema)).toBe(0);
     await expect(client.query('SELECT 1 AS ok')).resolves.toMatchObject({ rows: [{ ok: 1 }] });
@@ -156,10 +161,10 @@ describe.skipIf(!enabled)('MAX-374 real PostgreSQL outcome receipts', () => {
     const client = await open();
     bind(client);
     mocks.auditSql.mockRejectedValue(new Error('injected audit outage'));
-    const sql = "INSERT INTO probe (id, note) VALUES (1, 'kept')";
+    const sql = `INSERT INTO ${quoteIdent(schema)}.probe (id, note) VALUES (1, 'kept')`;
     const result = await sqlExecutor.executeSql(3740, sql, {
       approvalGrant: { approvalRequestId: 374, reviewerId: 2, operationId: 'max374-commit' },
-      database: schema,
+      database: config!.database,
     });
 
     expect(result).toMatchObject({
@@ -171,9 +176,9 @@ describe.skipIf(!enabled)('MAX-374 real PostgreSQL outcome receipts', () => {
     });
     expect(await count(schema)).toBe(1);
     mocks.beginIntent.mockRejectedValue(new Error('SQL_OPERATION_ALREADY_RECORDED_RECONCILE_DO_NOT_RETRY'));
-    const replay = await sqlExecutor.executeSql(3740, "INSERT INTO probe (id, note) VALUES (2, 'replay')", {
+    const replay = await sqlExecutor.executeSql(3740, `INSERT INTO ${quoteIdent(schema)}.probe (id, note) VALUES (2, 'replay')`, {
       approvalGrant: { approvalRequestId: 374, reviewerId: 2, operationId: 'max374-commit' },
-      database: schema,
+      database: config!.database,
     });
     expect(replay).toMatchObject({ success: false, executionState: 'unknown', retryable: false });
     expect(await count(schema)).toBe(1);
@@ -190,9 +195,9 @@ describe.skipIf(!enabled)('MAX-374 real PostgreSQL outcome receipts', () => {
       return realCommitQuery(sql, values as never);
     }) as typeof commitClient.query;
     bind(commitClient);
-    const committed = await sqlExecutor.executeSql(3740, "INSERT INTO probe (id, note) VALUES (1, 'hidden')", {
+    const committed = await sqlExecutor.executeSql(3740, `INSERT INTO ${quoteIdent(schema)}.probe (id, note) VALUES (1, 'hidden')`, {
       approvalGrant: { approvalRequestId: 374, reviewerId: 2, operationId: 'max374-commit-unknown' },
-      database: schema,
+      database: config!.database,
     });
     expect(commitForwarded).toBe(true);
     expect(committed).toMatchObject({ success: false, executionState: 'unknown', retryable: false });
@@ -207,9 +212,9 @@ describe.skipIf(!enabled)('MAX-374 real PostgreSQL outcome receipts', () => {
       return realRollbackQuery(sql, values as never);
     }) as typeof rollbackClient.query;
     bind(rollbackClient);
-    const rolled = await sqlExecutor.executeSql(3740, "INSERT INTO probe (id, note) VALUES (1, 'a'), (1, 'b')", {
+    const rolled = await sqlExecutor.executeSql(3740, `INSERT INTO ${quoteIdent(schema)}.probe (id, note) VALUES (1, 'a'), (1, 'b')`, {
       approvalGrant: { approvalRequestId: 374, reviewerId: 2, operationId: 'max374-rollback-unknown' },
-      database: schema,
+      database: config!.database,
     });
     expect(rolled).toMatchObject({ success: false, executionState: 'unknown', retryable: false });
     expect(mocks.finishIntent).toHaveBeenCalledWith('max374-rollback-unknown', 'unknown', expect.anything());
@@ -228,9 +233,9 @@ describe.skipIf(!enabled)('MAX-374 real PostgreSQL outcome receipts', () => {
       return realQuery(sql, values as never);
     }) as typeof client.query;
     bind(client);
-    const result = await sqlExecutor.executeSql(3740, "INSERT INTO probe (id, note) VALUES (1, 'early')", {
+    const result = await sqlExecutor.executeSql(3740, `INSERT INTO ${quoteIdent(schema)}.probe (id, note) VALUES (1, 'early')`, {
       approvalGrant: { approvalRequestId: 374, reviewerId: 2, operationId: 'max374-before' },
-      database: schema,
+      database: config!.database,
     });
 
     expect(calls).toEqual(['BEGIN']);

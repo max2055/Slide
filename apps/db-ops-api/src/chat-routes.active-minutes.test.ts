@@ -1,8 +1,12 @@
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { ActorContext } from './auth/actor-context.js';
-import { ChatForbiddenError } from './auth/chat-authorization.js';
-import { ChatSessionNotFoundError } from './chat-database-service.js';
+import { ChatAuthorization, ChatForbiddenError } from './auth/chat-authorization.js';
+import {
+  CHAT_SESSION_METADATA_INVALID_CODE,
+  ChatDatabaseService,
+  ChatSessionNotFoundError,
+} from './chat-database-service.js';
 import { registerChatRoutes, type ChatRouteDependencies } from './chat-routes.js';
 
 const actor: ActorContext = {
@@ -32,12 +36,14 @@ async function setup(overrides: Pick<ChatRouteDependencies, 'getModelDefaults' |
   const deps: ChatRouteDependencies = {
     authorizeChat: async a => a,
     verifyToken: async (request) => { Object.assign(request, { user: actor }); },
-    service: {
-      getSessions, getMessages: vi.fn(), getMessagePage: vi.fn(),
-      getSessionMetadata: vi.fn(), updateSessionSettings: vi.fn(),
-      deleteSession: vi.fn(), enforceMessageCap: vi.fn(),
-      ...serviceOverrides,
-    },
+    service: serviceOverrides instanceof ChatDatabaseService
+      ? serviceOverrides
+      : {
+          getSessions, getMessages: vi.fn(), getMessagePage: vi.fn(),
+          getSessionMetadata: vi.fn(), updateSessionSettings: vi.fn(),
+          deleteSession: vi.fn(), enforceMessageCap: vi.fn(),
+          ...serviceOverrides,
+        },
     handleChatSend: vi.fn(),
     ...restOverrides,
   };
@@ -180,6 +186,11 @@ describe('GET /api/sessions metadata parsing (#1192)', () => {
         last_message_at: new Date(now - 40_000),
         metadata: { status: 'paused', model: 'model-obj' },
       },
+      {
+        session_id: 'null-proto-object',
+        last_message_at: new Date(now - 45_000),
+        metadata: Object.assign(Object.create(null), { status: 'archived', model: 'model-null-proto' }),
+      },
     ] as Awaited<ReturnType<ChatRouteDependencies['service']['getSessions']>>);
 
     const response = await app.inject('/api/sessions');
@@ -221,6 +232,11 @@ describe('GET /api/sessions metadata parsing (#1192)', () => {
         key: 'valid-object',
         status: 'paused',
         model: 'model-obj',
+      },
+      {
+        key: 'null-proto-object',
+        status: 'archived',
+        model: 'model-null-proto',
       },
     ]);
     expect(body.sessions[1]).not.toHaveProperty('thinkingLevels');
@@ -294,5 +310,156 @@ describe('GET /api/sessions metadata parsing (#1192)', () => {
     expect(queryRevoked.statusCode).toBe(404);
     expect(queryRevoked.json()).toEqual({ error: 'Session not found', code: 'CHAT_SESSION_NOT_FOUND' });
     expect(getSessionMetadata).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /api/chat/history metadata parsing (#1192)', () => {
+  function setupHistoryWithRealService(sessionsById: Record<string, { user_id: number; metadata: unknown }>) {
+    const query = vi.fn(async (sql: string, values: unknown[] = []): Promise<[any, unknown?]> => {
+      if (sql.includes('FROM investigations')) return [[]];
+      if (sql.includes('LEFT JOIN chat_messages')) {
+        const sessionId = String(values[0]);
+        const row = sessionsById[sessionId];
+        if (!row || row.user_id !== actor.userId) return [[]];
+        return [[{
+          id: 101,
+          message_id: `msg-${sessionId}`,
+          parent_id: null,
+          session_id: sessionId,
+          role: 'user',
+          content: 'hello',
+          related_tool: null,
+          related_skill: null,
+          metadata: null,
+          created_at: new Date(now - 5_000),
+          authorized_session_id: 1,
+        }]];
+      }
+      if (sql.includes('FROM chat_sessions')) {
+        const sessionId = String(values[0]);
+        const row = sessionsById[sessionId];
+        if (!row || row.user_id !== actor.userId) return [[]];
+        return [[{
+          id: 1,
+          session_id: sessionId,
+          user_id: row.user_id,
+          title: sessionId,
+          instance_id: null,
+          message_count: 1,
+          last_message_at: new Date(now - 5_000),
+          metadata: row.metadata,
+          created_at: new Date(now - 10_000),
+          updated_at: new Date(now - 5_000),
+        }]];
+      }
+      return [[]];
+    });
+    const chatAccess = new ChatAuthorization();
+    vi.spyOn(chatAccess, 'require').mockImplementation(async (a) => a);
+    const service = new ChatDatabaseService(() => ({ query }), undefined, chatAccess);
+    return setup({ service });
+  }
+
+  it('degrades malformed session metadata JSON to null with HTTP 200 and logs only sessionId and code', async () => {
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { app, warnCalls } = await setupHistoryWithRealService({
+      'corrupt-history': { user_id: actor.userId, metadata: '{"token":"super-secret-history-value' },
+    });
+
+    const response = await app.inject('/api/chat/history?sessionKey=corrupt-history');
+    expect(response.statusCode).toBe(200);
+    expect(response.body).not.toContain('super-secret-history-value');
+    expect(response.json()).toMatchObject({
+      messages: [{ id: 'msg-corrupt-history', role: 'user', content: 'hello' }],
+      model: null,
+      thinkingLevel: null,
+    });
+    expect(warnCalls).toEqual([[
+      { code: CHAT_SESSION_METADATA_INVALID_CODE, sessionId: 'corrupt-history' },
+      'Chat session metadata is invalid JSON',
+    ]]);
+    expect(JSON.stringify(warnCalls)).not.toContain('super-secret-history-value');
+    expect(consoleWarn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['json-array', '[1,2,3]'],
+    ['json-primitive', '42'],
+    ['json-null', 'null'],
+    ['decoded-array', ['a', 'b']],
+    ['decoded-primitive', 123],
+  ])('normalizes non-plain-object metadata (%s) to null without warning', async (sessionId, metadata) => {
+    const { app, warnCalls } = await setupHistoryWithRealService({
+      [sessionId]: { user_id: actor.userId, metadata },
+    });
+
+    const response = await app.inject(`/api/chat/history?sessionKey=${sessionId}`);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      messages: [{ id: `msg-${sessionId}`, role: 'user', content: 'hello' }],
+      model: null,
+      thinkingLevel: null,
+    });
+    expect(warnCalls).toEqual([]);
+  });
+
+  it.each([
+    ['valid-json-string', JSON.stringify({ model: 'model-str', thinkingLevel: 'high' }), 'model-str', 'high'],
+    ['valid-plain-object', { model: 'model-obj', thinkingLevel: 'low' }, 'model-obj', 'low'],
+    ['valid-null-proto', Object.assign(Object.create(null), { model: 'model-null', thinkingLevel: 'medium' }), 'model-null', 'medium'],
+  ])('preserves valid session metadata (%s)', async (sessionId, metadata, expectedModel, expectedThinking) => {
+    const { app, warnCalls } = await setupHistoryWithRealService({
+      [sessionId]: { user_id: actor.userId, metadata },
+    });
+
+    const response = await app.inject(`/api/chat/history?sessionKey=${sessionId}`);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      messages: [{ id: `msg-${sessionId}`, role: 'user', content: 'hello' }],
+      model: expectedModel,
+      thinkingLevel: expectedThinking,
+    });
+    expect(warnCalls).toEqual([]);
+  });
+
+  it('preserves 404 ChatSessionNotFoundError for missing or foreign sessions without warning', async () => {
+    const { app, warnCalls } = await setupHistoryWithRealService({
+      'foreign-corrupt': { user_id: 999, metadata: '{"token":"foreign-secret' },
+    });
+
+    const foreign = await app.inject('/api/chat/history?sessionKey=foreign-corrupt');
+    expect(foreign.statusCode).toBe(404);
+    expect(foreign.json()).toEqual({ error: 'Session not found', code: 'CHAT_SESSION_NOT_FOUND' });
+    expect(foreign.body).not.toContain('foreign-secret');
+
+    const missing = await app.inject('/api/chat/history?sessionKey=does-not-exist');
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json()).toEqual({ error: 'Session not found', code: 'CHAT_SESSION_NOT_FOUND' });
+    expect(warnCalls).toEqual([]);
+  });
+
+  it('degrades malformed string metadata returned by a mocked getSessionMetadata without leaking secrets', async () => {
+    const getMessages = vi.fn().mockResolvedValue([
+      { message_id: 'm-1', sequence: 1, role: 'user', content: 'hi', created_at: new Date(now - 1_000) },
+    ]);
+    const getSessionMetadata = vi.fn().mockResolvedValue('{"apiKey":"raw-mock-secret' as unknown as Record<string, unknown>);
+    const getSession = vi.fn().mockResolvedValue({ session_id: 'mock-corrupt' } as Awaited<ReturnType<NonNullable<ChatRouteDependencies['service']['getSession']>>>);
+    const { app, warnCalls } = await setup({
+      service: { getMessages, getSessionMetadata, getSession },
+    });
+
+    const response = await app.inject('/api/chat/history?sessionKey=mock-corrupt');
+    expect(response.statusCode).toBe(200);
+    expect(response.body).not.toContain('raw-mock-secret');
+    expect(response.json()).toMatchObject({
+      messages: [{ id: 'm-1', role: 'user', content: 'hi' }],
+      model: null,
+      thinkingLevel: null,
+    });
+    expect(warnCalls).toEqual([[
+      { code: CHAT_SESSION_METADATA_INVALID_CODE, sessionId: 'mock-corrupt' },
+      'Chat session metadata is invalid JSON',
+    ]]);
+    expect(JSON.stringify(warnCalls)).not.toContain('raw-mock-secret');
   });
 });
