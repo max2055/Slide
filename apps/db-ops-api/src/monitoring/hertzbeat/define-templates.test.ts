@@ -6,7 +6,7 @@ import { parse as parseYaml } from 'yaml';
 import { ALLOWED_HERTZBEAT_APP_SET } from './app-profiles.js';
 import { HIDDEN_DISPLAY_GROUP_IDS, parseAppDefineGroups } from './direct-reader.js';
 import { describeHertzBeatMetrics, findHertzBeatMetric } from './metric-catalog.js';
-import { displayId } from './native-display-catalog.js';
+import { displayId, nativeDisplayTemplate } from './native-display-catalog.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../../../../..');
@@ -376,6 +376,27 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
         expect(metric.fields.map((f) => ({ field: f.field, type: f.type, label: f.label, unit: f.unit }))).toEqual(
           spec.fields.map((f) => ({ field: f.field, type: f.type, label: f.label, unit: f.unit })),
         );
+      }
+    }
+  });
+
+  it('keeps native-display-catalog fallback labels and units aligned with versioned define templates', () => {
+    for (const app of ['mysql', 'postgresql', 'oracle', 'dm', 'linux', 'huawei_switch'] as const) {
+      const { doc } = loadDefine(app);
+      const ymlGroups = new Map(doc.metrics.map((metric) => [metric.name, metric]));
+      for (const group of nativeDisplayTemplate(app).groups) {
+        const ymlGroup = ymlGroups.get(group.name);
+        expect(ymlGroup, `${app}.${group.name} should exist in define template`).toBeDefined();
+        const ymlFields = new Map(ymlGroup!.fields.map((field) => [field.field, field]));
+        for (const column of group.columns) {
+          const ymlField = ymlFields.get(column.name);
+          expect(ymlField, `${app}.${group.name}.${column.name} should exist in define template`).toBeDefined();
+          const expectedLabel = ymlField!.i18n?.['zh-CN'] ?? ymlField!.i18n?.['en-US'];
+          if (expectedLabel) {
+            expect(column.label, `${app}.${group.name}.${column.name} label`).toBe(expectedLabel);
+          }
+          expect(column.unit, `${app}.${group.name}.${column.name} unit`).toBe(ymlField!.unit ?? null);
+        }
       }
     }
   });

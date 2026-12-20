@@ -9,7 +9,7 @@ import {
   getAppDefineGroups,
   getCachedMonitorDetail,
 } from './direct-reader.js';
-import { createHertzBeatMetricReader } from './metrics.js';
+import { createHertzBeatMetricReader, HertzBeatCatalogChanged } from './metrics.js';
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -634,5 +634,121 @@ describe('createDirectHertzBeatReader', () => {
     await getAppDefineGroups(clientB, 'mysql', { cache: sharedCache });
     expect(callsA).toBe(3);
     expect(callsB).toBe(3);
+  });
+
+  it('supports core 1w history with dynamic catalogRevision while keeping native catalogRevision guards and approvedOnly forwarding', async () => {
+    const mysqlBinding: HertzBeatBinding = Object.freeze({
+      sourceId: 'default',
+      resourceKind: 'instance',
+      resourceId: 12,
+      resourceHost: '192.0.2.12',
+      resourcePort: 3306,
+      app: 'mysql',
+      monitorId: 212,
+      monitorRevision: '1970-01-01T00:00:00Z',
+      verifiedFromMs: 1_700_000_000_000,
+      historyFromMs: 1_700_000_000_000,
+      monitorHost: '192.0.2.12',
+      monitorPort: 3306,
+      monitorInstance: '192.0.2.12:3306',
+      managed: true,
+    });
+
+    const nowMs = 1_700_604_800_000;
+    const sampleTime = nowMs - 60_000;
+    let defineCalls = 0;
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/monitor/212') {
+        return json({ code: 0, data: { monitor: { id: 212, app: 'mysql', name: 'db', status: 1, intervals: 60 }, params: [] } });
+      }
+      if (url.pathname === '/api/apps/mysql/define') {
+        defineCalls += 1;
+        return json({
+          code: 0,
+          data: {
+            app: 'mysql',
+            metrics: [
+              {
+                name: 'status',
+                priority: 1,
+                i18n: { 'zh-CN': '动态状态组' },
+                fields: [{ field: 'threads_connected', type: 0, label: false, i18n: { 'zh-CN': '动态连接线程数' } }],
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname === `/api/monitor/${encodeURIComponent('192.0.2.12:3306')}/metric/mysql.status.threads_connected`) {
+        return json({
+          code: 0,
+          data: {
+            instance: '192.0.2.12:3306',
+            app: 'mysql',
+            metrics: 'status',
+            field: { name: 'threads_connected', type: 0 },
+            values: { '{}': [{ time: sampleTime, origin: '4', mean: '4', min: '2', max: '6' }] },
+          },
+        });
+      }
+      if (url.pathname === `/api/monitor/${encodeURIComponent('192.0.2.12:3306')}/metric/mysql.database_size.size_bytes`) {
+        return json({
+          code: 0,
+          data: {
+            instance: '192.0.2.12:3306',
+            app: 'mysql',
+            metrics: 'database_size',
+            field: { name: 'size_bytes', type: 0 },
+            values: { '{}': [{ time: sampleTime, origin: '1024', mean: '1024', min: '1024', max: '1024' }] },
+          },
+        });
+      }
+      return new Response('nope', { status: 404 });
+    });
+
+    const client = new HertzBeatClient({ origin: 'http://127.0.0.1:1157', auth: { mode: 'token', token: 'fixture' }, request: mockFetch });
+    const direct = createDirectHertzBeatReader({ client, sourceId: 'default', bindings: () => [mysqlBinding], now: () => nowMs });
+    const metricReader = createHertzBeatMetricReader(direct, () => nowMs);
+
+    // 1. Dynamic profile produces a dynamic catalogRevision distinct from static approvedOnly revision.
+    const dynamicProfile = await metricReader.catalog(mysqlBinding, async () => true);
+    const approvedProfile = await metricReader.catalog(mysqlBinding, async () => true, { approvedOnly: true });
+    expect(dynamicProfile.catalogRevision).not.toBe(approvedProfile.catalogRevision);
+
+    // 2. Core metric 1w rollup succeeds even when caller passes dynamicProfile.catalogRevision.
+    const core1w = await metricReader.query(
+      mysqlBinding,
+      { operation: 'history', metricId: 'mysql.threads.connected', range: '1w', catalogRevision: dynamicProfile.catalogRevision },
+      async () => true,
+    );
+    expect(core1w).toMatchObject({
+      operation: 'history',
+      metricId: 'mysql.threads.connected',
+      status: 'available',
+      series: [{ dimension: null, points: [{ time: sampleTime, value: 4, min: 2, max: 6 }] }],
+    });
+
+    // 3. Dynamic native.* history still enforces catalogRevision mismatch (throws HertzBeatCatalogChanged).
+    await expect(metricReader.query(
+      mysqlBinding,
+      { operation: 'history', metricId: 'native.status.threads-connected', range: '1w', catalogRevision: approvedProfile.catalogRevision },
+      async () => true,
+    )).rejects.toThrow(HertzBeatCatalogChanged);
+
+    // 4. Internal approvedOnly native.* history forwards approvedOnly without invoking /define again.
+    const callsBeforeApproved = defineCalls;
+    const approvedHistory = await metricReader.query(
+      mysqlBinding,
+      { operation: 'history', metricId: 'native.database-size.size-bytes', range: '1w', catalogRevision: approvedProfile.catalogRevision },
+      async () => true,
+      { approvedOnly: true },
+    );
+    expect(approvedHistory).toMatchObject({
+      operation: 'history',
+      metricId: 'native.database-size.size-bytes',
+      status: 'available',
+      series: [{ dimension: null, points: [{ time: sampleTime, value: 1024, min: 1024, max: 1024 }] }],
+    });
+    expect(defineCalls).toBe(callsBeforeApproved);
   });
 });
