@@ -250,8 +250,6 @@ export class Session {
   }
 }
 
-// ── SessionManager ──
-
 // ── AutoCompact ──
 // Proactively compresses idle sessions to reduce token cost and latency.
 

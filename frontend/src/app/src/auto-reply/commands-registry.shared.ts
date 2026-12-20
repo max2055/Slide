@@ -339,7 +339,7 @@ export function buildBuiltinChatCommands(): ChatCommandDefinition[] {
     defineChatCommand({
       key: "kill",
       nativeName: "kill",
-      description: "Kill a running subagent (or all).",
+      description: "Kill a running session (or all).",
       textAlias: "/kill",
       category: "management",
       args: [
