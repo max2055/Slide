@@ -414,3 +414,41 @@ it('InMemoryMemoryStore has zero filesystem dependencies, rolls back failed tran
   await store.invalidate(scope, new Map([[input.id, input.hash]]), [input.id]);
   expect((await store.transaction(s => s.jobs.find(j => j.boundary === 'stale')))).toMatchObject({ state: 'obsolete', errorCode: 'MEMORY_SOURCE_CHANGED' });
 });
+
+it('InMemoryMemoryStore.transaction isolates committed state from retained draft/result mutations and aborts commit on non-cloneable result (#1185)', async () => {
+  const isolatedStore = new InMemoryMemoryStore();
+  let retainedDraft!: Parameters<Parameters<InMemoryMemoryStore['transaction']>[0]>[0];
+  const insertedBudget = { attempts: 1, tokens: 42 };
+
+  const returned = await isolatedStore.transaction(draft => {
+    retainedDraft = draft;
+    draft.tombstones.push('topic-a');
+    draft.budgets.k = insertedBudget;
+    return { tombstones: draft.tombstones, budget: draft.budgets.k };
+  });
+
+  // Mutating the retained draft, inserted nested object, or returned result must not mutate committed state.
+  retainedDraft.tombstones.push('mutated-via-draft');
+  insertedBudget.tokens = 999_999;
+  returned.tombstones.push('mutated-via-result');
+  returned.budget.attempts = 777;
+
+  expect(await isolatedStore.transaction(s => ({ tombstones: s.tombstones, budget: s.budgets.k }))).toEqual({
+    tombstones: ['topic-a'],
+    budget: { attempts: 1, tokens: 42 },
+  });
+
+  // A non-cloneable return value must fail before committing draft mutations and still release the queue.
+  await expect(
+    isolatedStore.transaction(draft => {
+      draft.tombstones.push('should-not-commit');
+      draft.budgets.k = { attempts: 9, tokens: 900 };
+      return { uncloneable: () => 'nope' };
+    }),
+  ).rejects.toThrow();
+
+  expect(await isolatedStore.transaction(s => ({ tombstones: s.tombstones, budget: s.budgets.k }))).toEqual({
+    tombstones: ['topic-a'],
+    budget: { attempts: 1, tokens: 42 },
+  });
+});

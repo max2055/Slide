@@ -1,4 +1,12 @@
-# Memory consolidation 数据保留契约
+# Memory consolidation 数据保留契约（Retired / Historical）
+
+> **状态：已退役（Retired / Historical）**
+>
+> PR #1200（`#1185`）已移除文件版 `Consolidator`、`MemoryStore`、`MemoryHistory`、`StructuredMemoryStore` 及 `.slide/history.jsonl` 持久化实现。当前生产架构由 MySQL 统一持久化 Agent 记忆、Session 与 Checkpoint；`@slide/agent-core` 仅保留纯内存的 `InMemorySessionStore` 与 `InMemoryMemoryStore` 供独立/单元测试使用（详见根目录 [AGENTS.md](../../AGENTS.md)）。
+>
+> 以下内容仅作历史契约归档，不再代表现行能力。
+
+---
 
 `Consolidator.consolidateToMemory(store, batchLimit?)` 不调用模型；每次处理最老的一批历史，默认和最大批次为 50。有限批次后未消费项仍在 history 中，需要调用者再次显式消费；不存在自动后台 drain。参数此前未使用，现在作为正整数批次上限。`summarize` 保持原展示语义，不是消费或知识提取。
 

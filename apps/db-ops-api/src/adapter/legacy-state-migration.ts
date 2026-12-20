@@ -432,8 +432,8 @@ export async function migrateLegacyStructuredMemoryToMySql(
   }
   const isPlainObj = (value: unknown): value is Record<string, unknown> =>
     Boolean(value && typeof value === 'object' && !Array.isArray(value));
-  // Match StructuredMemoryStore.readSnapshot() strict schema validation so the
-  // maintenance migrator never accepts or marks verified a file the file reader rejects.
+  // Enforce strict v1 structured-memory snapshot schema validation so the
+  // maintenance migrator never accepts or marks verified a malformed legacy file.
   if (
     !isPlainObj(parsedRaw)
     || parsedRaw.schemaVersion !== 1

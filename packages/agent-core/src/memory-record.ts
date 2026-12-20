@@ -149,8 +149,10 @@ export class InMemoryMemoryStore implements MemoryStoreBackend {
     try {
       const draft = structuredClone(this.state);
       const result = await action(draft);
-      this.state = draft;
-      return structuredClone(result);
+      const clonedResult = structuredClone(result);
+      const committedState = structuredClone(draft);
+      this.state = committedState;
+      return clonedResult;
     } finally {
       release();
     }

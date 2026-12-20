@@ -29,7 +29,7 @@ export class LegacyCheckpoint {
    */
   _setRuntimeCheckpoint(session: { metadata: Record<string, unknown> }, payload: Record<string, unknown>): void {
     session.metadata[LegacyCheckpoint._RUNTIME_CHECKPOINT_KEY] = payload;
-    // Caller (SessionManager) is responsible for save
+    // Caller (session store) is responsible for persistence
   }
 
   /**

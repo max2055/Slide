@@ -323,7 +323,7 @@ export interface Tool {
   readonly readOnly: boolean;
   readonly concurrencySafe: boolean;
   readonly exclusive: boolean;
-  /** Tool scopes for auto-discovery filtering. Default ["core"]. "subagent" scope allows use in subagents. */
+  /** Optional tool scopes for filtering tool discovery and projection. Default ["core"]. */
   readonly scope?: string[];
   readonly ownerOnly?: boolean;
   readonly group?: string;

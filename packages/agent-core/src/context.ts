@@ -1,7 +1,7 @@
 /**
  * ContextBuilder — TypeScript context assembly implemented for Slide.
  *
- * Assembles system prompts and message arrays from bootstrap files,
+ * Assembles system prompts and message arrays from configured prompt,
  * memory context, skills summaries, and runtime info.
  */
 
@@ -113,7 +113,7 @@ export class ContextBuilder {
     this.skillsLoader.invalidateCache();
   }
 
-  /** Build a minimal system prompt with runtime context only (no bootstrap, memory, or skills). */
+  /** Build a minimal system prompt with runtime context only (no configured prompt, memory, or skills). */
   async buildMinimalSystemPrompt(): Promise<string> {
     return ContextBuilder._buildRuntimeContext();
   }
