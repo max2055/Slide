@@ -5,6 +5,7 @@ import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import type { ActorContext } from './auth/actor-context.js';
 import {
   ChatSessionNotFoundError,
+  parseSessionMetadata,
   type ChatDatabaseService,
 } from './chat-database-service.js';
 import type { ChatResult } from './adapter/types.js';
@@ -40,12 +41,6 @@ export interface ChatRouteDependencies {
 function authenticatedActor(request: { user?: ActorContext }): ActorContext {
   if (!request.user) throw new Error('Authenticated actor is unavailable');
   return request.user;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function isNotFound(error: unknown): error is ChatSessionNotFoundError {
@@ -156,15 +151,17 @@ export async function registerChatRoutes(
       if (before === null || (beforeText !== undefined && paged !== 'true')) {
         return reply.code(400).send({ error: 'before requires paged=true and a positive integer cursor' });
       }
+      const actor = authenticatedActor(request as any);
       const page = paged === 'true'
-        ? await deps.service.getMessagePage(authenticatedActor(request as any), sessionKey, limit, before)
+        ? await deps.service.getMessagePage(actor, sessionKey, limit, before)
         : null;
       const messages = page?.messages ?? await deps.service.getMessages(
-        authenticatedActor(request as any), sessionKey, limit,
+        actor, sessionKey, limit,
       );
-      const metadata = typeof deps.service.getSessionMetadata === 'function'
-        ? await deps.service.getSessionMetadata(authenticatedActor(request as any), sessionKey)
+      const rawMetadata = typeof deps.service.getSessionMetadata === 'function'
+        ? await deps.service.getSessionMetadata(actor, sessionKey, 'read', request.log)
         : null;
+      const metadata = parseSessionMetadata(rawMetadata, sessionKey, request.log);
       const formatted = messages.map((message) => {
         const msgMeta = message.metadata
           ? (typeof message.metadata === 'string'
@@ -222,22 +219,7 @@ export async function registerChatRoutes(
       return reply.send({
         ok: true,
         sessions: filtered.map((session) => {
-          let metadata: Record<string, unknown> | null = null;
-          if (session.metadata) {
-            if (typeof session.metadata === 'string') {
-              try {
-                const parsed: unknown = JSON.parse(session.metadata);
-                metadata = isPlainObject(parsed) ? parsed : null;
-              } catch {
-                request.log.warn(
-                  { code: 'CHAT_SESSION_METADATA_INVALID', sessionId: session.session_id },
-                  'Chat session metadata is invalid JSON',
-                );
-              }
-            } else if (isPlainObject(session.metadata)) {
-              metadata = session.metadata;
-            }
-          }
+          const metadata = parseSessionMetadata(session.metadata, session.session_id, request.log);
           return {
             key: session.session_id,
             kind: 'direct',
