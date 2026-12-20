@@ -3,37 +3,79 @@ import {
   assertCreatableDatabaseType,
   getAdapterCapability,
   listAdapterCapabilities,
+  type AdapterCapability,
+  type CapabilityState,
   type DatabaseType,
 } from '../src/adapters/capability-matrix.js';
 
-const expectedDirectVerified = {
+const expectedAllVerified: Record<AdapterCapability, CapabilityState> = {
   connect: 'verified',
   query: 'verified',
   explain: 'verified',
-  metrics: 'declared',
-  health: 'declared',
-  alerts: 'declared',
-  reports: 'declared',
+  metrics: 'verified',
+  health: 'verified',
+  alerts: 'verified',
+  reports: 'verified',
   writeApproval: 'verified',
-} as const;
+};
 
 describe('adapter capability matrix', () => {
-  it('is exhaustive and marks only implemented adapters creatable', () => {
+  it('is exhaustive and reflects verified vs declared states per engine', () => {
     expect(listAdapterCapabilities()).toHaveLength(7);
-    for (const [dbType, driver] of [
-      ['mysql', 'mysql2'],
-      ['postgresql', 'pg'],
-      ['oracle', 'oracledb'],
-      ['dameng', 'dmdb'],
-    ] as const satisfies ReadonlyArray<readonly [DatabaseType, string]>) {
-      expect(getAdapterCapability(dbType)).toMatchObject({
-        dbType,
-        driver,
+
+    const expectedImplemented: ReadonlyArray<{
+      dbType: DatabaseType;
+      driver: string;
+      state: CapabilityState;
+      capabilities: Record<AdapterCapability, CapabilityState>;
+    }> = [
+      {
+        dbType: 'mysql',
+        driver: 'mysql2',
+        state: 'verified',
+        capabilities: expectedAllVerified,
+      },
+      {
+        dbType: 'postgresql',
+        driver: 'pg',
+        state: 'verified',
+        capabilities: expectedAllVerified,
+      },
+      {
+        dbType: 'oracle',
+        driver: 'oracledb',
         state: 'declared',
+        capabilities: {
+          ...expectedAllVerified,
+          alerts: 'declared',
+          reports: 'declared',
+        },
+      },
+      {
+        dbType: 'dameng',
+        driver: 'dmdb',
+        state: 'declared',
+        capabilities: {
+          ...expectedAllVerified,
+          reports: 'declared',
+        },
+      },
+    ];
+
+    for (const expected of expectedImplemented) {
+      const row = getAdapterCapability(expected.dbType);
+      expect(row).toMatchObject({
+        dbType: expected.dbType,
+        driver: expected.driver,
+        state: expected.state,
         creatable: true,
-        capabilities: expectedDirectVerified,
+        capabilities: expected.capabilities,
       });
+      // Row-level state may only be 'verified' when every single capability cell is 'verified'.
+      const allCellsVerified = Object.values(row!.capabilities).every((cell) => cell === 'verified');
+      expect(row!.state === 'verified').toBe(allCellsVerified);
     }
+
     for (const dbType of ['mongodb', 'redis', 'elasticsearch'] as const) {
       expect(getAdapterCapability(dbType)).toMatchObject({
         dbType,
