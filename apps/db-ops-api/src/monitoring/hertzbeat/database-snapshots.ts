@@ -124,10 +124,23 @@ export function projectDatabaseSessions(rows: Awaited<ReturnType<typeof readData
     const seconds = snapshotNumber(row['duration-seconds']);
     if (pid === undefined || !Number.isSafeInteger(pid) || pid < 1 || seconds === undefined)
       throw new Error('SOURCE_UNAVAILABLE');
-    return [{ id: pid, database: row['database-name'], state: row['activity-state'], wait_kind: row['wait-kind'],
-      time_seconds: Math.round(seconds * 10) / 10, query: null }];
+    return [{
+      id: pid,
+      database: typeof row['database-name'] === 'string' ? row['database-name'] : '',
+      state: typeof row['activity-state'] === 'string' ? row['activity-state'] : '',
+      wait_kind: typeof row['wait-kind'] === 'string' ? row['wait-kind'] : '',
+      time_seconds: Math.round(seconds * 10) / 10,
+      query: null,
+    }];
   });
 }
+
+// Accepted non-SQL statement fingerprints:
+// - PostgreSQL queryid: signed 64-bit integer (-?[0-9]{1,20})
+// - MySQL performance_schema DIGEST: 64-char hex ([a-fA-F0-9]{64})
+// - Dameng DM8 V$SQL_HISTORY MD5 digest: 32-char hex ([a-fA-F0-9]{32})
+// - Oracle v$sqlstats SQL_ID: 13-char lowercase base-32 ([0-9a-z]{13})
+const STATEMENT_FINGERPRINT_PATTERN = /^(?:-?[0-9]{1,20}|[a-fA-F0-9]{64}|[a-fA-F0-9]{32}|[0-9a-z]{13})$/u;
 
 export function projectDatabaseRanking(rows: Awaited<ReturnType<typeof readDatabaseSnapshot>>['rows']) {
   return rows.flatMap(row => {
@@ -136,7 +149,7 @@ export function projectDatabaseRanking(rows: Awaited<ReturnType<typeof readDatab
     const calls = snapshotNumber(row.calls);
     const avg = snapshotNumber(row['avg-time-ms']);
     const total = snapshotNumber(row['total-time-ms']);
-    if (typeof id !== 'string' || !/^(?:-?[0-9]{1,20}|[a-fA-F0-9]{64})$/u.test(id)
+    if (typeof id !== 'string' || !STATEMENT_FINGERPRINT_PATTERN.test(id)
       || calls === undefined || !Number.isSafeInteger(calls) || calls <= 0
       || avg === undefined || total === undefined) throw new Error('SOURCE_UNAVAILABLE');
     return [{ id, sql_text: '指纹 ' + id, execution_count: calls, avg_time_ms: avg, total_time_ms: total,

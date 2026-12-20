@@ -228,4 +228,211 @@ describe('database-snapshots and report-monitoring approvedOnly isolation', () =
     ]);
     expect(defineCalls).toBe(0);
   });
+
+  it('reads Oracle session_snapshot (including SQL NULL normalization) and 13-char sql_id workload_rank', async () => {
+    const oracleBinding: HertzBeatBinding = Object.freeze({
+      sourceId: 'default',
+      resourceKind: 'instance',
+      resourceId: 56,
+      resourceHost: '198.51.100.56',
+      resourcePort: 1521,
+      app: 'oracle',
+      database: 'ora_svc',
+      monitorId: 560,
+      monitorRevision: '1970-01-01T00:00:00Z',
+      verifiedFromMs: 1_700_000_000_000,
+      historyFromMs: 1_700_000_000_000,
+      monitorHost: '198.51.100.56',
+      monitorPort: 1521,
+      monitorInstance: '198.51.100.56:1521',
+      managed: true,
+    });
+
+    let defineCalls = 0;
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === '/api/monitor/560') {
+        return json({
+          code: 0,
+          data: { monitor: { id: 560, app: 'oracle', name: 'ora-fixture', instance: '198.51.100.56:1521', status: 1, intervals: 60 }, params: [] },
+        });
+      }
+      if (pathname === '/api/apps/oracle/define') {
+        defineCalls += 1;
+        return new Response('should not be called', { status: 500 });
+      }
+      if (pathname === '/api/monitor/560/metrics/session_snapshot') {
+        return json({
+          code: 0,
+          data: {
+            id: 560, app: 'oracle', metrics: 'session_snapshot', time: SAMPLE_TIME,
+            fields: [
+              { name: 'session_id', type: 1, label: true },
+              { name: 'database_name', type: 1, label: false },
+              { name: 'activity_state', type: 1, label: false },
+              { name: 'wait_kind', type: 1, label: false },
+              { name: 'duration_seconds', type: 0, label: false, unit: 's' },
+            ],
+            valueRows: [
+              // Oracle encodes '' as SQL NULL; wait_kind origin=null must normalize to ''.
+              { labels: { session_id: '53' }, values: [{ origin: '53' }, { origin: 'APP_SCHEMA' }, { origin: 'active' }, { origin: null }, { origin: '4' }] },
+              { labels: { session_id: 'none' }, values: [{ origin: 'none' }, { origin: null }, { origin: null }, { origin: null }, { origin: '0' }] },
+            ],
+          },
+        });
+      }
+      if (pathname === '/api/monitor/560/metrics/workload_rank') {
+        return json({
+          code: 0,
+          data: {
+            id: 560, app: 'oracle', metrics: 'workload_rank', time: SAMPLE_TIME,
+            fields: [
+              { name: 'statement_id', type: 1, label: true },
+              { name: 'calls', type: 0, label: false },
+              { name: 'avg_time_ms', type: 0, label: false, unit: 'ms' },
+              { name: 'total_time_ms', type: 0, label: false, unit: 'ms' },
+            ],
+            valueRows: [
+              { labels: { statement_id: '5ms6rbzdnq16t' }, values: [{ origin: '5ms6rbzdnq16t' }, { origin: '12' }, { origin: '0.5285' }, { origin: '6.342' }] },
+              { labels: { statement_id: '7ng34ruy5awxq' }, values: [{ origin: '7ng34ruy5awxq' }, { origin: '30' }, { origin: '2.5' }, { origin: '75' }] },
+              { labels: { statement_id: 'none' }, values: [{ origin: 'none' }, { origin: '0' }, { origin: '0' }, { origin: '0' }] },
+            ],
+          },
+        });
+      }
+      return new Response('nope', { status: 404 });
+    });
+
+    const client = new HertzBeatClient({ origin: 'http://127.0.0.1:1157', auth: { mode: 'token', token: 'fixture' }, request: mockFetch });
+    const direct = createDirectHertzBeatReader({ client, sourceId: 'default', bindings: () => [oracleBinding], now: () => NOW });
+    const reader = createHertzBeatMetricReader(direct, () => NOW);
+    openBoundMetrics.mockResolvedValue({ binding: oracleBinding, reauthorize: async () => true, reader });
+
+    const sessions = projectDatabaseSessions((await readDatabaseSnapshot(56, 'sessions')).rows);
+    expect(sessions).toEqual([
+      { id: 53, database: 'APP_SCHEMA', state: 'active', wait_kind: '', time_seconds: 4, query: null },
+    ]);
+
+    const topsql = projectDatabaseRanking((await readDatabaseSnapshot(56, 'topsql')).rows);
+    expect(topsql).toEqual([
+      expect.objectContaining({ id: '7ng34ruy5awxq', sql_text: '指纹 7ng34ruy5awxq', execution_count: 30, avg_time_ms: 2.5, total_time_ms: 75 }),
+      expect.objectContaining({ id: '5ms6rbzdnq16t', sql_text: '指纹 5ms6rbzdnq16t', execution_count: 12, avg_time_ms: 0.5285, total_time_ms: 6.342 }),
+    ]);
+
+    // Detail-page dynamic/fallback catalog keeps session-snapshot and workload-rank hidden.
+    const detailCatalog = await reader.catalog(oracleBinding, async () => true);
+    expect(detailCatalog.groups.some((g) => g.id === 'session-snapshot')).toBe(false);
+    expect(detailCatalog.groups.some((g) => g.id === 'workload-rank')).toBe(false);
+    expect(defineCalls).toBe(1);
+  });
+
+  it('reads Dameng DM8 session_snapshot, 32-hex MD5 workload_rank, and honors unavailable sentinel', async () => {
+    const dmBinding: HertzBeatBinding = Object.freeze({
+      sourceId: 'default',
+      resourceKind: 'instance',
+      resourceId: 57,
+      resourceHost: '198.51.100.57',
+      resourcePort: 5236,
+      app: 'dm',
+      monitorId: 570,
+      monitorRevision: '1970-01-01T00:00:00Z',
+      verifiedFromMs: 1_700_000_000_000,
+      historyFromMs: 1_700_000_000_000,
+      monitorHost: '198.51.100.57',
+      monitorPort: 5236,
+      monitorInstance: '198.51.100.57:5236',
+      managed: true,
+    });
+
+    const dmDigest = '0861c1e83c955ce176cb9159865c193d';
+    let workloadUnavailable = false;
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === '/api/monitor/570') {
+        return json({
+          code: 0,
+          data: { monitor: { id: 570, app: 'dm', name: 'dm-fixture', instance: '198.51.100.57:5236', status: 1, intervals: 60 }, params: [] },
+        });
+      }
+      if (pathname === '/api/apps/dm/define') {
+        return new Response('fallback', { status: 500 });
+      }
+      if (pathname === '/api/monitor/570/metrics/session_snapshot') {
+        return json({
+          code: 0,
+          data: {
+            id: 570, app: 'dm', metrics: 'session_snapshot', time: SAMPLE_TIME,
+            fields: [
+              { name: 'session_id', type: 1, label: true },
+              { name: 'database_name', type: 1, label: false },
+              { name: 'activity_state', type: 1, label: false },
+              { name: 'wait_kind', type: 1, label: false },
+              { name: 'duration_seconds', type: 0, label: false, unit: 's' },
+            ],
+            valueRows: [
+              { labels: { session_id: '281472703024296' }, values: [{ origin: '281472703024296' }, { origin: 'APP_SCHEMA' }, { origin: 'active' }, { origin: 'trx_wait' }, { origin: '12' }] },
+              { labels: { session_id: 'none' }, values: [{ origin: 'none' }, { origin: '' }, { origin: '' }, { origin: '' }, { origin: '0' }] },
+            ],
+          },
+        });
+      }
+      if (pathname === '/api/monitor/570/metrics/workload_rank') {
+        return json({
+          code: 0,
+          data: {
+            id: 570, app: 'dm', metrics: 'workload_rank', time: SAMPLE_TIME,
+            fields: [
+              { name: 'statement_id', type: 1, label: true },
+              { name: 'calls', type: 0, label: false },
+              { name: 'avg_time_ms', type: 0, label: false, unit: 'ms' },
+              { name: 'total_time_ms', type: 0, label: false, unit: 'ms' },
+            ],
+            valueRows: workloadUnavailable
+              ? [{ labels: { statement_id: 'unavailable' }, values: [{ origin: 'unavailable' }, { origin: '0' }, { origin: '0' }, { origin: '0' }] }]
+              : [
+                { labels: { statement_id: dmDigest }, values: [{ origin: dmDigest }, { origin: '188' }, { origin: '9.606' }, { origin: '1805.929' }] },
+                { labels: { statement_id: 'none' }, values: [{ origin: 'none' }, { origin: '0' }, { origin: '0' }, { origin: '0' }] },
+              ],
+          },
+        });
+      }
+      return new Response('nope', { status: 404 });
+    });
+
+    const client = new HertzBeatClient({ origin: 'http://127.0.0.1:1157', auth: { mode: 'token', token: 'fixture' }, request: mockFetch });
+    const direct = createDirectHertzBeatReader({ client, sourceId: 'default', bindings: () => [dmBinding], now: () => NOW });
+    const reader = createHertzBeatMetricReader(direct, () => NOW);
+    openBoundMetrics.mockResolvedValue({ binding: dmBinding, reauthorize: async () => true, reader });
+
+    const sessions = projectDatabaseSessions((await readDatabaseSnapshot(57, 'sessions')).rows);
+    expect(sessions).toEqual([
+      { id: 281472703024296, database: 'APP_SCHEMA', state: 'active', wait_kind: 'trx_wait', time_seconds: 12, query: null },
+    ]);
+
+    const topsql = projectDatabaseRanking((await readDatabaseSnapshot(57, 'topsql')).rows);
+    expect(topsql).toEqual([
+      expect.objectContaining({ id: dmDigest, sql_text: `指纹 ${dmDigest}`, execution_count: 188, avg_time_ms: 9.606, total_time_ms: 1805.929 }),
+    ]);
+
+    // When ENABLE_MONITOR=0 emits 'unavailable' sentinel, snapshot read fails closed.
+    workloadUnavailable = true;
+    await expect(readDatabaseSnapshot(57, 'topsql')).rejects.toThrow('SOURCE_UNAVAILABLE');
+
+    // Detail-page catalog hides session-snapshot and workload-rank.
+    const detailCatalog = await reader.catalog(dmBinding, async () => true);
+    expect(detailCatalog.groups.some((g) => g.id === 'session-snapshot')).toBe(false);
+    expect(detailCatalog.groups.some((g) => g.id === 'workload-rank')).toBe(false);
+  });
+
+  it('rejects raw SQL text or malformed statement fingerprints in projectDatabaseRanking', () => {
+    expect(() => projectDatabaseRanking([
+      { 'statement-id': 'SELECT * FROM users', calls: 5, 'avg-time-ms': 1, 'total-time-ms': 5 },
+    ])).toThrow('SOURCE_UNAVAILABLE');
+    expect(() => projectDatabaseRanking([
+      { 'statement-id': 'UPPERCASE1234', calls: 5, 'avg-time-ms': 1, 'total-time-ms': 5 },
+    ])).toThrow('SOURCE_UNAVAILABLE');
+    expect(() => projectDatabaseRanking([
+      { 'statement-id': 'short', calls: 5, 'avg-time-ms': 1, 'total-time-ms': 5 },
+    ])).toThrow('SOURCE_UNAVAILABLE');
+  });
 });

@@ -1,0 +1,154 @@
+[
+  {
+    "name": "session_snapshot",
+    "i18n": {
+      "zh-CN": "活跃会话快照",
+      "en-US": "Active session snapshot"
+    },
+    "priority": 92,
+    "fields": [
+      {
+        "field": "session_id",
+        "type": 1,
+        "label": true,
+        "i18n": {
+          "zh-CN": "会话 ID",
+          "en-US": "Session ID"
+        }
+      },
+      {
+        "field": "database_name",
+        "type": 1,
+        "label": false,
+        "i18n": {
+          "zh-CN": "数据库",
+          "en-US": "Database"
+        }
+      },
+      {
+        "field": "activity_state",
+        "type": 1,
+        "label": false,
+        "i18n": {
+          "zh-CN": "状态",
+          "en-US": "State"
+        }
+      },
+      {
+        "field": "wait_kind",
+        "type": 1,
+        "label": false,
+        "i18n": {
+          "zh-CN": "等待类型",
+          "en-US": "Wait type"
+        }
+      },
+      {
+        "field": "duration_seconds",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "持续时间",
+          "en-US": "Duration"
+        },
+        "unit": "s"
+      }
+    ],
+    "aliasFields": [
+      "session_id",
+      "database_name",
+      "activity_state",
+      "wait_kind",
+      "duration_seconds"
+    ],
+    "calculates": [
+      "session_id=session_id",
+      "database_name=database_name",
+      "activity_state=activity_state",
+      "wait_kind=wait_kind",
+      "duration_seconds=duration_seconds"
+    ],
+    "protocol": "jdbc",
+    "jdbc": {
+      "host": "^_^host^_^",
+      "port": "^_^port^_^",
+      "timeout": "^_^timeout^_^",
+      "username": "^_^username^_^",
+      "url": "^_^url^_^",
+      "platform": "dm",
+      "queryType": "multiRow",
+      "sql": "SELECT * FROM (\n  SELECT CAST(s.SESS_ID AS VARCHAR(32)) AS \"session_id\",\n         COALESCE(s.CURR_SCH, '') AS \"database_name\",\n         LOWER(COALESCE(s.STATE, 'active')) AS \"activity_state\",\n         CASE WHEN EXISTS (SELECT 1 FROM V$TRXWAIT w WHERE w.ID = s.TRX_ID) THEN 'trx_wait' ELSE '' END AS \"wait_kind\",\n         CASE WHEN DATEDIFF(SECOND, COALESCE(s.LAST_RECV_TIME, s.CREATE_TIME), COALESCE(cur.now_ts, SYS_EXTRACT_UTC(SYSTIMESTAMP))) > 0\n              THEN DATEDIFF(SECOND, COALESCE(s.LAST_RECV_TIME, s.CREATE_TIME), COALESCE(cur.now_ts, SYS_EXTRACT_UTC(SYSTIMESTAMP)))\n              ELSE 0 END AS \"duration_seconds\"\n    FROM V$SESSIONS s\n   CROSS JOIN (SELECT LAST_RECV_TIME AS now_ts FROM V$SESSIONS WHERE SESS_ID = SESSID()) cur\n   WHERE s.STATE = 'ACTIVE'\n     AND s.SESS_ID <> SESSID()\n     AND s.USER_NAME <> USER\n   ORDER BY \"duration_seconds\" DESC, s.SESS_ID\n   LIMIT 25\n) activity\nUNION ALL\nSELECT 'none', '', '', '', 0 FROM DUAL"
+    }
+  },
+  {
+    "name": "workload_rank",
+    "i18n": {
+      "zh-CN": "高耗时 SQL 排行",
+      "en-US": "SQL workload ranking"
+    },
+    "priority": 93,
+    "fields": [
+      {
+        "field": "statement_id",
+        "type": 1,
+        "label": true,
+        "i18n": {
+          "zh-CN": "语句指纹",
+          "en-US": "Statement fingerprint"
+        }
+      },
+      {
+        "field": "calls",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "调用次数",
+          "en-US": "Calls"
+        }
+      },
+      {
+        "field": "avg_time_ms",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "平均耗时",
+          "en-US": "Mean latency"
+        },
+        "unit": "ms"
+      },
+      {
+        "field": "total_time_ms",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "累计耗时",
+          "en-US": "Total latency"
+        },
+        "unit": "ms"
+      }
+    ],
+    "aliasFields": [
+      "statement_id",
+      "calls",
+      "avg_time_ms",
+      "total_time_ms"
+    ],
+    "calculates": [
+      "statement_id=statement_id",
+      "calls=calls",
+      "avg_time_ms=avg_time_ms",
+      "total_time_ms=total_time_ms"
+    ],
+    "protocol": "jdbc",
+    "jdbc": {
+      "host": "^_^host^_^",
+      "port": "^_^port^_^",
+      "timeout": "^_^timeout^_^",
+      "username": "^_^username^_^",
+      "url": "^_^url^_^",
+      "platform": "dm",
+      "queryType": "multiRow",
+      "sql": "SELECT * FROM (\n  SELECT LOWER(RAWTOHEX(MD5(TOP_SQL_TEXT))) AS \"statement_id\",\n         COUNT(*) AS \"calls\",\n         ROUND(AVG(TIME_USED) / 1000.0, 4) AS \"avg_time_ms\",\n         ROUND(SUM(TIME_USED) / 1000.0, 4) AS \"total_time_ms\"\n    FROM V$SQL_HISTORY\n   WHERE TOP_SQL_TEXT IS NOT NULL\n     AND TIME_USED >= 0\n     AND UPPER(TOP_SQL_TEXT) NOT LIKE '%V$SQL_HISTORY%'\n     AND UPPER(TOP_SQL_TEXT) NOT LIKE '%V$SESSIONS%'\n   GROUP BY LOWER(RAWTOHEX(MD5(TOP_SQL_TEXT)))\n   ORDER BY \"total_time_ms\" DESC, \"statement_id\"\n   LIMIT 10\n) workload\nUNION ALL\nSELECT CASE WHEN EXISTS (\n  SELECT 1 FROM SYS.\"V$DM_INI\" WHERE PARA_NAME = 'ENABLE_MONITOR' AND PARA_VALUE = '0'\n) THEN 'unavailable' ELSE 'none' END, 0, 0, 0 FROM DUAL"
+    }
+  }
+]

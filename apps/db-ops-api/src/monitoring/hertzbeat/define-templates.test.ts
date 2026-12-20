@@ -256,6 +256,25 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
     const slow = findMetric(doc, 'slow_query');
     expect(findField(slow, 'per_secs').i18n?.['zh-CN']).toBe('平均执行耗时');
     expect(findField(slow, 'cpu_secs').i18n?.['zh-CN']).toContain('（累计）');
+
+    const parsed = parseAppDefineGroups(doc, 'oracle')!;
+    const visibleIds = parsed
+      .filter((group) => group.visible && !HIDDEN_DISPLAY_GROUP_IDS.has(displayId(group.name)))
+      .map((group) => group.name);
+    expect(visibleIds).not.toContain('session_snapshot');
+    expect(visibleIds).not.toContain('workload_rank');
+    expect(visibleIds).not.toContain('slow_query');
+  });
+
+  it('keeps Dameng operational snapshot groups hidden from detail-page visible profile', () => {
+    const { doc } = loadDefine('dm');
+    const parsed = parseAppDefineGroups(doc, 'dm')!;
+    const visibleIds = parsed
+      .filter((group) => group.visible && !HIDDEN_DISPLAY_GROUP_IDS.has(displayId(group.name)))
+      .map((group) => group.name);
+    expect(visibleIds).toEqual(['basic', 'status', 'thread', 'database_size', 'instance_uptime']);
+    expect(visibleIds).not.toContain('session_snapshot');
+    expect(visibleIds).not.toContain('workload_rank');
   });
 
   it.each(['linux', 'ubuntu', 'centos'] as const)('fixes %s Mb/iops units and cumulative/since-boot labels', (app) => {
@@ -356,9 +375,11 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
       }
     }
 
-    const snapshotFiles: Array<{ app: 'mysql' | 'postgresql'; rel: string }> = [
+    const snapshotFiles: Array<{ app: 'mysql' | 'postgresql' | 'oracle' | 'dm'; rel: string }> = [
       { app: 'mysql', rel: 'deploy/hertzbeat/mysql-8.4/operational-snapshots.json' },
       { app: 'postgresql', rel: 'deploy/hertzbeat/postgresql/operational-snapshots.json' },
+      { app: 'oracle', rel: 'deploy/hertzbeat/oracle/operational-snapshots.json' },
+      { app: 'dm', rel: 'deploy/hertzbeat/dm/operational-snapshots.json' },
     ];
     for (const { app, rel } of snapshotFiles) {
       const specs = JSON.parse(readFileSync(resolve(repoRoot, rel), 'utf8')) as SnapshotSpec[];

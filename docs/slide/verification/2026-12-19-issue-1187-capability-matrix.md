@@ -3,21 +3,22 @@
 - **跟踪单**：GitHub Issue #1187（Backlog #8，分批升标，`Refs #1187`）
 - **验证基线**：
   - **批次 1（PR #1203，直连驱动 16/32）**：实机运行提交 `c32057d266ed88e086ab3087b40ff97fe45f8b55`（PR 分支快进至 `origin/main@9b0160006`）
-  - **批次 2（2026-12-20，HertzBeat v3 监控能力 +13/32，累计 29/32）**：实机运行提交 `eeb4ddc823896a8800f6833b5ea963e5c89bf0fd`（分支已变基至 `origin/main@9b72c9bde`，包含已合并的 PR #1210 与 PR #1211，其中 `native-display-catalog.ts` 与 `report-monitoring.ts` 已将 `oracle.performance.qps` 单位同步对齐为 `iops` 并附自动化测试覆盖）
-- **执行日期**：批次 1 为 2026-12-19；批次 2 为 2026-12-20（UTC+8）
-- **真实 LLM 调用轮次**：`0`（批次 1 注入 `globalThis.fetch` 拦截且禁用 LLM，实际拦截 `0` 次；批次 2 使用 `LLM_ENABLED=false`，实际调用 `0` 次）
+  - **批次 2（PR #1212，2026-12-20，HertzBeat v3 监控能力 +13/32，累计 29/32）**：实机运行提交 `eeb4ddc823896a8800f6833b5ea963e5c89bf0fd`（分支变基至 `origin/main@9b72c9bde`，包含已合并的 PR #1210 与 PR #1211，其中 `native-display-catalog.ts` 与 `report-monitoring.ts` 已将 `oracle.performance.qps` 单位同步对齐为 `iops` 并附自动化测试覆盖）
+  - **批次 3（2026-12-20，Oracle/Dameng 运行快照模板 + Oracle 告警闭环，+3/32，累计 32/32）**：基于 `origin/main@0a899f59bdaaef37a37c1fe75648e75d684e9485`，新增只读 `deploy/hertzbeat/oracle/operational-snapshots.json` 与 `deploy/hertzbeat/dm/operational-snapshots.json` 并内嵌至 `app-oracle.yml` / `app-dm.yml`，补齐 `native-display-catalog.ts` 与 `database-snapshots.ts` 支持并实机导入受控 HertzBeat 实例，完成 `(oracle, reports)`、`(dameng, reports)` 与 `(oracle, alerts)` 3 项剩余能力的真实全链路验收
+- **执行日期**：批次 1 为 2026-12-19；批次 2 与批次 3 为 2026-12-20（UTC+8）
+- **真实 LLM 调用轮次**：`0`（批次 1 注入 `globalThis.fetch` 拦截且禁用 LLM，实际拦截 `0` 次；批次 2 与批次 3 均使用 `LLM_ENABLED=false`，实际调用 `0` 次）
 - **脱敏说明**：本文仅使用逻辑资源名（`mysql-test`、`pg-test`、`oracle-test`、`dameng-test`），不包含真实数据库凭据、账号、容器名、服务名、私有监听端口、夹具表名、既有监控/规则 ID、JWT 令牌、Webhook 地址、私有内网 IP 或开发者本机路径；批次 1 受控原始结果与 `SHA256SUMS` 留存于外部受控证据目录 `outputs/issue-1187-acceptance-c32057d26/`（按质量门规则不入库）。
 
-## 1. 4 × 8 能力矩阵结果总览（29 / 32 `verified`，3 / 32 `declared`）
+## 1. 4 × 8 能力矩阵结果总览（32 / 32 `verified`，0 / 32 `declared`）
 
-仅当某类数据库的全部 8 项能力均为 `verified` 时，其顶层行级 `state` 才升标为 `verified`：当前 `mysql` 与 `postgresql` 均为 **8 / 8 `verified`**（行级 `state: 'verified'`），`dameng` 为 **7 / 8 `verified`**（行级 `state: 'declared'`），`oracle` 为 **6 / 8 `verified`**（行级 `state: 'declared'`）。历史只读兼容类型（`mongodb`、`redis`、`elasticsearch`）保持 `unsupported` 且 `creatable: false`。
+仅当某类数据库的全部 8 项能力均为 `verified` 时，其顶层行级 `state` 才升标为 `verified`：当前 `mysql`、`postgresql`、`oracle`、`dameng` 均已达到 **8 / 8 `verified`**（4 行行级 `state` 均为 `'verified'`，累计 **32 / 32 `verified`**）。历史只读兼容类型（`mongodb`、`redis`、`elasticsearch`）保持 `unsupported` 且 `creatable: false`。
 
 | `dbType` | `driver` | `connect` | `query` | `explain` | `writeApproval` | `metrics` | `health` | `alerts` | `reports` | 行级 `state` | 证据来源 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `mysql` | `mysql2` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | 批次 1：`c32057d26` 隔离 `mysql:8.4`（8.4.13，6/6 PASS）+ `approval-service.mysql.test.ts`（7/7）+ 阶段 3（13/13）；批次 2：`eeb4ddc82` 真实 HertzBeat v3 全链路（12/12 组指标 + 历史 + 健康 + 真实告警同步与关联 + 4/4 类报表含 `slow_query`） |
 | `postgresql` | `pg` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | 批次 1：`c32057d26` 隔离 `postgres:16-alpine`（16.16，4/4 PASS）+ 阶段 3（12/12）；批次 2：`eeb4ddc82` 真实 HertzBeat v3 全链路（18/18 组指标 + 历史 + 健康 + 真实触发/已恢复告警 + 4/4 类报表含 `slow_query`） |
-| `oracle` | `oracledb` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `declared` | `declared` | `declared` | 批次 1：阶段 3 校验和证据（11.2.0.4.0 + Thick 19.16，11/11 + 5/5）；批次 2：`eeb4ddc82` 真实 Oracle 11.2.0.4.0 只读直连复测（Thick 19.19）+ 临时监控任务（已清理）HertzBeat v3 实测 16/16 组指标、历史与健康；`alerts` 缺真实告警事件样本，`reports` 缺 `slow_query` 快照模板（`SOURCE_NOT_COLLECTED`） |
-| `dameng` | `dmdb` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `declared` | `declared` | 批次 1：`c32057d26` 隔离 DM8（8.1.3.62，4/4 PASS）+ 阶段 3（9/9 + 5/5）；批次 2：`eeb4ddc82` 只读直连复测 + 真实 HertzBeat v3 全链路（5/5 组指标 + 历史 + 健康 + 真实已恢复告警同步与关联）；`reports` 3/4 通过，缺 `slow_query` 快照模板（`SOURCE_NOT_COLLECTED`） |
+| `oracle` | `oracledb` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | 批次 1：阶段 3 校验和证据（11.2.0.4.0 + Thick 19.16，11/11 + 5/5）；批次 2：`eeb4ddc82` 只读直连复测（Thick 19.19）+ 16/16 组指标、历史与健康；批次 3：`0a899f59b` 基线新增只读 `operational-snapshots.json`，实测 `/sessions`、`/topsql`（10 条 `sql_id` 指纹）、4/4 类报表含 `slow_query`（HTML/JSON 下载），及受控非飞书 `oracle.sessions.total` 告警 `firing` → `resolved`（`clear`）全闭环 |
+| `dameng` | `dmdb` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | `verified` | 批次 1：`c32057d26` 隔离 DM8（8.1.3.62，4/4 PASS）+ 阶段 3（9/9 + 5/5）；批次 2：`eeb4ddc82` 只读直连复测 + 5/5 组指标、历史、健康与真实已恢复告警关联；批次 3：`0a899f59b` 基线新增只读 `operational-snapshots.json`，实测 `/sessions`、`/topsql`（10 条 MD5 语句指纹）及 4/4 类报表含 `slow_query`（HTML/JSON 下载） |
 
 ## 2. 批次 1：`c32057d26` 隔离实机验证（MySQL / PostgreSQL / Dameng 直连驱动）
 
@@ -90,29 +91,38 @@
 - **`dameng-test`（Dameng DM8 `8.1.3.62`）**：
   - 当前工作树直接通过 `dmdb` 面向 `dameng-test` 执行只读验证：`detectVersion` 返回 `8.1.3.62`，`SELECT 1 FROM DUAL` 与受控只读验收夹具表查询、`getExplainPlan` / `getExplainPlanJson`（`db_type: "dameng"`）、`listDatabases` 与 `getSchemaObjects` 全部通过，释放后无内存连接残留。
 
-## 5. 仍保持 `declared` 的 3 项能力与关闭 #1187 条件
+## 5. 批次 3：Oracle / Dameng 运行快照模板与 Oracle 告警闭环（+3 / 32 → 32 / 32 `verified`）
 
-| `(dbType, capability)` | 当前状态 | 保持 `declared` 的具体原因 |
+### 5.1 模板与快照能力补齐
+
+- **只读运行快照规范**：新增 `deploy/hertzbeat/oracle/operational-snapshots.json`（基于 `v$session` 与 `v$sqlstats` 采集 `session_snapshot` 与 `workload_rank`，使用 13 位小写 `sql_id` 指纹、不采集原始 SQL 文本、`ROWNUM <= 25` / `ROWNUM <= 10` 有界返回、含 `'none'` 空哨兵）与 `deploy/hertzbeat/dm/operational-snapshots.json`（基于 `V$SESSIONS`、`V$TRXWAIT` 与 `V$SQL_HISTORY` 采集 `session_snapshot` 与 `workload_rank`，使用 32 位十六进制 MD5 指纹、不采集原始 SQL 文本、以当前会话同源时钟计算持续时长、`LIMIT 25` / `LIMIT 10` 有界返回、在 `ENABLE_MONITOR=0` 时输出 `'unavailable'` 哨兵）。
+- **版本化模板与静态目录**：将上述 `session_snapshot`（priority `92`）与 `workload_rank`（priority `93`）内嵌至 `deploy/hertzbeat/define/app-oracle.yml` 与 `deploy/hertzbeat/define/app-dm.yml`，并在 `native-display-catalog.ts` 为 `oracle` 与 `dm` 接入 `operationalSnapshotGroups`，同时在 `database-snapshots.ts` 中对 Oracle SQL `NULL` 空字符串字段做安全归一化并放行 Oracle 13 位 `sql_id` 与达梦 32 位十六进制 MD5 语句指纹（继续拒绝任意原始 SQL 文本）。
+- **实机导入与隔离采集验证**：先备份既有运行模板，再通过 `PUT /api/apps/define/yml` 将更新后的 `app-oracle.yml` 与 `app-dm.yml` 导入受控真实 HertzBeat 实例（均返回 `HTTP 200 / code: 0`）。既有 `oracle-test` 与 `dameng-test` 监控任务均保持 `status=up`，完整采集周期内 `session_snapshot`（Oracle 4ms、Dameng 15ms）与 `workload_rank`（Oracle 9ms、Dameng 17ms）均成功入库。
+
+### 5.2 剩余 3 项能力实机验收结果（+3 / 32 升标）
+
+使用全新隔离临时 `mysql:8.4` 平台库与生产模式临时 Slide API（`NODE_ENV=production`、`DOTENV_CONFIG_PATH=/dev/null`、`LLM_ENABLED=false`），以只读方式将 `oracle-test` 与 `dameng-test` 在线监控任务认领入临时平台库（显示主机采用 RFC 5737 TEST-NET-2 示例地址）：
+
+| `(dbType, capability)` | 实机验收结果 | 关键证据 |
 | --- | --- | --- |
-| `(oracle, alerts)` | `declared` | `alert-rule-bindings` 校验与既有 `oracle.availability` 规则的 `assertAlertRule` 已通过，但在不修改既有规则与不向共享 HertzBeat 注入持久化告警记录的约束下，尚无真实 Oracle `firing`/`resolved` 告警事件供端到端关联验证。 |
-| `(oracle, reports)` | `declared` | `health`、`performance`、`capacity` 3 类报表已实时通过（`origin/main@9b72c9bde` 中 PR #1210 已同步对齐 `oracle.performance.qps` 的 `iops` 单位）；第 4 类 `slow_query` 报表依赖 `readDatabaseSnapshot(..., 'topsql')`（`workload_rank` 采集组），`deploy/hertzbeat/` 与 `native-display-catalog.ts` 尚未提供 Oracle `operational-snapshots.json` 模板（返回 `SOURCE_NOT_COLLECTED`）。 |
-| `(dameng, reports)` | `declared` | `health`、`performance`、`capacity` 3 类报表已实时通过；第 4 类 `slow_query` 报表同样缺少 Dameng `operational-snapshots.json`（`workload_rank` 采集组），返回 `SOURCE_NOT_COLLECTED`。 |
+| `(oracle, reports)` | **PASS → `verified`** | `GET /api/database/instances/:id/sessions` 返回 `200`（`x-slide-query-source: monitoring-oracle`）；`GET /api/database/instances/:id/topsql` 返回 `200`（10 条真实 Oracle `sql_id` 指纹记录，按累计耗时降序，无原始 SQL 文本）；`GET /api/resources/instance/:id/hertzbeat/metrics` 仍隐藏 `session-snapshot` 与 `workload-rank`（16 个可见组），直探返回 `400 HERTZBEAT_METRIC_UNAVAILABLE`；`POST /api/reports/generate` 全部 4 类报表（`health`、`performance`、`capacity` 均 `monitoring.status: "available"`，`slow_query` `read_issue: null` 且 `slow_queries_count: 10`）均 `200 completed` 且 HTML/JSON 下载正常。 |
+| `(dameng, reports)` | **PASS → `verified`** | `GET /api/database/instances/:id/sessions` 返回 `200`（`x-slide-query-source: monitoring-dm`）；`GET /api/database/instances/:id/topsql` 返回 `200`（10 条真实 DM8 MD5 语句指纹记录，按累计耗时降序，无原始 SQL 文本）；`GET /api/resources/instance/:id/hertzbeat/metrics` 仍隐藏 `session-snapshot` 与 `workload-rank`（5 个可见组），直探返回 `400 HERTZBEAT_METRIC_UNAVAILABLE`；`POST /api/reports/generate` 全部 4 类报表（`health`、`performance`、`capacity` 均 `monitoring.status: "available"`，`slow_query` `read_issue: null` 且 `slow_queries_count: 10`）均 `200 completed` 且 HTML/JSON 下载正常。 |
+| `(oracle, alerts)` | **PASS → `verified`** | 核对既有通知策略仅匹配特定值班标签且 `filterAll=false` 后，为 `oracle-test` 监控任务创建 1 条不带值班通知标签的临时 `oracle.sessions.total`（`total_sessions.count > 0`）告警规则，通过 `PUT /api/monitoring/hertzbeat/alert-rule-bindings` 绑定并经 `assertAlertRule` 与动态事件同步校验：实时捕获 `firing` 告警，验证 `GET /api/monitoring/hertzbeat/events`（`upstreamStatus: "fresh"`、`scanStatus: "complete"`）、告警详情 `200`、聚合组详情 `200`、按资源时间窗查询（`200, total=1`）及 `POST /api/resources/instance/hertzbeat/monitoring-summary` 返回 `alert: "firing"`；随后调高阈值等待真实恢复，验证告警详情转为 `resolved`（含 `endedAt`）且 `monitoring-summary` 恢复 `alert: "clear"`。全程确认 **0 条飞书通知发送**，结束后在 `finally` 中删除临时告警规则并清理测试产生的临时告警组，HertzBeat 告警规则数、通知策略数与历史告警记录数恢复原状，临时 `mysql:8.4` 容器已 `docker rm -f -v` 销毁清零。 |
 
-### 关闭 #1187 的剩余前置工作
+### 5.3 适用边界与说明
 
-1. 在独立可控的 HertzBeat 测试实例上为 `oracle-test` 配置并触发/恢复至少 1 条真实告警（如 `oracle.sessions.total` 或 `oracle.availability`），端到端验证事件同步、关联与恢复闭环后再升标 `(oracle, alerts)`。
-2. 明确产品决策：为 Oracle 与 Dameng 补充 `operational-snapshots.json`（`session_snapshot` / `workload_rank`）并实机验证 `slow_query` 报表与 `/sessions`、`/topsql` 接口，或显式界定两类库的 `reports` 验收边界；完成后再升标 `(oracle, reports)` 与 `(dameng, reports)` 及两行顶层 `state`。
-3. 32 / 32 全部确认并经协调方复核后再关闭 `#1187`。
+- 当前 4 类可新建数据库（`mysql`、`postgresql`、`oracle`、`dameng`）全部 **32 / 32** 能力单元格已实机验证通过并升标为 `verified`，历史只读兼容类型（`mongodb`、`redis`、`elasticsearch`）保持 `unsupported` 且 `creatable: false`。
+- Oracle 已验证版本边界仍为 **Oracle 11.2.0.4.0（`oracledb` Thick 模式）**；11g Thin 模式受驱动限制保持显式拦截，Oracle 19c+ / 21c+ 实机验证仍另案跟踪。
 
 ## 6. 可复现静态与单测检查命令
 
 ```bash
-pnpm --filter slide-api exec vitest run tests/adapter-capability-matrix.test.ts src/contracts/public-api.test.ts src/security/approval-execution-authorizer.test.ts src/instance-database-service.test.ts
+pnpm --filter slide-api exec vitest run tests/adapter-capability-matrix.test.ts src/monitoring/hertzbeat/define-templates.test.ts src/monitoring/hertzbeat/internal-reads.test.ts src/monitoring/hertzbeat/direct-reader.test.ts src/instance-query-routes.test.ts src/contracts/public-api.test.ts
 pnpm --filter slide-api typecheck
 pnpm --filter slide-frontend typecheck
 pnpm contracts:check
 pnpm qualification:matrix
-pnpm exec oxlint apps/db-ops-api/src/adapters/capability-matrix.ts apps/db-ops-api/tests/adapter-capability-matrix.test.ts
+pnpm exec oxlint apps/db-ops-api/src/adapters/capability-matrix.ts apps/db-ops-api/tests/adapter-capability-matrix.test.ts apps/db-ops-api/src/monitoring/hertzbeat/database-snapshots.ts apps/db-ops-api/src/monitoring/hertzbeat/native-display-catalog.ts apps/db-ops-api/src/monitoring/hertzbeat/define-templates.test.ts apps/db-ops-api/src/monitoring/hertzbeat/internal-reads.test.ts
 pnpm ci:source-policy origin/main HEAD
 node scripts/ci/check-secrets.mjs --base origin/main
 ```

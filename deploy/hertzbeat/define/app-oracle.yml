@@ -935,3 +935,155 @@ metrics:
       queryType: oneRow
       sql: "SELECT FLOOR((SYSDATE - STARTUP_TIME) * 86400) AS \"uptime_seconds\" FROM SYS.V_$INSTANCE"
       url: ^_^url^_^
+
+  # Slide supplement from deploy/hertzbeat/oracle/operational-snapshots.json (session_snapshot)
+  - name: session_snapshot
+    priority: 92
+    i18n:
+      zh-CN: 活跃会话快照
+      en-US: Active session snapshot
+    fields:
+      - field: session_id
+        type: 1
+        label: true
+        i18n:
+          zh-CN: 会话 ID
+          en-US: Session ID
+      - field: database_name
+        type: 1
+        label: false
+        i18n:
+          zh-CN: 数据库
+          en-US: Database
+      - field: activity_state
+        type: 1
+        label: false
+        i18n:
+          zh-CN: 状态
+          en-US: State
+      - field: wait_kind
+        type: 1
+        label: false
+        i18n:
+          zh-CN: 等待类型
+          en-US: Wait type
+      - field: duration_seconds
+        type: 0
+        label: false
+        unit: s
+        i18n:
+          zh-CN: 持续时间
+          en-US: Duration
+    aliasFields:
+      - session_id
+      - database_name
+      - activity_state
+      - wait_kind
+      - duration_seconds
+    calculates:
+      - session_id=session_id
+      - database_name=database_name
+      - activity_state=activity_state
+      - wait_kind=wait_kind
+      - duration_seconds=duration_seconds
+    protocol: jdbc
+    jdbc:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      platform: oracle
+      username: ^_^username^_^
+      password: ^_^password^_^
+      database: ^_^database^_^
+      timeout: ^_^timeout^_^
+      reuseConnection: ^_^reuseConnection^_^
+      queryType: multiRow
+      sql: |-
+        SELECT * FROM (
+          SELECT TO_CHAR(s.sid) AS "session_id",
+                 COALESCE(s.schemaname, sys_context('USERENV', 'DB_NAME'), '') AS "database_name",
+                 LOWER(s.status) AS "activity_state",
+                 CASE WHEN s.wait_class = 'Idle' THEN '' ELSE COALESCE(s.wait_class, '') END AS "wait_kind",
+                 CASE WHEN s.last_call_et > 0 THEN s.last_call_et ELSE 0 END AS "duration_seconds"
+            FROM v$session s
+           WHERE s.type = 'USER'
+             AND s.username IS NOT NULL
+             AND s.status = 'ACTIVE'
+             AND s.sid <> TO_NUMBER(sys_context('USERENV', 'SID'))
+             AND s.username <> sys_context('USERENV', 'SESSION_USER')
+           ORDER BY s.last_call_et DESC, s.sid
+        ) WHERE ROWNUM <= 25
+        UNION ALL
+        SELECT 'none', '', '', '', 0 FROM DUAL
+      url: ^_^url^_^
+
+  # Slide supplement from deploy/hertzbeat/oracle/operational-snapshots.json (workload_rank)
+  - name: workload_rank
+    priority: 93
+    i18n:
+      zh-CN: 高耗时 SQL 排行
+      en-US: SQL workload ranking
+    fields:
+      - field: statement_id
+        type: 1
+        label: true
+        i18n:
+          zh-CN: 语句指纹
+          en-US: Statement fingerprint
+      - field: calls
+        type: 0
+        label: false
+        i18n:
+          zh-CN: 调用次数
+          en-US: Calls
+      - field: avg_time_ms
+        type: 0
+        label: false
+        unit: ms
+        i18n:
+          zh-CN: 平均耗时
+          en-US: Mean latency
+      - field: total_time_ms
+        type: 0
+        label: false
+        unit: ms
+        i18n:
+          zh-CN: 累计耗时
+          en-US: Total latency
+    aliasFields:
+      - statement_id
+      - calls
+      - avg_time_ms
+      - total_time_ms
+    calculates:
+      - statement_id=statement_id
+      - calls=calls
+      - avg_time_ms=avg_time_ms
+      - total_time_ms=total_time_ms
+    protocol: jdbc
+    jdbc:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      platform: oracle
+      username: ^_^username^_^
+      password: ^_^password^_^
+      database: ^_^database^_^
+      timeout: ^_^timeout^_^
+      reuseConnection: ^_^reuseConnection^_^
+      queryType: multiRow
+      sql: |-
+        SELECT * FROM (
+          SELECT sql_id AS "statement_id",
+                 executions AS "calls",
+                 ROUND(elapsed_time / 1000 / executions, 4) AS "avg_time_ms",
+                 ROUND(elapsed_time / 1000, 4) AS "total_time_ms"
+            FROM v$sqlstats
+           WHERE sql_id IS NOT NULL
+             AND executions > 0
+             AND elapsed_time >= 0
+             AND UPPER(sql_text) NOT LIKE '%V$SQLSTATS%'
+             AND UPPER(sql_text) NOT LIKE '%V$SESSION%'
+           ORDER BY elapsed_time DESC, sql_id
+        ) WHERE ROWNUM <= 10
+        UNION ALL
+        SELECT 'none', 0, 0, 0 FROM DUAL
+      url: ^_^url^_^
