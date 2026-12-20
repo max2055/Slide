@@ -87,6 +87,7 @@ describe.skipIf(!enabled)('MAX-375 real PostgreSQL read-only wrapping', () => {
       id: 37501,
       name: 'pg-test',
       db_type: 'postgresql',
+      config: { database: config!.database },
       pgClient: client,
     });
   }
@@ -169,8 +170,8 @@ describe.skipIf(!enabled)('MAX-375 real PostgreSQL read-only wrapping', () => {
     const plain = await sqlExecutor.executeSql(37501, 'SELECT 1;');
     expect(plain).toMatchObject({ success: true, rowCount: 1, truncated: false });
 
-    const owned = await sqlExecutor.executeSql(37501, 'SELECT id FROM probe WHERE id <= 2 ORDER BY id -- note;', {
-      database: schema,
+    const owned = await sqlExecutor.executeSql(37501, `SELECT id FROM ${quoteIdent(schema)}.probe WHERE id <= 2 ORDER BY id -- note;`, {
+      database: config!.database,
       timeoutMs: 5_000,
     });
     expect(owned).toMatchObject({ success: true, truncated: false, rowCount: 2 });
@@ -241,8 +242,8 @@ describe.skipIf(!enabled)('MAX-375 real PostgreSQL read-only wrapping', () => {
     const client = await open();
     bind(client);
     const pid = await backendPid(client);
-    const result = await sqlExecutor.executeSql(37501, 'SELECT id FROM probe ORDER BY id;', {
-      database: schema,
+    const result = await sqlExecutor.executeSql(37501, `SELECT id FROM ${quoteIdent(schema)}.probe ORDER BY id;`, {
+      database: config!.database,
       timeoutMs: 5_000,
     });
     expect(result).toMatchObject({ success: true, rowCount: 1000, truncated: true });
@@ -258,11 +259,12 @@ describe.skipIf(!enabled)('MAX-375 real PostgreSQL read-only wrapping', () => {
     const client = await open();
     bind(client);
     const pid = await backendPid(client);
+    const table = `${quoteIdent(schema)}.probe`;
     const started = Date.now();
     const timedOut = await sqlExecutor.executeSql(
       37501,
-      'SELECT count(*) FROM probe a, probe b, probe c, probe d WHERE a.id <= 100 AND b.id <= 100 AND c.id <= 100 AND d.id <= 100',
-      { database: schema, timeoutMs: 200 },
+      `SELECT count(*) FROM ${table} a, ${table} b, ${table} c, ${table} d WHERE a.id <= 100 AND b.id <= 100 AND c.id <= 100 AND d.id <= 100`,
+      { database: config!.database, timeoutMs: 200 },
     );
     const elapsed = Date.now() - started;
     expect(timedOut.success).toBe(false);
@@ -271,8 +273,8 @@ describe.skipIf(!enabled)('MAX-375 real PostgreSQL read-only wrapping', () => {
     expect(await count(schema)).toBe(1001);
     expect(await witnessActivity(pid)).toEqual({ state: 'idle', openXact: false });
 
-    const next = await sqlExecutor.executeSql(37501, 'SELECT count(*) FROM probe;', {
-      database: schema,
+    const next = await sqlExecutor.executeSql(37501, `SELECT count(*) FROM ${table};`, {
+      database: config!.database,
       timeoutMs: 5_000,
     });
     expect(next).toMatchObject({ success: true, rowCount: 1 });
@@ -285,19 +287,20 @@ describe.skipIf(!enabled)('MAX-375 real PostgreSQL read-only wrapping', () => {
     const client = await open();
     bind(client);
     const pid = await backendPid(client);
+    const table = `${quoteIdent(schema)}.probe`;
     mocks.authorizeApproval.mockResolvedValue(false);
-    const write = await sqlExecutor.executeSql(37501, "DELETE FROM probe WHERE id = 1", {
-      database: schema,
+    const write = await sqlExecutor.executeSql(37501, `DELETE FROM ${table} WHERE id = 1`, {
+      database: config!.database,
       approvalGrant: { approvalRequestId: 375, reviewerId: 2, operationId: 'max375-write' },
     });
-    expect(write.success).toBe(false);
-    const multi = await sqlExecutor.executeSql(37501, 'SELECT 1; DELETE FROM probe', {
-      database: schema,
+    expect(write).toMatchObject({ success: false, error: 'SQL_APPROVAL_REQUIRED_UNCLASSIFIED' });
+    const multi = await sqlExecutor.executeSql(37501, `SELECT 1; DELETE FROM ${table}`, {
+      database: config!.database,
       approvalGrant: { approvalRequestId: 375, reviewerId: 2, operationId: 'max375-multi' },
     });
     expect(multi).toMatchObject({ success: false, error: 'SQL_STATEMENT_NOT_ALLOWED_MULTI_STATEMENT' });
-    const splitByCr = await sqlExecutor.executeSql(37501, 'SELECT 1 -- note\r; DELETE FROM probe', {
-      database: schema,
+    const splitByCr = await sqlExecutor.executeSql(37501, `SELECT 1 -- note\r; DELETE FROM ${table}`, {
+      database: config!.database,
       timeoutMs: 5_000,
     });
     expect(splitByCr).toMatchObject({ success: false, error: 'SQL_STATEMENT_NOT_ALLOWED_MULTI_STATEMENT' });
@@ -308,5 +311,26 @@ describe.skipIf(!enabled)('MAX-375 real PostgreSQL read-only wrapping', () => {
     expect(mocks.beginIntent).not.toHaveBeenCalled();
     expect(mocks.auditSql).not.toHaveBeenCalled();
     expect(await witnessActivity(pid)).toEqual({ state: 'idle', openXact: false });
+  });
+
+  it('fails closed when context.database differs from the bound PostgreSQL database', async () => {
+    const schema = await ownedProbe();
+    const client = await open();
+    bind(client);
+    const pid = await backendPid(client);
+    const mismatchedDb = `${config!.database}_other`;
+    const result = await sqlExecutor.executeSql(37501, `SELECT id FROM ${quoteIdent(schema)}.probe WHERE id = 1;`, {
+      database: mismatchedDb,
+      timeoutMs: 5_000,
+    });
+    expect(result).toMatchObject({
+      success: false,
+      executionState: 'not_started',
+    });
+    expect(result.error).toContain(`"${config!.database}"`);
+    expect(result.error).toContain(`"${mismatchedDb}"`);
+    expect(await witnessActivity(pid)).toEqual({ state: 'idle', openXact: false });
+    expect(mocks.beginIntent).not.toHaveBeenCalled();
+    expect(mocks.auditSql).not.toHaveBeenCalled();
   });
 });
