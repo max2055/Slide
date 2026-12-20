@@ -5,22 +5,30 @@ export interface AdapterCapabilityRow { dbType: DatabaseType; driver: string | n
 
 // Verification record (sanitized, Refs #1187):
 // See docs/slide/verification/2026-12-19-issue-1187-capability-matrix.md.
-// - mysql, postgresql, dameng: direct-driver cells (connect, query, explain, writeApproval)
-//   verified live on origin/main@c32057d26 against isolated ephemeral containers
-//   (MySQL 8.4.13, PostgreSQL 16.16, Dameng DM8 Pack1 / 8.1.3.62), plus Stage 3 (#1151 / PR #1153).
-// - oracle: direct-driver cells reused from checksummed Stage 3 (#1151 / PR #1153 @ cc0afea67
-//   and supplemental default-write @ 4e183e4fc) on Oracle 11.2.0.4.0 via oracledb Thick 19.16.0.0.0,
-//   with zero diff in Oracle SQL/approval/driver code or driver lockfile entries through c32057d26.
-// - metrics, health, alerts, reports: remain 'declared' across all four engines pending live
-//   per-database end-to-end verification against the HertzBeat v3 in-process client (PR #1177-#1183).
-const directVerifiedCapabilities: Record<AdapterCapability, CapabilityState> = {
+// - Batch 1 (PR #1203, c32057d26): direct-driver cells (connect, query, explain, writeApproval)
+//   verified live across mysql (8.4.13), postgresql (16.16), dameng (DM8 Pack1 / 8.1.3.62), and
+//   oracle (11.2.0.4.0 via oracledb Thick 19.16 from checksummed Stage 3 #1151 / PR #1153; read-only
+//   connect/query/explain also re-verified live on eeb4ddc82 via oracledb Thick 19.19 and dmdb).
+// - Batch 2 (2026-12-20, eeb4ddc82): live HertzBeat v3 in-process client verification against a real
+//   HertzBeat instance and ephemeral Slide platform MySQL 8.4 DB:
+//   - mysql & postgresql: metrics, health, alerts, and all 4 report types (health/performance/capacity/slow_query)
+//     verified live -> 8/8 capabilities 'verified', top-level row state promoted to 'verified'.
+//   - dameng: metrics, health, and alerts (real resolved dm.availability alert + assertAlertRule) verified live;
+//     reports remains 'declared' (3/4 health/performance/capacity available; slow_query returns
+//     SOURCE_NOT_COLLECTED because deploy/hertzbeat/ lacks dm operational-snapshots.json / workload_rank).
+//   - oracle: metrics (16/16 visible groups, core latest/history, capacity) and health verified live against
+//     Oracle 11.2.0.4.0 via a disposable monitor deleted in finally; alerts remains 'declared' (alert-rule-bindings
+//     and assertAlertRule on oracle.availability passed, but 0 live Oracle alert occurrences existed to verify
+//     end-to-end occurrence correlation); reports remains 'declared' (3/4 health/performance/capacity available;
+//     slow_query returns SOURCE_NOT_COLLECTED because deploy/hertzbeat/ lacks oracle operational-snapshots.json).
+const allVerifiedCapabilities: Record<AdapterCapability, CapabilityState> = {
   connect: 'verified',
   query: 'verified',
   explain: 'verified',
-  metrics: 'declared',
-  health: 'declared',
-  alerts: 'declared',
-  reports: 'declared',
+  metrics: 'verified',
+  health: 'verified',
+  alerts: 'verified',
+  reports: 'verified',
   writeApproval: 'verified',
 };
 
@@ -28,34 +36,41 @@ const implemented: AdapterCapabilityRow[] = [
   {
     dbType: 'mysql',
     driver: 'mysql2',
-    state: 'declared',
+    state: 'verified',
     creatable: true,
-    capabilities: { ...directVerifiedCapabilities },
-    reason: 'connect/query/explain/writeApproval verified on MySQL 8.4.13; HertzBeat-backed metrics/health/alerts/reports remain declared pending live v3 E2E.',
+    capabilities: { ...allVerifiedCapabilities },
+    reason: 'All 8 capabilities verified live on MySQL 8.4 (direct driver on 8.4.13; HertzBeat v3 metrics, health, alerts, and all 4 report types including slow_query on eeb4ddc82).',
   },
   {
     dbType: 'postgresql',
     driver: 'pg',
-    state: 'declared',
+    state: 'verified',
     creatable: true,
-    capabilities: { ...directVerifiedCapabilities },
-    reason: 'connect/query/explain/writeApproval verified on PostgreSQL 16.16; HertzBeat-backed metrics/health/alerts/reports remain declared pending live v3 E2E.',
+    capabilities: { ...allVerifiedCapabilities },
+    reason: 'All 8 capabilities verified live on PostgreSQL 16 (direct driver on 16.16; HertzBeat v3 metrics, health, firing/resolved alerts, and all 4 report types including slow_query on eeb4ddc82).',
   },
   {
     dbType: 'oracle',
     driver: 'oracledb',
     state: 'declared',
     creatable: true,
-    capabilities: { ...directVerifiedCapabilities },
-    reason: 'connect/query/explain/writeApproval verified on Oracle 11.2.0.4.0 (oracledb Thick 19.16; 11g Thin unsupported); 19c+ and HertzBeat-backed cells remain declared.',
+    capabilities: {
+      ...allVerifiedCapabilities,
+      alerts: 'declared',
+      reports: 'declared',
+    },
+    reason: 'Direct driver (connect/query/explain/writeApproval on Oracle 11.2.0.4.0 Thick; 11g Thin unsupported, 19c+ declared) and HertzBeat v3 metrics/health verified live; alerts (0 live occurrences) and reports (slow_query SOURCE_NOT_COLLECTED without operational-snapshots template) remain declared.',
   },
   {
     dbType: 'dameng',
     driver: 'dmdb',
     state: 'declared',
     creatable: true,
-    capabilities: { ...directVerifiedCapabilities },
-    reason: 'connect/query/explain/writeApproval verified on Dameng DM8 Pack1 (8.1.3.62); HertzBeat-backed metrics/health/alerts/reports remain declared pending live v3 E2E.',
+    capabilities: {
+      ...allVerifiedCapabilities,
+      reports: 'declared',
+    },
+    reason: 'Direct driver (connect/query/explain/writeApproval on DM8 8.1.3.62) and HertzBeat v3 metrics/health/alerts verified live; reports remains declared (health/performance/capacity verified, slow_query SOURCE_NOT_COLLECTED without operational-snapshots template).',
   },
 ];
 const unsupported: AdapterCapabilityRow[] = ['mongodb', 'redis', 'elasticsearch'].map((dbType) => ({ dbType: dbType as DatabaseType, driver: null, state: 'unsupported', creatable: false, capabilities: { connect: 'unsupported', query: 'unsupported', explain: 'unsupported', metrics: 'unsupported', health: 'unsupported', alerts: 'unsupported', reports: 'unsupported', writeApproval: 'unsupported' }, reason: 'No complete adapter, collector, approval path, and integration evidence are available.' }));
