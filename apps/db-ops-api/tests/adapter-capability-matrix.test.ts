@@ -44,21 +44,14 @@ describe('adapter capability matrix', () => {
       {
         dbType: 'oracle',
         driver: 'oracledb',
-        state: 'declared',
-        capabilities: {
-          ...expectedAllVerified,
-          alerts: 'declared',
-          reports: 'declared',
-        },
+        state: 'verified',
+        capabilities: expectedAllVerified,
       },
       {
         dbType: 'dameng',
         driver: 'dmdb',
-        state: 'declared',
-        capabilities: {
-          ...expectedAllVerified,
-          reports: 'declared',
-        },
+        state: 'verified',
+        capabilities: expectedAllVerified,
       },
     ];
 

@@ -564,11 +564,19 @@ export class InstanceDetailPage extends LitElement {
       <app-empty-state .title=${titles[state]} .description=${descriptions[state]}></app-empty-state>
     </div></app-card>`;
   }
+  private _isMonitoringQuerySource(source: string | undefined): boolean {
+    return Boolean(source?.startsWith('monitoring-'));
+  }
   private _renderQueryProvenance(kind: 'topsql' | 'sessions') {
     const read = this.queryReads[kind];
-    if (read.source?.startsWith('monitoring-')) return html`<p class="empty-desc">
+    if (this._isMonitoringQuerySource(read.source)) {
+      const scope = read.source === 'monitoring-oracle' || read.source === 'monitoring-dm'
+        ? '当前实例'
+        : '当前库';
+      return html`<p class="empty-desc">
       采集时间 ${evidenceTime(read.observedAt ? new Date(read.observedAt).toISOString() : null)} ·
-      ${kind === 'sessions' ? '当前库活跃会话快照，最多 25 条' : '当前库按语句指纹归并，按累计耗时排序'} </p>`;
+      ${kind === 'sessions' ? `${scope}活跃会话快照，最多 25 条` : `${scope}按语句指纹归并，按累计耗时排序`} </p>`;
+    }
     const sources: Record<string, string> = { 'mysql-performance-schema': 'MySQL performance_schema', 'mysql-slow-log': 'MySQL mysql.slow_log', 'pg-stat-statements': 'PostgreSQL pg_stat_statements', 'oracle-sqlarea': 'Oracle V$SQLAREA', 'dameng-sql-history': '达梦 V$SQL_HISTORY' };
     const sessionSources: Record<string, string> = { mysql: 'MySQL PROCESSLIST', postgresql: 'PostgreSQL pg_stat_activity', oracle: 'Oracle V$SESSION', dameng: '达梦 V$SESSIONS' };
     const source = kind === 'topsql' ? sources[read.source!] : sessionSources[this.instance?.db_type ?? ''];
@@ -1048,7 +1056,7 @@ export class InstanceDetailPage extends LitElement {
   }
   private _renderTopSQL() {
     if (this._queryState('topsql') !== 'success') return this._renderQueryState('topsql');
-    if (['monitoring-postgres', 'monitoring-mysql'].includes(this.queryReads.topsql.source ?? '')) return html`<app-card>
+    if (this._isMonitoringQuerySource(this.queryReads.topsql.source)) return html`<app-card>
       <span slot="header">高耗时 SQL 排行</span>
       ${this._renderQueryProvenance('topsql')}
       ${this.slowQueries.length ? html`<div class="table-container"><table class="table"><thead><tr>
@@ -1080,13 +1088,13 @@ export class InstanceDetailPage extends LitElement {
 
   private _renderSessions() {
     if (this._queryState('sessions') !== 'success') return this._renderQueryState('sessions');
-    if (['monitoring-postgres', 'monitoring-mysql'].includes(this.queryReads.sessions.source ?? '')) return html`<app-card>
+    if (this._isMonitoringQuerySource(this.queryReads.sessions.source)) return html`<app-card>
       <span slot="header">活跃会话快照</span>
       ${this._renderQueryProvenance('sessions')}
       ${this.sessions.length ? html`<div class="table-container"><table class="table"><thead><tr>
         <th>会话 ID</th><th>数据库</th><th>状态</th><th>等待类型</th><th>${this.instance?.db_type === 'mysql' ? '当前状态时长' : '持续时间'}</th>
       </tr></thead><tbody>${this.sessions.map(row => html`<tr>
-        <td>${row.id}</td><td>${row.database}</td><td>${row.state === 'active' ? '活跃' : row.state}</td>
+        <td>${row.id}</td><td>${row.database || '—'}</td><td>${row.state === 'active' ? '活跃' : row.state}</td>
         <td>${row.wait_kind || '—'}</td><td>${row.time_seconds} s</td>
       </tr>`)}</tbody></table></div>` : html`<app-empty-state title="此次采样无活跃会话"></app-empty-state>`}
     </app-card>`;

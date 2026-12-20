@@ -1,0 +1,158 @@
+[
+  {
+    "name": "session_snapshot",
+    "i18n": {
+      "zh-CN": "活跃会话快照",
+      "en-US": "Active session snapshot"
+    },
+    "priority": 92,
+    "fields": [
+      {
+        "field": "session_id",
+        "type": 1,
+        "label": true,
+        "i18n": {
+          "zh-CN": "会话 ID",
+          "en-US": "Session ID"
+        }
+      },
+      {
+        "field": "database_name",
+        "type": 1,
+        "label": false,
+        "i18n": {
+          "zh-CN": "数据库",
+          "en-US": "Database"
+        }
+      },
+      {
+        "field": "activity_state",
+        "type": 1,
+        "label": false,
+        "i18n": {
+          "zh-CN": "状态",
+          "en-US": "State"
+        }
+      },
+      {
+        "field": "wait_kind",
+        "type": 1,
+        "label": false,
+        "i18n": {
+          "zh-CN": "等待类型",
+          "en-US": "Wait type"
+        }
+      },
+      {
+        "field": "duration_seconds",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "持续时间",
+          "en-US": "Duration"
+        },
+        "unit": "s"
+      }
+    ],
+    "aliasFields": [
+      "session_id",
+      "database_name",
+      "activity_state",
+      "wait_kind",
+      "duration_seconds"
+    ],
+    "calculates": [
+      "session_id=session_id",
+      "database_name=database_name",
+      "activity_state=activity_state",
+      "wait_kind=wait_kind",
+      "duration_seconds=duration_seconds"
+    ],
+    "protocol": "jdbc",
+    "jdbc": {
+      "host": "^_^host^_^",
+      "port": "^_^port^_^",
+      "timeout": "^_^timeout^_^",
+      "database": "^_^database^_^",
+      "username": "^_^username^_^",
+      "reuseConnection": "^_^reuseConnection^_^",
+      "url": "^_^url^_^",
+      "platform": "oracle",
+      "queryType": "multiRow",
+      "sql": "SELECT * FROM (\n  SELECT TO_CHAR(s.sid) AS \"session_id\",\n         COALESCE(s.schemaname, sys_context('USERENV', 'DB_NAME'), '') AS \"database_name\",\n         LOWER(s.status) AS \"activity_state\",\n         CASE WHEN s.wait_class = 'Idle' THEN '' ELSE COALESCE(s.wait_class, '') END AS \"wait_kind\",\n         CASE WHEN s.last_call_et > 0 THEN s.last_call_et ELSE 0 END AS \"duration_seconds\"\n    FROM v$session s\n   WHERE s.type = 'USER'\n     AND s.username IS NOT NULL\n     AND s.status = 'ACTIVE'\n     AND s.sid <> TO_NUMBER(sys_context('USERENV', 'SID'))\n     AND s.username <> sys_context('USERENV', 'SESSION_USER')\n   ORDER BY s.last_call_et DESC, s.sid\n) WHERE ROWNUM <= 25\nUNION ALL\nSELECT 'none', '', '', '', 0 FROM DUAL"
+    }
+  },
+  {
+    "name": "workload_rank",
+    "i18n": {
+      "zh-CN": "高耗时 SQL 排行",
+      "en-US": "SQL workload ranking"
+    },
+    "priority": 93,
+    "fields": [
+      {
+        "field": "statement_id",
+        "type": 1,
+        "label": true,
+        "i18n": {
+          "zh-CN": "语句指纹",
+          "en-US": "Statement fingerprint"
+        }
+      },
+      {
+        "field": "calls",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "调用次数",
+          "en-US": "Calls"
+        }
+      },
+      {
+        "field": "avg_time_ms",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "平均耗时",
+          "en-US": "Mean latency"
+        },
+        "unit": "ms"
+      },
+      {
+        "field": "total_time_ms",
+        "type": 0,
+        "label": false,
+        "i18n": {
+          "zh-CN": "累计耗时",
+          "en-US": "Total latency"
+        },
+        "unit": "ms"
+      }
+    ],
+    "aliasFields": [
+      "statement_id",
+      "calls",
+      "avg_time_ms",
+      "total_time_ms"
+    ],
+    "calculates": [
+      "statement_id=statement_id",
+      "calls=calls",
+      "avg_time_ms=avg_time_ms",
+      "total_time_ms=total_time_ms"
+    ],
+    "protocol": "jdbc",
+    "jdbc": {
+      "host": "^_^host^_^",
+      "port": "^_^port^_^",
+      "timeout": "^_^timeout^_^",
+      "database": "^_^database^_^",
+      "username": "^_^username^_^",
+      "reuseConnection": "^_^reuseConnection^_^",
+      "url": "^_^url^_^",
+      "platform": "oracle",
+      "queryType": "multiRow",
+      "sql": "SELECT * FROM (\n  SELECT sql_id AS \"statement_id\",\n         executions AS \"calls\",\n         ROUND(elapsed_time / 1000 / executions, 4) AS \"avg_time_ms\",\n         ROUND(elapsed_time / 1000, 4) AS \"total_time_ms\"\n    FROM v$sqlstats\n   WHERE sql_id IS NOT NULL\n     AND executions > 0\n     AND elapsed_time >= 0\n     AND UPPER(sql_text) NOT LIKE '%V$SQLSTATS%'\n     AND UPPER(sql_text) NOT LIKE '%V$SESSION%'\n   ORDER BY elapsed_time DESC, sql_id\n) WHERE ROWNUM <= 10\nUNION ALL\nSELECT 'none', 0, 0, 0 FROM DUAL"
+    }
+  }
+]

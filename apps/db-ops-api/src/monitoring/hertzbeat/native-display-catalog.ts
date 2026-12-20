@@ -264,6 +264,7 @@ const catalog: Record<CatalogMetricApp, NativeDisplayTemplate> = {
   },
   oracle: {
     groups: [
+      ...operationalSnapshotGroups,
       { name: "instance_uptime", label: "实例运行时长", columns: [
         { name: "uptime_seconds", label: "实例运行时长", type: 0, dimension: false, unit: "s" },
       ] },
@@ -362,6 +363,7 @@ const catalog: Record<CatalogMetricApp, NativeDisplayTemplate> = {
   },
   dm: {
     groups: [
+      ...operationalSnapshotGroups,
       { name: "database_size", label: "永久数据文件已分配容量", columns: [
         { name: "size_bytes", label: "永久数据文件已分配容量", type: 0, dimension: false, unit: "B" },
       ] },

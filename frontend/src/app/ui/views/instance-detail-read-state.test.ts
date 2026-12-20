@@ -151,3 +151,118 @@ it.each([
     expect(el.logTabLabel).toBe('');
   } finally { localStorage.removeItem('permissions'); }
 });
+
+describe('monitoring snapshot rendering across all four database engines', () => {
+  const observedAt = '2026-12-20T12:00:00.000Z';
+
+  it.each([
+    ['oracle', 'monitoring-oracle', '5ms6rbzdnq16t', '当前实例'],
+    ['dameng', 'monitoring-dm', '0861c1e83c955ce176cb9159865c193d', '当前实例'],
+    ['mysql', 'monitoring-mysql', 'a'.repeat(64), '当前库'],
+    ['postgresql', 'monitoring-postgres', '-2285054456886491654', '当前库'],
+  ] as const)('renders monitoring TopSQL table with total_time_ms and %s scope wording', async (db_type, source, fingerprint, expectedScope) => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify([
+      {
+        id: fingerprint,
+        sql_text: `指纹 ${fingerprint}`,
+        execution_count: 188,
+        avg_time_ms: 9.61,
+        total_time_ms: 1805.93,
+        min_time_ms: null,
+        max_time_ms: null,
+        first_seen: null,
+        last_seen: null,
+      },
+    ]), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'x-slide-query-source': source,
+        'x-slide-observed-at': observedAt,
+      },
+    }));
+
+    const el = page('topsql');
+    el.instance = { db_type };
+    await el.loadTabData();
+    const content = await text(el);
+
+    expect(content).toContain('高耗时 SQL 排行');
+    expect(content).toContain('语句指纹');
+    expect(content).toContain('累计耗时');
+    expect(content).toContain(fingerprint);
+    expect(content).toContain('1805.93 ms');
+    expect(content).toContain('9.61 ms');
+    expect(content).toContain(`${expectedScope}按语句指纹归并，按累计耗时排序`);
+    expect(content).not.toContain('慢查询列表');
+    expect(content).not.toContain('最大耗时');
+  });
+
+  it.each([
+    ['oracle', 'monitoring-oracle', 53, 'APP_SCHEMA', '', '持续时间', '当前实例'],
+    ['dameng', 'monitoring-dm', 281472703024296, 'APP_SCHEMA', 'trx_wait', '持续时间', '当前实例'],
+    ['mysql', 'monitoring-mysql', 101, 'orders', 'wait/io/table', '当前状态时长', '当前库'],
+  ] as const)('renders monitoring Sessions table without legacy undefined columns for %s', async (db_type, source, sid, dbName, waitKind, expectedDurationCol, expectedScope) => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify([
+      {
+        id: sid,
+        database: dbName,
+        state: 'active',
+        wait_kind: waitKind,
+        time_seconds: 12.5,
+        query: null,
+      },
+    ]), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'x-slide-query-source': source,
+        'x-slide-observed-at': observedAt,
+      },
+    }));
+
+    const el = page('sessions');
+    el.instance = { db_type };
+    await el.loadTabData();
+    const content = await text(el);
+
+    expect(content).toContain('活跃会话快照');
+    expect(content).toContain('会话 ID');
+    expect(content).toContain('等待类型');
+    expect(content).toContain(expectedDurationCol);
+    expect(content).toContain(String(sid));
+    expect(content).toContain(dbName);
+    expect(content).toContain('活跃');
+    expect(content).toContain(waitKind || '—');
+    expect(content).toContain('12.5 s');
+    expect(content).toContain(`${expectedScope}活跃会话快照，最多 25 条`);
+    expect(content).not.toContain('undefined');
+    expect(content).not.toContain('来源');
+    expect(content).not.toContain('当前查询');
+  });
+
+  it.each([
+    ['topsql', 'oracle', 'monitoring-oracle', '此次采样无语句统计', '本次查询未返回慢查询记录'],
+    ['topsql', 'dameng', 'monitoring-dm', '此次采样无语句统计', '本次查询未返回慢查询记录'],
+    ['sessions', 'oracle', 'monitoring-oracle', '此次采样无活跃会话', '本次查询未返回活跃会话'],
+    ['sessions', 'dameng', 'monitoring-dm', '此次采样无活跃会话', '本次查询未返回活跃会话'],
+  ] as const)('renders monitoring empty state for %s on %s instead of legacy empty state', async (tab, db_type, source, expectedTitle, legacyTitle) => {
+    fetchMock.mockResolvedValue(new Response('[]', {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'x-slide-query-source': source,
+        'x-slide-observed-at': observedAt,
+      },
+    }));
+
+    const el = page(tab);
+    el.instance = { db_type };
+    await el.loadTabData();
+    const content = await text(el);
+
+    expect(content).toContain(expectedTitle);
+    expect(content).toContain('当前实例');
+    expect(content).not.toContain(legacyTitle);
+  });
+});

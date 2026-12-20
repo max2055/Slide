@@ -9,18 +9,24 @@ export interface AdapterCapabilityRow { dbType: DatabaseType; driver: string | n
 //   verified live across mysql (8.4.13), postgresql (16.16), dameng (DM8 Pack1 / 8.1.3.62), and
 //   oracle (11.2.0.4.0 via oracledb Thick 19.16 from checksummed Stage 3 #1151 / PR #1153; read-only
 //   connect/query/explain also re-verified live on eeb4ddc82 via oracledb Thick 19.19 and dmdb).
-// - Batch 2 (2026-12-20, eeb4ddc82): live HertzBeat v3 in-process client verification against a real
-//   HertzBeat instance and ephemeral Slide platform MySQL 8.4 DB:
+// - Batch 2 (PR #1212, 2026-12-20, eeb4ddc82): live HertzBeat v3 in-process client verification against
+//   a real HertzBeat instance and ephemeral Slide platform MySQL 8.4 DB:
 //   - mysql & postgresql: metrics, health, alerts, and all 4 report types (health/performance/capacity/slow_query)
 //     verified live -> 8/8 capabilities 'verified', top-level row state promoted to 'verified'.
-//   - dameng: metrics, health, and alerts (real resolved dm.availability alert + assertAlertRule) verified live;
-//     reports remains 'declared' (3/4 health/performance/capacity available; slow_query returns
-//     SOURCE_NOT_COLLECTED because deploy/hertzbeat/ lacks dm operational-snapshots.json / workload_rank).
+//   - dameng: metrics, health, and alerts (real resolved dm.availability alert + assertAlertRule) verified live.
 //   - oracle: metrics (16/16 visible groups, core latest/history, capacity) and health verified live against
-//     Oracle 11.2.0.4.0 via a disposable monitor deleted in finally; alerts remains 'declared' (alert-rule-bindings
-//     and assertAlertRule on oracle.availability passed, but 0 live Oracle alert occurrences existed to verify
-//     end-to-end occurrence correlation); reports remains 'declared' (3/4 health/performance/capacity available;
-//     slow_query returns SOURCE_NOT_COLLECTED because deploy/hertzbeat/ lacks oracle operational-snapshots.json).
+//     Oracle 11.2.0.4.0.
+// - Batch 3 (2026-12-20, base 0a899f59b): added read-only operational-snapshots.json (session_snapshot and
+//   workload_rank) for oracle (v$session / v$sqlstats sql_id fingerprints) and dm (V$SESSIONS / V$TRXWAIT /
+//   V$SQL_HISTORY MD5 fingerprints), embedded into deploy/hertzbeat/define/app-oracle.yml & app-dm.yml, wired
+//   into native-display-catalog.ts & database-snapshots.ts, imported into live HertzBeat, and verified live:
+//   - oracle.reports & dameng.reports: GET /sessions & /topsql (200, 10 statement fingerprints each, hidden from
+//     detail-page metrics profile) plus all 4/4 report types (health, performance, capacity, slow_query with
+//     read_issue: null and HTML/JSON downloads) passed live -> both promoted to 'verified'.
+//   - oracle.alerts: controlled non-Feishu oracle.sessions.total alert on live Oracle monitor passed full
+//     firing -> correlated alert/group/scoped query/monitoring-summary firing -> resolved -> monitoring-summary
+//     clear lifecycle (0 Feishu dispatches; temporary rule and test alerts cleaned up) -> promoted to 'verified'.
+//   - Overall matrix: 32/32 verified across mysql, postgresql, oracle, and dameng (all 4 rows state: 'verified').
 const allVerifiedCapabilities: Record<AdapterCapability, CapabilityState> = {
   connect: 'verified',
   query: 'verified',
@@ -52,25 +58,18 @@ const implemented: AdapterCapabilityRow[] = [
   {
     dbType: 'oracle',
     driver: 'oracledb',
-    state: 'declared',
+    state: 'verified',
     creatable: true,
-    capabilities: {
-      ...allVerifiedCapabilities,
-      alerts: 'declared',
-      reports: 'declared',
-    },
-    reason: 'Direct driver (connect/query/explain/writeApproval on Oracle 11.2.0.4.0 Thick; 11g Thin unsupported, 19c+ declared) and HertzBeat v3 metrics/health verified live; alerts (0 live occurrences) and reports (slow_query SOURCE_NOT_COLLECTED without operational-snapshots template) remain declared.',
+    capabilities: { ...allVerifiedCapabilities },
+    reason: 'All 8 capabilities verified live on Oracle 11.2.0.4.0 (direct driver via oracledb Thick 19.16/19.19, 11g Thin unsupported and 19c+ declared; HertzBeat v3 metrics, health, controlled non-Feishu firing/resolved alerts, /sessions, /topsql, and all 4 report types including slow_query verified live).',
   },
   {
     dbType: 'dameng',
     driver: 'dmdb',
-    state: 'declared',
+    state: 'verified',
     creatable: true,
-    capabilities: {
-      ...allVerifiedCapabilities,
-      reports: 'declared',
-    },
-    reason: 'Direct driver (connect/query/explain/writeApproval on DM8 8.1.3.62) and HertzBeat v3 metrics/health/alerts verified live; reports remains declared (health/performance/capacity verified, slow_query SOURCE_NOT_COLLECTED without operational-snapshots template).',
+    capabilities: { ...allVerifiedCapabilities },
+    reason: 'All 8 capabilities verified live on Dameng DM8 8.1.3.62 (direct driver via dmdb; HertzBeat v3 metrics, health, alerts, /sessions, /topsql, and all 4 report types including slow_query verified live).',
   },
 ];
 const unsupported: AdapterCapabilityRow[] = ['mongodb', 'redis', 'elasticsearch'].map((dbType) => ({ dbType: dbType as DatabaseType, driver: null, state: 'unsupported', creatable: false, capabilities: { connect: 'unsupported', query: 'unsupported', explain: 'unsupported', metrics: 'unsupported', health: 'unsupported', alerts: 'unsupported', reports: 'unsupported', writeApproval: 'unsupported' }, reason: 'No complete adapter, collector, approval path, and integration evidence are available.' }));

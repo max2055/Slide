@@ -299,3 +299,156 @@ metrics:
       queryType: oneRow
       sql: "SELECT DATEDIFF(SECOND, START_TIME, SYSDATE) AS \"uptime_seconds\" FROM V$INSTANCE"
       url: ^_^url^_^
+
+  # Slide supplement from deploy/hertzbeat/dm/operational-snapshots.json (session_snapshot)
+  - name: session_snapshot
+    priority: 92
+    i18n:
+      zh-CN: 活跃会话快照
+      en-US: Active session snapshot
+    fields:
+      - field: session_id
+        type: 1
+        label: true
+        i18n:
+          zh-CN: 会话 ID
+          en-US: Session ID
+      - field: database_name
+        type: 1
+        label: false
+        i18n:
+          zh-CN: 数据库
+          en-US: Database
+      - field: activity_state
+        type: 1
+        label: false
+        i18n:
+          zh-CN: 状态
+          en-US: State
+      - field: wait_kind
+        type: 1
+        label: false
+        i18n:
+          zh-CN: 等待类型
+          en-US: Wait type
+      - field: duration_seconds
+        type: 0
+        label: false
+        unit: s
+        i18n:
+          zh-CN: 持续时间
+          en-US: Duration
+    aliasFields:
+      - session_id
+      - database_name
+      - activity_state
+      - wait_kind
+      - duration_seconds
+    calculates:
+      - session_id=session_id
+      - database_name=database_name
+      - activity_state=activity_state
+      - wait_kind=wait_kind
+      - duration_seconds=duration_seconds
+    protocol: jdbc
+    jdbc:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      platform: dm
+      username: ^_^username^_^
+      password: ^_^password^_^
+      timeout: ^_^timeout^_^
+      queryType: multiRow
+      sql: |-
+        SELECT * FROM (
+          SELECT CAST(s.SESS_ID AS VARCHAR(32)) AS "session_id",
+                 COALESCE(s.CURR_SCH, '') AS "database_name",
+                 LOWER(COALESCE(s.STATE, 'active')) AS "activity_state",
+                 CASE WHEN EXISTS (SELECT 1 FROM V$TRXWAIT w WHERE w.ID = s.TRX_ID) THEN 'trx_wait' ELSE '' END AS "wait_kind",
+                 CASE WHEN DATEDIFF(SECOND, COALESCE(s.LAST_RECV_TIME, s.CREATE_TIME), COALESCE(cur.now_ts, SYS_EXTRACT_UTC(SYSTIMESTAMP))) > 0
+                      THEN DATEDIFF(SECOND, COALESCE(s.LAST_RECV_TIME, s.CREATE_TIME), COALESCE(cur.now_ts, SYS_EXTRACT_UTC(SYSTIMESTAMP)))
+                      ELSE 0 END AS "duration_seconds"
+            FROM V$SESSIONS s
+           CROSS JOIN (SELECT LAST_RECV_TIME AS now_ts FROM V$SESSIONS WHERE SESS_ID = SESSID()) cur
+           WHERE s.STATE = 'ACTIVE'
+             AND s.SESS_ID <> SESSID()
+             AND s.USER_NAME <> USER
+           ORDER BY "duration_seconds" DESC, s.SESS_ID
+           LIMIT 25
+        ) activity
+        UNION ALL
+        SELECT 'none', '', '', '', 0 FROM DUAL
+      url: ^_^url^_^
+
+  # Slide supplement from deploy/hertzbeat/dm/operational-snapshots.json (workload_rank)
+  - name: workload_rank
+    priority: 93
+    i18n:
+      zh-CN: 高耗时 SQL 排行
+      en-US: SQL workload ranking
+    fields:
+      - field: statement_id
+        type: 1
+        label: true
+        i18n:
+          zh-CN: 语句指纹
+          en-US: Statement fingerprint
+      - field: calls
+        type: 0
+        label: false
+        i18n:
+          zh-CN: 调用次数
+          en-US: Calls
+      - field: avg_time_ms
+        type: 0
+        label: false
+        unit: ms
+        i18n:
+          zh-CN: 平均耗时
+          en-US: Mean latency
+      - field: total_time_ms
+        type: 0
+        label: false
+        unit: ms
+        i18n:
+          zh-CN: 累计耗时
+          en-US: Total latency
+    aliasFields:
+      - statement_id
+      - calls
+      - avg_time_ms
+      - total_time_ms
+    calculates:
+      - statement_id=statement_id
+      - calls=calls
+      - avg_time_ms=avg_time_ms
+      - total_time_ms=total_time_ms
+    protocol: jdbc
+    jdbc:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      platform: dm
+      username: ^_^username^_^
+      password: ^_^password^_^
+      timeout: ^_^timeout^_^
+      queryType: multiRow
+      sql: |-
+        SELECT * FROM (
+          SELECT LOWER(RAWTOHEX(MD5(TOP_SQL_TEXT))) AS "statement_id",
+                 COUNT(*) AS "calls",
+                 ROUND(AVG(TIME_USED) / 1000.0, 4) AS "avg_time_ms",
+                 ROUND(SUM(TIME_USED) / 1000.0, 4) AS "total_time_ms"
+            FROM V$SQL_HISTORY
+           WHERE TOP_SQL_TEXT IS NOT NULL
+             AND TIME_USED >= 0
+             AND UPPER(TOP_SQL_TEXT) NOT LIKE '%V$SQL_HISTORY%'
+             AND UPPER(TOP_SQL_TEXT) NOT LIKE '%V$SESSIONS%'
+           GROUP BY LOWER(RAWTOHEX(MD5(TOP_SQL_TEXT)))
+           ORDER BY "total_time_ms" DESC, "statement_id"
+           LIMIT 10
+        ) workload
+        UNION ALL
+        SELECT CASE WHEN EXISTS (
+          SELECT 1 FROM SYS."V$DM_INI" WHERE PARA_NAME = 'ENABLE_MONITOR' AND PARA_VALUE = '0'
+        ) THEN 'unavailable' ELSE 'none' END, 0, 0, 0 FROM DUAL
+      url: ^_^url^_^
