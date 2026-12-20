@@ -9,6 +9,7 @@ import {
   legacyStructuredMemoryPath,
   migrateLegacySessionJsonl,
   migrateLegacyStructuredMemoryToMySql,
+  parseLegacySessionKey,
 } from '../legacy-state-migration.js';
 
 describe('legacy file-to-MySQL migration & checkpoint reconciliation guard (P1 #12)', () => {
@@ -600,5 +601,28 @@ describe('legacy file-to-MySQL migration & checkpoint reconciliation guard (P1 #
     };
     await fsp.writeFile(settledFile, `${msg}\n${footer(settledKey, { runtime_checkpoint: settledCp })}\n`, 'utf8');
     expect(inspectLegacyPendingCheckpoint(settledDir, settledKey)?.pendingToolCalls).toEqual([]);
+  });
+
+  it('parses legacy actor cache keys (db:<userId>:<sessionId>)', () => {
+    expect(parseLegacySessionKey('db:3:sess-uuid-123')).toEqual({
+      sourceKey: 'db:3:sess-uuid-123',
+      logicalSessionId: 'sess-uuid-123',
+      ownerUserId: 3,
+      isActorCacheKey: true,
+    });
+    expect(parseLegacySessionKey('db:42:nested:colons:id')).toEqual({
+      sourceKey: 'db:42:nested:colons:id',
+      logicalSessionId: 'nested:colons:id',
+      ownerUserId: 42,
+      isActorCacheKey: true,
+    });
+    expect(parseLegacySessionKey('plain-session')).toEqual({
+      sourceKey: 'plain-session',
+      logicalSessionId: 'plain-session',
+      ownerUserId: null,
+      isActorCacheKey: false,
+    });
+    expect(parseLegacySessionKey('db:0:bad-uid').isActorCacheKey).toBe(false);
+    expect(parseLegacySessionKey('db:abc:bad-uid').isActorCacheKey).toBe(false);
   });
 });
