@@ -35,10 +35,6 @@ const FINAL_ORDINAL = 9_000_000_000;
  * copy of the prior fact with only those permitted fields advanced. Unknown
  * fields, metadata, legacy projection, IDs and part order remain significant.
  */
-export function isCanonicalFactSuccessor(prior: SessionEntry, next: SessionEntry): boolean {
-  return successor(prior, next);
-}
-
 function successor(prior: SessionEntry, next: SessionEntry): boolean {
   const expected = structuredClone(prior);
   const before = expected.messageParts, after = next.messageParts;
