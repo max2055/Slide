@@ -6,7 +6,8 @@ import { parse as parseYaml } from 'yaml';
 import { ALLOWED_HERTZBEAT_APP_SET } from './app-profiles.js';
 import { HIDDEN_DISPLAY_GROUP_IDS, parseAppDefineGroups } from './direct-reader.js';
 import { describeHertzBeatMetrics, findHertzBeatMetric } from './metric-catalog.js';
-import { displayId, nativeDisplayTemplate } from './native-display-catalog.js';
+import { describeNativeDisplay, displayId, nativeDisplayTemplate } from './native-display-catalog.js';
+import { reportMonitoringFieldCatalog } from './report-monitoring.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../../../../..');
@@ -381,7 +382,7 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
   });
 
   it('keeps native-display-catalog fallback labels and units aligned with versioned define templates', () => {
-    for (const app of ['mysql', 'postgresql', 'oracle', 'dm', 'linux', 'huawei_switch'] as const) {
+    for (const app of VERSIONED_APPS) {
       const { doc } = loadDefine(app);
       const ymlGroups = new Map(doc.metrics.map((metric) => [metric.name, metric]));
       for (const group of nativeDisplayTemplate(app).groups) {
@@ -396,6 +397,40 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
             expect(column.label, `${app}.${group.name}.${column.name} label`).toBe(expectedLabel);
           }
           expect(column.unit, `${app}.${group.name}.${column.name} unit`).toBe(ymlField!.unit ?? null);
+        }
+      }
+    }
+  });
+
+  it('keeps report-monitoring field types and units aligned with native-display-catalog and versioned templates', () => {
+    for (const [app, byType] of Object.entries(reportMonitoringFieldCatalog.database)) {
+      const { groups } = describeNativeDisplay(nativeDisplayTemplate(app as VersionedApp).groups);
+      for (const [reportType, groupSpecs] of Object.entries(byType ?? {})) {
+        for (const [groupId, columns] of Object.entries(groupSpecs ?? {})) {
+          const group = groups.find((candidate) => candidate.id === groupId);
+          expect(group, `${app}.${reportType}.${groupId} should exist in static catalog`).toBeDefined();
+          for (const spec of columns) {
+            const match = group!.columns.find(
+              (field) => field.id === spec.id && field.type === spec.type
+                && (spec.unit === undefined || spec.unit === field.unit),
+            );
+            expect(match, `${app}.${reportType}.${groupId}.${spec.id} (type=${spec.type}, unit=${String(spec.unit)})`).toBeDefined();
+          }
+        }
+      }
+    }
+
+    for (const app of ['linux', 'ubuntu', 'centos'] as const) {
+      const { groups } = describeNativeDisplay(nativeDisplayTemplate(app).groups);
+      for (const [groupId, columns] of Object.entries(reportMonitoringFieldCatalog.server)) {
+        const group = groups.find((candidate) => candidate.id === groupId);
+        expect(group, `${app}.server_health.${groupId} should exist in static catalog`).toBeDefined();
+        for (const spec of columns) {
+          const match = group!.columns.find(
+            (field) => field.id === spec.id && field.type === spec.type
+              && (spec.unit === undefined || spec.unit === field.unit),
+          );
+          expect(match, `${app}.server_health.${groupId}.${spec.id} (type=${spec.type}, unit=${String(spec.unit)})`).toBeDefined();
         }
       }
     }

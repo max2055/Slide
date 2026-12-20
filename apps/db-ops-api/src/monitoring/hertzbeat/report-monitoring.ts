@@ -25,7 +25,7 @@ const databaseFields: Partial<Record<HertzBeatMetricApp, Partial<Record<'health'
   },
   oracle: {
     health: { 'total-sessions': [numeric('count')], process: [numeric('process-count')] },
-    performance: { 'active-sessions': [numeric('count')], performance: [numeric('qps', 'qps')] },
+    performance: { 'active-sessions': [numeric('count')], performance: [numeric('qps', 'iops')] },
     capacity: { tablespace: [numeric('bytes', 'MB', '永久数据文件分配容量')] },
   },
   dm: {
@@ -39,6 +39,11 @@ const serverFields: Groups = {
   memory: [numeric('usage', '%')],
   'disk-free': [numeric('usage', '%')],
 };
+
+export const reportMonitoringFieldCatalog = {
+  database: databaseFields,
+  server: serverFields,
+} as const;
 
 export interface ReportMonitorSample {
   group: string;
