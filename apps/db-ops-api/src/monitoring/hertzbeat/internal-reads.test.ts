@@ -148,4 +148,84 @@ describe('database-snapshots and report-monitoring approvedOnly isolation', () =
       expect(defineCalls).toBe(0);
     },
   );
+
+  it('reads Oracle performance report with iops performance.qps unit as available without degrading to partial', async () => {
+    const oracleBinding: HertzBeatBinding = Object.freeze({
+      sourceId: 'default',
+      resourceKind: 'instance',
+      resourceId: 55,
+      resourceHost: '192.0.2.55',
+      resourcePort: 1521,
+      app: 'oracle',
+      database: 'orcl',
+      monitorId: 550,
+      monitorRevision: '1970-01-01T00:00:00Z',
+      verifiedFromMs: 1_700_000_000_000,
+      historyFromMs: 1_700_000_000_000,
+      monitorHost: '192.0.2.55',
+      monitorPort: 1521,
+      monitorInstance: '192.0.2.55:1521',
+      managed: true,
+    });
+
+    let defineCalls = 0;
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === '/api/monitor/550') {
+        return json({
+          code: 0,
+          data: { monitor: { id: 550, app: 'oracle', name: 'orcl', instance: '192.0.2.55:1521', status: 1, intervals: 60 }, params: [] },
+        });
+      }
+      if (pathname === '/api/apps/oracle/define') {
+        defineCalls += 1;
+        return new Response('should not be called', { status: 500 });
+      }
+      if (pathname === '/api/monitor/550/metrics/active_sessions') {
+        return json({
+          code: 0,
+          data: {
+            id: 550, app: 'oracle', metrics: 'active_sessions', time: SAMPLE_TIME,
+            fields: [{ name: 'count', type: 0, label: false }],
+            valueRows: [{ labels: {}, values: [{ origin: '7' }] }],
+          },
+        });
+      }
+      if (pathname === '/api/monitor/550/metrics/performance') {
+        return json({
+          code: 0,
+          data: {
+            id: 550, app: 'oracle', metrics: 'performance', time: SAMPLE_TIME,
+            fields: [
+              { name: 'qps', type: 0, label: false, unit: 'iops' },
+              { name: 'tps', type: 0, label: false, unit: 'tps' },
+              { name: 'mbps', type: 0, label: false, unit: 'MB/s' },
+            ],
+            valueRows: [{ labels: {}, values: [{ origin: '42.5' }, { origin: '12' }, { origin: '3.2' }] }],
+          },
+        });
+      }
+      return new Response('nope', { status: 404 });
+    });
+
+    const client = new HertzBeatClient({ origin: 'http://127.0.0.1:1157', auth: { mode: 'token', token: 'fixture' }, request: mockFetch });
+    const direct = createDirectHertzBeatReader({ client, sourceId: 'default', bindings: () => [oracleBinding], now: () => NOW });
+    const reader = createHertzBeatMetricReader(direct, () => NOW);
+    openBoundMetrics.mockResolvedValue({ binding: oracleBinding, reauthorize: async () => true, reader });
+
+    const perfReport = await readReportMonitoring({ type: 'instance', id: 55 }, 'performance');
+    expect(perfReport.status).toBe('available');
+    expect(perfReport.samples).toEqual([
+      expect.objectContaining({ group: 'active-sessions', field: 'count', value: 7, status: 'available' }),
+      expect.objectContaining({
+        group: 'performance',
+        field: 'qps',
+        label: '性能 · 每秒 I/O 请求数',
+        unit: 'iops',
+        value: 42.5,
+        status: 'available',
+      }),
+    ]);
+    expect(defineCalls).toBe(0);
+  });
 });

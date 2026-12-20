@@ -483,10 +483,16 @@ export function createHertzBeatMetricReader(reader: HertzBeatReader, now: () => 
       const nativeId = metric?.history && rangeMs[query.range] > rangeMs['1d']
         ? nativeMetricId(metric.group, metric.field) : query.metricId;
       if (nativeDisplayMetricIdPattern.test(nativeId)) {
+        const approvedOnly = Boolean(metric || options?.approvedOnly);
+        // Core metrics (range > 1d) reuse historyColumn solely for DuckDB rollup
+        // against the approved static catalog; do not compare a caller's dynamic
+        // display catalogRevision against that static approvedOnly revision.
+        const revision = metric ? undefined : query.catalogRevision;
         const { data } = await readDisplay(reauthorize, () => reader.read('historyColumn', {
-          monitorId: binding.monitorId, metricId: nativeId, range: query.range, catalogRevision: query.catalogRevision,
-          approvedOnly: metric ? true : undefined,
-        }), query.catalogRevision);
+          monitorId: binding.monitorId, metricId: nativeId, range: query.range,
+          ...(revision !== undefined ? { catalogRevision: revision } : {}),
+          ...(approvedOnly ? { approvedOnly: true } : {}),
+        }), revision);
         if (data == null) return undefined;
         const { group: rawGroup, column: rawName, sample } = object(data);
         const group = displayGroupMetadata(rawGroup);
