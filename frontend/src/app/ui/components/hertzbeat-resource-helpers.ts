@@ -210,6 +210,7 @@ const SYNC_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   REBUILD_REQUIRES_REMOTE_MISSING: '仅在远端监控任务缺失时允许重建。',
   SSH_KEY_AUTO_MONITOR_UNSUPPORTED: 'HertzBeat 暂不支持自动推送 SSH 私钥认证，仅在 Slide 本地保存。',
   SNMP_CREDENTIAL_REQUIRED: '缺少有效的 SNMP 凭据，未自动推送 HertzBeat 监控任务。',
+  HUAWEI_SWITCH_V3_REQUIRES_AUTHPRIV: '当前 HertzBeat huawei_switch 模板的 SNMPv3 仅支持 authPriv，未自动推送监控。',
   SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES: '当前 HertzBeat snmp_if_mib 模板仅支持 SNMPv3 authPriv（SHA/AES），未自动推送监控。',
   SERVER_CREDENTIALS_INVALID: '修改空凭据服务器的用户名时需同时补录密码。',
   SERVER_HAS_INSTANCE_RELATIONS: '该服务器仍关联数据库实例（SERVER_HAS_INSTANCE_RELATIONS），请先解除关联后再删除。',

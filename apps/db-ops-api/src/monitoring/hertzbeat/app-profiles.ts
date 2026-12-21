@@ -282,18 +282,31 @@ export function buildNetworkMonitorParams(input: NetworkProfileInput): BuildPara
     return { supported: true, value: { app: 'huawei_switch', params } };
   }
   if (creds.protocol === 'snmpv3') {
+    // Verified on Apache HertzBeat 2.0-SNAPSHOT SnmpCollectImpl:
+    // 1. SNMPv3 unconditionally constructs USM authPriv (omitting priv leaves literal
+    //    ^_^privPassphrase^_^ causing timeout; null throws NPE in OctetString; '' throws / by zero).
+    // 2. Omitting contextName leaves literal ^_^contextName^_^ in ScopedPDU, causing all SNMPv3
+    //    polls to fail/timeout; sending paramValue: null clears the placeholder cleanly.
+    if (
+      creds.securityLevel !== 'authPriv'
+      || !creds.username
+      || !creds.authProtocol
+      || !creds.authSecret
+      || !creds.privacyProtocol
+      || !creds.privacySecret
+    ) {
+      return { supported: false, reason: 'HUAWEI_SWITCH_V3_REQUIRES_AUTHPRIV' };
+    }
     params.push(
       { field: 'snmpVersion', type: 1, paramValue: '3' },
+      { field: 'community', type: 1, paramValue: null },
       { field: 'username', type: 1, paramValue: creds.username },
+      { field: 'contextName', type: 1, paramValue: null },
+      { field: 'authPasswordEncryption', type: 1, paramValue: creds.authProtocol === 'MD5' ? '0' : '1' },
+      { field: 'authPassphrase', type: 1, paramValue: creds.authSecret },
+      { field: 'privPasswordEncryption', type: 1, paramValue: creds.privacyProtocol === 'DES' ? '0' : '1' },
+      { field: 'privPassphrase', type: 1, paramValue: creds.privacySecret },
     );
-    if (creds.authProtocol) {
-      params.push({ field: 'authPasswordEncryption', type: 1, paramValue: creds.authProtocol === 'MD5' ? '0' : '1' });
-    }
-    if (creds.authSecret) params.push({ field: 'authPassphrase', type: 1, paramValue: creds.authSecret });
-    if (creds.privacyProtocol) {
-      params.push({ field: 'privPasswordEncryption', type: 1, paramValue: creds.privacyProtocol === 'DES' ? '0' : '1' });
-    }
-    if (creds.privacySecret) params.push({ field: 'privPassphrase', type: 1, paramValue: creds.privacySecret });
     return { supported: true, value: { app: 'huawei_switch', params } };
   }
   return { supported: false, reason: 'SNMP_CREDENTIAL_REQUIRED' };
