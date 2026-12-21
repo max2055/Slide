@@ -1,10 +1,16 @@
 import { ActorAuthenticationError, actorContextService, type ActorContext } from '../../auth/actor-context.js';
-import { compactChatPolicyDecision, currentChatExecution, currentChatToolResultCharLimit } from '../../auth/chat-execution.js';
+import { currentChatExecution } from '../../auth/chat-execution.js';
 /** Canonical first; proprietary extensions require explicit discovery/selection. */
 import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import { normalizeToolResult, type AnyAgentTool, type PolicyDecision, type ToolResult } from '../types.js';
+import type { AnyAgentTool, PolicyDecision, ToolResult } from '../types.js';
 import { toolCatalog } from '../catalog.js';
+import {
+  MAX_CHAT_RESULT_BYTES,
+  buildOversizedChatToolResult,
+  enforceChatToolResultBudget,
+  fitsChatToolResultBudget,
+} from '../tool-result-budget.js';
 import { PolicyError, type Ref } from '../../resources/policy-primitives.js';
 import { canReadResource, resourceService } from '../../resources/resource-service.js';
 import { hasPermission } from '../../auth/require-permission.js';
@@ -114,8 +120,6 @@ type MetricReadData = Awaited<ReturnType<typeof readInvestigationMetrics>>;
 export type HistoryPoint = { time: number; value: number | null; min?: number; max?: number };
 type HistorySeries = { dimension: string | null; points: HistoryPoint[] };
 
-// Separate from the runtime's configurable character limit for normalized results.
-const MAX_CHAT_RESULT_BYTES = 16 * 1024;
 const NARROW_METRICS = '使用一个明确的 metric_ids，必要时使用 series_index 指定维度序列';
 const NARROW_HISTORY = '缩短 from/to 或 period';
 const nextActions: Record<Mode, string[]> = {
@@ -125,40 +129,27 @@ const nextActions: Record<Mode, string[]> = {
   inventory: ['在资源详情中查看资源属性'],
 };
 
-function chatReceipt(result: ToolResult, policyDecision?: PolicyDecision): Record<string, unknown> {
-  const compactDecision = compactChatPolicyDecision(policyDecision);
-  return {
-    ...normalizeToolResult(result, 'query_metrics'),
-    ...(compactDecision ? { policyDecision: compactDecision } : {}),
-  };
-}
-
 function fitsChatBudget(result: ToolResult, policyDecision?: PolicyDecision): boolean {
-  try {
-    const serialized = JSON.stringify(chatReceipt(result, policyDecision), null, 2);
-    if (Buffer.byteLength(serialized, 'utf8') > MAX_CHAT_RESULT_BYTES) return false;
-    const limit = currentChatToolResultCharLimit();
-    return limit === undefined || serialized.length <= limit;
-  } catch (error) {
-    // Node cannot materialize a JSON string beyond its maximum string length.
-    if (error instanceof RangeError) return false;
-    throw error;
-  }
+  return fitsChatToolResultBudget('query_metrics', result, policyDecision);
 }
 
 function oversizedChatResult(mode: Mode, policyDecision?: PolicyDecision): ToolResult {
-  const detailed: ToolResult = { success: false, status: 'error', errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE',
-    error: '指标查询结果超出聊天工具的大小限制，未返回本次查询数据',
-    next_actions: nextActions[mode] };
-  if (!currentChatExecution() || fitsChatBudget(detailed, policyDecision)) return detailed;
-  const minimal: ToolResult = { success: false, status: 'error', errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE',
-    error: '结果超限，请缩小查询范围', summary: '结果超限', next_actions: [] };
-  return fitsChatBudget(minimal, policyDecision) ? minimal
-    : { success: false, status: 'error', errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE', error: '超限', summary: '超限', next_actions: [] };
+  return buildOversizedChatToolResult(
+    'query_metrics',
+    'QUERY_METRICS_RESULT_TOO_LARGE',
+    '指标查询结果超出聊天工具的大小限制，未返回本次查询数据',
+    nextActions[mode],
+    policyDecision,
+  );
 }
 
 function limitChatResult(result: ToolResult, mode: Mode, policyDecision?: PolicyDecision): ToolResult {
-  return !currentChatExecution() || fitsChatBudget(result, policyDecision) ? result : oversizedChatResult(mode, policyDecision);
+  return enforceChatToolResultBudget('query_metrics', result, {
+    errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE',
+    errorMessage: '指标查询结果超出聊天工具的大小限制，未返回本次查询数据',
+    nextActions: nextActions[mode],
+    policyDecision,
+  });
 }
 
 function finiteNumber(value: unknown): value is number {

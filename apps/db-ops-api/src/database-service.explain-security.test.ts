@@ -38,6 +38,8 @@ describe('DatabaseService EXPLAIN security boundary', () => {
     installPostgresConnection(query);
 
     await expect(databaseService.getExplainPlanJson(991, 'SELECT 1; DROP TABLE users')).resolves.toBeNull();
+    await expect(databaseService.getExplainPlanJson(991, "SELECT 'x\\'; COMMIT; DROP TABLE users; --'")).resolves.toBeNull();
+    await expect(databaseService.getExplainPlanJson(991, 'SELECT id -- comment\r; DROP TABLE users')).resolves.toBeNull();
     expect(query).not.toHaveBeenCalled();
   });
 

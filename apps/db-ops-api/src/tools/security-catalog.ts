@@ -76,6 +76,24 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   slide_get_hertzbeat_config: definition('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),
   slide_get_alert_rule_bindings: definition('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),
   slide_update_alert_rule_bindings: definition('actor', 'write', 'none', ['config:manage'], 'always', 'internal', 'none'),
+  execute_sql_readonly: Object.freeze({
+    ...definition('actor', 'execute', 'instance', ['instance:query'], 'never', 'registered-database', 'use'),
+    requiredInstanceLevel: 'read-only' as const,
+  }),
+  slide_explain_sql: Object.freeze({
+    ...definition('actor', 'execute', 'instance', ['instance:query'], 'never', 'registered-database', 'use'),
+    requiredInstanceLevel: 'read-only' as const,
+  }),
+  slide_get_schema_objects: Object.freeze({
+    ...definition('actor', 'execute', 'instance', ['instance:view'], 'never', 'registered-database', 'use'),
+    requiredInstanceLevel: 'read-only' as const,
+  }),
+  slide_get_db_snapshots: Object.freeze({
+    ...definition('actor', 'read', 'instance', ['instance:view'], 'never', 'internal', 'none'),
+    requiredInstanceLevel: 'read-only' as const,
+  }),
+  collect_server_diagnostics: definition('actor', 'execute', 'server', ['servers:manage'], 'never', 'registered-server', 'use'),
+  execute_ssh_readonly: definition('actor', 'execute', 'server', ['servers:manage'], 'never', 'registered-server', 'use'),
   slide_record_feedback: definition('actor', 'write', 'none', [], 'never', 'none', 'none'),
   slide_complete_analysis: definition('internal', 'write', 'analysis', [], 'never', 'none', 'none'),
   list_database_instances: definition('actor', 'read', 'instance', ['instance:view'], 'never', 'none', 'none'),

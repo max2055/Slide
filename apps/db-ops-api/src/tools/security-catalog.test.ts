@@ -127,6 +127,36 @@ describe('agent tool security catalog', () => {
       permissions: ['config:manage'], approval: 'always',
       network: 'internal', credentials: 'none',
     });
+    expect(getToolSecurityDefinition('execute_sql_readonly')).toEqual({
+      audience: 'actor', effect: 'execute', resource: 'instance',
+      permissions: ['instance:query'], requiredInstanceLevel: 'read-only',
+      approval: 'never', network: 'registered-database', credentials: 'use',
+    });
+    expect(getToolSecurityDefinition('slide_explain_sql')).toEqual({
+      audience: 'actor', effect: 'execute', resource: 'instance',
+      permissions: ['instance:query'], requiredInstanceLevel: 'read-only',
+      approval: 'never', network: 'registered-database', credentials: 'use',
+    });
+    expect(getToolSecurityDefinition('slide_get_schema_objects')).toEqual({
+      audience: 'actor', effect: 'execute', resource: 'instance',
+      permissions: ['instance:view'], requiredInstanceLevel: 'read-only',
+      approval: 'never', network: 'registered-database', credentials: 'use',
+    });
+    expect(getToolSecurityDefinition('slide_get_db_snapshots')).toEqual({
+      audience: 'actor', effect: 'read', resource: 'instance',
+      permissions: ['instance:view'], requiredInstanceLevel: 'read-only',
+      approval: 'never', network: 'internal', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('collect_server_diagnostics')).toEqual({
+      audience: 'actor', effect: 'execute', resource: 'server',
+      permissions: ['servers:manage'],
+      approval: 'never', network: 'registered-server', credentials: 'use',
+    });
+    expect(getToolSecurityDefinition('execute_ssh_readonly')).toEqual({
+      audience: 'actor', effect: 'execute', resource: 'server',
+      permissions: ['servers:manage'],
+      approval: 'never', network: 'registered-server', credentials: 'use',
+    });
     expect(getToolSecurityDefinition('list_server_instances')).toEqual({
       audience: 'actor', effect: 'read', resource: 'server',
       permissions: ['servers:view'], approval: 'never',

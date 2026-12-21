@@ -11,7 +11,7 @@ import { calculateDimensionScores } from './scoring-service.js';
 import { scoringConfigService } from './scoring-config-service.js';
 import { withTimeout } from './promise-timeout.js';
 import { authorizeDatabaseTarget } from './security/database-target-policy.js';
-import { classifySql } from './sql-validator.js';
+import { classifySql, stripPostgresTrailingTerminator } from './sql-validator.js';
 import { ensureOracleClientReady, formatOracleConnectionError, initializeOracleClient } from './oracle-client.js';
 import { getDamengServerVersion, observeDamengServerVersions } from './dameng-server-version.js';
 import { withInstanceExecutionLock } from './instance-execution-lock.js';
@@ -315,7 +315,12 @@ class DatabaseService {
 
   private validateExplainSql(sql: string, dbType: string): string | null {
     const classification = classifySql(sql, dbType);
-    if (classification.commandType !== 'read') return null;
+    if (classification.commandType !== 'read' || classification.reasonCode !== 'READ_ONLY') return null;
+    if (dbType === 'postgresql') {
+      const stripped = stripPostgresTrailingTerminator(sql);
+      if (stripped.multiple) return null;
+      return stripped.sql;
+    }
     return sql.trim().replace(/;+\s*$/, '');
   }
 
