@@ -478,11 +478,15 @@ describe('instance-host public contract', () => {
 
   it('keeps server deletion protection transactional', () => {
     const source = readFileSync(new URL('./server-database-service.ts', import.meta.url), 'utf8');
+    const resourceSource = readFileSync(new URL('./resources/resource-service.ts', import.meta.url), 'utf8');
     const method = source.slice(source.indexOf('async deleteServer'), source.indexOf('async testConnection'));
+    const relationHelper = resourceSource.slice(resourceSource.indexOf('export async function hasActiveServerRelations'));
     expect(method).toContain('beginTransaction()');
-    expect(method).toMatch(/SELECT id FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
-    expect(method).toMatch(/relation_type = 'runs_on'.*valid_until IS NULL OR valid_until > NOW\(6\)/s);
-    expect(method).not.toContain('valid_from <=');
+    expect(method).toMatch(/SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
+    // #1188 P2: server deletion guards all active relations (runs_on, connected_to, serves, depends_on) via shared helper.
+    expect(method).toContain('hasActiveServerRelations(connection, id)');
+    expect(relationHelper).toMatch(/source_type = 'server'.*target_type = 'server'.*valid_until IS NULL OR valid_until > NOW\(6\)/s);
+    expect(relationHelper).not.toContain('valid_from <=');
     expect(method).toContain("lifecycle_state = 'deleted'");
     expect(method.indexOf('FOR UPDATE')).toBeLessThan(method.indexOf('UPDATE servers'));
 

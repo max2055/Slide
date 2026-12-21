@@ -624,7 +624,7 @@ describe('ManagedInventoryService unclaimed counts & deletion (#1194)', () => {
     };
     const pool = {
       execute: vi.fn(async (sql: string) => {
-        if (sql.includes('SELECT id, hertzbeat_monitor_id FROM servers')) return [[{ id: 7, hertzbeat_monitor_id: 60 }], []];
+        if (sql.includes('SELECT id, hertzbeat_monitor_id') && sql.includes('FROM servers')) return [[{ id: 7, hertzbeat_monitor_id: 60 }], []];
         return [[], []];
       }),
       getConnection: vi.fn(async () => conn),
@@ -872,5 +872,59 @@ describe('ManagedInventoryService unclaimed counts & deletion (#1194)', () => {
     expect(serialized).not.toContain('super-secret-auth');
     expect(serialized).not.toContain('super-secret-priv');
     expect(serialized).not.toContain('owner-secret-uuid');
+  });
+
+  it('#1188 deleteServer revokes pooled SSH sessions after commit and blocks non-runs_on active relations before remote delete', async () => {
+    const sshMod = await import('../../ssh-session-pool.js');
+    const revokeSpy = vi.spyOn(sshMod.default, 'revokeSessions').mockReturnValue(1);
+    try {
+      const deleteMonitors = vi.fn(async () => ({ kind: 'found' as const, data: true as const }));
+      let relationRows: unknown[] = [{ id: 88 }];
+      const pool = {
+        execute: vi.fn(async (sql: string) => {
+          if (sql.includes('FROM servers')) {
+            return [[{
+              id: 7,
+              hertzbeat_monitor_id: 501,
+              host: '192.0.2.77',
+              port: 2222,
+              credential_type: 'key',
+              host_key_fingerprint: 'SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+            }], []];
+          }
+          if (sql.includes('FROM resource_relations')) {
+            expect(sql).not.toContain("relation_type = 'runs_on'");
+            expect(sql).toContain("source_type = 'server'");
+            expect(sql).toContain("target_type = 'server'");
+            return [relationRows, []];
+          }
+          if (sql.includes('FROM reports')) return [[], []];
+          return [[], []];
+        }),
+      } as unknown as Pool;
+      const svc = new ManagedInventoryService(
+        { resolve: async () => ({ mode: 'db', sourceId: 'hb-1', client: { deleteMonitors } } as never), inspectConfigState: async () => 'enabled' },
+        () => pool,
+      );
+
+      // Active non-runs_on relation blocks delete before HertzBeat remote call and without revoking SSH.
+      const blocked = await svc.deleteServer(7, { deleteRemote: true }, async () => ({ success: true }));
+      expect(blocked).toEqual({ success: false, statusCode: 409, error: 'SERVER_HAS_INSTANCE_RELATIONS' });
+      expect(deleteMonitors).not.toHaveBeenCalled();
+      expect(revokeSpy).not.toHaveBeenCalled();
+
+      // Once active relations are gone, delete succeeds and revokes SSH sessions narrowed by fingerprint.
+      relationRows = [];
+      const ok = await svc.deleteServer(7, { deleteRemote: false }, async () => ({ success: true }));
+      expect(ok).toEqual({ success: true });
+      expect(revokeSpy).toHaveBeenCalledWith({
+        host: '192.0.2.77',
+        port: 2222,
+        credentialType: 'key',
+        hostKeyFingerprint: 'SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+      });
+    } finally {
+      revokeSpy.mockRestore();
+    }
   });
 });

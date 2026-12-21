@@ -11,10 +11,12 @@ import {
   type NetworkDeviceCredentials,
 } from '../../network-devices/network-device-database-service.js';
 import { validateNetworkHost } from '../../resources/network-device-types.js';
+import { hasActiveServerRelations } from '../../resources/resource-service.js';
 import { authorizeDatabaseTarget } from '../../security/database-target-policy.js';
 import { authorizeNetworkDeviceTarget } from '../../security/network-device-target-policy.js';
 import { authorizeServerTarget } from '../../security/server-target-policy.js';
 import {
+  revokeServerSshSessions,
   SERVER_HAS_HISTORICAL_REPORTS,
   serverDatabaseService,
 } from '../../server-database-service.js';
@@ -1145,20 +1147,14 @@ export class ManagedInventoryService {
       const locks = peekMonitorId ? [`monitor:${peekMonitorId}`, `resource:server:${id}`] : [`resource:server:${id}`];
       const outcome = await this.mutex.runExclusive<DeleteOutcome | 'retry'>(locks, async () => {
         const [[row]] = await pool.execute<RowDataPacket[]>(
-          "SELECT id, hertzbeat_monitor_id FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1",
+          "SELECT id, hertzbeat_monitor_id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1",
           [id],
         );
         if (!row) return { success: false, statusCode: 400, error: '服务器不存在' };
         const monitorId = row.hertzbeat_monitor_id != null ? Number(row.hertzbeat_monitor_id) : null;
         if (monitorId !== null && monitorId !== peekMonitorId) return 'retry';
         // Read-only 409 precheck BEFORE calling HertzBeat HTTP (no DB transaction held across HTTP).
-        const [rels] = await pool.execute<RowDataPacket[]>(
-          `SELECT id FROM resource_relations
-            WHERE source_type = 'instance' AND target_type = 'server' AND target_id = ?
-              AND relation_type = 'runs_on' AND (valid_until IS NULL OR valid_until > NOW(6)) LIMIT 1`,
-          [id],
-        );
-        if (rels.length > 0) return { success: false, statusCode: 409, error: 'SERVER_HAS_INSTANCE_RELATIONS' };
+        if (await hasActiveServerRelations(pool, id)) return { success: false, statusCode: 409, error: 'SERVER_HAS_INSTANCE_RELATIONS' };
         const [reports] = await pool.execute<RowDataPacket[]>(
           'SELECT id FROM reports WHERE server_id = ? LIMIT 1',
           [id],
@@ -1177,6 +1173,12 @@ export class ManagedInventoryService {
           const statusCode = res.error === 'SERVER_HAS_INSTANCE_RELATIONS' || res.error === SERVER_HAS_HISTORICAL_REPORTS ? 409 : 400;
           return { success: false, statusCode, error: res.error };
         }
+        revokeServerSshSessions({
+          host: row.host,
+          port: row.port,
+          credential_type: row.credential_type,
+          host_key_fingerprint: row.host_key_fingerprint,
+        });
         if (monitorId !== null) {
           this.invalidateUnclaimedCountsCache();
         }

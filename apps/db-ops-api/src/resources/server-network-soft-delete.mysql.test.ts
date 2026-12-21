@@ -18,6 +18,9 @@ import { NetworkDeviceDatabaseService } from '../network-devices/network-device-
 import { reportDatabaseService } from '../report-database-service.js';
 import { SERVER_HAS_HISTORICAL_REPORTS, serverDatabaseService } from '../server-database-service.js';
 import { publicServerDto } from '../security/public-dto.js';
+import { capabilityService } from './capability-service.js';
+import { MysqlResourceRelationStore, resourceService } from './resource-service.js';
+import type { ActorContext } from '../auth/actor-context.js';
 
 const port = Number(process.env.SOFT_DELETE_TEST_MYSQL_PORT);
 const password = process.env.SOFT_DELETE_TEST_MYSQL_PASSWORD;
@@ -77,10 +80,10 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
       `INSERT IGNORE INTO users (id, username, password_hash, status) VALUES (1, 'ops', 'disabled-hash', 'active')`,
     );
     await pool.execute(
-      `INSERT INTO servers (id, host, port, label, os_type, credential_type, credential_encrypted, collection_enabled,
+      `INSERT INTO servers (id, host, port, label, os_type, credential_type, credential_encrypted, host_key_fingerprint, collection_enabled,
          hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
          hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_bound_at_ms, hertzbeat_last_error)
-       VALUES (10, '10.10.0.10', 22, 'srv-a', 'rhel', 'password', '', 1,
+       VALUES (10, '10.10.0.10', 22, 'srv-a', 'rhel', 'key', 'cipher-srv-secret', 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 1,
          5010, 'linux', 'synced', 'owner-srv-10', '10.10.0.10', 22, 1000, 'old-err')`,
     );
     await pool.execute(
@@ -165,10 +168,46 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
        VALUES ('srv-10-daily', '0 0 * * *', 'server_health', 10, 'html', 1)`,
     );
 
+    // Seed capability row for server 10; soft delete must mark it unsupported.
+    await pool.execute(
+      `INSERT INTO resource_capabilities (resource_type, resource_id, capability_key, state, checked_at)
+       VALUES ('server', 10, 'ssh.exec', 'verified', NOW())`,
+    );
+
+    // #1188 P2: non-runs_on active relation (connected_to) also blocks server deletion.
+    await pool.execute(
+      `INSERT INTO resource_relations (source_type, source_id, target_type, target_id, relation_type, provenance)
+       VALUES ('server', 10, 'network_device', 20, 'connected_to', 'test')`,
+    );
+    expect(await serverDatabaseService.deleteServer(10, 1)).toEqual({
+      success: false,
+      error: 'SERVER_HAS_INSTANCE_RELATIONS',
+    });
+    await pool.execute(
+      `UPDATE resource_relations SET valid_until = '2000-01-01 00:00:00.000000'
+        WHERE source_type = 'server' AND source_id = 10 AND target_type = 'network_device' AND target_id = 20`,
+    );
+
     const deleted = await serverDatabaseService.deleteServer(10, 1);
     expect(deleted).toEqual({ success: true });
     // Second delete reports not found.
     expect(await serverDatabaseService.deleteServer(10, 1)).toEqual({ success: false, error: '服务器不存在' });
+
+    // #1188 P1 + F3: server credentials & host key fingerprint are cleared and capabilities marked unsupported.
+    const [[srvCap]] = await pool.query<RowDataPacket[]>(
+      "SELECT state, reason FROM resource_capabilities WHERE resource_type = 'server' AND resource_id = 10 AND capability_key = 'ssh.exec'",
+    );
+    expect(srvCap).toMatchObject({ state: 'unsupported', reason: 'SERVER_REMOVED' });
+    const adminActor: ActorContext = {
+      userId: 1, username: 'ops', roles: ['admin'], permissions: ['*'], sessionVersion: 1, instanceScopes: {}, requestId: 'req-soft-del',
+    };
+    const relStore = new MysqlResourceRelationStore(() => pool as any);
+    expect(await relStore.exists({ type: 'server', id: 10 })).toBe(false);
+    await expect(resourceService.detail(adminActor, { type: 'server', id: 10 })).rejects.toThrow('RESOURCE_NOT_FOUND');
+    await expect(capabilityService.get(adminActor, { type: 'server', id: 10 }, 'ssh.exec')).rejects.toThrow('RESOURCE_NOT_FOUND');
+    await expect(capabilityService.put(adminActor, {
+      resource: { type: 'server', id: 10 }, key: 'ssh.exec', state: 'configured', checkedAt: new Date(),
+    })).rejects.toThrow('RESOURCE_NOT_FOUND');
 
     // P1-3: report_configs for server 10 are disabled on soft delete.
     const [[srvCfg]] = await pool.query<RowDataPacket[]>('SELECT enabled FROM report_configs WHERE server_id = 10');
@@ -189,6 +228,8 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
     expect(raw.removed_by).toBe(1);
     expect(raw.removed_at).not.toBeNull();
     expect(raw.removal_requested_at).not.toBeNull();
+    expect(raw.credential_encrypted).toBe('');
+    expect(raw.host_key_fingerprint).toBeNull();
     expect(raw.collection_enabled).toBe(0);
     expect(raw.hertzbeat_monitor_id).toBeNull();
     expect(raw.hertzbeat_app).toBeNull();
@@ -261,8 +302,21 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
        VALUES ('net-20-daily', '0 0 * * *', 'health', 20, 'html', 1)`,
     );
 
+    // Seed capability row for device 20; soft delete must clear credentials & mark capabilities unsupported (#1188 P1/F3).
+    await pool.execute(
+      `INSERT INTO resource_capabilities (resource_type, resource_id, capability_key, state, checked_at)
+       VALUES ('network_device', 20, 'metrics.core', 'verified', NOW())`,
+    );
+
     expect(await devices.deleteDevice(20, 1)).toEqual({ success: true });
     expect(await devices.deleteDevice(20, 1)).toEqual({ success: false, error: '网络设备不存在' });
+
+    const [credRows] = await pool.query<RowDataPacket[]>('SELECT id FROM network_device_credentials WHERE device_id = 20');
+    expect(credRows).toHaveLength(0);
+    const [[netCap]] = await pool.query<RowDataPacket[]>(
+      "SELECT state, reason FROM resource_capabilities WHERE resource_type = 'network_device' AND resource_id = 20 AND capability_key = 'metrics.core'",
+    );
+    expect(netCap).toMatchObject({ state: 'unsupported', reason: 'NETWORK_DEVICE_REMOVED' });
 
     // P1-3: report_configs for device 20 are disabled on soft delete.
     const [[netCfg]] = await pool.query<RowDataPacket[]>('SELECT enabled FROM report_configs WHERE network_device_id = 20');

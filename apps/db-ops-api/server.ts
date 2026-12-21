@@ -1067,7 +1067,7 @@ async function start() {
       const capability = await capabilityService.get((request as any).user, { type, id: Number(id) }, key);
       return reply.send({ capability });
     } catch (error: any) {
-      return reply.code(error?.message === 'RESOURCE_FORBIDDEN' ? 404 : 500).send({ error: error?.message || 'Capability lookup failed' });
+      return reply.code(error?.message === 'RESOURCE_FORBIDDEN' || error?.message === 'RESOURCE_NOT_FOUND' ? 404 : 500).send({ error: error?.message || 'Capability lookup failed' });
     }
   });
 
@@ -1083,7 +1083,7 @@ async function start() {
       });
       return reply.send({ ok: true });
     } catch (error: any) {
-      const code = error?.message === 'RESOURCE_FORBIDDEN' ? 404 : error?.message?.startsWith('CAPABILITY_') ? 400 : 500;
+      const code = error?.message === 'RESOURCE_FORBIDDEN' || error?.message === 'RESOURCE_NOT_FOUND' ? 404 : error?.message?.startsWith('CAPABILITY_') ? 400 : 500;
       return reply.code(code).send({ error: error?.message || 'Capability update failed' });
     }
   });
