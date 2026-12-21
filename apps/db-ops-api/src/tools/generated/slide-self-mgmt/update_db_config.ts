@@ -1,24 +1,19 @@
 /**
  * 更新数据库配置工具
  *
- * 更新已纳管数据库实例的配置信息
+ * 通过共享 `inventoryMutations.updateDatabaseInstance` 更新已纳管数据库实例配置，
+ * 支持元数据、database_name、HertzBeat 覆盖字段与一次性 credential_ref 原子写库。
  */
 
-import { databaseMonitoringOnly } from '../../../monitoring/hertzbeat/database-snapshots.js';
-import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from '../../../monitoring/hertzbeat/app-profiles.js';
-import { managedInventoryService } from '../../../monitoring/hertzbeat/inventory-service.js';
 import type { ActorContext } from '../../../auth/actor-context.js';
-import { encryptData } from '../../../db-connection.js';
-import { authorizeDatabaseTarget } from '../../../security/database-target-policy.js';
-import type { AnyAgentTool, ToolResult } from '../../types.js';
-import { toolCatalog } from '../../catalog.js';
-import { actorCanWriteInstance } from '../../resource-resolver.js';
 import { instanceDatabaseService } from '../../../instance-database-service.js';
-import { credentialReferenceService } from '../../../security/credential-reference-service.js';
+import { DATABASE_PASSWORD_TOO_LONG } from '../../../monitoring/hertzbeat/app-profiles.js';
+import { inventoryMutations } from '../../../monitoring/hertzbeat/inventory-mutations.js';
+import { toolCatalog } from '../../catalog.js';
+import { rejectPlaintextCredentialArgs } from '../../credential-guard.js';
+import { actorCanWriteInstance } from '../../resource-resolver.js';
+import type { AnyAgentTool, ToolResult } from '../../types.js';
 
-/**
- * 更新配置参数
- */
 interface UpdateDbConfigArgs {
   /** 实例 ID */
   instance_id?: number;
@@ -32,17 +27,37 @@ interface UpdateDbConfigArgs {
   port?: number;
   /** 新用户名 */
   username?: string;
+  /** 新数据库名 / Oracle 服务名 */
+  database_name?: string;
   /** 新密码的服务端短期凭据引用 */
   credential_ref?: string;
   /** 新环境 */
-  environment?: 'development' | 'staging' | 'production';
+  environment?: 'development' | 'testing' | 'staging' | 'production';
   /** 新描述 */
   description?: string;
+  /** HertzBeat 采集周期覆盖（30-3600 秒） */
+  hertzbeat_collection_interval?: number;
+  /** HertzBeat 监控探测覆盖主机（空字符串或 null 清除覆盖） */
+  hertzbeat_monitor_host?: string | null;
+  /** HertzBeat 监控探测覆盖端口（null 清除覆盖） */
+  hertzbeat_monitor_port?: number | null;
 }
+
+const DB_ENVIRONMENTS = new Set(['development', 'testing', 'staging', 'production']);
+
+const SAFE_UPDATE_DB_ERRORS = new Set([
+  'MANAGED_MONITOR_IDENTITY_LOCKED',
+  DATABASE_PASSWORD_TOO_LONG,
+  'MONITOR_HOST_DENIED',
+  'MONITOR_HOST_INVALID',
+  'MONITOR_PORT_INVALID',
+  'MONITOR_INTERVAL_INVALID',
+  'MONITOR_INSTANCE_TOO_LONG',
+]);
 
 export const updateDbConfigTool: AnyAgentTool = {
   name: 'slide_update_db_config',
-  description: '更新数据库实例配置，支持修改名称、主机、端口、用户名、密码、环境等',
+  description: '更新数据库实例配置，支持修改名称、主机、端口、用户名、database_name、密码（经 credential_ref）、环境、描述及 HertzBeat 监控覆盖项',
   parameters: {
     type: 'object',
     properties: {
@@ -70,6 +85,10 @@ export const updateDbConfigTool: AnyAgentTool = {
         type: 'string',
         description: '新用户名',
       },
+      database_name: {
+        type: 'string',
+        description: '新默认数据库名 / Oracle 服务名',
+      },
       credential_ref: {
         type: 'string',
         description: '新密码的短期单次凭据引用',
@@ -77,11 +96,23 @@ export const updateDbConfigTool: AnyAgentTool = {
       environment: {
         type: 'string',
         description: '新环境',
-        enum: ['development', 'staging', 'production'],
+        enum: ['development', 'testing', 'staging', 'production'],
       },
       description: {
         type: 'string',
         description: '新描述',
+      },
+      hertzbeat_collection_interval: {
+        type: 'number',
+        description: '可选：HertzBeat 采集周期（30-3600 秒）',
+      },
+      hertzbeat_monitor_host: {
+        type: 'string',
+        description: '可选：HertzBeat 监控探测覆盖主机（空字符串清除覆盖）',
+      },
+      hertzbeat_monitor_port: {
+        type: 'number',
+        description: '可选：HertzBeat 监控探测覆盖端口（1-65535）',
       },
       approvalId: {
         type: 'string',
@@ -94,10 +125,22 @@ export const updateDbConfigTool: AnyAgentTool = {
   requiresApproval: true,
   dangerLevel: 3,
   handler: async (args, context) => {
-    const typedArgs = args as unknown as UpdateDbConfigArgs;
-    if (Object.prototype.hasOwnProperty.call(args, 'password')) {
-      return { success: false, status: 'error', error: '禁止向 Agent Tool 传递明文凭据', errorCode: 'PLAINTEXT_CREDENTIAL_DENIED', next_actions: ['使用服务端签发的 credential_ref 重试'] };
+    const credentialViolation = rejectPlaintextCredentialArgs(args, {
+      allowCredentialRef: true,
+      nextActions: ['使用服务端签发的 credential_ref 重试'],
+    });
+    if (credentialViolation) return credentialViolation;
+
+    if (context?.actor?.principalKind === 'service') {
+      return {
+        success: false,
+        status: 'error',
+        error: '服务主体禁止直接修改数据库配置',
+        errorCode: 'SERVICE_ACTOR_DENIED',
+      };
     }
+
+    const typedArgs = args as unknown as UpdateDbConfigArgs;
 
     // 参数验证
     if (typedArgs.instance_id === undefined && typedArgs.instance_name === undefined) {
@@ -125,14 +168,44 @@ export const updateDbConfigTool: AnyAgentTool = {
         return { success: false, status: 'error', error: `${field} 不能为空`, errorCode: 'INVALID_ARGUMENTS' };
       }
     }
+    if (typedArgs.database_name !== undefined && typeof typedArgs.database_name !== 'string') {
+      return { success: false, status: 'error', error: 'database_name 必须为字符串', errorCode: 'INVALID_ARGUMENTS' };
+    }
+    if (typedArgs.environment !== undefined && (typeof typedArgs.environment !== 'string' || !DB_ENVIRONMENTS.has(typedArgs.environment))) {
+      return { success: false, status: 'error', error: 'environment 必须为 development、testing、staging 或 production', errorCode: 'INVALID_ARGUMENTS' };
+    }
+    if (typedArgs.description !== undefined && typeof typedArgs.description !== 'string') {
+      return { success: false, status: 'error', error: 'description 必须为字符串', errorCode: 'INVALID_ARGUMENTS' };
+    }
     if (typedArgs.credential_ref !== undefined && (typeof typedArgs.credential_ref !== 'string' || typedArgs.credential_ref.trim().length === 0)) {
       return { success: false, status: 'error', error: 'credential_ref 不能为空', errorCode: 'INVALID_ARGUMENTS' };
     }
+    if (typedArgs.hertzbeat_collection_interval !== undefined
+      && (typeof typedArgs.hertzbeat_collection_interval !== 'number'
+        || !Number.isInteger(typedArgs.hertzbeat_collection_interval)
+        || typedArgs.hertzbeat_collection_interval < 30
+        || typedArgs.hertzbeat_collection_interval > 3600)) {
+      return { success: false, status: 'error', error: 'hertzbeat_collection_interval 必须是 30-3600 之间的整数', errorCode: 'INVALID_ARGUMENTS' };
+    }
+    if (typedArgs.hertzbeat_monitor_host !== undefined
+      && typedArgs.hertzbeat_monitor_host !== null
+      && (typeof typedArgs.hertzbeat_monitor_host !== 'string' || typedArgs.hertzbeat_monitor_host.trim().length > 253)) {
+      return { success: false, status: 'error', error: 'hertzbeat_monitor_host 必须为有效主机名或空字符串', errorCode: 'INVALID_ARGUMENTS' };
+    }
+    if (typedArgs.hertzbeat_monitor_port !== undefined
+      && typedArgs.hertzbeat_monitor_port !== null
+      && (typeof typedArgs.hertzbeat_monitor_port !== 'number'
+        || !Number.isInteger(typedArgs.hertzbeat_monitor_port)
+        || typedArgs.hertzbeat_monitor_port < 1
+        || typedArgs.hertzbeat_monitor_port > 65535)) {
+      return { success: false, status: 'error', error: 'hertzbeat_monitor_port 必须是 1-65535 之间的整数', errorCode: 'INVALID_ARGUMENTS' };
+    }
 
-    // 检查是否有实际要更新的字段
-    const updatableFields = ['name', 'host', 'port', 'username', 'credential_ref', 'environment', 'description'];
-    const hasUpdateField = updatableFields.some(field => typedArgs[field as keyof UpdateDbConfigArgs] !== undefined);
-
+    const updatableFields: Array<keyof UpdateDbConfigArgs> = [
+      'name', 'host', 'port', 'username', 'database_name', 'credential_ref', 'environment', 'description',
+      'hertzbeat_collection_interval', 'hertzbeat_monitor_host', 'hertzbeat_monitor_port',
+    ];
+    const hasUpdateField = updatableFields.some((field) => typedArgs[field] !== undefined);
     if (!hasUpdateField) {
       return {
         success: false,
@@ -142,7 +215,10 @@ export const updateDbConfigTool: AnyAgentTool = {
       };
     }
 
-    let updateSubmitted = false;
+    if (typedArgs.credential_ref && !context?.actor) {
+      return { success: false, status: 'error', error: '缺少认证执行上下文', errorCode: 'MISSING_ACTOR' };
+    }
+
     let instanceId = 0;
     try {
       // 1. 显式 ID 只更新该行。名称必须在 trim 后唯一确定一个可用实例。
@@ -161,95 +237,108 @@ export const updateDbConfigTool: AnyAgentTool = {
           next_actions: ['使用 instance_id 指定要更新的实例'],
         };
       }
-
-      if (typedArgs.host !== undefined || typedArgs.port !== undefined) {
-        const monitoringOnly = await databaseMonitoringOnly(instanceId);
-        const existingRow = monitoringOnly ? null : await instanceDatabaseService.getInstanceById(instanceId);
-        const hasColumnBinding = Boolean(existingRow?.hertzbeat_sync_status && existingRow.hertzbeat_sync_status !== 'none');
-        if (monitoringOnly || (hasColumnBinding && (
-          (typedArgs.host !== undefined && typedArgs.host !== existingRow?.host)
-          || (typedArgs.port !== undefined && Number(typedArgs.port) !== Number(existingRow?.port))
-        ))) {
-          return { success: false, errorCode: 'MANAGED_MONITOR_IDENTITY_LOCKED', error: '请在 Slide 资源页维护纳管身份' };
-        }
+      if (context?.actor?.resourceBoundary && !context.actor.resourceBoundary.instanceIds.includes(instanceId)) {
+        return {
+          success: false,
+          status: 'error',
+          error: '目标实例超出当前会话资源边界',
+          errorCode: 'RESOURCE_FORBIDDEN',
+        };
       }
 
       // 2. 构建更新数据
-      const updateData: Record<string, unknown> = {};
-      if (typedArgs.name !== undefined) updateData.name = typedArgs.name.trim();
-      if (typedArgs.host !== undefined) updateData.host = typedArgs.host;
-      if (typedArgs.port !== undefined) updateData.port = typedArgs.port;
-      if (typedArgs.username !== undefined) updateData.username = typedArgs.username;
-      if (typedArgs.environment !== undefined) updateData.environment = typedArgs.environment;
-      if (typedArgs.description !== undefined) updateData.description = typedArgs.description;
+      const body: Record<string, unknown> = {};
+      if (typedArgs.name !== undefined) body.name = typedArgs.name.trim();
+      if (typedArgs.host !== undefined) body.host = typedArgs.host;
+      if (typedArgs.port !== undefined) body.port = typedArgs.port;
+      if (typedArgs.username !== undefined) body.username = typedArgs.username;
+      if (typedArgs.database_name !== undefined) body.database_name = typedArgs.database_name.trim();
+      if (typedArgs.environment !== undefined) body.environment = typedArgs.environment;
+      if (typedArgs.description !== undefined) body.description = typedArgs.description;
+      if (typedArgs.hertzbeat_collection_interval !== undefined) body.hertzbeat_collection_interval = typedArgs.hertzbeat_collection_interval;
+      if (typedArgs.hertzbeat_monitor_host !== undefined) body.hertzbeat_monitor_host = typedArgs.hertzbeat_monitor_host;
+      if (typedArgs.hertzbeat_monitor_port !== undefined) body.hertzbeat_monitor_port = typedArgs.hertzbeat_monitor_port;
 
-      // 3. 引用消费与配置写入必须原子提交，不能通过恢复已消费引用补偿。
-      if (typedArgs.credential_ref) {
-        if (!context?.actor) {
-          return { success: false, status: 'error', error: '缺少认证执行上下文', errorCode: 'MISSING_ACTOR' };
-        }
-        const outcome = await credentialReferenceService.consumeInTransaction(
-          typedArgs.credential_ref, context.actor.userId, updateDbConfigTool.name,
-          async (executor, password) => {
-            if (!password.trim()) throw new Error('EMPTY_PASSWORD');
-            if (!isDatabasePasswordWithinLimit(password)) throw new Error(DATABASE_PASSWORD_TOO_LONG);
-            const [rows] = await executor.execute(
-              "SELECT host, port, db_type, hertzbeat_sync_status FROM database_instances WHERE id = ? AND lifecycle_state = 'available' FOR UPDATE",
-              [instanceId],
-            );
-            if (!rows[0]) throw new Error('INSTANCE_NOT_AVAILABLE');
-            if (rows[0].hertzbeat_sync_status && rows[0].hertzbeat_sync_status !== 'none'
-              && ((typedArgs.host !== undefined && typedArgs.host !== rows[0].host)
-                || (typedArgs.port !== undefined && Number(typedArgs.port) !== Number(rows[0].port)))) {
-              throw new Error('MANAGED_MONITOR_IDENTITY_LOCKED');
-            }
-            await authorizeDatabaseTarget({
-              host: typedArgs.host ?? rows[0].host,
-              port: typedArgs.port ?? Number(rows[0].port),
-              dbType: rows[0].db_type,
-            });
-            // Keys come only from the explicit field list above, never from caller SQL.
-            const fields = Object.keys(updateData);
-            const [result] = await executor.execute(
-              `UPDATE database_instances SET ${fields.map(field => `${field} = ?`).concat('password_encrypted = ?').join(', ')} WHERE id = ? AND lifecycle_state = 'available'`,
-              [...Object.values(updateData), encryptData(password), instanceId],
-            );
-            if (Number(result.affectedRows) !== 1) throw new Error('UPDATE_NOT_APPLIED');
-          },
-        );
-        if (outcome.status !== 'committed') {
-          const retryable = outcome.status === 'rolled_back';
+      const updatedFields = Object.keys(body);
+      if (typedArgs.credential_ref) updatedFields.push('password');
+
+      // 3. 通过共享编排层原子提交并同步 HertzBeat
+      const mutation = await inventoryMutations.updateDatabaseInstance({
+        id: instanceId,
+        body,
+        credentialRef: typedArgs.credential_ref
+          ? { ref: typedArgs.credential_ref.trim(), ownerId: context!.actor!.userId, toolName: updateDbConfigTool.name }
+          : undefined,
+      });
+
+      if (!mutation.success) {
+        if (mutation.credentialOutcome === 'invalid') {
           return {
-            success: false, status: 'error',
-            error: outcome.status === 'unknown' ? '更新提交结果未知，必须先对账，不要重放写请求' : retryable ? '更新未提交，事务已回滚，凭据引用未消费' : '凭据引用无效、已过期或已消费',
-            errorCode: outcome.status === 'invalid' ? 'INVALID_CREDENTIAL_REF' : outcome.status === 'unknown' ? 'UPDATE_OUTCOME_UNKNOWN' : 'UPDATE_FAILED',
-            details: { instanceId, retryable, credentialConsumed: retryable ? false : 'unknown' },
-            next_actions: [outcome.status === 'unknown' ? '先对账核对实例配置及凭据引用状态；未确认结果前不要重试或申请新引用重放更新' : retryable ? '修复失败原因后可使用原 credential_ref 重试；引用仍受有效期和单次使用约束' : '不要复用该引用；先核对实例状态'],
+            success: false,
+            status: 'error',
+            error: '凭据引用无效、已过期或已消费',
+            errorCode: 'INVALID_CREDENTIAL_REF',
+            details: { instanceId, retryable: false, credentialConsumed: 'unknown' },
+            next_actions: ['不要复用该引用；先核对实例状态'],
           };
         }
-        updateData.password = true; // Response field name only; never retain the secret here.
-        await managedInventoryService.syncInstanceUpdate(instanceId, {
-          credentialsChanged: true,
-          monitorRelevantChanged: true,
-        }).catch(() => undefined);
-      } else {
-        updateSubmitted = true;
-        const result = await instanceDatabaseService.updateInstance(instanceId, updateData);
-        if (!result.success) {
-          return { success: false, status: 'error', error: '更新结果未确认，请先核对实例配置', errorCode: 'UPDATE_FAILED', details: { instanceId, retryable: false }, next_actions: ['先对账确认更新结果，再决定后续操作；不要盲目重试'] };
+        if (mutation.credentialOutcome === 'unknown') {
+          return {
+            success: false,
+            status: 'error',
+            error: '更新提交结果未知，必须先对账，不要重放写请求',
+            errorCode: 'UPDATE_OUTCOME_UNKNOWN',
+            details: { instanceId, retryable: false, credentialConsumed: 'unknown' },
+            next_actions: ['先对账核对实例配置及凭据引用状态；未确认结果前不要重试或申请新引用重放更新'],
+          };
         }
-        if (typedArgs.username !== undefined) {
-          await managedInventoryService.syncInstanceUpdate(instanceId, {
-            monitorRelevantChanged: true,
-          }).catch(() => undefined);
+        if (mutation.error === 'MANAGED_MONITOR_IDENTITY_LOCKED') {
+          return {
+            success: false,
+            status: 'error',
+            errorCode: 'MANAGED_MONITOR_IDENTITY_LOCKED',
+            error: '请在 Slide 资源页维护纳管身份',
+            details: {
+              instanceId,
+              retryable: false,
+              ...(mutation.credentialOutcome === 'rolled_back' ? { credentialConsumed: false } : {}),
+            },
+          };
         }
+        if (mutation.credentialOutcome === 'rolled_back') {
+          const isTooLong = mutation.error === DATABASE_PASSWORD_TOO_LONG;
+          return {
+            success: false,
+            status: 'error',
+            error: isTooLong ? '数据库密码超过 90 字节上限，事务已回滚，凭据引用未消费' : '更新未提交，事务已回滚，凭据引用未消费',
+            errorCode: isTooLong ? DATABASE_PASSWORD_TOO_LONG : 'UPDATE_FAILED',
+            details: { instanceId, retryable: !isTooLong, credentialConsumed: false },
+            next_actions: [
+              isTooLong
+                ? '使用不超过 90 字节的密码重新签发 credential_ref 后重试'
+                : '修复失败原因后可使用原 credential_ref 重试；引用仍受有效期和单次使用约束',
+            ],
+          };
+        }
+        const safeCode = mutation.error && SAFE_UPDATE_DB_ERRORS.has(mutation.error) ? mutation.error : undefined;
+        return {
+          success: false,
+          status: 'error',
+          error: safeCode ? `更新数据库配置失败：${safeCode}` : '更新结果未确认，请先核对实例配置',
+          errorCode: safeCode ?? 'UPDATE_FAILED',
+          details: { instanceId, retryable: false },
+          next_actions: ['先对账确认更新结果，再决定后续操作；不要盲目重试'],
+        };
       }
-      const updatedFields = Object.keys(updateData);
 
-      // 连接验证由监控任务试采完成，更新配置不再从 Slide 直连验证。
+      const hertzbeat = mutation.hertzbeat ?? { synced: false, syncStatus: 'none' as const };
       const connectionTested = false;
       const connectionSuccess = false;
       const connectionTestOutcome = 'not_required' as const;
+      const nextActions: string[] = [];
+      if (hertzbeat.warning) {
+        nextActions.push(`配置已提交，但 HertzBeat 同步提示 ${hertzbeat.warning}；请核对监控配置后手动触发同步`);
+      }
 
       return {
         success: true,
@@ -261,8 +350,9 @@ export const updateDbConfigTool: AnyAgentTool = {
           connectionTested,
           connectionSuccess,
           connectionTestOutcome,
+          hertzbeat,
         },
-        next_actions: [],
+        next_actions: nextActions,
         summary: `✅ 成功更新实例配置：${updatedFields.join(', ')}`,
         details: {
           instanceId,
@@ -270,16 +360,18 @@ export const updateDbConfigTool: AnyAgentTool = {
           connectionTested,
           connectionSuccess,
           connectionTestOutcome,
+          hertzbeat,
         },
       };
-    } catch {
+    } catch (error) {
+      const writeSubmitted = Boolean(error && typeof error === 'object' && (error as { writeSubmitted?: unknown }).writeSubmitted);
       // 异常原文可能含已保存的凭据，不能进入结果、审计或下一步建议。
       return {
         success: false,
         status: 'error',
-        error: updateSubmitted ? '更新结果未知，必须先对账' : '更新失败，尚未提交配置',
-        errorCode: updateSubmitted ? 'UPDATE_OUTCOME_UNKNOWN' : 'UPDATE_CONFIG_FAILED',
-        details: { configCommitted: updateSubmitted ? 'unknown' : false, retryable: false },
+        error: writeSubmitted ? '更新结果未知，必须先对账' : '更新失败，尚未提交配置',
+        errorCode: writeSubmitted ? 'UPDATE_OUTCOME_UNKNOWN' : 'UPDATE_CONFIG_FAILED',
+        details: { configCommitted: writeSubmitted ? 'unknown' : false, retryable: false },
         next_actions: ['先核对实例配置及引用状态，确认结果前不要重放写请求'],
       };
     }
@@ -321,5 +413,4 @@ async function resolveInstanceIdByName(
   return { error: notFound };
 }
 
-// 注册工具到全局目录
 toolCatalog.register(updateDbConfigTool);

@@ -58,6 +58,46 @@ describe('Agent security data handling', () => {
     });
   });
 
+  it('redacts extended forbidden credential field aliases while keeping non-secret port/trust metadata readable', () => {
+    expect(redactSensitiveData({
+      host: '10.0.0.10',
+      ssh_port: 22,
+      snmp_port: 161,
+      ssh_trust_mode: 'pinned',
+      snmp_community: 'public-fixture',
+      auth_passphrase: 'auth-fixture',
+      priv_passphrase: 'priv-fixture',
+      ssh_key: 'key-fixture',
+      jdbc_url: 'jdbc:mysql://fixture',
+      conn_str: 'dsn-fixture',
+      dsn: 'dsn-fixture',
+      jwt: 'jwt-fixture',
+      pem: 'pem-fixture',
+      db_pass: 'pass-fixture',
+      bearer: 'bearer-fixture',
+      p12: 'p12-fixture',
+      pfx: 'pfx-fixture',
+    })).toEqual({
+      host: '10.0.0.10',
+      ssh_port: 22,
+      snmp_port: 161,
+      ssh_trust_mode: 'pinned',
+      snmp_community: '[REDACTED]',
+      auth_passphrase: '[REDACTED]',
+      priv_passphrase: '[REDACTED]',
+      ssh_key: '[REDACTED]',
+      jdbc_url: '[REDACTED]',
+      conn_str: '[REDACTED]',
+      dsn: '[REDACTED]',
+      jwt: '[REDACTED]',
+      pem: '[REDACTED]',
+      db_pass: '[REDACTED]',
+      bearer: '[REDACTED]',
+      p12: '[REDACTED]',
+      pfx: '[REDACTED]',
+    });
+  });
+
   it.each(['Authorization', 'authorization', 'AUTHORIZATION', 'aUtHoRiZaTiOn'])(
     'redacts complete %s Digest parameters in ordinary nested string fields (MAX-315 review regression)',
     (header) => {

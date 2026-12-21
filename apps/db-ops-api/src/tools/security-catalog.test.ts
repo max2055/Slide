@@ -32,14 +32,54 @@ describe('agent tool security catalog', () => {
       credentials: 'use',
     });
     expect(isActorFacingTool('slide_update_db_config')).toBe(true);
-    for (const retired of ['slide_add_database', 'slide_add_database_batch', 'slide_test_connection']) {
+    for (const retired of ['slide_add_database_batch', 'slide_test_connection']) {
       expect(getToolSecurityDefinition(retired)).toBeUndefined();
       expect(isActorFacingTool(retired)).toBe(false);
     }
+    expect(getToolSecurityDefinition('slide_add_database')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'database-target',
+      permissions: ['instance:create'], approval: 'always',
+      network: 'none', credentials: 'use',
+    });
+    expect(getToolSecurityDefinition('slide_delete_database')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'instance',
+      permissions: ['instance:delete'], requiredInstanceLevel: 'admin',
+      approval: 'mandatory', network: 'internal', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_probe_database')).toEqual({
+      audience: 'actor', effect: 'execute', resource: 'instance',
+      permissions: ['instance:manage'], requiredInstanceLevel: 'read-write',
+      approval: 'never', network: 'registered-database', credentials: 'use',
+    });
+    expect(getToolSecurityDefinition('slide_add_server')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'server',
+      permissions: ['servers:manage'], approval: 'always',
+      network: 'none', credentials: 'use',
+    });
+    expect(getToolSecurityDefinition('slide_update_server')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'server',
+      permissions: ['servers:manage'], approval: 'always',
+      network: 'none', credentials: 'use',
+    });
+    expect(getToolSecurityDefinition('slide_delete_server')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'server',
+      permissions: ['servers:manage'], approval: 'mandatory',
+      network: 'internal', credentials: 'none',
+    });
     expect(getToolSecurityDefinition('slide_add_network_device')).toEqual({
       audience: 'actor', effect: 'write', resource: 'network_device',
       permissions: ['network_devices:manage'], approval: 'always',
       network: 'none', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_update_network_device')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'network_device',
+      permissions: ['network_devices:manage'], approval: 'always',
+      network: 'none', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_delete_network_device')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'network_device',
+      permissions: ['network_devices:manage'], approval: 'mandatory',
+      network: 'internal', credentials: 'none',
     });
     expect(getToolSecurityDefinition('list_server_instances')).toEqual({
       audience: 'actor', effect: 'read', resource: 'server',

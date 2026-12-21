@@ -1,6 +1,11 @@
 import { redactSensitiveText } from './log-redaction.js';
+import { isForbiddenCredentialFieldName } from '../tools/credential-guard.js';
 
 const SENSITIVE_KEY = /(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|credential|connection[_-]?string|private[_-]?key)/i;
+
+function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEY.test(key) || isForbiddenCredentialFieldName(key, { allowCredentialRef: false });
+}
 
 export function redactSensitiveData(value: unknown): unknown {
   if (typeof value === 'string') return redactSensitiveText(value);
@@ -10,7 +15,7 @@ export function redactSensitiveData(value: unknown): unknown {
 
   return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
     key,
-    SENSITIVE_KEY.test(key) ? '[REDACTED]' : redactSensitiveData(entry),
+    isSensitiveKey(key) ? '[REDACTED]' : redactSensitiveData(entry),
   ]));
 }
 

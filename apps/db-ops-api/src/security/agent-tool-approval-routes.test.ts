@@ -118,6 +118,47 @@ describe('Agent tool approval routes', () => {
     }
   });
 
+  it('rejects plaintext credential args before persisting any approval request', async () => {
+    getPlatformToolMock.mockResolvedValue({
+      name: 'slide_add_network_device',
+      description: 'fixture',
+      parameters: { type: 'object', properties: { name: { type: 'string' }, host: { type: 'string' } } },
+      requiresApproval: true,
+      handler: async () => ({ success: true }),
+    });
+
+    const app = Fastify();
+    await registerAgentToolApprovalRoutes(app, async (request) => {
+      (request as any).user = {
+        userId: 9,
+        username: 'admin',
+        roles: ['admin'],
+        permissions: ['*'],
+        sessionVersion: 1,
+        instanceScopes: {},
+        requestId: 'plaintext-approval-block',
+      };
+    });
+    try {
+      for (const badArgs of [
+        { name: 'sw-1', host: '10.0.0.1', snmp_community: 'public-fixture' },
+        { name: 'sw-1', host: '10.0.0.1', auth_passphrase: 'pass-fixture' },
+        { name: 'sw-1', host: '10.0.0.1', credential_ref: 'ref-not-allowed' },
+      ]) {
+        const response = await app.inject({
+          method: 'POST',
+          url: '/api/agent/approvals',
+          payload: { toolName: 'slide_add_network_device', args: badArgs },
+        });
+        expect(response.statusCode).toBe(400);
+        expect(response.json()).toEqual({ reasonCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
+      }
+      expect(approvalService.submit).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
   it('exposes an uncertain commit distinctly without leaking the storage error', async () => {
     approvalService.reviewPendingByTool.mockRejectedValue(new Error('AGENT_APPROVAL_BATCH_REVIEW_OUTCOME_UNKNOWN'));
     const app = Fastify();

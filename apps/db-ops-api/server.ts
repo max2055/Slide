@@ -10,17 +10,15 @@ import { resolveEffectiveTargetDatabase } from './src/security/sql-target-bindin
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
 import { SystemEventWorkflow } from './src/investigations/system-event-workflow.js';
 import { registerResourceIdentityRoutes } from './src/resources/resource-identity-routes.js';
-import { databaseMonitoringOnly } from './src/monitoring/hertzbeat/database-snapshots.js';
 import { registerHertzBeatMetricRoutes } from './src/monitoring/hertzbeat/routes.js';
 import { registerHertzBeatConfigRoutes } from './src/monitoring/hertzbeat/config-routes.js';
 import { registerRuntimeSettingsRoutes } from './src/platform/runtime-settings-routes.js';
 import { registerHertzBeatInventoryRoutes } from './src/monitoring/hertzbeat/inventory-routes.js';
+import { managedInventoryService } from './src/monitoring/hertzbeat/inventory-service.js';
 import {
-  extractMonitorOverrides,
-  InventoryActionError,
-  managedInventoryService,
-  type SyncOutcome,
-} from './src/monitoring/hertzbeat/inventory-service.js';
+  inventoryMutations,
+  shouldIncludeHertzBeatInHttpReply,
+} from './src/monitoring/hertzbeat/inventory-mutations.js';
 import { hertzBeatRuntime } from './src/monitoring/hertzbeat/runtime.js';
 import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
 import { registerAlertListRoute } from './src/alert-list-route.js';
@@ -1363,23 +1361,17 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const data = request.body as any;
       const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags','created_by','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'POST /api/database/instances');
       if (bodyError) return reply.code(400).send(bodyError);
-      const { stripped, overrides } = extractMonitorOverrides(data);
-      if (overrides.monitorHost) {
-        const port = overrides.monitorPort ?? Number(stripped.port ?? 3306);
-        await managedInventoryService.assertMonitorHostAllowed('instance', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 3306, typeof stripped.db_type === 'string' ? stripped.db_type : undefined);
-      }
-      const result = await instanceDatabaseService.createInstance(stripped as any);
+      const result = await inventoryMutations.createDatabaseInstance({ body: data });
       if (result.success) {
-        const sync = await managedInventoryService.syncInstanceCreate(result.instanceId!, overrides).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
-        return reply.send({ id: result.instanceId, message: '创建成功', ...(sync.syncStatus !== 'none' || sync.warning ? { hertzbeat: sync } : {}) });
-      } else {
-        return reply.code(400).send({ error: result.error });
+        return reply.send({
+          id: result.instanceId,
+          message: '创建成功',
+          ...(shouldIncludeHertzBeatInHttpReply(result.hertzbeat) ? { hertzbeat: result.hertzbeat } : {}),
+        });
       }
+      const status = result.statusCode === 409 ? 400 : (result.statusCode ?? 400);
+      return reply.code(status).send({ error: result.error });
     } catch (error: any) {
-      if (error instanceof InventoryActionError) return reply.code(error.status).send({ error: error.code });
-      if (['MONITOR_HOST_INVALID', 'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID'].includes(error?.message)) {
-        return reply.code(400).send({ error: error.message });
-      }
       return reply.code(500).send({ error: '创建实例失败：' + error.message });
     }
   });
@@ -1395,41 +1387,17 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const data = request.body as any;
       const bodyError = warnUnknown(data, ['name','environment','db_type','host','port','username','password','database_name','max_connections','connection_timeout_ms','description','tags','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'PUT /api/database/instances/:id');
       if (bodyError) return reply.code(400).send(bodyError);
-      const { stripped, overrides } = extractMonitorOverrides(data);
       const instId = Number(id);
-      if (await databaseMonitoringOnly(instId)) {
-        const current = await instanceDatabaseService.getPublicConnectionMetadata(instId);
-        if (!current || (['host', 'port', 'database_name', 'db_type'] as const).some(key =>
-          stripped[key] !== undefined && String(stripped[key] ?? '') !== String(current[key] ?? ''))) {
-          return reply.code(409).send({ error: 'MANAGED_MONITOR_IDENTITY_LOCKED' });
-        }
-      }
-      if (overrides.monitorHost) {
-        const current = await instanceDatabaseService.getInstanceById(instId);
-        const fallbackPort = overrides.monitorPort === null
-          ? Number(stripped.port ?? current?.port ?? 3306)
-          : Number(stripped.port ?? current?.hertzbeat_monitor_port ?? current?.port ?? 3306);
-        const port = overrides.monitorPort ?? fallbackPort;
-        await managedInventoryService.assertMonitorHostAllowed('instance', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 3306, typeof stripped.db_type === 'string' ? stripped.db_type : current?.db_type);
-      }
-      const result = await instanceDatabaseService.updateInstance(instId, stripped as any);
+      const result = await inventoryMutations.updateDatabaseInstance({ id: instId, body: data });
       if (result.success) {
-        if (['host', 'port', 'username', 'password', 'database_name', 'db_type'].some(k => stripped && Object.prototype.hasOwnProperty.call(stripped, k))) {
-          await databaseService.removeConnection(instId).catch(() => undefined);
-        }
-        const credentialsChanged = typeof stripped.password === 'string' && stripped.password.trim().length > 0;
-        const monitorRelevantChanged = credentialsChanged || overrides.hasOverrideChange || ['host', 'port', 'username', 'database_name', 'db_type'].some(k => Object.prototype.hasOwnProperty.call(stripped, k));
-        const sync = await managedInventoryService.syncInstanceUpdate(instId, { overrides, credentialsChanged, monitorRelevantChanged }).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
-        reply.send({ message: '更新成功', ...(sync.syncStatus !== 'none' || sync.warning || sync.bindingKeyRotated ? { hertzbeat: sync } : {}) });
-      } else {
-        reply.code(result.error === 'MANAGED_MONITOR_IDENTITY_LOCKED' ? 409 : 400).send({ error: result.error });
+        return reply.send({
+          message: '更新成功',
+          ...(shouldIncludeHertzBeatInHttpReply(result.hertzbeat, true) ? { hertzbeat: result.hertzbeat } : {}),
+        });
       }
+      return reply.code(result.error === 'MANAGED_MONITOR_IDENTITY_LOCKED' ? 409 : (result.statusCode ?? 400)).send({ error: result.error });
     } catch (error: any) {
-      if (error instanceof InventoryActionError) return reply.code(error.status).send({ error: error.code });
-      if (['MONITOR_HOST_INVALID', 'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID'].includes(error?.message)) {
-        return reply.code(400).send({ error: error.message });
-      }
-      reply.code(500).send({ error: '更新实例失败：' + error.message });
+      return reply.code(500).send({ error: '更新实例失败：' + error.message });
     }
   });
 
@@ -1539,29 +1507,25 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const data = request.body as any;
       const bodyError = warnUnknown(data, ['host','port','label','environment','os_type','credential_type','credential_username','credential_value','host_key_fingerprint','ssh_trust_mode','created_by','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'POST /api/servers');
       if (bodyError) return reply.code(400).send(bodyError);
-      const { stripped, overrides } = extractMonitorOverrides(data);
-      if (!stripped.host) return reply.code(400).send({ error: '缺少必填字段：host' });
-      if (!stripped.os_type) return reply.code(400).send({ error: '缺少必填字段：os_type' });
-      if (!stripped.credential_type) return reply.code(400).send({ error: '缺少必填字段：credential_type' });
-      if (!stripped.credential_username) return reply.code(400).send({ error: '缺少必填字段：credential_username' });
-      if (!stripped.credential_value) return reply.code(400).send({ error: '缺少必填字段：credential_value' });
-      if (overrides.monitorHost) {
-        const port = overrides.monitorPort ?? Number(stripped.port ?? 22);
-        await managedInventoryService.assertMonitorHostAllowed('server', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 22);
-      }
-      if (stripped.credential_type === 'key') await recordSshTrustRequest(Number((request as any).user?.userId), 'server', String(stripped.host), stripped.ssh_trust_mode as any);
-      const result = await serverDatabaseService.createServer(stripped as any);
+      if (!data.host) return reply.code(400).send({ error: '缺少必填字段：host' });
+      if (!data.os_type) return reply.code(400).send({ error: '缺少必填字段：os_type' });
+      if (!data.credential_type) return reply.code(400).send({ error: '缺少必填字段：credential_type' });
+      if (!data.credential_username) return reply.code(400).send({ error: '缺少必填字段：credential_username' });
+      if (!data.credential_value) return reply.code(400).send({ error: '缺少必填字段：credential_value' });
+      const result = await inventoryMutations.createServer({
+        body: data,
+        actorUserId: Number((request as any).user?.userId),
+      });
       if (result.success) {
-        const sync = await managedInventoryService.syncServerCreate(result.serverId!, overrides).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
-        return reply.send({ id: result.serverId, message: '创建成功', ...(sync.syncStatus !== 'none' || sync.warning ? { hertzbeat: sync } : {}) });
-      } else {
-        return reply.code(400).send({ error: result.error });
+        return reply.send({
+          id: result.serverId,
+          message: '创建成功',
+          ...(shouldIncludeHertzBeatInHttpReply(result.hertzbeat) ? { hertzbeat: result.hertzbeat } : {}),
+        });
       }
+      const status = result.statusCode === 409 ? 400 : (result.statusCode ?? 400);
+      return reply.code(status).send({ error: result.error });
     } catch (error: any) {
-      if (error?.name === 'InventoryActionError' && typeof error?.status === 'number') return reply.code(error.status).send({ error: error.code });
-      if (['MONITOR_HOST_INVALID', 'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID'].includes(error?.message)) {
-        return reply.code(400).send({ error: error.message });
-      }
       return reply.code(500).send({ error: '创建服务器失败：' + error.message });
     }
   });
@@ -1573,34 +1537,21 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       const data = request.body as any;
       const bodyError = warnUnknown(data, ['host','port','label','environment','os_type','credential_type','credential_username','credential_value','host_key_fingerprint','ssh_trust_mode','collection_enabled','hertzbeat_collection_interval','hertzbeat_monitor_host','hertzbeat_monitor_port'], 'PUT /api/servers/:id');
       if (bodyError) return reply.code(400).send(bodyError);
-      const { stripped, overrides } = extractMonitorOverrides(data);
       const serverId = Number(id);
-      if (overrides.monitorHost) {
-        const current = await serverDatabaseService.getServerById(serverId);
-        const fallbackPort = overrides.monitorPort === null
-          ? Number(stripped.port ?? current?.port ?? 22)
-          : Number(stripped.port ?? current?.hertzbeat_monitor_port ?? current?.port ?? 22);
-        const port = overrides.monitorPort ?? fallbackPort;
-        await managedInventoryService.assertMonitorHostAllowed('server', overrides.monitorHost, Number.isInteger(port) && port > 0 ? port : 22);
-      }
-      if (stripped.ssh_trust_mode === 'insecure' && (stripped.credential_type ?? (await serverDatabaseService.getServerById(serverId))?.credential_type) === 'key') {
-        await recordSshTrustRequest(Number((request as any).user?.userId), 'server', String(id), stripped.ssh_trust_mode as any);
-      }
-      const result = await serverDatabaseService.updateServer(serverId, stripped as any);
+      const result = await inventoryMutations.updateServer({
+        id: serverId,
+        body: data,
+        actorUserId: Number((request as any).user?.userId),
+      });
       if (result.success) {
-        const credentialsChanged = typeof stripped.credential_value === 'string' && stripped.credential_value.length > 0;
-        const monitorRelevantChanged = credentialsChanged || overrides.hasOverrideChange || ['host', 'port', 'os_type', 'credential_type', 'credential_username'].some(k => Object.prototype.hasOwnProperty.call(stripped, k));
-        const sync = await managedInventoryService.syncServerUpdate(serverId, { overrides, credentialsChanged, monitorRelevantChanged }).catch((): SyncOutcome => ({ synced: false, syncStatus: 'none' }));
-        return reply.send({ message: '更新成功', ...(sync.syncStatus !== 'none' || sync.warning || sync.bindingKeyRotated ? { hertzbeat: sync } : {}) });
-      } else {
-        return reply.code(result.error === 'MANAGED_MONITOR_IDENTITY_LOCKED' ? 409 : 400).send({ error: result.error });
+        return reply.send({
+          message: '更新成功',
+          ...(shouldIncludeHertzBeatInHttpReply(result.hertzbeat, true) ? { hertzbeat: result.hertzbeat } : {}),
+        });
       }
+      return reply.code(result.error === 'MANAGED_MONITOR_IDENTITY_LOCKED' ? 409 : (result.statusCode ?? 400)).send({ error: result.error });
     } catch (error: any) {
-      if (error?.name === 'InventoryActionError' && typeof error?.status === 'number') return reply.code(error.status).send({ error: error.code });
-      if (['MONITOR_HOST_INVALID', 'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID'].includes(error?.message)) {
-        return reply.code(400).send({ error: error.message });
-      }
-      reply.code(500).send({ error: '更新服务器失败：' + error.message });
+      return reply.code(500).send({ error: '更新服务器失败：' + error.message });
     }
   });
 

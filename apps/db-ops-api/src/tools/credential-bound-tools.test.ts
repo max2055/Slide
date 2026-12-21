@@ -1,44 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { loadPlatformTools } from '../adapter/get-agent-engine.js';
 import { toolCatalog } from './catalog.js';
+import {
+  ALLOWED_NON_SECRET_METADATA_FIELDS,
+  findPlaintextCredentialArgViolations,
+  isForbiddenCredentialFieldName,
+  rejectPlaintextCredentialArgs,
+} from './credential-guard.js';
 import { getToolSecurityDefinition, isActorFacingTool } from './security-catalog.js';
 import { updateDbConfigTool } from './generated/slide-self-mgmt/update_db_config.js';
-
-/**
- * Minimal explicit allowlist for verified non-secret metadata fields across
- * the platform tool catalog. Every other credential-like name fails closed.
- */
-const ALLOWED_NON_SECRET_METADATA_FIELDS = new Set([
-  'credential_ref',
-  'snmp_port',
-  'ssh_port',
-]);
-
-// Short 3-letter tokens stay exact-token matched to avoid false positives;
-// unambiguous roots match as substrings so concatenated lowercase forms like
-// `authsecret`, `dbpassword`, `privpassphrase`, `snmpcommunity`, `sshkey`
-// fail closed.
-const FORBIDDEN_SHORT_CREDENTIAL_TOKENS = new Set(['pwd', 'jwt', 'pem', 'dsn']);
-
-const FORBIDDEN_CREDENTIAL_SUBSTRING_PATTERN =
-  /(?:password|passwd|secret|token|passphrase|credential|community|authorization|cookie|snmp|ssh|private_?key|api_?key|access_?key|secret_?key|auth_?key|subscription_?key|connection_?(?:string|str|uri|url)|jdbc_?url)/;
-
-function normalizeFieldTokens(rawKey: string): { underscore: string; tokens: string[] } {
-  const splitCamel = rawKey
-    .trim()
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
-    .toLowerCase();
-  const tokens = splitCamel.split(/[^a-z0-9]+/).filter(Boolean);
-  return { underscore: tokens.join('_'), tokens };
-}
-
-function isForbiddenCredentialFieldName(rawKey: string): boolean {
-  const { underscore, tokens } = normalizeFieldTokens(rawKey);
-  if (!underscore || ALLOWED_NON_SECRET_METADATA_FIELDS.has(underscore)) return false;
-  if (tokens.some((token) => FORBIDDEN_SHORT_CREDENTIAL_TOKENS.has(token))) return true;
-  return FORBIDDEN_CREDENTIAL_SUBSTRING_PATTERN.test(underscore);
-}
 
 function collectSchemaPropertyNames(
   schema: unknown,
@@ -99,10 +69,21 @@ function collectSchemaPropertyNames(
   return collected;
 }
 
-function findPlaintextCredentialSchemaViolations(toolName: string, schema: unknown): string[] {
+const CREDENTIAL_REF_TOOLS = new Set([
+  'slide_add_database',
+  'slide_update_db_config',
+  'slide_add_server',
+  'slide_update_server',
+]);
+
+function findPlaintextCredentialSchemaViolations(
+  toolName: string,
+  schema: unknown,
+  allowCredentialRef = true,
+): string[] {
   const violations: string[] = [];
   for (const { path, key } of collectSchemaPropertyNames(schema)) {
-    if (isForbiddenCredentialFieldName(key)) {
+    if (isForbiddenCredentialFieldName(key, { allowCredentialRef })) {
       violations.push(`${toolName}:${path}`);
     }
   }
@@ -119,21 +100,34 @@ describe('credential-bearing and approval-gated Agent tools', () => {
   it('rejects adversarial credential parameter naming variants and nested JSON Schema combinators', () => {
     const adversarialNames = [
       'password', 'dbPassword', 'db_password', 'dbpassword', 'sshPassword', 'rootPassword', 'new_password', 'passwd', 'pwd',
+      'pass', 'db_pass', 'rootPass',
       'apiKey', 'api_key', 'x-api-key', 'accessKey', 'access_key', 'secretKey', 'secret_key',
+      'signing_key', 'encryption_key', 'master_key', 'priv_key', 'privkey',
       'clientSecret', 'client_secret', 'subscription-key', 'accessToken', 'access_token', 'accesstoken', 'authToken',
-      'bearerToken', 'refresh_token', 'jwt', 'private-key', 'private_key_pem', 'privateKeyPem',
+      'bearerToken', 'bearer', 'refresh_token', 'jwt', 'private-key', 'private_key_pem', 'privateKeyPem', 'p12', 'pfx',
       'sshPrivateKey', 'ssh_private_key', 'sshkey', 'auth_passphrase', 'authpassphrase', 'priv_passphrase', 'privpassphrase', 'privacy_passphrase',
       'snmpCommunity', 'snmp_community', 'snmpcommunity', 'connectionString', 'connection-string', 'connectionUrl',
-      'connection_url', 'dsn', 'jdbc_url', 'credentialValue', 'credential-value', 'credentialvalue', 'credentials',
+      'connection_url', 'conn_str', 'conn_url', 'conn_uri', 'dsn', 'jdbc_url', 'credentialValue', 'credential-value', 'credentialvalue', 'credentials',
       'auth-secret', 'authsecret', 'privacy-secret', 'privacysecret', 'authorization', 'cookie', 'snmpv3', 'ssh',
     ];
     for (const field of adversarialNames) {
       expect(isForbiddenCredentialFieldName(field), `should reject ${field}`).toBe(true);
     }
 
-    for (const safeField of ['credential_ref', 'credentialRef', 'snmp_port', 'ssh_port', 'instance_id', 'host', 'port', 'username', 'database_name']) {
+    for (const safeField of ['credential_ref', 'credentialRef', 'snmp_port', 'ssh_port', 'ssh_trust_mode', 'instance_id', 'host', 'port', 'username', 'database_name', 'auth_type', 'host_key_fingerprint']) {
       expect(isForbiddenCredentialFieldName(safeField), `should allow ${safeField}`).toBe(false);
     }
+    expect([...ALLOWED_NON_SECRET_METADATA_FIELDS].sort()).toEqual([
+      'credential_ref',
+      'snmp_port',
+      'ssh_port',
+      'ssh_trust_mode',
+    ]);
+    // Tools that do not consume credential_ref must reject it when allowCredentialRef=false.
+    expect(isForbiddenCredentialFieldName('credential_ref', { allowCredentialRef: false })).toBe(true);
+    expect(findPlaintextCredentialArgViolations({ nested: [{ dbPassword: 'x' }], ok: '1' })).toEqual(['nested[0].dbPassword']);
+    const denied = rejectPlaintextCredentialArgs({ credential_ref: 'ref-1' }, { allowCredentialRef: false });
+    expect(denied).toMatchObject({ success: false, errorCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
 
     const nestedCombinatorSchema = {
       type: 'object',
@@ -166,7 +160,9 @@ describe('credential-bearing and approval-gated Agent tools', () => {
     const allTools = toolCatalog.getAll();
     expect(allTools.length).toBeGreaterThan(0);
 
-    const violations = allTools.flatMap((tool) => findPlaintextCredentialSchemaViolations(tool.name, tool.parameters));
+    const violations = allTools.flatMap((tool) =>
+      findPlaintextCredentialSchemaViolations(tool.name, tool.parameters, CREDENTIAL_REF_TOOLS.has(tool.name)),
+    );
     expect(violations).toEqual([]);
   });
 

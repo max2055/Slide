@@ -38,24 +38,44 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
   expect(registry.toolNames).not.toContain('slide_complete_analysis');
 
   // Retired zombie tools must not exist in either catalog or runtime registries.
-  for (const retiredName of ['slide_add_database', 'slide_add_database_batch', 'slide_test_connection']) {
+  for (const retiredName of ['slide_add_database_batch', 'slide_test_connection']) {
     expect(registry.toolNames).not.toContain(retiredName);
     expect(adminTools).not.toContain(retiredName);
     expect(toolCatalog.get(retiredName)).toBeUndefined();
   }
 
-  // Oracle diagnostic tools are explicitly exported for bundled builds.
+  // Oracle diagnostic tools and Tier 1 CRUD/probe tools are explicitly exported for bundled builds.
   const exportedNames = slideSelfMgmtTools.map((tool) => tool.name);
-  for (const oracleTool of ['slide_oracle_ash_report', 'slide_oracle_awr_report', 'slide_oracle_tablespace_detail']) {
-    expect(exportedNames).toContain(oracleTool);
-    expect(registry.toolNames).toContain(oracleTool);
+  for (const requiredExport of [
+    'slide_oracle_ash_report',
+    'slide_oracle_awr_report',
+    'slide_oracle_tablespace_detail',
+    'slide_add_database',
+    'slide_delete_database',
+    'slide_probe_database',
+    'slide_add_server',
+    'slide_update_server',
+    'slide_delete_server',
+    'slide_update_network_device',
+    'slide_delete_network_device',
+  ]) {
+    expect(exportedNames, `export:${requiredExport}`).toContain(requiredExport);
+    expect(registry.toolNames, `registry:${requiredExport}`).toContain(requiredExport);
   }
 
   // Only declaratively read-only non-ownerOnly tools may run concurrently.
   for (const nonConcurrent of [
     'execute_code',
+    'slide_add_database',
     'slide_update_db_config',
+    'slide_delete_database',
+    'slide_probe_database',
+    'slide_add_server',
+    'slide_update_server',
+    'slide_delete_server',
     'slide_add_network_device',
+    'slide_update_network_device',
+    'slide_delete_network_device',
     'discover_database_endpoints',
     'get_instance_connection',
     'slide_record_feedback',

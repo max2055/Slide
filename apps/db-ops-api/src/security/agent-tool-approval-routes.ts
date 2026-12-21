@@ -7,6 +7,10 @@ import { resolveToolResource } from '../tools/resource-resolver.js';
 import { getAgentToolApprovalService } from './agent-tool-approval-service.js';
 import { credentialReferenceService } from './credential-reference-service.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
+import {
+  findPlaintextCredentialArgViolations,
+  toolAcceptsCredentialRef,
+} from '../tools/credential-guard.js';
 import { classifyExecuteCodeRisk } from './execute-code-risk.js';
 import { agentExecutionConfigService } from './agent-execution-config-service.js';
 
@@ -32,7 +36,13 @@ export async function registerAgentToolApprovalRoutes(
     try {
       const tool = await getPlatformTool(body.toolName);
       const security = tool ? getToolSecurityDefinition(tool.name) : undefined;
-      if (!tool || !security || security.credentials !== 'use' || !canActorDiscoverTool(actor, tool)) {
+      if (
+        !tool
+        || !security
+        || security.credentials !== 'use'
+        || !toolAcceptsCredentialRef(tool)
+        || !canActorDiscoverTool(actor, tool)
+      ) {
         return reply.code(403).send({ reasonCode: 'TOOL_NOT_AVAILABLE' });
       }
       const expiresInMs = Number.isSafeInteger(body.expiresInMs) ? Number(body.expiresInMs) : undefined;
@@ -69,6 +79,9 @@ export async function registerAgentToolApprovalRoutes(
       const tool = await getPlatformTool(body.toolName);
       if (!tool || !canActorDiscoverTool(actor, tool)) {
         return reply.code(403).send({ reasonCode: 'TOOL_NOT_AVAILABLE' });
+      }
+      if (findPlaintextCredentialArgViolations(args, { allowCredentialRef: toolAcceptsCredentialRef(tool) }).length > 0) {
+        return reply.code(400).send({ reasonCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
       }
       const security = getToolSecurityDefinition(tool.name);
       const resource = await resolveToolResource(tool.name, args, undefined, actor);

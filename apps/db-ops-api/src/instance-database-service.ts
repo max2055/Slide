@@ -684,9 +684,10 @@ class InstanceDatabaseService {
       tags?: any;
       environment?: string;
       db_type?: string;
-    }
+    },
+    executor?: Pick<mysql.Pool, 'execute'>,
   ): Promise<{ success: boolean; error?: string }> {
-    const pool = this.getPool();
+    const pool = executor ?? this.getPool();
     if (!pool) {
       return { success: false, error: '数据库未连接' };
     }
@@ -699,8 +700,17 @@ class InstanceDatabaseService {
       databaseName: string | null;
     } | null = null;
     try {
-      await instanceAccessLifecycle.assertAvailable(id);
-      const current = await this.getInstanceById(id);
+      let current: DatabaseInstance | null;
+      if (executor) {
+        const [rows] = await executor.execute(
+          "SELECT * FROM database_instances WHERE id = ? AND lifecycle_state = 'available' FOR UPDATE",
+          [id],
+        ) as any;
+        current = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+      } else {
+        await instanceAccessLifecycle.assertAvailable(id);
+        current = await this.getInstanceById(id);
+      }
       if (!current) return { success: false, error: '实例不存在' };
       const nextHost = data.host ?? current.host;
       const nextPort = Number(data.port ?? current.port);
@@ -710,7 +720,7 @@ class InstanceDatabaseService {
         || (data.db_type !== undefined && data.db_type !== current.db_type);
       if (identityChanged && (
         (current.hertzbeat_sync_status !== undefined && current.hertzbeat_sync_status !== 'none')
-        || (current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, current.port))
+        || (!executor && current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, current.port))
       )) {
         return { success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
       }

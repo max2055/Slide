@@ -2,6 +2,8 @@
 
 import type { AnyAgentTool, ToolResult } from '../../types.js';
 import { toolCatalog } from '../../catalog.js';
+import { rejectPlaintextCredentialArgs } from '../../credential-guard.js';
+import { inventoryMutations } from '../../../monitoring/hertzbeat/inventory-mutations.js';
 import { networkDeviceDatabaseService } from '../../../network-devices/network-device-database-service.js';
 
 interface AddNetworkDeviceArgs {
@@ -15,12 +17,10 @@ interface AddNetworkDeviceArgs {
   serial_number?: string;
   snmp_port?: number;
   ssh_port?: number;
+  hertzbeat_collection_interval?: number;
+  hertzbeat_monitor_host?: string | null;
+  hertzbeat_monitor_port?: number | null;
 }
-
-const CREDENTIAL_FIELDS = new Set([
-  'password', 'credential', 'credential_ref', 'credential_value', 'community',
-  'authSecret', 'auth_secret', 'privacySecret', 'privacy_secret', 'ssh', 'snmp', 'snmpv2c', 'snmpv3',
-]);
 
 export const addNetworkDeviceTool: AnyAgentTool = {
   name: 'slide_add_network_device',
@@ -38,6 +38,9 @@ export const addNetworkDeviceTool: AnyAgentTool = {
       serial_number: { type: 'string', description: '序列号（可选）' },
       snmp_port: { type: 'number', description: 'SNMP 端口，默认 161', default: 161 },
       ssh_port: { type: 'number', description: 'SSH 端口，默认 22', default: 22 },
+      hertzbeat_collection_interval: { type: 'number', description: '可选：HertzBeat 采集周期（30-3600 秒）' },
+      hertzbeat_monitor_host: { type: 'string', description: '可选：HertzBeat 监控探测覆盖主机' },
+      hertzbeat_monitor_port: { type: 'number', description: '可选：HertzBeat 监控探测覆盖端口（1-65535）' },
       approvalId: { type: 'string', description: '可选：经审批通过后服务端签发的审批 ID' },
     },
     required: ['name', 'host'],
@@ -47,21 +50,25 @@ export const addNetworkDeviceTool: AnyAgentTool = {
   dangerLevel: 3,
   requiredPermissions: ['network_devices:manage'],
   handler: async (args, context): Promise<ToolResult> => {
-    if (Object.keys(args).some((key) => CREDENTIAL_FIELDS.has(key))) {
-      return {
-        success: false,
-        status: 'error',
-        error: '禁止向 Agent Tool 传递网络设备明文凭据',
-        errorCode: 'PLAINTEXT_CREDENTIAL_DENIED',
-        next_actions: ['先登记设备，再在网络设备页面配置 SNMP/SSH 凭据'],
-      };
-    }
+    const credentialViolation = rejectPlaintextCredentialArgs(args, {
+      allowCredentialRef: false,
+      message: '禁止向 Agent Tool 传递网络设备明文凭据',
+      nextActions: ['先登记设备，再在网络设备页面配置 SNMP/SSH 凭据'],
+    });
+    if (credentialViolation) return credentialViolation;
+
     const validationError = validateArgs(args);
     if (validationError) {
       return { success: false, status: 'error', error: validationError, errorCode: 'INVALID_ARGUMENTS' };
     }
     if (!context?.actor) {
       return { success: false, status: 'error', error: '缺少认证执行上下文', errorCode: 'MISSING_ACTOR' };
+    }
+    if (context.actor.principalKind === 'service') {
+      return { success: false, status: 'error', error: '服务主体禁止直接纳管网络设备', errorCode: 'SERVICE_ACTOR_DENIED' };
+    }
+    if (context.actor.resourceBoundary) {
+      return { success: false, status: 'error', error: '受限委派会话禁止新建网络设备', errorCode: 'RESOURCE_BOUNDARY_DENIED' };
     }
 
     const input = args as unknown as AddNetworkDeviceArgs;
@@ -72,25 +79,32 @@ export const addNetworkDeviceTool: AnyAgentTool = {
         .find((device) => device.host.toLowerCase() === host && device.snmp_port === snmpPort);
       if (existing) return existingResult(existing.id, existing.name);
 
-      const created = await networkDeviceDatabaseService.createDevice({
-        name: input.name.trim(),
-        host,
-        vendor: input.vendor ?? 'huawei',
-        label: optionalText(input.label),
-        site: optionalText(input.site),
-        model: optionalText(input.model),
-        osVersion: optionalText(input.os_version),
-        serialNumber: optionalText(input.serial_number),
-        snmpPort,
-        sshPort: input.ssh_port ?? 22,
-        collectionEnabled: false,
-        createdBy: context.actor.userId,
+      const created = await inventoryMutations.createNetworkDevice({
+        body: {
+          name: input.name.trim(),
+          host,
+          vendor: input.vendor ?? 'huawei',
+          label: optionalText(input.label),
+          site: optionalText(input.site),
+          model: optionalText(input.model),
+          osVersion: optionalText(input.os_version),
+          serialNumber: optionalText(input.serial_number),
+          snmpPort,
+          sshPort: input.ssh_port ?? 22,
+          collectionEnabled: false,
+          createdBy: context.actor.userId,
+          ...(input.hertzbeat_collection_interval !== undefined ? { hertzbeat_collection_interval: input.hertzbeat_collection_interval } : {}),
+          ...(input.hertzbeat_monitor_host !== undefined ? { hertzbeat_monitor_host: input.hertzbeat_monitor_host } : {}),
+          ...(input.hertzbeat_monitor_port !== undefined ? { hertzbeat_monitor_port: input.hertzbeat_monitor_port } : {}),
+        },
+        actorUserId: context.actor.userId,
       });
+
       if (created.errorCode === 'NETWORK_DEVICE_EXISTS') {
         // The winning insert may only have committed after our precheck.
         // A failed follow-up read must not turn a known conflict into a retry.
         const winner = await networkDeviceDatabaseService.getAllDevices()
-          .then(devices => devices.find(device => device.host.toLowerCase() === host && device.snmp_port === snmpPort))
+          .then((devices) => devices.find((device) => device.host.toLowerCase() === host && device.snmp_port === snmpPort))
           .catch(() => undefined);
         return existingResult(winner?.id, winner?.name);
       }
@@ -104,13 +118,19 @@ export const addNetworkDeviceTool: AnyAgentTool = {
           next_actions: ['检查目标地址和网络设备存储状态后重试'],
         };
       }
+      const hertzbeat = created.hertzbeat ?? { synced: false, syncStatus: 'none' as const };
       return {
         success: true,
         status: 'success',
-        data: { networkDeviceId: created.deviceId, name: input.name.trim(), credentialStatus: 'pending_credentials' },
+        data: {
+          networkDeviceId: created.deviceId,
+          name: input.name.trim(),
+          credentialStatus: 'pending_credentials',
+          hertzbeat,
+        },
         artifacts: { networkDeviceId: created.deviceId },
         summary: `已将网络设备 "${input.name.trim()}" 登记到资源列表，等待配置凭据`,
-        details: { networkDeviceId: created.deviceId, host, snmpPort, terminal: false, retryable: false },
+        details: { networkDeviceId: created.deviceId, host, snmpPort, hertzbeat, terminal: false, retryable: false },
         next_actions: ['在网络设备页面配置 SNMP 凭据；需要配置备份时再配置 SSH 凭据（主机密钥指纹可选）'],
       };
     } catch {
@@ -134,6 +154,24 @@ function validateArgs(args: Record<string, unknown>): string | null {
     if (args[key] !== undefined && (!Number.isInteger(args[key]) || Number(args[key]) < 1 || Number(args[key]) > 65535)) {
       return `${key} 必须是 1-65535 之间的整数`;
     }
+  }
+  if (args.hertzbeat_collection_interval !== undefined
+    && (!Number.isInteger(args.hertzbeat_collection_interval)
+      || Number(args.hertzbeat_collection_interval) < 30
+      || Number(args.hertzbeat_collection_interval) > 3600)) {
+    return 'hertzbeat_collection_interval 必须是 30-3600 之间的整数';
+  }
+  if (args.hertzbeat_monitor_host !== undefined
+    && args.hertzbeat_monitor_host !== null
+    && (typeof args.hertzbeat_monitor_host !== 'string' || args.hertzbeat_monitor_host.trim().length > 253)) {
+    return 'hertzbeat_monitor_host 必须为有效主机名或 IP';
+  }
+  if (args.hertzbeat_monitor_port !== undefined
+    && args.hertzbeat_monitor_port !== null
+    && (!Number.isInteger(args.hertzbeat_monitor_port)
+      || Number(args.hertzbeat_monitor_port) < 1
+      || Number(args.hertzbeat_monitor_port) > 65535)) {
+    return 'hertzbeat_monitor_port 必须是 1-65535 之间的整数';
   }
   return null;
 }

@@ -4,25 +4,28 @@
 
 ---
 
-## 1. 当前已注册工具总览（PR 1 完成后）
+## 1. 当前已注册工具总览（PR 2 完成后）
 
 | 集合 | 数量 | 位置 | 说明 |
 |---|---:|---|---|
-| `TOOL_SECURITY_CATALOG` | **38** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
-| `toolCatalog`（`loadPlatformTools()` 后） | **35** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 33 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
-| Actor 可见 `ToolRegistry` | **33** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
+| `TOOL_SECURITY_CATALOG` | **46** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
+| `toolCatalog`（`loadPlatformTools()` 后） | **43** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 41 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
+| Actor 可见 `ToolRegistry` | **41** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
 | 后台调查专用工具（不在 `toolCatalog`） | **3** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity` |
 
-> 已退役的 3 个僵尸工具（`slide_add_database`、`slide_add_database_batch`、`slide_test_connection`）已在 `#1186` PR 1 彻底移除；PR 2 将基于共享写入入口重新引入受控的新增与探活工具。
+> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 PR 1 移除；PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`。
 
-### 1.1 Actor 可见平台工具（33 项）
+### 1.1 Actor 可见平台工具（41 项）
 
 | 工具名 | `effect` | `resource` | `permissions` / `instanceLevel` | `approval` | `network` / `credentials` | `concurrencySafe` |
 |---|---|---|---|---|---|---|
 | `list_database_instances` | `read` | `instance` | `instance:view` | `never` | `none` / `none` | `true` |
 | `get_instance_summary` | `read` | `instance` | `instance:view` | `never` | `none` / `none` | `true` |
 | `get_instance_connection` | `secret` | `instance` | `instance:view` (`ownerOnly`) | `always` | `none` / `use` | `false` |
+| `slide_add_database` | `write` | `database-target` | `instance:create` | `always` | `none` / `use` | `false` |
 | `slide_update_db_config` | `write` | `instance` | `instance:update` / `read-write` | `always` | `registered-database` / `use` | `false` |
+| `slide_delete_database` | `write` | `instance` | `instance:delete` / **`admin`** | **`mandatory`** | `internal` / `none` | `false` |
+| `slide_probe_database` | `execute` | `instance` | `instance:manage` / `read-write` | `never` | `registered-database` / `use` | `false` |
 | `slide_oracle_ash_report` | `read` | `instance` | `instance:view` | `never` | `registered-database` / `use` | `true` |
 | `slide_oracle_awr_report` | `read` | `instance` | `instance:view` | `never` | `registered-database` / `use` | `true` |
 | `slide_oracle_tablespace_detail` | `read` | `instance` | `instance:view` | `never` | `registered-database` / `use` | `true` |
@@ -31,7 +34,12 @@
 | `get_server_alerts` | `read` | `server` | `servers:view` | `never` | `internal` / `none` | `true` |
 | `analyze_server_health` | `read` | `server` | `servers:view` | `never` | `internal` / `none` | `true` |
 | `get_server_diagnostics` | `read` | `server` | `servers:view` | `never` | `none` / `none` | `true` |
+| `slide_add_server` | `write` | `server` | `servers:manage` | `always` | `none` / `use` | `false` |
+| `slide_update_server` | `write` | `server` | `servers:manage` | `always` | `none` / `use` | `false` |
+| `slide_delete_server` | `write` | `server` | `servers:manage` | **`mandatory`** | `internal` / `none` | `false` |
 | `slide_add_network_device` | `write` | `network_device` | `network_devices:manage` | `always` | `none` / `none` | `false` |
+| `slide_update_network_device` | `write` | `network_device` | `network_devices:manage` | `always` | `none` / `none` | `false` |
+| `slide_delete_network_device` | `write` | `network_device` | `network_devices:manage` | **`mandatory`** | `internal` / `none` | `false` |
 | `list_resources` | `read` | `none` | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_observations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_relations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
@@ -83,7 +91,6 @@
 ## 3. 演进契约（待后续 PR 实施）
 
 - **`#1186` 后续批次（详见 Issue `#1186` 定稿评论）**：
-  - **PR 2**：抽取共享 `inventory-mutations.ts` 与 `credential-guard.ts`，补齐 Tier 1 数据库/服务器/网络设备 CRUD 与单实例探活（删除类使用 `mandatory`，`slide_delete_database` 设 `requiredInstanceLevel: 'admin'`）。
   - **PR 3**：新增 HertzBeat 未认领列表、认领、孤儿删除（`mandatory`）、同步、重建、只读配置与告警规则绑定读写工具。
   - **PR 4**：新增 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`）、受控单条 `SELECT` 只读 SQL、四引擎 `EXPLAIN`/Schema/快照诊断、固定服务器诊断与强类型白名单只读 SSH（均 `approval: 'never'`，零自由命令，摘要审计）。
   - **PR 5**：前端 Chat 审批卡片内联操作与轻量 `credential_ref` 安全签发弹框。

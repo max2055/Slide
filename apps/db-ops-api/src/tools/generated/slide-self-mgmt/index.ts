@@ -5,7 +5,10 @@
  */
 
 export { checkStatusTool } from './check_status.js';
+export { addDatabaseTool, deleteDatabaseTool, probeDatabaseTool, databaseCrudTools } from './database_crud_tools.js';
 export { addNetworkDeviceTool } from './add_network_device.js';
+export { updateNetworkDeviceTool, deleteNetworkDeviceTool, networkDeviceCrudTools } from './network_device_crud_tools.js';
+export { addServerTool, updateServerTool, deleteServerTool, serverCrudTools } from './server_crud_tools.js';
 export { updateDbConfigTool } from './update_db_config.js';
 export { completeAnalysisTool } from './complete_analysis.js';
 export { listDatabaseInstancesTool } from './list_database_instances.js';
@@ -23,7 +26,10 @@ export { listResourcesTool, getResourceObservationsTool, getResourceRelationsToo
 
 // 导出工具数组，方便批量注册
 import { checkStatusTool } from './check_status.js';
+import { databaseCrudTools } from './database_crud_tools.js';
 import { addNetworkDeviceTool } from './add_network_device.js';
+import { networkDeviceCrudTools } from './network_device_crud_tools.js';
+import { serverCrudTools } from './server_crud_tools.js';
 import { updateDbConfigTool } from './update_db_config.js';
 import { completeAnalysisTool } from './complete_analysis.js';
 import { listDatabaseInstancesTool } from './list_database_instances.js';
@@ -42,7 +48,10 @@ import { platformTools } from './platform_tools.js';
 
 export const slideSelfMgmtTools = [
   checkStatusTool,
+  ...databaseCrudTools,
   addNetworkDeviceTool,
+  ...networkDeviceCrudTools,
+  ...serverCrudTools,
   updateDbConfigTool,
   completeAnalysisTool,
   listDatabaseInstancesTool,
