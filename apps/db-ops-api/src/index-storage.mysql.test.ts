@@ -3,7 +3,8 @@ import mysql from 'mysql2/promise';
 import Fastify from 'fastify';
 import { registerIndexRoutes } from './index-routes.js';
 import { indexService } from './index-service.js';
-import { readFile } from 'node:fs/promises';
+import { MigrationRunner } from './migrations/runner.js';
+import type { MigrationPool } from './migrations/types.js';
 const state = vi.hoisted(() => ({ pool: null as mysql.Pool | null }));
 vi.mock('./db-connection', () => ({ dbConnection: { getPool: () => state.pool }, decryptData: vi.fn() }));
 vi.mock('./database-service.js', () => ({ databaseService: {} }));
@@ -18,20 +19,19 @@ beforeAll(async () => {
   admin = await mysql.createConnection(config);
   await admin.query(`CREATE DATABASE \`${schema}\``);
   state.pool = mysql.createPool({ ...config, database: schema, connectionLimit: 4 });
-  await state.pool.query('CREATE TABLE database_instances (id INT PRIMARY KEY) ENGINE=InnoDB');
-  await state.pool.query('INSERT INTO database_instances VALUES (1),(2)');
-  const ddl = await readFile(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-  for (const table of ['index_info', 'index_redundancy_report']) {
-    const sql = ddl.match(new RegExp('CREATE TABLE IF NOT EXISTS `' + table + '`[\\s\\S]*?;'))![0];
-    await state.pool.query(sql);
-  }
-});
+  await new MigrationRunner(state.pool as unknown as MigrationPool).run();
+  await state.pool.query(
+    `INSERT INTO database_instances (id, name, environment, db_type, host, port, username, password_encrypted)
+     VALUES (1, 'idx-inst-1', 'testing', 'mysql', '192.0.2.1', 3306, 'root', 'unused'),
+            (2, 'idx-inst-2', 'testing', 'mysql', '192.0.2.2', 3306, 'root', 'unused')`,
+  );
+}, 60_000);
 afterAll(async () => {
   if (!enabled) return;
   await state.pool?.end();
   await admin.query(`DROP DATABASE \`${schema}\``);
   await admin.end();
-});
+}, 30_000);
 const row = (name: string): IndexEntry => ({ table_name: 't', index_name: name,
   column_name: 'c', seq_in_index: 1, non_unique: 1, cardinality: 0,
   sub_part: null, nullable: 'YES', index_type: 'BTREE', comment: null });

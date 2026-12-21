@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import mysql from 'mysql2';
+import { splitSqlStatements } from '../src/migrations/runner.js';
 import { AgentExecutionConfigService } from '../src/security/agent-execution-config-service.js';
 
 const container = process.env.MYSQL_TEST_CONTAINER || 'slide-local-mysql-1';
@@ -26,8 +27,9 @@ const executor = {
   },
 };
 const service = new AgentExecutionConfigService(() => executor);
-const schema = readFileSync(new URL('../sql/schema.sql', import.meta.url), 'utf8')
-  .match(/CREATE TABLE IF NOT EXISTS `system_config` \([\s\S]*?;/)![0];
+const baseline = readFileSync(new URL('../sql/migrations/000_schema_baseline.sql', import.meta.url), 'utf8');
+const schema = splitSqlStatements(baseline).find(stmt => /CREATE TABLE IF NOT EXISTS `system_config`/i.test(stmt));
+if (!schema) throw new Error('Missing system_config DDL in 000_schema_baseline.sql');
 try {
   console.log(`MySQL ${sql('SELECT VERSION();', false)}; isolated schema ${database}`);
   sql(`CREATE DATABASE ${database}`, false);

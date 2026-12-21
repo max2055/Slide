@@ -2,7 +2,6 @@
  * MAX490_MYSQL=1 MAX490_MYSQL_CONFIG=<JSON> MAX490_EVIDENCE_DIR=<owned directory>
  * pnpm --filter slide-api exec vitest run tests/qualification-provider.mysql.test.ts
  */
-import { readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout } from 'node:timers/promises';
@@ -10,6 +9,8 @@ import mysql from 'mysql2/promise';
 import { afterAll, beforeAll, beforeEach, describe, it, expect, vi } from 'vitest';
 import { dbConnection } from '../src/db-connection.js';
 import { llmDatabaseService } from '../src/llm-database-service.js';
+import { MigrationRunner } from '../src/migrations/runner.js';
+import type { MigrationPool } from '../src/migrations/types.js';
 import { configureQualificationProvider } from '../../../scripts/qualification/configure-provider.js';
 import { createOwnedDatabase, generateRunNonce, type OwnedDatabase } from '../src/testing/owned-fixture.js';
 
@@ -30,14 +31,10 @@ describe.skipIf(process.env.MAX490_MYSQL !== '1')('#458 real MySQL qualification
       nonce: generateRunNonce(), purpose: 'max490', handleDir: process.env.MAX490_EVIDENCE_DIR,
     });
     pool = mysql.createPool({ ...config, database: owned.database, connectionLimit: 2, connectTimeout: 3000 });
-    const schema = readFileSync(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-    const ddl = schema.match(/CREATE TABLE IF NOT EXISTS `llm_providers` \([\s\S]*?ENGINE=InnoDB[^;]*;/)?.[0];
-    if (!ddl) throw new Error('Provider DDL missing');
-    await pool.query(ddl);
-    await pool.query(readFileSync(new URL('../sql/migrations/011_add_api_format_to_llm_providers.sql', import.meta.url), 'utf8'));
+    await new MigrationRunner(pool as unknown as MigrationPool).run();
     const [server] = await admin.query('SELECT VERSION() AS version, @@transaction_isolation AS isolation');
     console.log('MAX490 environment', { schema: owned.database, server, poolLimit: 2 });
-  }, 10000);
+  }, 60_000);
   beforeEach(async () => {
     await pool.query('DROP TRIGGER IF EXISTS fail_target');
     await pool.query('DELETE FROM llm_providers');
@@ -51,7 +48,7 @@ describe.skipIf(process.env.MAX490_MYSQL !== '1')('#458 real MySQL qualification
       await owned?.drop();
       console.log('MAX490 cleanup: owned schema dropped');
     } finally { await admin?.end(); }
-  }, 10000);
+  }, 30_000);
   async function snapshot() {
     const [rows] = await pool.query<mysql.RowDataPacket[]>('SELECT * FROM llm_providers ORDER BY id');
     return rows;

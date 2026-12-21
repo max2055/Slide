@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { createConnection, createServer, type Socket } from 'node:net';
 import mysql from 'mysql2/promise';
 import { describe, expect, it, vi } from 'vitest';
 import { dbConnection, decryptData } from '../../../db-connection.js';
+import { MigrationRunner } from '../../../migrations/runner.js';
+import type { MigrationPool } from '../../../migrations/types.js';
 import { credentialReferenceService } from '../../../security/credential-reference-service.js';
 import { instanceDatabaseService } from '../../../instance-database-service.js';
 import { updateDbConfigTool } from './update_db_config.js';
@@ -40,13 +41,8 @@ describe.skipIf(!process.env.UPDATE_DB_CONFIG_TEST_MYSQL_URL || !process.env.UPD
       await admin.query("CREATE USER ?@'%' IDENTIFIED BY ?", [user, secret]);
       await admin.query(`GRANT SELECT ON ${schema}.* TO ?@'%'`, [user]);
       vi.stubEnv('ENCRYPTION_KEY', randomBytes(32).toString('hex'));
-      await pool.query('CREATE TABLE users (id INT UNSIGNED PRIMARY KEY)');
-      await pool.query('INSERT INTO users VALUES (7), (8)');
-      const sql = readFileSync(new URL('../../../../sql/schema.sql', import.meta.url), 'utf8');
-      await pool.query(sql.match(/CREATE TABLE IF NOT EXISTS `database_instances`[\s\S]*?;\s/)![0]);
-      for (const file of ['111_instance_removal_lifecycle.sql', '056_agent_credential_references.sql']) {
-        await pool.query(readFileSync(new URL(`../../../../sql/migrations/${file}`, import.meta.url), 'utf8'));
-      }
+      await new MigrationRunner(pool as unknown as MigrationPool).run();
+      await pool.query("INSERT IGNORE INTO users (id, username, password_hash) VALUES (7, 'max-upd-7', 'unused'), (8, 'max-upd-8', 'unused')");
       vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
       await new Promise<void>((resolve, reject) => { relay.once('error', reject); relay.listen(0, host, resolve); });
       const port = (relay.address() as { port: number }).port;
@@ -175,5 +171,5 @@ describe.skipIf(!process.env.UPDATE_DB_CONFIG_TEST_MYSQL_URL || !process.env.UPD
       await admin.end();
       console.log('MAX-320 isolated schema, test user and relay removed');
     }
-  }, 30_000);
+  }, 60_000);
 });

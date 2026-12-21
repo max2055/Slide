@@ -17,15 +17,18 @@ import { loadMigrations, MigrationRunner } from '../src/migrations/runner.js';
 // Explicit opt-in. No credential access or shared DB selection during default discovery.
 describe.skipIf(!process.env.MYSQL_LOG_UAT_PROFILES)('MAX-395 real MySQL log persistence', () => {
   const name = `max395_${randomUUID().replaceAll('-', '')}`;
+  const freshName = `${name}_fresh`;
   const instance = { id: 395, name, db_type: 'mysql' };
-  let admin: mysql.Connection, sink: mysql.Pool, source: mysql.Pool;
-  let created = false, directory: string;
+  let admin: mysql.Connection, sink: mysql.Pool, source: mysql.Pool, freshSink: mysql.Pool | undefined;
+  let created = false, freshCreated = false, directory: string;
 
   afterAll(async () => {
     const failures: unknown[] = [];
     for (const cleanup of [
       async () => { if (source) await source.end(); },
       async () => { if (sink) await sink.end(); },
+      async () => { if (freshSink) await freshSink.end(); },
+      async () => { if (freshCreated) await admin.query(`DROP DATABASE ${freshName}`); },
       async () => { if (created) await admin.query(`DROP DATABASE ${name}`); },
       async () => { if (admin) await admin.end(); },
       async () => { if (directory) await rm(directory, { recursive: true }); },
@@ -35,7 +38,7 @@ describe.skipIf(!process.env.MYSQL_LOG_UAT_PROFILES)('MAX-395 real MySQL log per
     vi.useRealTimers(); vi.restoreAllMocks();
     if (failures.length) throw new AggregateError(failures, 'MAX-395 cleanup failed');
     console.log('MAX-395 cleanup: task-owned database dropped; clients closed');
-  }, 15000);
+  }, 30_000);
 
   it('upgrades legacy logs, reads native error_log, and recovers bounded microsecond batches after SQL failure', async () => {
     const profiles = JSON.parse(await readFile(process.env.MYSQL_LOG_UAT_PROFILES!, 'utf8'));
@@ -62,14 +65,14 @@ describe.skipIf(!process.env.MYSQL_LOG_UAT_PROFILES)('MAX-395 real MySQL log per
     const [ledger] = await sink.query<mysql.RowDataPacket[]>(
       'SELECT status FROM app_schema_migrations WHERE migration_id = ?', [migrationId]);
     expect(ledger).toEqual([expect.objectContaining({ status: 'completed' })]);
-    const schema = await readFile(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-    const ddl = schema.match(/CREATE TABLE IF NOT EXISTS `database_logs`[\s\S]*?;/)?.[0];
-    if (!ddl) throw new Error('production database_logs schema missing');
-    await sink.query(ddl.replace('`database_logs`', '`database_logs_fresh`'));
-    for (const table of ['database_logs', 'database_logs_fresh']) {
-      const [column] = await sink.query<mysql.RowDataPacket[]>(`SHOW COLUMNS FROM ${table} LIKE 'source_position'`);
+    // Verify upgraded schema matches a clean empty install via MigrationRunner (#1188 PR-4a).
+    await admin.query(`CREATE DATABASE ${freshName}`); freshCreated = true;
+    freshSink = mysql.createPool({ ...config, database: freshName, connectionLimit: 2 });
+    await new MigrationRunner(freshSink).run();
+    for (const target of [sink, freshSink]) {
+      const [column] = await target.query<mysql.RowDataPacket[]>("SHOW COLUMNS FROM database_logs LIKE 'source_position'");
       expect(column[0]).toMatchObject({ Type: 'decimal(20,6)', Null: 'YES', Default: null });
-      const [index] = await sink.query<mysql.RowDataPacket[]>(`SHOW INDEX FROM ${table} WHERE Key_name = 'uq_database_log_source_position'`);
+      const [index] = await target.query<mysql.RowDataPacket[]>("SHOW INDEX FROM database_logs WHERE Key_name = 'uq_database_log_source_position'");
       expect(index.map(row => row.Column_name)).toEqual(['instance_id', 'source', 'source_position']);
       expect(index.every(row => row.Non_unique === 0)).toBe(true);
     }

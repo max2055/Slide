@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import mysql, { type Pool } from 'mysql2/promise';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { MigrationRunner } from './migrations/runner.js';
+import type { MigrationPool } from './migrations/types.js';
 
 vi.mock('./llm-service', () => ({ llmService: { chatWithTracking: vi.fn() } }));
 vi.mock('./sql-executor', () => ({ sqlExecutor: { executeSql: vi.fn() } }));
@@ -20,7 +21,7 @@ describe.skipIf(!port)('MAX-341 SQL approval risk persistence: isolated MySQL', 
   const options = {
     host: process.env.APPROVAL_TEST_MYSQL_HOST ?? '127.0.0.1', port,
     user: process.env.APPROVAL_TEST_MYSQL_USER ?? 'root', password: process.env.APPROVAL_TEST_MYSQL_PASSWORD,
-    connectionLimit: 1,
+    connectionLimit: 2,
   };
 
   beforeAll(async () => {
@@ -29,22 +30,8 @@ describe.skipIf(!port)('MAX-341 SQL approval risk persistence: isolated MySQL', 
     created = true;
     await pool.end();
     pool = mysql.createPool({ ...options, database });
+    await new MigrationRunner(pool as unknown as MigrationPool).run();
     await pool.query("SET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
-    const schema = await readFile(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-    for (const table of ['database_instances', 'approval_requests', 'approval_events']) {
-      const statement = schema.match(new RegExp('CREATE TABLE IF NOT EXISTS `' + table + '` \\([\\s\\S]*?;'))?.[0];
-      if (!statement) throw new Error(`Missing schema table: ${table}`);
-      await pool.query(statement);
-    }
-    await pool.query("ALTER TABLE database_instances ADD COLUMN lifecycle_state VARCHAR(32) NOT NULL DEFAULT 'available'");
-    const operationsMigration = await readFile(new URL('../sql/migrations/026_operations.sql', import.meta.url), 'utf8');
-    const approvalAlter = operationsMigration.match(/ALTER TABLE approval_requests[\s\S]*?;/)?.[0];
-    if (!approvalAlter) throw new Error('Missing approval operation_id migration');
-    await pool.query(approvalAlter);
-    const bindingMigration = await readFile(new URL('../sql/migrations/185_approval_policy_and_target_binding.sql', import.meta.url), 'utf8');
-    for (const stmt of bindingMigration.split(';').map(s => s.trim()).filter(s => s && !s.startsWith('--'))) {
-      await pool.query(stmt);
-    }
     await pool.execute(
       `INSERT INTO database_instances (id, name, environment, db_type, host, port, username, password_encrypted, database_name, lifecycle_state)
        VALUES (1, 'approval-risk-fixture', 'testing', 'mysql', '127.0.0.1', ?, 'root', 'unused', 'approval_risk_target', 'available')`,
@@ -53,13 +40,13 @@ describe.skipIf(!port)('MAX-341 SQL approval risk persistence: isolated MySQL', 
     vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
     const [environment] = await pool.query<any[]>('SELECT VERSION() AS version, @@SESSION.sql_mode AS sql_mode');
     console.log('MAX341 MySQL environment:', environment[0]);
-  });
+  }, 60_000);
   afterAll(async () => {
     vi.restoreAllMocks();
     if (created) await pool.query(`DROP DATABASE ${database}`);
     await pool?.end();
     console.log('MAX341 cleanup: disposable schema dropped; model calls=0');
-  });
+  }, 30_000);
 
   it('confirms the real ENUM rejects an unvalidated model value', async () => {
     await expect(pool.execute("INSERT INTO approval_requests(instance_id,sql_text,sql_hash,risk_level) VALUES (1,'DROP TABLE fixture','fixture',?)", ['unexpected_fixture']))

@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HertzBeatBinding } from './monitoring/hertzbeat/bindings.js';
 import type { HertzBeatConnection } from './monitoring/hertzbeat/transport.js';
+import { MigrationRunner } from './migrations/runner.js';
+import type { MigrationPool } from './migrations/types.js';
 
 let connection: Connection;
 let pool: Pool;
@@ -54,17 +56,16 @@ describe.skipIf(!port)('MAX-347 approval event integrity on real MySQL', () => {
     await connection.query(`CREATE DATABASE ${database}`);
     await connection.query(`USE ${database}`);
     pool = fixturePool(database);
-    const schema = readFileSync(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-    for (const table of ['approval_requests', 'approval_events']) {
-      const ddl = schema.match(new RegExp('CREATE TABLE IF NOT EXISTS `' + table + '` \\([\\s\\S]*?;'));
-      if (!ddl) throw new Error(`Missing schema for ${table}`);
-      await connection.query(ddl[0]);
-    }
-  });
+    await new MigrationRunner(pool as unknown as MigrationPool).run();
+    await connection.query(
+      `INSERT INTO database_instances (id, name, environment, db_type, host, port, username, password_encrypted)
+       VALUES (1, 'max347-fixture', 'testing', 'mysql', '192.0.2.1', 3306, 'root', 'unused')`,
+    );
+  }, 60_000);
   afterAll(async () => {
     await pool?.end();
     if (connection) { await connection.query(`DROP DATABASE IF EXISTS ${database}`); await connection.end(); }
-  });
+  }, 30_000);
   beforeEach(async () => {
     await connection.query('DELETE FROM approval_events');
     await connection.query('DELETE FROM approval_requests');
@@ -146,7 +147,7 @@ describe.skipIf(!port)('HertzBeat resource health truth & binding integrity on r
   afterAll(async () => {
     await pool?.end();
     if (connection) { await connection.query(`DROP DATABASE IF EXISTS ${database}`); await connection.end(); }
-  });
+  }, 30_000);
   beforeEach(async () => {
     for (const table of ['hertzbeat_alert_sync', 'database_instances', 'servers', 'network_devices', 'cron_job_logs']) {
       await connection.query(`DELETE FROM ${table}`);
