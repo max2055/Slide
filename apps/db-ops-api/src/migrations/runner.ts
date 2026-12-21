@@ -261,11 +261,6 @@ export class MigrationRunner {
     }));
   }
 
-  /** @deprecated Use acknowledgeExternallyRepairedMigration; identical guarded contract. */
-  async repair(id: string, actor: string, reason: string): Promise<void> {
-    return this.acknowledgeExternallyRepairedMigration(id, actor, reason);
-  }
-
   /**
    * Confirms externally completed schema/data repair. Never executes migration SQL.
    * Requires global invariants AND a trusted, checksum-bound specific verifier.

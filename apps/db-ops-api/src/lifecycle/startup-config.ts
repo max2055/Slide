@@ -8,10 +8,6 @@ export function startupConfig(env: NodeJS.ProcessEnv = process.env) {
   if (env.SLIDE_HERTZBEAT_MONITORING_CUTOVER !== undefined && env.SLIDE_HERTZBEAT_MONITORING_CUTOVER !== 'true') {
     throw new Error('LEGACY_SLIDE_MONITORING_REMOVED');
   }
-  const allowUnconfigured = env.SLIDE_ALLOW_MONITORING_UNCONFIGURED;
-  if (allowUnconfigured !== undefined && allowUnconfigured !== 'true' && allowUnconfigured !== 'false') {
-    throw new Error('HERTZBEAT_MONITORING_OPT_OUT_INVALID');
-  }
   const value = env.SLIDE_MEMORY_PIPELINE_ENABLED;
   if (value !== undefined && value !== 'true' && value !== 'false') throw new Error('MEMORY_PIPELINE_ENABLED_INVALID');
   const memoryPipelineEnabled = value === 'true';

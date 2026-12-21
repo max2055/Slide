@@ -284,7 +284,7 @@ if [[ "$scenario" == "startup-negative" ]]; then
   assert_process_rejects_startup interrupted-migration \
     "043_approval_execution_state_parity\.sql|interrupted|running" \
     "FATAL_UNCAUGHT_EXCEPTION|SecurityConfigurationError|HERTZBEAT_MONITORING_SOURCE_REQUIRED|LEGACY_SLIDE_MONITORING_REMOVED" \
-    env NODE_ENV=production SLIDE_ALLOW_MONITORING_UNCONFIGURED=true PORT=3004 AGENT_WS_PORT=28891 DB_HOST="$host" DB_PORT="$port" DB_USER="$user" DB_PASSWORD="$password" DB_NAME="$database" \
+    env NODE_ENV=production PORT=3004 AGENT_WS_PORT=28891 DB_HOST="$host" DB_PORT="$port" DB_USER="$user" DB_PASSWORD="$password" DB_NAME="$database" \
     JWT_SECRET_KEY="$jwt" ENCRYPTION_KEY="$enc" INITIAL_ADMIN_USERNAME=qualification INITIAL_ADMIN_PASSWORD="$pw" \
     pnpm --filter slide-api exec tsx server.ts
   mysql_exec "$database" -e "SELECT status, error FROM app_schema_migrations WHERE migration_id = '043_approval_execution_state_parity.sql'" | grep -Eq '^running[[:space:]]+qualification interrupted migration$'

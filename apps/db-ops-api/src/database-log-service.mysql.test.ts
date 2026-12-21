@@ -51,7 +51,6 @@ describe('MySQL durable log collection', () => {
       if (position === failPosition && lostReply) throw new Error('write response lost');
       return [{ affectedRows: 1 }];
     });
-    vi.spyOn(databaseLogService, 'triggerLogAnalysis').mockResolvedValue();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -74,14 +73,12 @@ describe('MySQL durable log collection', () => {
       expect(persisted.size).toBe(expected);
     }
     expect([...persisted.keys()]).toEqual(source.map(row => row.source_position));
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
   });
   it('stops at a partial write failure, reports it and resumes from the confirmed prefix', async () => {
     source = [event(1), event(2), event(3)]; failPosition = event(2).source_position;
     await databaseLogService.collectLogs();
     expect([...persisted.keys()]).toEqual([event(1).source_position]);
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('日志失败'), expect.any(Error));
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
     failPosition = undefined;
     await databaseLogService.collectLogs();
     expect(persisted.size).toBe(3);
@@ -91,7 +88,6 @@ describe('MySQL durable log collection', () => {
     source = [event(1), event(2)]; failPosition = event(1).source_position; lostReply = true;
     await databaseLogService.collectLogs();
     expect(persisted.size).toBe(1);
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
     failPosition = undefined;
     await databaseLogService.collectLogs();
     expect(persisted.size).toBe(2);
@@ -102,7 +98,6 @@ describe('MySQL durable log collection', () => {
     await databaseLogService.collectLogs();
     await Promise.all([databaseLogService.collectLogs(), databaseLogService.collectLogs()]);
     expect(persisted.size).toBe(2);
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
   });
   it('propagates source, cursor and destination failures without advancing or analysing', async () => {
     source = [event(1)];
@@ -113,7 +108,6 @@ describe('MySQL durable log collection', () => {
     failPosition = event(1).source_position;
     await expect(service.collectMySQLErrorLogs(instance)).rejects.toThrow('destination write failed');
     expect(persisted.size).toBe(0);
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
     failPosition = undefined;
     await service.collectMySQLErrorLogs(instance);
     expect(persisted.size).toBe(1);
@@ -134,7 +128,6 @@ describe('MySQL durable log collection', () => {
       throw Object.assign(new Error('unrelated duplicate'), { code: 'ER_DUP_ENTRY' });
     });
     await expect(service.collectMySQLErrorLogs(instance)).rejects.toThrow('unrelated duplicate');
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
   });
   it('leaves unsupported servers and empty rounds without a synthetic application watermark', async () => {
     mocks.query.mockResolvedValueOnce([[{ cnt: 0 }]]);
@@ -142,6 +135,5 @@ describe('MySQL durable log collection', () => {
     expect(mocks.execute).not.toHaveBeenCalled();
     await databaseLogService.collectLogs();
     expect(persisted.size).toBe(0);
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
   });
 });

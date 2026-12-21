@@ -58,7 +58,7 @@ INSERT INTO missing_repair_source VALUES (1);
   assert.equal(original.status, 'failed');
   assert.equal(original.statement_index, 2);
   await assert.rejects(runnerWithoutVerifier.run(), /explicit repair/);
-  await assert.rejects(runnerWithoutVerifier.repair(id, 'mysql-test', 'manual repair'), /verification/);
+  await assert.rejects(runnerWithoutVerifier.acknowledgeExternallyRepairedMigration(id, 'mysql-test', 'manual repair'), /verification/);
   assert.equal((await readEntry()).error, original.error);
   console.log('PASS: partial committed DDL stays failed; run and legacy repair cannot bypass it');
 
@@ -98,7 +98,7 @@ INSERT INTO missing_repair_source VALUES (1);
   // If verification fails, propagate instead of waiting forever for the barrier.
   await Promise.race([entered, first.then(() => { throw new Error('verification barrier skipped'); })]);
   const pendingRun = runner.run();
-  const pendingRepair = runner.repair(id, 'second-operator', 'duplicate acknowledgement');
+  const pendingRepair = runner.acknowledgeExternallyRepairedMigration(id, 'second-operator', 'duplicate acknowledgement');
   const outcomes = Promise.allSettled([first, pendingRun, pendingRepair]);
   concurrent.push(outcomes);
   await waitForSessions("GET_LOCK('slide:db-ops:migrations:v1'", 2);

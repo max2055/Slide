@@ -37,7 +37,6 @@ describe('PostgreSQL log collection baseline', () => {
     mocks.getConnection.mockReturnValue({ connected: true, pgClient: { query: mocks.query } });
     mocks.getAllInstances.mockResolvedValue([instance]);
     mocks.execute.mockResolvedValue([{ affectedRows: 1 }]);
-    vi.spyOn(databaseLogService, 'triggerLogAnalysis').mockResolvedValue();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'log').mockImplementation(() => {});
   });
@@ -59,7 +58,6 @@ describe('PostgreSQL log collection baseline', () => {
       expect.stringContaining('事务回滚'), expect.stringContaining('死锁'),
       expect.stringContaining('临时文件'), expect.stringContaining('I/O'),
     ]);
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
     mocks.execute.mockClear();
     await collect([next]);
     expect(mocks.execute).not.toHaveBeenCalled();
@@ -84,7 +82,6 @@ describe('PostgreSQL log collection baseline', () => {
     };
     expect(inserted()).toEqual(directions.map(direction => expected[direction]));
     expect(mocks.execute).toHaveBeenCalledTimes(directions.length ? 1 : 0);
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
 
     await collect([next]);
     expect(mocks.execute).toHaveBeenCalledTimes(directions.length ? 1 : 0);
@@ -134,14 +131,11 @@ describe('PostgreSQL log collection baseline', () => {
     expect(inserted().map(log => log.raw.delta)).toEqual([25, 2, 1400, 2000]);
     expect(service.lastCollectTime.get(instance.id)).toBe(time);
     expect(service.pgLastStats.get(instance.id)).toBe(stats);
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
     mocks.execute.mockClear();
     await collect([next]);
     expect(inserted().map(log => log.raw.delta)).toEqual([25, 2, 1400, 2000]);
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
     await collect([next]);
     expect(mocks.execute).toHaveBeenCalledTimes(1);
-    expect(databaseLogService.triggerLogAnalysis).not.toHaveBeenCalled();
   });
   it('preserves the baseline if the destination pool disappears', async () => {
     await collect([row()]);

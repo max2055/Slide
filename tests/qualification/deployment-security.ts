@@ -150,7 +150,7 @@ requireInvariant(
 );
 requireInvariant(environment(api).SANDBOX_CONTROLLER_URL === 'http://sandbox-controller:3010', 'api must call the internal sandbox controller');
 requireInvariant(!('DOCKER_HOST' in environment(api)), 'api must not receive DOCKER_HOST');
-requireInvariant(!('SLIDE_ALLOW_MONITORING_UNCONFIGURED' in environment(api)), 'production compose must not bypass HertzBeat monitoring takeover checks');
+requireInvariant(!('SLIDE_ALLOW_MONITORING_UNCONFIGURED' in environment(api)), 'production compose must not inject removed SLIDE_ALLOW_MONITORING_UNCONFIGURED env var');
 requireInvariant(!('METRICS_COLLECTION_ENABLED' in environment(api)) && !('SLIDE_HERTZBEAT_MONITORING_CUTOVER' in environment(api)), 'production compose must not inject removed legacy monitoring flags');
 const removedLegacyHertzBeatVars = [
   'SLIDE_HERTZBEAT_READ_ORIGIN',

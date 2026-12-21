@@ -349,9 +349,9 @@ describe('external migration repair acknowledgement', () => {
     return { id, directory, migration, pool, verify, validators };
   }
 
-  it('refuses the legacy repair shortcut without migration-specific verification', async () => {
+  it('refuses repair acknowledgement without migration-specific verification', async () => {
     const { id, directory, pool } = await fixture();
-    await expect(new MigrationRunner(pool, directory).repair(id, 'operator', 'fixed externally'))
+    await expect(new MigrationRunner(pool, directory).acknowledgeExternallyRepairedMigration(id, 'operator', 'fixed externally'))
       .rejects.toThrow('verification');
     expect(pool.entries.get(id).status).toBe('failed');
   });
@@ -449,9 +449,9 @@ describe('external migration repair acknowledgement', () => {
     expect(entry.error).toBe('original DDL failure');
   });
 
-  it('keeps the deprecated alias guarded and records a successful confirmation', async () => {
+  it('records a successful repair confirmation with trimmed actor and reason', async () => {
     const { id, directory, pool, validators, verify } = await fixture();
-    await new MigrationRunner(pool, directory, validators).repair(id, ' operator ', ' fixed externally ');
+    await new MigrationRunner(pool, directory, validators).acknowledgeExternallyRepairedMigration(id, ' operator ', ' fixed externally ');
     expect(verify).toHaveBeenCalledOnce();
     expect(pool.entries.get(id).status).toBe('completed');
     expect(JSON.parse(pool.entries.get(id).error)).toMatchObject({ actor: 'operator', reason: 'fixed externally' });
@@ -460,7 +460,7 @@ describe('external migration repair acknowledgement', () => {
   it('rejects oversized audit evidence without truncation or changing the failed entry', async () => {
     const { id, directory, pool, validators } = await fixture();
     await expect(new MigrationRunner(pool, directory, validators)
-      .repair(id, 'operator', '修复'.repeat(12000))).rejects.toThrow('ledger capacity');
+      .acknowledgeExternallyRepairedMigration(id, 'operator', '修复'.repeat(12000))).rejects.toThrow('ledger capacity');
     expect(pool.entries.get(id).status).toBe('failed');
     expect(pool.entries.get(id).error).toBe('original DDL failure');
     expect(pool.released).toBe(1);
@@ -474,7 +474,7 @@ describe('external migration repair acknowledgement', () => {
       entry[field] = field === 'status' ? 'running' : entry.checksum.toUpperCase();
     });
     await expect(new MigrationRunner(pool, directory, validators)
-      .repair(id, 'operator', 'fixed')).rejects.toThrow('changed during repair verification');
+      .acknowledgeExternallyRepairedMigration(id, 'operator', 'fixed')).rejects.toThrow('changed during repair verification');
     expect(pool.entries.get(id).error).toBe('original DDL failure');
     expect(pool.released).toBe(1);
   });
@@ -489,7 +489,7 @@ describe('external migration repair acknowledgement', () => {
       if (sql.includes('RELEASE_LOCK')) throw cleanupError;
       return query(sql, values);
     };
-    await expect(new MigrationRunner(pool, directory, validators).repair(id, 'operator', 'fixed'))
+    await expect(new MigrationRunner(pool, directory, validators).acknowledgeExternallyRepairedMigration(id, 'operator', 'fixed'))
       .rejects.toMatchObject({ errors: [verificationError, cleanupError] });
     expect(pool.entries.get(id).status).toBe('failed');
     expect(pool.destroyed).toBe(1);

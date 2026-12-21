@@ -5,9 +5,9 @@ import type { AgentRunSpec, ToolCallRequest, ToolEvent } from "../types.js";
 export class ToolExecutor {
   async runTool(
     spec: AgentRunSpec, toolCall: ToolCallRequest, counts: Record<string, number>,
-    legacyCounts?: Record<string, number>, iteration?: number,
+    iteration?: number,
   ): Promise<{ result: unknown; event: ToolEvent; error: Error | null }> {
-    const returned = await this.executeTool(spec, toolCall, counts, legacyCounts, iteration);
+    const returned = await this.executeTool(spec, toolCall, counts, iteration);
     await spec.onToolEvent?.({ toolCallId: toolCall.id, toolName: toolCall.name,
       phase: 'settled', occurredAt: Date.now(), outcome: returned.event.outcome ?? (returned.event.status === 'ok' ? 'ok' : 'error'),
       result: returned.result });
@@ -18,8 +18,6 @@ export class ToolExecutor {
     spec: AgentRunSpec,
     toolCall: ToolCallRequest,
     externalLookupCounts: Record<string, number>,
-    /** @deprecated Retained for callers compiled against the pre-guard API. */
-    _workspaceViolationCounts?: Record<string, number>,
     iteration?: number,
   ): Promise<{ result: unknown; event: ToolEvent; error: Error | null }> {
     const HINT = "\n\n[Analyze the error above and try a different approach.]";
@@ -148,7 +146,7 @@ export async function executeTools(
     if (spec.concurrentTools && batch.length > 1) {
       const batchResults = await Promise.all(
         batch.map((tc) =>
-          executor.runTool(spec, tc, externalLookupCounts, undefined, iteration)
+          executor.runTool(spec, tc, externalLookupCounts, iteration)
         )
       );
       for (const r of batchResults) {
@@ -164,7 +162,6 @@ export async function executeTools(
           spec,
           tc,
           externalLookupCounts,
-          undefined,
           iteration,
         );
         allResults.push(r.result);

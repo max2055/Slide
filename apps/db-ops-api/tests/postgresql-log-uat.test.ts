@@ -64,7 +64,6 @@ describe.skipIf(!process.env.PG_LOG_UAT_PROFILES)('MAX-392 real PostgreSQL → M
     wiring.getPool.mockReturnValue(sink);
     wiring.getConnection.mockReturnValue({ connected: true, pgClient: collector });
     wiring.getAllInstances.mockResolvedValue([instance]);
-    const analysis = vi.spyOn(databaseLogService, 'triggerLogAnalysis').mockResolvedValue();
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     const logs = async () => {
       const [rows] = await sink.query<mysql.RowDataPacket[]>('SELECT source, message, raw_content, detected_patterns FROM database_logs');
@@ -93,7 +92,6 @@ describe.skipIf(!process.env.PG_LOG_UAT_PROFILES)('MAX-392 real PostgreSQL → M
     expect(errors).toHaveBeenCalledTimes(1);
     expect(service.pgLastStats.get(instance.id)).toBe(baseline);
     expect(service.lastCollectTime.get(instance.id)).toBe(time);
-    expect(analysis).not.toHaveBeenCalled();
     await sink.query('RENAME TABLE database_logs_unavailable TO database_logs');
     expect(await logs()).toHaveLength(0);
 

@@ -1,14 +1,11 @@
 /**
  * 数据库日志采集服务
- * 通过 SQL 查询采集 MySQL/PostgreSQL 错误日志，支持模式检测和 AI 分析触发
+ * 通过 SQL 查询采集 MySQL/PostgreSQL 错误日志，支持模式检测
  */
 import { dbConnection } from './db-connection.js';
 import { databaseService } from './database-service.js';
 import { instanceDatabaseService } from './instance-database-service.js';
-import { llmService } from './llm-service.js';
-import { aiAnalysisDatabaseService } from './ai-analysis-database-service.js';
 import mysql from 'mysql2/promise';
-import { projectDatabaseLogForModel } from './security/database-log-egress.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 
 export interface DatabaseLogCollectionResult {
@@ -401,122 +398,6 @@ class DatabaseLogService {
     }
 
     return results;
-  }
-
-  /**
-   * 触发日志 AI 分析
-   */
-  async triggerLogAnalysis(logs: DatabaseLog[], instanceId: number, existingAnalysisId?: number): Promise<void> {
-    // 自动分析仅取高严重性日志。手动分析使用调用者明确选中的日志。
-    const selectedLogs = existingAnalysisId !== undefined
-      ? logs
-      : logs.filter(log => log.log_level === 'error' || log.log_level === 'critical');
-    if (selectedLogs.length === 0) return;
-
-    let analysisId: number;
-    if (existingAnalysisId) {
-      // 使用预创建的记录（手动分析）
-      analysisId = existingAnalysisId;
-    } else {
-      // 创建 AI 分析记录（自动触发）
-      const createResult = await aiAnalysisDatabaseService.createAnalysis({
-        analysis_type: 'log_analysis',
-        instance_id: instanceId,
-        trigger_type: 'auto',
-        ttl_minutes: 1440,
-      });
-
-      if (!createResult.success || !createResult.analysisId) {
-        console.error('[日志] 创建 AI 分析记录失败');
-        return;
-      }
-      analysisId = createResult.analysisId;
-    }
-
-    const startTime = Date.now();
-
-    try {
-      // 更新状态
-      await aiAnalysisDatabaseService.updateStatus(analysisId, 'running');
-
-      // 构建 prompt
-      const logContent = selectedLogs
-        .slice(0, 20)
-        .map((log) => {
-          let line = `[${projectDatabaseLogForModel(log.log_level)}] [${projectDatabaseLogForModel(log.source)}] ${projectDatabaseLogForModel(log.message)}`;
-          if (log.detected_patterns && log.detected_patterns.length > 0) {
-            line += `\n  检测模式: ${log.detected_patterns.map((p) => `${projectDatabaseLogForModel(p.pattern)}(${projectDatabaseLogForModel(p.severity)})`).join(', ')}`;
-          }
-          // 外发仅使用诊断投影；原始日志在本地按现有审计策略保留。
-          if (log.raw_content) {
-            line += `\n  日志诊断投影: ${projectDatabaseLogForModel(log.raw_content, 500)}`;
-          }
-          return line;
-        })
-        .join('\n\n');
-
-      const prompt = `请分析以下数据库日志，给出根因分析和处理建议：
-
-## 日志（共 ${selectedLogs.length} 条，展示前 20 条）
-
-日志已执行保守脱敏：仅保留诊断词、标准错误码及 SQL 结构，标识符、字面量和自由文本已遮蔽。请勿猜测被遮蔽的值；信息不足时说明限制。
-
-${logContent}
-
-请从以下角度分析：
-1. **根因分析**：错误的可能原因
-2. **影响评估**：对业务的影响程度
-3. **处理建议**：具体的修复步骤
-4. **预防措施**：如何避免类似问题
-5. **紧急程度**：是否需要立即处理`;
-
-      const systemPrompt = `你是一位资深数据库专家（DBA），擅长分析数据库错误日志和故障排查。请用中文回复。请以结构化的方式给出分析结论，包含根因、影响、建议、预防措施。`;
-
-      const llmResult = await llmService.chatWithTracking(
-        [{ role: 'user', content: prompt }],
-        {
-          system: systemPrompt,
-          purpose: 'log_analysis',
-          sessionId: `log-analysis-${analysisId}`,
-          instanceId,
-          maxTokens: 4096,
-        }
-      );
-
-      const duration_ms = Date.now() - startTime;
-
-      if (llmResult.success && llmResult.content) {
-        const usage = {
-          input_tokens: llmResult.usage?.input_tokens || 0,
-          output_tokens: llmResult.usage?.output_tokens || 0,
-          provider: llmResult.provider || 'unknown',
-          model: llmResult.model || 'unknown',
-        };
-
-        await aiAnalysisDatabaseService.completeAnalysis(analysisId, {
-          result: {
-            raw_content: llmResult.content,
-            log_count: selectedLogs.length,
-            log_summary: selectedLogs.slice(0, 5).map((l) => ({
-              level: l.log_level,
-              source: l.source,
-              message: l.message,
-            })),
-            duration_ms: llmResult.duration_ms,
-          },
-          usage,
-          duration_ms,
-        });
-
-        console.log(`[日志] AI 分析 #${analysisId} 完成 (${duration_ms}ms)`);
-      } else {
-        await aiAnalysisDatabaseService.failAnalysis(analysisId, llmResult.error || 'LLM 分析失败');
-        console.error(`[日志] AI 分析 #${analysisId} 失败: ${llmResult.error}`);
-      }
-    } catch (error: any) {
-      await aiAnalysisDatabaseService.failAnalysis(analysisId, error.message);
-      console.error(`[日志] AI 分析 #${analysisId} 异常:`, error.message);
-    }
   }
 
   async getAvailability(instanceId: number): Promise<DatabaseLogAvailability> {

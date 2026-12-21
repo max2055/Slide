@@ -34,10 +34,11 @@ it('keeps optional features disabled, enforces HertzBeat takeover in production,
   expect(JSON.stringify(config)).not.toContain('private');
   expect(startupConfig({ NODE_ENV: 'production' }))
     .toMatchObject({ hertzBeatMonitoringConfigured: false });
-  expect(startupConfig({ NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'true' }))
-    .toMatchObject({ hertzBeatMonitoringConfigured: false });
-  expect(() => startupConfig({ NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: 'yes' }))
-    .toThrow('HERTZBEAT_MONITORING_OPT_OUT_INVALID');
+  // #1188 D8: removed no-op SLIDE_ALLOW_MONITORING_UNCONFIGURED is ignored regardless of value.
+  for (const val of ['true', 'false', 'yes']) {
+    expect(startupConfig({ NODE_ENV: 'production', SLIDE_ALLOW_MONITORING_UNCONFIGURED: val }))
+      .toMatchObject({ hertzBeatMonitoringConfigured: false });
+  }
   expect(() => startupConfig({ SLIDE_MEMORY_PIPELINE_ENABLED: 'true' })).toThrow('MEMORY_WORKSPACE_ID_REQUIRED');
   expect(() => startupConfig({ ...prodEnv, METRICS_COLLECTION_ENABLED: 'true' })).toThrow('LEGACY_SLIDE_MONITORING_REMOVED');
   expect(() => startupConfig({ METRICS_COLLECTION_ENABLED: 'invalid' })).toThrow('LEGACY_SLIDE_MONITORING_REMOVED');
