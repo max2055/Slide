@@ -185,7 +185,6 @@ export async function assertSchemaInvariants(pool: MigrationQuery): Promise<void
   const coreEnumMap = new Map(coreEnumRows.map((row) => [`${row.table_name}.${row.column_name}`, row.column_type]));
   const requiredCoreEnumValues: Record<string, string[]> = {
     'alerts.level': ['p0'],
-    'alert_rules.threshold_type': ['static', 'dynamic'],
     'alert_events.status': ['open', 'investigating', 'handled', 'resolved', 'closed'],
     'alert_event_logs.action': ['escalated', 'assigned', 'unassigned', 'acknowledged', 'note_added', 'status_changed', 'resolved', 'closed', 'silenced'],
   };
@@ -194,6 +193,17 @@ export async function assertSchemaInvariants(pool: MigrationQuery): Promise<void
     const type = coreEnumMap.get(key) ?? '';
     for (const value of values) {
       if (!type.includes(`'${value}'`)) missingEnumValues.push(`${key} missing enum value ${value}`);
+    }
+  }
+  // Migration 058 temporarily widened alert_rules.threshold_type to varchar(20)
+  // before migration 158 restored ENUM('static','dynamic'). Enforce the ENUM
+  // contract whenever the column is an ENUM or on post-189 final schemas.
+  const thresholdType = coreEnumMap.get('alert_rules.threshold_type') ?? '';
+  if (thresholdType.toLowerCase().startsWith('enum(') || present.has('servers.lifecycle_state')) {
+    for (const value of ['static', 'dynamic']) {
+      if (!thresholdType.includes(`'${value}'`)) {
+        missingEnumValues.push(`alert_rules.threshold_type missing enum value ${value}`);
+      }
     }
   }
   const [commentGaps] = await pool.query<Array<{ table_name: string; column_name: string | null }>>(

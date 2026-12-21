@@ -255,10 +255,53 @@ describe('assertSchemaInvariants', () => {
 
     enumTypes['alert_rules.threshold_type'] = "enum('static')";
     await expect(assertSchemaInvariants(pool)).rejects.toThrow('alert_rules.threshold_type missing enum value dynamic');
+    // Post-189 final schema rejects regression back to varchar(20) as well.
+    enumTypes['alert_rules.threshold_type'] = 'varchar(20)';
+    await expect(assertSchemaInvariants(pool)).rejects.toThrow('alert_rules.threshold_type missing enum value static');
     enumTypes['alert_rules.threshold_type'] = baseCoreEnumTypes['alert_rules.threshold_type'];
 
     const baselineIdx = indexes.findIndex((entry) => entry.index_name === 'uk_instance_metric');
     indexes.splice(baselineIdx, 1);
     await expect(assertSchemaInvariants(pool)).rejects.toThrow('missing metric_baselines.uk_instance_metric');
+  });
+
+  it('allows varchar(20) alert_rules.threshold_type on pre-158 upgrade prefixes', async () => {
+    const pool: MigrationPool = {
+      query: (async (sql: string) => {
+        if (sql.includes("config_key = 'agent_sandbox_enabled'")) return [[{ config_value: 'false', value_type: 'boolean' }]];
+        if (sql.includes('COLUMN_TYPE') && sql.includes('TABLE_NAME, COLUMN_NAME')) {
+          return [Object.entries({
+            ...baseCoreEnumTypes,
+            'alert_rules.threshold_type': 'varchar(20)',
+          }).map(([key, column_type]) => {
+            const [table_name, column_name] = key.split('.');
+            return { table_name, column_name, column_type };
+          })];
+        }
+        if (sql.includes('COLUMN_COMMENT')) return [[]];
+        if (sql.includes('information_schema.COLUMNS')) {
+          return [Object.entries(columns).flatMap(([table_name, names]) =>
+            names.map((column_name) => ({ table_name, column_name })),
+          )];
+        }
+        if (sql.includes('information_schema.STATISTICS')) return [baseIndexes];
+        if (sql.includes('information_schema.REFERENTIAL_CONSTRAINTS')) return [[
+          { table_name: 'sql_execution_history', constraint_name: 'fk_sql_history_approval' },
+          { table_name: 'approval_requests', constraint_name: 'fk_approval_operation' },
+          { table_name: 'operations', constraint_name: 'fk_operation_approval' },
+          { table_name: 'operation_events', constraint_name: 'fk_operation_events_operation' },
+          { table_name: 'agent_tool_approvals', constraint_name: 'fk_agent_tool_approval_requester' },
+          { table_name: 'agent_tool_audit', constraint_name: 'fk_agent_tool_audit_actor' },
+          { table_name: 'agent_credential_references', constraint_name: 'fk_agent_credential_owner' },
+          { table_name: 'agent_security_policies', constraint_name: 'fk_agent_security_policy_updated_by' },
+          { table_name: 'agent_security_policy_history', constraint_name: 'fk_agent_security_policy_history_actor' },
+          { table_name: 'agent_evidence', constraint_name: 'fk_agent_evidence_owner' },
+        ]];
+        throw new Error(`Unexpected query: ${sql}`);
+      }) as MigrationPool['query'],
+      getConnection: async () => { throw new Error('not used'); },
+    };
+
+    await expect(assertSchemaInvariants(pool)).resolves.toBeUndefined();
   });
 });
