@@ -23,4 +23,5 @@ export QUALIFICATION_API_PORT=3098 QUALIFICATION_WS_PORT=28998 QUALIFICATION_FRO
 # fixture only; this scenario performs no inference or external model requests.
 export QUALIFICATION_CANCELLATION_E2E=1 QUALIFICATION_CANCELLABLE_LLM_PORT=28999 FORM_FIELDS_REAL_SERVICE=1
 export QUALIFICATION_ADMIN_PASSWORD="$(node --input-type=module -e 'import {randomBytes} from "node:crypto";process.stdout.write(randomBytes(24).toString("hex"))')"
-pnpm --filter slide-frontend exec playwright test --config playwright.form-fields.config.ts
+export PLAYWRIGHT_MANAGED_ENV=1
+pnpm --filter slide-frontend exec playwright test --config playwright.config.ts e2e/form-fields.real.spec.ts --workers=1 --timeout=30000 --output=./test-results-form-fields-real

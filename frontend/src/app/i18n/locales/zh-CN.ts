@@ -558,13 +558,6 @@ export const zh_CN: TranslationMap = {
     showPassword: "显示密码",
     hidePassword: "隐藏密码",
   },
-  overview: {
-    palette: {
-      label: "跳转到页面",
-      placeholder: "输入页面名称",
-      noResults: "没有匹配的页面，请尝试其他页面名称。",
-    },
-  },
   chat: {
     disconnected: "已断开与网关的连接。",
     refreshTitle: "刷新聊天数据",
@@ -581,10 +574,6 @@ export const zh_CN: TranslationMap = {
       model: "模型",
       thinkingLevel: "思考级别",
     },
-  },
-  languages: {
-    en: "英语",
-    zhCN: "简体中文",
   },
   appearance: {
     groups: {

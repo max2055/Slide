@@ -3,11 +3,13 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 scenario=MAX-178
+spec=e2e/MAX-178-models.spec.ts
 container_prefix=slide-max178-ui
 frontend_port=51887
 if [[ "${1:-}" == "--layout-suite" ]]; then
   shift
   scenario=MAX-185
+  spec=e2e/MAX-185-layout.spec.ts
   container_prefix=slide-max185-ui
   frontend_port=51897
 fi
@@ -32,4 +34,5 @@ export QUALIFICATION_FRONTEND_PORT="$frontend_port"
 export QUALIFICATION_API_PORT="$((frontend_port + 1))" QUALIFICATION_WS_PORT="$((frontend_port + 2))"
 export QUALIFICATION_CANCELLATION_E2E=1 QUALIFICATION_CANCELLABLE_LLM_PORT="$((frontend_port + 3))"
 export QUALIFICATION_ADMIN_PASSWORD='max178-isolated-fixture' MAX178_ISOLATED_MYSQL=1
-pnpm --filter slide-frontend exec playwright test --config "playwright.$scenario.config.ts" "$@"
+export PLAYWRIGHT_MANAGED_ENV=1
+pnpm --filter slide-frontend exec playwright test --config playwright.config.ts "$spec" --workers=1 --timeout=90000 --output="./test-results-$scenario" --trace=off "$@"

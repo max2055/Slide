@@ -10,6 +10,8 @@ import { resolve, join } from 'node:path';
 import { createServer } from 'vite';
 import { MigrationRunner } from '../../apps/db-ops-api/src/migrations/runner.ts';
 
+test.use({ actionTimeout: 10_000 });
+
 // Normal flows use the production server, password verification, JWT and an
 // isolated SQL schema. Only explicitly named controlled tests intercept HTTP.
 const require = createRequire(new URL('../../apps/db-ops-api/package.json', import.meta.url));

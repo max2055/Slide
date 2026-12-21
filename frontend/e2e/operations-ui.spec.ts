@@ -3,6 +3,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { startOperationsServer } from './fixtures/operations-server.ts';
 
+test.use({ actionTimeout: 15_000 });
+
 let env:Awaited<ReturnType<typeof startOperationsServer>>;
 const output=process.env.MAX202_OUTPUT_DIR;
 test.skip(!process.env.MAX202_MYSQL_PORT,'Requires a task-owned isolated MySQL via MAX202_MYSQL_PORT');

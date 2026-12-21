@@ -10,7 +10,8 @@ function run(args: string[], env = process.env) {
 }
 run(['--filter', 'slide-api', 'exec', 'vitest', 'run', 'src/operations', 'src/contracts/public-api.test.ts', '--maxWorkers=1']);
 run(['contracts:check']);
-run(['--filter', 'slide-frontend', 'exec', 'playwright', 'test', '--config', 'playwright.operations.config.ts'], {
+const outputDir = process.env.MAX202_OUTPUT_DIR ? `${process.env.MAX202_OUTPUT_DIR}/playwright` : './test-results-operations';
+run(['--filter', 'slide-frontend', 'exec', 'playwright', 'test', '--config', 'playwright.config.ts', 'e2e/operations-ui.spec.ts', '--workers=1', '--retries=0', '--timeout=120000', `--output=${outputDir}`], {
   ...process.env, MAX202_MYSQL_PORT: String(port),
   T11_TEST_MYSQL_PASSWORD: process.env.OPERATIONS_TEST_MYSQL_PASSWORD ?? '',
 });

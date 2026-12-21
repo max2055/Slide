@@ -21,4 +21,5 @@ export DB_HOST=127.0.0.1 DB_PORT="$port" DB_USER=root DB_PASSWORD=''
 export QUALIFICATION_API_PORT=51898 QUALIFICATION_WS_PORT=51899 QUALIFICATION_FRONTEND_PORT=51897
 export QUALIFICATION_CANCELLATION_E2E=1 QUALIFICATION_CANCELLABLE_LLM_PORT=51900
 export QUALIFICATION_ADMIN_PASSWORD='max179-isolated-fixture' MAX179_ISOLATED_MYSQL=1
-pnpm --filter slide-frontend exec playwright test --config playwright.MAX-179.config.ts
+export PLAYWRIGHT_MANAGED_ENV=1
+pnpm --filter slide-frontend exec playwright test --config playwright.config.ts e2e/MAX-179-branding.spec.ts --workers=1 --timeout=60000 --output=./test-results-MAX-179
