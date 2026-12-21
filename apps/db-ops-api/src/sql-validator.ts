@@ -655,7 +655,14 @@ export function classifySql(sql: string, dialect: string = 'mysql'): SqlClassifi
     && alternate.closed
     && primary.canonicals.length === alternate.canonicals.length
     && primary.canonicals.every((c, i) => c === alternate.canonicals[i]);
-  if (sameCanonical) return primary.classification;
+  // If both CR interpretations are closed safe single-SELECT reads (e.g. PG
+  // `SELECT 1 -- note\r;` or `SELECT 1 -- note\r, 2`), keep the engine's primary
+  // read classification. Any non-read / write / DDL / unclosed divergence fails closed.
+  const bothSafeRead = primary.closed
+    && alternate.closed
+    && primary.classification.commandType === 'read' && primary.classification.reasonCode === 'READ_ONLY'
+    && alternate.classification.commandType === 'read' && alternate.classification.reasonCode === 'READ_ONLY';
+  if (sameCanonical || bothSafeRead) return primary.classification;
   return divergentClassification(dialect, primary.classification, alternate.classification);
 }
 

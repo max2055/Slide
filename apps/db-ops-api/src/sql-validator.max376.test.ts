@@ -114,6 +114,11 @@ describe('MAX-376 validateSqlIsSelectOnly dialect', () => {
     },
   );
 
+  it('still allows PostgreSQL read queries whose both bare-CR interpretations are safe SELECTs', () => {
+    expect(classifySql('SELECT 1 -- note\r;', 'postgresql')).toMatchObject({ commandType: 'read', reasonCode: 'READ_ONLY' });
+    expect(classifySql('SELECT 1 -- note\r, 2', 'postgresql')).toMatchObject({ commandType: 'read', reasonCode: 'READ_ONLY' });
+  });
+
   it('extracts cross-database references across both bare-CR directions and lexer edge cases', () => {
     expect(extractSqlReferencedDatabases('SELECT * FROM app_a.t1 -- c\r JOIN secret_b.t2 ON t1.id = t2.id', 'dameng'))
       .toEqual(expect.arrayContaining(['app_a', 'secret_b']));
