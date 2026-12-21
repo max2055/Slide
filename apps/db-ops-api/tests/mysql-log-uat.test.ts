@@ -76,7 +76,6 @@ describe.skipIf(!process.env.MYSQL_LOG_UAT_PROFILES)('MAX-395 real MySQL log per
     wiring.getPool.mockReturnValue(sink);
     wiring.getConnection.mockReturnValue({ connected: true, pool: source });
     wiring.getAllInstances.mockResolvedValue([instance]);
-    const analysis = vi.spyOn(databaseLogService, 'triggerLogAnalysis').mockResolvedValue();
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     const logs = async () => (await sink.query<mysql.RowDataPacket[]>(
       'SELECT message, source_position FROM database_logs WHERE source_position IS NOT NULL ORDER BY source_position'))[0];
@@ -105,7 +104,6 @@ describe.skipIf(!process.env.MYSQL_LOG_UAT_PROFILES)('MAX-395 real MySQL log per
     // Real server-side failure after a confirmed prefix; not an injected rejected Promise.
     await sink.query(`CREATE TRIGGER fail_log BEFORE INSERT ON database_logs FOR EACH ROW
       BEGIN IF NEW.message = 'event 101' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'MAX-395 injected write failure'; END IF; END`);
-    analysis.mockClear();
     vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2099-01-01'));
     await databaseLogService.collectLogs();
     expect(await logs()).toHaveLength(100);
@@ -123,9 +121,8 @@ describe.skipIf(!process.env.MYSQL_LOG_UAT_PROFILES)('MAX-395 real MySQL log per
     // Force a stale cursor query to exercise actual duplicate-key recovery after restart/retry.
     wiring.getPool.mockReturnValue({ execute: (sql: string, params: any[]) => sql.includes('MAX(source_position)')
       ? Promise.resolve([[{ position: null }]]) : sink.execute(sql, params) });
-    analysis.mockClear();
     await databaseLogService.collectLogs();
-    expect(await logs()).toHaveLength(451); expect(analysis).not.toHaveBeenCalled();
+    expect(await logs()).toHaveLength(451);
     console.log(JSON.stringify({ task: 'MAX-395', database: name,
       mysql: (await admin.query<mysql.RowDataPacket[]>('SELECT VERSION() AS version'))[0][0].version,
       nativeErrorLogRows: nativeCount, fixtureEvents: 451, persistedEvents: collected.length,

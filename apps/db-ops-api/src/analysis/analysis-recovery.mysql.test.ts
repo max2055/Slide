@@ -533,15 +533,11 @@ describe.skipIf(!port)('analysis durable recovery in isolated MySQL', () => {
     await expect(enqueue({ retryOf: queued.analysisId, request: { ...request, subject: { type: 'instance', id: 43 } } })).rejects.toThrow('ANALYSIS_RETRY_SUPERSEDED');
     expect(await rows('SELECT * FROM ai_analysis')).toHaveLength(1);
   });
-  it('ordinary completion/failure/status writers cannot bypass durable execution identity', async () => {
+  it('ordinary completion/failure/status writers are removed and cannot bypass durable execution identity (#1188 P3)', async () => {
     const queued = await enqueue(); const owned = await claim(queued.analysisId); await store.beforeSend(owned);
-    const spy = vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
-    try {
-      expect((await aiAnalysisDatabaseService.completeAnalysisEnvelope(queued.analysisId, envelope)).success).toBe(false);
-      expect((await aiAnalysisDatabaseService.completeAnalysis(queued.analysisId, { result: 'unbound' })).success).toBe(false);
-      expect((await aiAnalysisDatabaseService.failAnalysis(queued.analysisId, 'unbound')).success).toBe(false);
-      expect((await aiAnalysisDatabaseService.updateStatus(queued.analysisId, 'failed')).success).toBe(false);
-    } finally { spy.mockRestore(); }
+    for (const removed of ['completeAnalysisEnvelope', 'completeAnalysis', 'failAnalysis', 'updateStatus', 'createAnalysis'] as const) {
+      expect((aiAnalysisDatabaseService as unknown as Record<string, unknown>)[removed]).toBeUndefined();
+    }
     expect((await rows('SELECT * FROM ai_analysis'))[0]).toMatchObject({ status: 'running', result: null });
   });
   it('lease expiry during completion rolls back both the result and the request terminal state', async () => {
@@ -595,9 +591,7 @@ describe.skipIf(!port)('analysis durable recovery in isolated MySQL', () => {
     const queued = await enqueue(); await claim(queued.analysisId);
     const spy = vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
     try {
-      const lookup = { instanceId: 42, triggerType: 'manual' as const, userId: 7, sessionVersion: 1 };
-      expect((await aiAnalysisDatabaseService.findActiveFaultDiagnosis(lookup))?.id).toBe(queued.analysisId);
-      await expire(); expect(await aiAnalysisDatabaseService.findActiveFaultDiagnosis(lookup)).toBeNull();
+      await expire();
       const reused = await enqueue(); expect(reused).toMatchObject({ analysisId: queued.analysisId, status: 'pending', cached: false });
       const fresh = await claim(queued.analysisId, 'fresh'); await store.beforeSend(fresh); await store.completeEnvelope(fresh, envelope);
     } finally { spy.mockRestore(); }

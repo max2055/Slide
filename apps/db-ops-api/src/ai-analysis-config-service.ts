@@ -35,13 +35,6 @@ export class AiAnalysisConfigService {
   }
 
   /**
-   * 检查数据库是否已连接
-   */
-  private isConnected(): boolean {
-    return dbConnection.isConnected();
-  }
-
-  /**
    * 获取自动分析配置
    * 从 system_config 表读取，不存在则返回默认配置
    */

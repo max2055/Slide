@@ -71,7 +71,6 @@ describe('AgentRunner lifecycle', () => {
       spec(tools, controller.signal),
       { id: 'call-1', name: 'wait', arguments: {} },
       {},
-      {},
     );
     expect(outcome.event.status).toBe('ok');
     expect(receivedSignal).toBe(controller.signal);

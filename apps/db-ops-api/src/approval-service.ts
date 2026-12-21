@@ -6,7 +6,6 @@ import { dbConnection } from './db-connection';
 import { databaseService } from './database-service.js';
 import { llmService } from './llm-service';
 import { sqlExecutor } from './sql-executor';
-import { dispatchOrReuse } from './ai-agent-bridge.js';
 import {
   hashApprovedSql,
   hashApprovalTargetIdentity,
