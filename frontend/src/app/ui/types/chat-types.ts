@@ -75,6 +75,7 @@ export type ToolCard = {
   args?: unknown;
   text?: string;
   id?: string;
+  toolCallId?: string;
   outputText?: string;
   inputText?: string;
   preview?: {

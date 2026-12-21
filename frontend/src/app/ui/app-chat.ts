@@ -281,15 +281,17 @@ export function clearPendingQueueItemsForRun(host: ChatHost, runId: string | und
 
 const reconnectingToSendHosts = new WeakSet<object>();
 
+export type ChatSendOutcome = "sent" | "queued" | "unconfirmed" | "failed";
+
 export async function handleSendChat(
   rawHost: ChatHost,
   messageOverride?: string,
   opts?: { restoreDraft?: boolean },
-) {
+): Promise<ChatSendOutcome> {
   let host = chatSessionHost(rawHost);
   if (messageOverride?.trim().toLowerCase() === '/new') {
     host.onSlashAction?.('switch-session:');
-    return;
+    return "sent";
   }
   if (!host.connected) {
     const client = host.client as {
@@ -297,15 +299,15 @@ export async function handleSendChat(
       ensureConnectedAfterAccessExpiry?: () => Promise<boolean>;
     } | null;
     if (!client?.isAwaitingAccessRefresh?.() || !client.ensureConnectedAfterAccessExpiry) {
-      return;
+      return "failed";
     }
     if (reconnectingToSendHosts.has(rawHost)) {
-      return;
+      return "failed";
     }
     const pendingDraft = messageOverride ?? host.chatMessage;
     const pendingAttachments = messageOverride == null ? [...(host.chatAttachments ?? [])] : [];
     if (!pendingDraft.trim() && pendingAttachments.length === 0) {
-      return;
+      return "failed";
     }
     reconnectingToSendHosts.add(rawHost);
     let reconnected = false;
@@ -325,7 +327,7 @@ export async function handleSendChat(
     }
     host = chatSessionHost(rawHost);
     if (!reconnected || !host.connected || (host as Record<string, unknown>).chatAccessDenied) {
-      return;
+      return "failed";
     }
     if (
       messageOverride == null &&
@@ -337,12 +339,12 @@ export async function handleSendChat(
     }
   } else if ((host as Record<string, unknown>).chatAccessDenied) {
     if (reconnectingToSendHosts.has(rawHost)) {
-      return;
+      return "failed";
     }
     const pendingDraft = messageOverride ?? host.chatMessage;
     const pendingAttachments = messageOverride == null ? [...(host.chatAttachments ?? [])] : [];
     if (!pendingDraft.trim() && pendingAttachments.length === 0) {
-      return;
+      return "failed";
     }
     reconnectingToSendHosts.add(rawHost);
     try {
@@ -352,7 +354,7 @@ export async function handleSendChat(
     }
     host = chatSessionHost(rawHost);
     if (!host.connected || (host as Record<string, unknown>).chatAccessDenied) {
-      return;
+      return "failed";
     }
     if (
       messageOverride == null &&
@@ -371,12 +373,12 @@ export async function handleSendChat(
   const hasAttachments = attachmentsToSend.length > 0;
 
   if (!message && !hasAttachments) {
-    return;
+    return "failed";
   }
 
   if (isChatStopCommand(message)) {
     await handleAbortChat(host);
-    return;
+    return "sent";
   }
 
   if (isBtwCommand(message)) {
@@ -388,7 +390,7 @@ export async function handleSendChat(
       attachments: hasAttachments ? attachmentsToSend : undefined,
       previousAttachments: messageOverride == null ? attachments : undefined,
     });
-    return;
+    return "sent";
   }
 
   // Intercept local slash commands (/status, /model, /compact, etc.)
@@ -396,7 +398,7 @@ export async function handleSendChat(
   if (parsed?.command.executeLocal) {
     if (hasAttachments) {
       host.lastError = "本地斜杠命令不支持附件，请移除附件后执行，或将图片作为普通消息发送。草稿和附件已保留。";
-      return;
+      return "failed";
     }
     if (isChatBusy(host) && shouldQueueLocalSlashCommand(parsed.command.key)) {
       if (messageOverride == null) {
@@ -406,7 +408,7 @@ export async function handleSendChat(
         args: parsed.args,
         name: parsed.command.key,
       });
-      return;
+      return "queued";
     }
     // Keep the draft until success; failures must not destroy unsent work.
     const ok = await dispatchSlashCommand(host, parsed.command.key, parsed.args);
@@ -414,7 +416,7 @@ export async function handleSendChat(
       && host.chatMessage === previousDraft && host.chatAttachments === attachments) {
       updateChatDraft(host, "", []);
     }
-    return;
+    return ok ? "sent" : "failed";
   }
 
   const refreshSessions = isChatResetCommand(message);
@@ -424,10 +426,10 @@ export async function handleSendChat(
 
   if (isChatBusy(host)) {
     enqueueChatMessage(host, message, attachmentsToSend, refreshSessions);
-    return;
+    return "queued";
   }
 
-  await sendChatMessageNow(host, message, {
+  const result = await sendChatMessageNow(host, message, {
     previousDraft: messageOverride == null ? previousDraft : undefined,
     restoreDraft: Boolean(messageOverride && opts?.restoreDraft),
     attachments: hasAttachments ? attachmentsToSend : undefined,
@@ -435,6 +437,9 @@ export async function handleSendChat(
     restoreAttachments: Boolean(messageOverride && opts?.restoreDraft),
     refreshSessions,
   });
+  if (result?.runId) return "sent";
+  if (result?.unconfirmedMessageId) return "unconfirmed";
+  return "failed";
 }
 
 function shouldQueueLocalSlashCommand(name: string): boolean {

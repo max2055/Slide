@@ -4,6 +4,7 @@ import { ref } from "lit/directives/ref.js";
 import { repeat } from "lit/directives/repeat.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import type { CompactionStatus, FallbackStatus } from "../app-tool-stream.ts";
+import type { ChatSendOutcome } from "../app-chat.ts";
 import { DEFAULT_ASSISTANT_NAME } from "../assistant-identity.ts";
 import {
   CHAT_ATTACHMENT_ACCEPT,
@@ -38,7 +39,23 @@ import {
   type SlashCommandCategory,
   type SlashCommandDef,
 } from "../chat/slash-commands.ts";
-import { buildSidebarContent, extractToolCards, extractToolPreview } from "../chat/tool-cards.ts";
+import { buildSidebarContent, extractToolCards, extractToolPreview, type ToolCardApprovalContext } from "../chat/tool-cards.ts";
+import {
+  buildApprovalContinuePrompt,
+  buildCredentialRefDraftMessage,
+  canApproveAgentTools,
+  collectSettledApprovalsFromCards,
+  getAvailableCredentialTools,
+  isApprovalExpired,
+  reconcileUnknownApproval,
+  reviewInlineToolApproval,
+  type CredentialRefToolName,
+  type InlineApprovalRecord,
+  type ParsedToolApproval,
+  type SettledApprovalStatus,
+} from "../chat/tool-approval.ts";
+import type { CredentialIssuedEventDetail } from "../components/chat-credential-dialog.ts";
+import { showToast } from "../components/app-toast-container.ts";
 import type { EmbedSandboxMode } from "../embed-sandbox.ts";
 import { icons } from "../../../icons.js";
 import { toSanitizedMarkdownHtml } from "../markdown.ts";
@@ -54,6 +71,7 @@ import "../components/resizable-divider.ts";
 import "../components/chat-history-nav.ts";
 import "../components/app-notice.ts";
 import "../components/chat-running-status.ts";
+import "../components/chat-credential-dialog.ts";
 import { buildHistoryTurns, historyWindow, type HistoryTurn } from "../chat/history-navigation.ts";
 import { buildTurnFlowEntries, formatTurnDuration, type TurnProcessSummary } from "../chat/turn-process.ts";
 import { collectVerifiedResources, matchReferencedResources } from "../chat/resource-links.ts";
@@ -146,7 +164,12 @@ export type ChatProps = {
   onDraftChange: (next: string) => void;
   onRequestUpdate?: () => void;
   onSend: () => void;
+  onSendMessage?: (
+    message: string,
+    opts?: { restoreDraft?: boolean },
+  ) => Promise<ChatSendOutcome | void> | ChatSendOutcome | void;
   onAbort?: () => void;
+  permissions?: Set<string> | null;
   onQueueRemove: (id: string) => void;
   onDismissSideResult?: () => void;
   onNewSession: () => void;
@@ -198,14 +221,15 @@ let _agentGreetingPending = false;
 let _agentGreetingAttempted = false;
 let _greetingIdentity: string | null = null;
 let _greetingGeneration = 0;
+let _approvalGeneration = 0;
 
 export function clearChatViewCaches() {
   window.removeEventListener("storage", handleDeletedMessagesStorage);
   activeDeletedMessages = null;
   resetChatViewState();
-  for (const cache of [inputHistories, pinnedMessagesMap, deletedMessagesMap, expandedToolCardsBySession, initializedToolCardsBySession, lastAutoExpandPrefBySession, expandedTurnProcessBySession]) cache.clear();
+  for (const cache of [inputHistories, pinnedMessagesMap, deletedMessagesMap, expandedToolCardsBySession, initializedToolCardsBySession, lastAutoExpandPrefBySession, expandedTurnProcessBySession, inlineApprovalsBySession, approvalNotesBySession]) cache.clear();
   lastDeletedRefreshSession = null; historyItemsMemo = null;
-  _agentGreeting = null; _agentGreetingPending = false; _agentGreetingAttempted = false; _greetingIdentity = null; _greetingGeneration++;
+  _agentGreeting = null; _agentGreetingPending = false; _agentGreetingAttempted = false; _greetingIdentity = null; _greetingGeneration++; _approvalGeneration++;
 }
 
 function syncGreetingIdentity() {
@@ -242,7 +266,43 @@ const expandedToolCardsBySession = new Map<string, Map<string, boolean>>();
 const initializedToolCardsBySession = new Map<string, Set<string>>();
 const lastAutoExpandPrefBySession = new Map<string, boolean>();
 const expandedTurnProcessBySession = new Map<string, Map<string, boolean>>();
+const inlineApprovalsBySession = new Map<string, Map<string, InlineApprovalRecord>>();
+const approvalNotesBySession = new Map<string, Map<string, string>>();
 let lastDeletedRefreshSession: string | null = null;
+
+function getInlineApprovals(sessionKey: string): Map<string, InlineApprovalRecord> {
+  return getOrCreateSessionCacheValue(inlineApprovalsBySession, sessionKey, () => new Map());
+}
+
+function getApprovalNotes(sessionKey: string): Map<string, string> {
+  return getOrCreateSessionCacheValue(approvalNotesBySession, sessionKey, () => new Map());
+}
+
+function collectSessionToolContext(messages: unknown[], toolMessages: unknown[]): {
+  settledApprovals: Map<string, SettledApprovalStatus>;
+  toolArgsByCallId: Map<string, unknown>;
+} {
+  const allCards: ToolCard[] = [];
+  const toolArgsByCallId = new Map<string, unknown>();
+  const scan = (list: unknown[], prefix: string) => {
+    for (let i = 0; i < list.length; i++) {
+      const msg = list[i];
+      const cards = extractToolCards(msg, `${prefix}-${i}`);
+      for (const card of cards) {
+        allCards.push(card);
+        if (card.args !== undefined && card.toolCallId) {
+          toolArgsByCallId.set(card.toolCallId, card.args);
+        }
+      }
+    }
+  };
+  scan(messages, "msg");
+  scan(toolMessages, "tool");
+  return {
+    settledApprovals: collectSettledApprovalsFromCards(allCards, toolArgsByCallId),
+    toolArgsByCallId,
+  };
+}
 
 function getExpandedTurnProcess(sessionKey: string): Map<string, boolean> {
   return getOrCreateSessionCacheValue(expandedTurnProcessBySession, sessionKey, () => new Map());
@@ -426,6 +486,8 @@ interface ChatEphemeralState {
   historySession: string;
   historySelection: string | null;
   historyReading: boolean;
+  credentialDialogOpen: boolean;
+  credentialDialogTool: CredentialRefToolName | "";
 }
 
 function createChatEphemeralState(): ChatEphemeralState {
@@ -442,6 +504,8 @@ function createChatEphemeralState(): ChatEphemeralState {
     historySession: "",
     historySelection: null,
     historyReading: false,
+    credentialDialogOpen: false,
+    credentialDialogTool: "",
   };
 }
 
@@ -1350,7 +1414,432 @@ export function renderChat(props: ChatProps) {
     vs.historySession = props.sessionKey;
     vs.historySelection = null;
     vs.historyReading = false;
+    vs.credentialDialogOpen = false;
+    vs.credentialDialogTool = "";
   }
+  const canApproveTools = canApproveAgentTools(props.permissions);
+  const availableCredentialTools = getAvailableCredentialTools(props.permissions);
+  if (availableCredentialTools.length === 0 && vs.credentialDialogOpen) {
+    vs.credentialDialogOpen = false;
+    vs.credentialDialogTool = "";
+  }
+  const sessionApprovals = getInlineApprovals(props.sessionKey);
+  const sessionApprovalNotes = getApprovalNotes(props.sessionKey);
+  const { settledApprovals, toolArgsByCallId } = collectSessionToolContext(
+    Array.isArray(props.messages) ? props.messages : [],
+    Array.isArray(props.toolMessages) ? props.toolMessages : [],
+  );
+
+  const availableCredentialToolSet = new Set(availableCredentialTools.map((t) => t.toolName));
+
+  const openCredentialDialog = (toolName?: CredentialRefToolName) => {
+    if (availableCredentialTools.length === 0) return;
+    if (toolName && !availableCredentialToolSet.has(toolName)) return;
+    vs.credentialDialogTool = toolName ?? "";
+    vs.credentialDialogOpen = true;
+    requestUpdate();
+  };
+
+  const closeCredentialDialog = () => {
+    vs.credentialDialogOpen = false;
+    vs.credentialDialogTool = "";
+    requestUpdate();
+  };
+
+  const normalizeSendOutcome = (result: ChatSendOutcome | void): ChatSendOutcome => {
+    if (result === "sent" || result === "queued" || result === "unconfirmed" || result === "failed") {
+      return result;
+    }
+    return "sent";
+  };
+
+  const handleContinueApproved = async (params: { approvalId: string; toolName: string }) => {
+    const generation = _approvalGeneration;
+    const originSessionKey = props.sessionKey;
+    const existing = sessionApprovals.get(params.approvalId) ?? { status: "approved" as const };
+    if (existing.continuing || existing.continueUnknown) return;
+    const prompt = buildApprovalContinuePrompt(params.toolName, params.approvalId);
+    if (vs.historySession !== originSessionKey) {
+      sessionApprovals.set(params.approvalId, {
+        ...existing,
+        status: "approved",
+        continuing: false,
+        continueError: "已切换到其他会话，未自动发送续跑消息；请切回原会话后手动继续。",
+      });
+      requestUpdate();
+      return;
+    }
+    if (!canCompose || !props.onSendMessage) {
+      sessionApprovals.set(params.approvalId, {
+        ...existing,
+        status: "approved",
+        continuing: false,
+        continueError: !canCompose
+          ? "当前对话未连接，审批已生效；请在连接恢复后手动携带 approvalId 继续。"
+          : "当前页面未接入自动续跑，请复制 approvalId 在对话中继续。",
+      });
+      requestUpdate();
+      return;
+    }
+    sessionApprovals.set(params.approvalId, {
+      ...existing,
+      status: "approved",
+      continuing: true,
+      continueError: null,
+    });
+    requestUpdate();
+    try {
+      const outcome = normalizeSendOutcome(await props.onSendMessage(prompt, { restoreDraft: true }));
+      if (generation !== _approvalGeneration) return;
+      if (outcome === "sent" || outcome === "queued") {
+        sessionApprovals.set(params.approvalId, {
+          ...existing,
+          status: "approved",
+          continued: true,
+          continuing: false,
+          continueUnknown: false,
+          continueError: null,
+        });
+        if (vs.historySession === originSessionKey) {
+          showToast(
+            outcome === "queued" ? `审批 #${params.approvalId} 续跑消息已加入待发送队列` : `已发起审批 #${params.approvalId} 续跑`,
+            "success",
+          );
+        }
+      } else if (outcome === "unconfirmed") {
+        sessionApprovals.set(params.approvalId, {
+          ...existing,
+          status: "approved",
+          continued: false,
+          continuing: false,
+          continueUnknown: true,
+          continueError: "审批已批准，但续跑消息回执未知，已禁止自动重放；请先刷新核对会话是否已执行。",
+        });
+        if (vs.historySession === originSessionKey) {
+          showToast("续跑消息回执未知，请先核对会话状态，切勿重复发送", "warning");
+        }
+      } else {
+        sessionApprovals.set(params.approvalId, {
+          ...existing,
+          status: "approved",
+          continued: false,
+          continuing: false,
+          continueUnknown: false,
+          continueError: "审批已批准，但续跑消息未发送成功；请确认连接后点击「携带审批号继续执行」。",
+        });
+        if (vs.historySession === originSessionKey) {
+          showToast("续跑消息未发送成功，请确认连接后重试", "warning");
+        }
+      }
+    } catch {
+      if (generation !== _approvalGeneration) return;
+      sessionApprovals.set(params.approvalId, {
+        ...existing,
+        status: "approved",
+        continued: false,
+        continuing: false,
+        continueUnknown: false,
+        continueError: "审批已批准，但自动续跑发送失败；可点击「携带审批号继续执行」重试发送。",
+      });
+    }
+    requestUpdate();
+  };
+
+  const handleReviewApproval = async (params: {
+    approvalId: string;
+    toolName: string;
+    action: "approve" | "reject";
+    continueAfter: boolean;
+  }) => {
+    if (!canApproveTools) return;
+    const current = sessionApprovals.get(params.approvalId);
+    if (current?.status === "submitting" || current?.status === "approved" || current?.status === "rejected" || current?.status === "stale") {
+      return;
+    }
+    const generation = _approvalGeneration;
+    const originSessionKey = props.sessionKey;
+    const note = sessionApprovalNotes.get(params.approvalId) ?? "";
+    sessionApprovals.set(params.approvalId, {
+      status: "submitting",
+      submittingAction: params.action,
+      message: params.action === "approve" ? "正在提交批准请求…" : "正在提交驳回请求…",
+    });
+    requestUpdate();
+
+    const outcome = await reviewInlineToolApproval(params.approvalId, params.action, note);
+    if (generation !== _approvalGeneration) return;
+    if (outcome.status === "approved") {
+      sessionApprovalNotes.delete(params.approvalId);
+      sessionApprovals.set(params.approvalId, {
+        status: "approved",
+        message: outcome.message,
+        continued: false,
+        continuing: false,
+        continueUnknown: false,
+        continueError: null,
+      });
+      if (params.continueAfter) {
+        if (vs.historySession !== originSessionKey) {
+          sessionApprovals.set(params.approvalId, {
+            status: "approved",
+            message: outcome.message,
+            continued: false,
+            continuing: false,
+            continueUnknown: false,
+            continueError: "审批已批准，但你已切换到其他会话，未向新会话自动发送续跑消息。",
+          });
+          showToast("审批已批准（已切离原会话，未自动续跑）", "info");
+          requestUpdate();
+          return;
+        }
+        if (!canCompose || !props.onSendMessage) {
+          sessionApprovals.set(params.approvalId, {
+            status: "approved",
+            message: outcome.message,
+            continued: false,
+            continuing: false,
+            continueUnknown: false,
+            continueError: "审批已批准，但当前对话暂不可发送；请在连接恢复后点击「携带审批号继续执行」。",
+          });
+          showToast("审批已批准，当前对话未连接，请恢复后继续", "warning");
+          requestUpdate();
+          return;
+        }
+        try {
+          const prompt = buildApprovalContinuePrompt(params.toolName, params.approvalId);
+          const sendOutcome = normalizeSendOutcome(await props.onSendMessage(prompt, { restoreDraft: true }));
+          if (generation !== _approvalGeneration) return;
+          if (sendOutcome === "sent" || sendOutcome === "queued") {
+            sessionApprovals.set(params.approvalId, {
+              status: "approved",
+              message: outcome.message,
+              continued: true,
+              continuing: false,
+              continueUnknown: false,
+              continueError: null,
+            });
+            showToast(
+              sendOutcome === "queued"
+                ? `审批 #${params.approvalId} 已批准，续跑已加入待发送队列`
+                : `审批 #${params.approvalId} 已批准，已自动继续执行`,
+              "success",
+            );
+          } else if (sendOutcome === "unconfirmed") {
+            sessionApprovals.set(params.approvalId, {
+              status: "approved",
+              message: outcome.message,
+              continued: false,
+              continuing: false,
+              continueUnknown: true,
+              continueError: "审批已批准，但自动续跑回执未知，已禁止自动重放；请先核对会话是否已执行。",
+            });
+            showToast("审批已批准，但续跑回执未知，请先核对会话状态", "warning");
+          } else {
+            sessionApprovals.set(params.approvalId, {
+              status: "approved",
+              message: outcome.message,
+              continued: false,
+              continuing: false,
+              continueUnknown: false,
+              continueError: "审批已批准，但自动续跑未发送成功；请确认连接后点击「携带审批号继续执行」。",
+            });
+            showToast("审批已批准，但自动续跑未发送成功", "warning");
+          }
+        } catch {
+          if (generation !== _approvalGeneration) return;
+          sessionApprovals.set(params.approvalId, {
+            status: "approved",
+            message: outcome.message,
+            continued: false,
+            continuing: false,
+            continueUnknown: false,
+            continueError: "审批已批准，但自动续跑发送失败；可点击「携带审批号继续执行」继续。",
+          });
+          showToast("审批已批准，但自动续跑发送失败", "warning");
+        }
+      } else {
+        showToast(`审批 #${params.approvalId} 已批准`, "success");
+      }
+      requestUpdate();
+      return;
+    }
+
+    if (outcome.status === "rejected") {
+      sessionApprovalNotes.delete(params.approvalId);
+      sessionApprovals.set(params.approvalId, {
+        status: "rejected",
+        message: outcome.message,
+      });
+      showToast(`审批 #${params.approvalId} 已驳回`, "info");
+      requestUpdate();
+      return;
+    }
+
+    sessionApprovals.set(params.approvalId, {
+      status: outcome.status,
+      message: outcome.message,
+    });
+    if (outcome.status === "unknown") {
+      showToast("审批回执未知，已禁止自动重放，请先核对审批状态", "warning");
+    } else if (outcome.status === "stale") {
+      showToast("该审批已处理、过期或已消费", "warning");
+    } else {
+      showToast(outcome.message, "error");
+    }
+    requestUpdate();
+  };
+
+  const handleReconcileApproval = async (approvalId: string) => {
+    const existing = sessionApprovals.get(approvalId);
+    if (existing?.checking) return;
+    const generation = _approvalGeneration;
+    const originSessionKey = props.sessionKey;
+    sessionApprovals.set(approvalId, {
+      ...(existing ?? { status: "unknown" as const }),
+      status: "unknown",
+      checking: true,
+    });
+    requestUpdate();
+
+    const outcome = await reconcileUnknownApproval(approvalId);
+    if (generation !== _approvalGeneration) return;
+    sessionApprovals.set(approvalId, {
+      status: outcome.status,
+      message: outcome.message,
+      checking: false,
+    });
+    if (vs.historySession === originSessionKey) {
+      showToast(outcome.message, outcome.status === "idle" ? "info" : "warning");
+    }
+    requestUpdate();
+  };
+
+  const approvalContext: ToolCardApprovalContext = {
+    canApprove: canApproveTools,
+    canCompose,
+    canIssueCredentialForTool: (toolName: CredentialRefToolName) => availableCredentialToolSet.has(toolName),
+    getApprovalState: (approvalId: string, parsed: ParsedToolApproval): InlineApprovalRecord => {
+      const local = sessionApprovals.get(approvalId);
+      const settled = settledApprovals.get(approvalId);
+      if (local && local.status === "submitting") return local;
+      if (settled) {
+        if (settled === "consumed") {
+          return {
+            status: "approved",
+            continued: true,
+            settledReason: "consumed",
+            message: "该审批已在后续工具调用中消费执行。",
+          };
+        }
+        if (settled === "rejected") {
+          return {
+            status: "rejected",
+            settledReason: "rejected",
+            message: "该审批已被驳回。",
+          };
+        }
+        if (settled === "expired") {
+          return {
+            status: "expired",
+            settledReason: "expired",
+            message: "该审批已超过有效期，需重新发起操作。",
+          };
+        }
+        if (settled === "unknown") {
+          return {
+            status: "unknown",
+            settledReason: "unknown",
+            message: "后续执行结果未知，请先核对目标资源状态与审计记录，切勿重放。",
+          };
+        }
+        return {
+          status: "stale",
+          settledReason: "stale",
+          message: "该审批已失效或不可继续使用。",
+        };
+      }
+      if (local) return local;
+      if (isApprovalExpired(parsed.expiresAt)) {
+        return {
+          status: "expired",
+          message: "该审批已超过有效期，需要重新发起操作。",
+        };
+      }
+      return { status: "idle" };
+    },
+    getApprovalNote: (approvalId: string) => sessionApprovalNotes.get(approvalId) ?? "",
+    onApprovalNoteChange: (approvalId: string, note: string) => {
+      sessionApprovalNotes.set(approvalId, note);
+    },
+    onReviewApproval: (params) => {
+      void handleReviewApproval(params);
+    },
+    onContinueApproved: (params) => {
+      void handleContinueApproved(params);
+    },
+    onReconcileApproval: (approvalId: string) => {
+      void handleReconcileApproval(approvalId);
+    },
+    onOpenCredentialDialog: openCredentialDialog,
+    resolveToolArgs: (card: ToolCard) => {
+      if (card.args !== undefined) return card.args;
+      return card.toolCallId ? toolArgsByCallId.get(card.toolCallId) : undefined;
+    },
+  };
+
+  const handleCredentialIssued = (event: CustomEvent<CredentialIssuedEventDetail>) => {
+    const detail = event.detail;
+    const generation = _approvalGeneration;
+    const originSessionKey = props.sessionKey;
+    vs.credentialDialogOpen = false;
+    vs.credentialDialogTool = "";
+    const message = buildCredentialRefDraftMessage({
+      toolName: detail.toolName,
+      credentialRef: detail.credentialRef,
+      expiresAt: detail.expiresAt,
+    });
+    const fallbackInsertToDraft = (toastMessage: string) => {
+      if (generation !== _approvalGeneration || vs.historySession !== originSessionKey) return;
+      const currentDraft = getDraft().trim();
+      props.onDraftChange(currentDraft ? `${currentDraft}\n${message}` : message);
+      showToast(toastMessage, "warning");
+      requestUpdate();
+    };
+    if (detail.action === "send" && canCompose && props.onSendMessage) {
+      void Promise.resolve(props.onSendMessage(message, { restoreDraft: true })).then(
+        (rawOutcome) => {
+          if (generation !== _approvalGeneration) return;
+          const sendOutcome = normalizeSendOutcome(rawOutcome);
+          if (sendOutcome === "sent" || sendOutcome === "queued") {
+            if (vs.historySession === originSessionKey) {
+              showToast(
+                sendOutcome === "queued"
+                  ? "已签发一次性凭据引用并加入待发送队列"
+                  : "已签发一次性凭据引用并发送给助手",
+                "success",
+              );
+            }
+          } else if (sendOutcome === "unconfirmed") {
+            fallbackInsertToDraft("发送回执未知，已将凭据引用保留至输入框，请先核对会话状态再决定是否重发");
+          } else {
+            fallbackInsertToDraft("自动发送未成功，已将凭据引用填入输入框");
+          }
+        },
+        () => fallbackInsertToDraft("自动发送失败，已将凭据引用填入输入框"),
+      );
+      requestUpdate();
+      return;
+    }
+    const currentDraft = getDraft().trim();
+    const nextDraft = currentDraft ? `${currentDraft}\n${message}` : message;
+    props.onDraftChange(nextDraft);
+    showToast("已签发一次性凭据引用并填入输入框", "success");
+    requestUpdate();
+    const chat = (event.currentTarget as HTMLElement | null)?.closest(".chat");
+    requestAnimationFrame(() => {
+      chat?.querySelector<HTMLTextAreaElement>(".agent-chat__input textarea")?.focus();
+    });
+  };
   const turns = buildHistoryTurns(props.messages, messageKey).filter((turn) => !deleted.has(`group:user:${turn.key}`));
   const windowRange = historyWindow(turns, props.messages.length, vs.historySelection);
   const navigate = (turn: HistoryTurn) => {
@@ -1531,6 +2020,7 @@ export function renderChat(props: ChatProps) {
                     deletion.undoKey = item.key;
                     requestUpdate();
                   },
+                  approvalContext,
                 })}
                 </div>
               `;
@@ -1923,6 +2413,7 @@ export function renderChat(props: ChatProps) {
           <div class="agent-chat__toolbar-left">
             <button
               class="agent-chat__input-btn"
+              type="button"
               @click=${() => {
                 document.querySelector<HTMLInputElement>(".agent-chat__file-input")?.click();
               }}
@@ -1932,6 +2423,21 @@ export function renderChat(props: ChatProps) {
             >
               ${icons['paperclip']}
             </button>
+            ${availableCredentialTools.length > 0
+              ? html`
+                  <button
+                    class="agent-chat__input-btn ${vs.credentialDialogOpen ? "agent-chat__input-btn--active" : ""}"
+                    type="button"
+                    data-chat-credential-trigger
+                    @click=${() => openCredentialDialog()}
+                    title="安全签发一次性凭据引用（credential_ref）"
+                    aria-label="安全签发一次性凭据引用"
+                    ?disabled=${!canCompose}
+                  >
+                    ${icons['lock']}
+                  </button>
+                `
+              : nothing}
             ${tokens ? html`<span class="agent-chat__token-count">${tokens}</span>` : nothing}
           </div>
 
@@ -1981,6 +2487,15 @@ export function renderChat(props: ChatProps) {
       </div>
 
       ${renderConnectionStatus(props, connectionLabel)}
+
+      <chat-credential-dialog
+        .open=${vs.credentialDialogOpen}
+        .availableTools=${availableCredentialTools}
+        .preferredToolName=${vs.credentialDialogTool}
+        .canSend=${canCompose && Boolean(props.onSendMessage)}
+        @app-dialog-close=${closeCredentialDialog}
+        @chat-credential-issued=${handleCredentialIssued}
+      ></chat-credential-dialog>
     </section>
   `;
 }
