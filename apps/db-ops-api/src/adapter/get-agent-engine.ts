@@ -97,6 +97,7 @@ export async function loadPlatformTools(): Promise<ToolRegistry> {
       import('../tools/ops/get_instance_summary.js'),
       import('../tools/ops/list_active_alerts.js'),
       import('../tools/ops/query_metrics.js'),
+      import('../tools/ops/query_tier2_monitor.js'),
     ]);
     if (Array.isArray((generatedIndex as any).slideSelfMgmtTools)) {
       toolCatalog.registerAll((generatedIndex as any).slideSelfMgmtTools);

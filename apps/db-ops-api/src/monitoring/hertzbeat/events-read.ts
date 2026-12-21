@@ -9,6 +9,7 @@ import type { HertzBeatBinding } from './bindings.js';
 import type { ResourceMonitoringOverview } from './contract.js';
 import type { HertzBeatAlertListStatus, HertzBeatEventItem, HertzBeatInvestigationLaunch } from './events-contract.js';
 import { alertAssociationBlocked, digest, eventPollIntervalMs, type AlertRuleBinding, type EventKind, type SourceStatus } from './events-source.js';
+import { sanitizeTier2DisplayText } from './tier2-redaction.js';
 
 interface OccurrenceRow extends RowDataPacket {
   id: number;
@@ -24,7 +25,16 @@ interface OccurrenceRow extends RowDataPacket {
   fingerprint_hash: Buffer;
   severity: HertzBeatEventItem['severity'];
   rule_id: number | null;
+  monitor_id: number | null;
+  app: string | null;
+  alert_name: string | null;
   group_id?: number;
+}
+
+export interface Tier2AlertFilter {
+  excludedApps: readonly string[];
+  excludedMonitorIds: readonly number[];
+  excludedRuleIds: readonly number[];
 }
 export type EventMember = { row: OccurrenceRow; rule: AlertRuleBinding };
 export function eventInvestigationBlock(members: readonly EventMember[]): HertzBeatEventItem['investigationBlock'] {
@@ -57,6 +67,29 @@ const bindingMatch = (keys: readonly Buffer[]) =>
   keys.length ? `(a.binding_key IN (${placeholders(keys)}) AND a.verification_pending <> ${alertAssociationBlocked})` : 'FALSE';
 const windowFilter = 'AND a.started_ms < ? AND (a.ended_ms IS NULL OR a.ended_ms > ?)';
 
+function tier2AlertPredicate(filter: Tier2AlertFilter): { sql: string; values: unknown[] } {
+  const parts: string[] = [
+    'a.binding_key IS NULL',
+    `a.verification_pending <> ${alertAssociationBlocked}`,
+    'a.monitor_id IS NOT NULL',
+    'a.app IS NOT NULL',
+  ];
+  const values: unknown[] = [];
+  if (filter.excludedApps.length > 0) {
+    parts.push(`a.app NOT IN (${placeholders(filter.excludedApps)})`);
+    values.push(...filter.excludedApps);
+  }
+  if (filter.excludedMonitorIds.length > 0) {
+    parts.push(`a.monitor_id NOT IN (${placeholders(filter.excludedMonitorIds)})`);
+    values.push(...filter.excludedMonitorIds);
+  }
+  if (filter.excludedRuleIds.length > 0) {
+    parts.push(`(a.rule_id IS NULL OR a.rule_id NOT IN (${placeholders(filter.excludedRuleIds)}))`);
+    values.push(...filter.excludedRuleIds);
+  }
+  return { sql: `(${parts.join(' AND ')})`, values };
+}
+
 export function canReadEvent(
   actor: ActorContext,
   code = 'alert:view',
@@ -66,7 +99,7 @@ export function canReadEvent(
     && hasPermission(new Set(actor.permissions), code);
 }
 
-type EventResource = NonNullable<HertzBeatEventItem['resource']>;
+type EventResource = Exclude<NonNullable<HertzBeatEventItem['resource']>, { type: 'tier2_monitor' }>;
 export type ManagedEventResource = { type: Exclude<EventResource['type'], 'platform'>; id: number };
 export function eventResource(binding: HertzBeatBinding): ManagedEventResource;
 export function eventResource(binding: AlertRuleBinding['binding']): EventResource;
@@ -134,12 +167,42 @@ export async function countFiringResourceAlerts(
   return result;
 }
 
-function projectAlert(row: OccurrenceRow, rule: AlertRuleBinding | undefined, now: number, fresh: boolean, sourceUiOrigin?: string): HertzBeatEventItem & { kind: 'alert' } {
+function projectAlert(
+  row: OccurrenceRow,
+  rule: AlertRuleBinding | undefined,
+  now: number,
+  fresh: boolean,
+  sourceUiOrigin?: string,
+  tier2 = false,
+): HertzBeatEventItem & { kind: 'alert' } {
   const endedAt = numberOrNull(row.ended_ms);
   const lastSeenAt = Number(row.checked_ms);
   const status = endedAt !== null ? 'resolved'
     : row.verification_pending || row.source_status === 'resolved' ? 'pending'
     : fresh && now - lastSeenAt <= eventPollIntervalMs * 4 ? row.source_status : 'unknown';
+  if (!rule && tier2 && row.monitor_id != null) {
+    const monitorId = Number(row.monitor_id);
+    const title = (row.alert_name ? sanitizeTier2DisplayText(row.alert_name, 128) : '') || 'HertzBeat 通用监控告警';
+    return {
+      id: Number(row.id),
+      kind: 'alert',
+      ...(sourceUiOrigin ? { sourceHref: new URL(`/monitors/${monitorId}`, sourceUiOrigin).href } : {}),
+      title,
+      status,
+      sourceStatus: row.source_status,
+      severity: row.severity,
+      startedAt: Number(row.started_ms),
+      activeAt: numberOrNull(row.active_ms),
+      endedAt,
+      lastSeenAt,
+      resource: {
+        type: 'tier2_monitor',
+        id: monitorId,
+        ...(row.app ? { app: row.app } : {}),
+      },
+      investigationBlock: 'tier2',
+    };
+  }
   return {
     id: Number(row.id), kind: 'alert',
     ...(rule && sourceUiOrigin ? { sourceHref: new URL(`/monitors/${rule.binding.monitorId}`, sourceUiOrigin).href } : {}),
@@ -171,19 +234,31 @@ function projectGroup(id: number, children: ReturnType<typeof projectAlert>[], s
 
 export async function readEventProfiles(connection: QueryExecutor, sourceId: string, kind: EventListKind, allowed: readonly AlertRuleBinding[],
   configured: readonly AlertRuleBinding[], now: number, fresh: boolean,
-  paging: { id: number } | { offset: number; limit: number; status?: HertzBeatAlertListStatus; window?: EventWindow; excludedRuleIds?: number[];
+  paging: { id: number; tier2Filter?: Tier2AlertFilter } | { offset: number; limit: number; status?: HertzBeatAlertListStatus; window?: EventWindow; excludedRuleIds?: number[];
+    tier2Filter?: Tier2AlertFilter; excludeTier2Filter?: Tier2AlertFilter;
     confirmedFiring?: boolean; startedSince?: number; severity?: typeof alertSeverities[number] },
   lock = false, sourceUiOrigin?: string): Promise<EventProfile[]> {
   const detail = 'id' in paging;
   const keys = (kind === 'unmapped' ? configured : allowed).map(rule => rule.key);
   const lookup = eventRuleLookup(allowed);
-  if (!keys.length && kind !== 'unmapped') return [];
+  const tier2Filter = kind === 'alert' ? paging.tier2Filter : undefined;
+  const excludeTier2Filter = !detail && kind === 'unmapped' ? paging.excludeTier2Filter : undefined;
+  if (!keys.length && kind !== 'unmapped' && !tier2Filter) return [];
   const match = bindingMatch(keys);
   const alertPaging = detail ? 'AND a.id = ?' : 'ORDER BY a.started_ms DESC, a.id DESC LIMIT ? OFFSET ?';
   const params = detail ? [paging.id] : [paging.limit, paging.offset];
   const lockSuffix = lock ? ' FOR SHARE' : '';
   if (kind !== 'group') {
-    const filter = kind === 'unmapped' ? `(a.binding_key IS NULL OR NOT (${match}))` : match;
+    const tier2Predicate = tier2Filter ? tier2AlertPredicate(tier2Filter) : null;
+    const excludeTier2Predicate = excludeTier2Filter ? tier2AlertPredicate(excludeTier2Filter) : null;
+    const filter = kind === 'unmapped'
+      ? `(a.binding_key IS NULL OR NOT (${match}))${excludeTier2Predicate ? ` AND NOT ${excludeTier2Predicate.sql}` : ''}`
+      : tier2Predicate
+        ? `(${match} OR ${tier2Predicate.sql})`
+        : match;
+    const filterValues = kind === 'unmapped'
+      ? [...keys, ...(excludeTier2Predicate ? excludeTier2Predicate.values : [])]
+      : [...keys, ...(tier2Predicate ? tier2Predicate.values : [])];
     const status = !detail && kind === 'alert' ? paging.status : undefined;
     // An occurrence stays open until the source explicitly confirms its recovery.
     const stateFilter = status === 'open' ? 'AND a.ended_ms IS NULL' : status === 'resolved' ? 'AND a.ended_ms IS NOT NULL' : '';
@@ -199,11 +274,12 @@ export async function readEventProfiles(connection: QueryExecutor, sourceId: str
       ${started ? 'AND a.started_ms >= ?' : ''} ${severity ? 'AND a.severity = ?' : ''}
       ${firing ? "AND a.source_status = 'firing' AND a.verification_pending = 0 AND a.checked_ms BETWEEN ? AND ?" : ''}
       ${alertPaging}${lockSuffix}`,
-    [sourceId, ...keys, ...excludedRuleIds, ...(window ? [window.to, window.from] : []), ...(started ? [started] : []),
+    [sourceId, ...filterValues, ...excludedRuleIds, ...(window ? [window.to, window.from] : []), ...(started ? [started] : []),
       ...(severity ? [severity] : []), ...(firing ? [now - eventPollIntervalMs * 4, now] : []), ...params]);
     return rows.map(row => {
       const rule = row.binding_key ? lookup.get(ruleKey(row.binding_key)) : undefined;
-      const item = projectAlert(row, rule, now, fresh, sourceUiOrigin);
+      const isTier2 = Boolean(tier2Filter && !rule && row.binding_key === null && row.monitor_id != null);
+      const item = projectAlert(row, rule, now, fresh, sourceUiOrigin, isTier2);
       if (rule?.binding.resourceKind === 'platform') item.investigationBlock = 'platform';
       if (kind === 'unmapped') {
         item.upstreamId = Number(row.upstream_id);

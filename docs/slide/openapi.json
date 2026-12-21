@@ -4155,6 +4155,10 @@
               {
                 "const": "platform",
                 "type": "string"
+              },
+              {
+                "const": "tier2",
+                "type": "string"
               }
             ]
           },
@@ -4255,39 +4259,67 @@
                 "resource": {
                   "anyOf": [
                     {
-                      "additionalProperties": false,
-                      "properties": {
-                        "id": {
-                          "maximum": 9007199254740991,
-                          "minimum": 1,
-                          "type": "integer"
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "maximum": 9007199254740991,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "type": {
+                              "anyOf": [
+                                {
+                                  "const": "instance",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "server",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "network_device",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "platform",
+                                  "type": "string"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "id"
+                          ],
+                          "type": "object"
                         },
-                        "type": {
-                          "anyOf": [
-                            {
-                              "const": "instance",
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "app": {
+                              "maxLength": 64,
+                              "minLength": 1,
                               "type": "string"
                             },
-                            {
-                              "const": "server",
-                              "type": "string"
+                            "id": {
+                              "maximum": 9007199254740991,
+                              "minimum": 1,
+                              "type": "integer"
                             },
-                            {
-                              "const": "network_device",
-                              "type": "string"
-                            },
-                            {
-                              "const": "platform",
+                            "type": {
+                              "const": "tier2_monitor",
                               "type": "string"
                             }
-                          ]
+                          },
+                          "required": [
+                            "type",
+                            "id"
+                          ],
+                          "type": "object"
                         }
-                      },
-                      "required": [
-                        "type",
-                        "id"
-                      ],
-                      "type": "object"
+                      ]
                     },
                     {
                       "type": "null"
@@ -4386,39 +4418,67 @@
           "resource": {
             "anyOf": [
               {
-                "additionalProperties": false,
-                "properties": {
-                  "id": {
-                    "maximum": 9007199254740991,
-                    "minimum": 1,
-                    "type": "integer"
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "type": {
+                        "anyOf": [
+                          {
+                            "const": "instance",
+                            "type": "string"
+                          },
+                          {
+                            "const": "server",
+                            "type": "string"
+                          },
+                          {
+                            "const": "network_device",
+                            "type": "string"
+                          },
+                          {
+                            "const": "platform",
+                            "type": "string"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "id"
+                    ],
+                    "type": "object"
                   },
-                  "type": {
-                    "anyOf": [
-                      {
-                        "const": "instance",
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "app": {
+                        "maxLength": 64,
+                        "minLength": 1,
                         "type": "string"
                       },
-                      {
-                        "const": "server",
-                        "type": "string"
+                      "id": {
+                        "maximum": 9007199254740991,
+                        "minimum": 1,
+                        "type": "integer"
                       },
-                      {
-                        "const": "network_device",
-                        "type": "string"
-                      },
-                      {
-                        "const": "platform",
+                      "type": {
+                        "const": "tier2_monitor",
                         "type": "string"
                       }
-                    ]
+                    },
+                    "required": [
+                      "type",
+                      "id"
+                    ],
+                    "type": "object"
                   }
-                },
-                "required": [
-                  "type",
-                  "id"
-                ],
-                "type": "object"
+                ]
               },
               {
                 "type": "null"
@@ -4581,6 +4641,10 @@
                     {
                       "const": "platform",
                       "type": "string"
+                    },
+                    {
+                      "const": "tier2",
+                      "type": "string"
                     }
                   ]
                 },
@@ -4681,39 +4745,67 @@
                       "resource": {
                         "anyOf": [
                           {
-                            "additionalProperties": false,
-                            "properties": {
-                              "id": {
-                                "maximum": 9007199254740991,
-                                "minimum": 1,
-                                "type": "integer"
+                            "anyOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "id": {
+                                    "maximum": 9007199254740991,
+                                    "minimum": 1,
+                                    "type": "integer"
+                                  },
+                                  "type": {
+                                    "anyOf": [
+                                      {
+                                        "const": "instance",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "server",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "network_device",
+                                        "type": "string"
+                                      },
+                                      {
+                                        "const": "platform",
+                                        "type": "string"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "id"
+                                ],
+                                "type": "object"
                               },
-                              "type": {
-                                "anyOf": [
-                                  {
-                                    "const": "instance",
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "app": {
+                                    "maxLength": 64,
+                                    "minLength": 1,
                                     "type": "string"
                                   },
-                                  {
-                                    "const": "server",
-                                    "type": "string"
+                                  "id": {
+                                    "maximum": 9007199254740991,
+                                    "minimum": 1,
+                                    "type": "integer"
                                   },
-                                  {
-                                    "const": "network_device",
-                                    "type": "string"
-                                  },
-                                  {
-                                    "const": "platform",
+                                  "type": {
+                                    "const": "tier2_monitor",
                                     "type": "string"
                                   }
-                                ]
+                                },
+                                "required": [
+                                  "type",
+                                  "id"
+                                ],
+                                "type": "object"
                               }
-                            },
-                            "required": [
-                              "type",
-                              "id"
-                            ],
-                            "type": "object"
+                            ]
                           },
                           {
                             "type": "null"
@@ -4812,39 +4904,67 @@
                 "resource": {
                   "anyOf": [
                     {
-                      "additionalProperties": false,
-                      "properties": {
-                        "id": {
-                          "maximum": 9007199254740991,
-                          "minimum": 1,
-                          "type": "integer"
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "maximum": 9007199254740991,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "type": {
+                              "anyOf": [
+                                {
+                                  "const": "instance",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "server",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "network_device",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "platform",
+                                  "type": "string"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "id"
+                          ],
+                          "type": "object"
                         },
-                        "type": {
-                          "anyOf": [
-                            {
-                              "const": "instance",
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "app": {
+                              "maxLength": 64,
+                              "minLength": 1,
                               "type": "string"
                             },
-                            {
-                              "const": "server",
-                              "type": "string"
+                            "id": {
+                              "maximum": 9007199254740991,
+                              "minimum": 1,
+                              "type": "integer"
                             },
-                            {
-                              "const": "network_device",
-                              "type": "string"
-                            },
-                            {
-                              "const": "platform",
+                            "type": {
+                              "const": "tier2_monitor",
                               "type": "string"
                             }
-                          ]
+                          },
+                          "required": [
+                            "type",
+                            "id"
+                          ],
+                          "type": "object"
                         }
-                      },
-                      "required": [
-                        "type",
-                        "id"
-                      ],
-                      "type": "object"
+                      ]
                     },
                     {
                       "type": "null"

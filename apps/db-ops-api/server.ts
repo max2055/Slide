@@ -27,6 +27,7 @@ import { registerArchivedEventCutoverRoutes, registerEventReadRoutes } from './s
 import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
 import { SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
 import { createDynamicHertzBeatEventSync, type HertzBeatEventOptions } from './src/monitoring/hertzbeat/events-sync.js';
+import { getCachedMonitorDetail } from './src/monitoring/hertzbeat/direct-reader.js';
 import { eventPollIntervalMs } from './src/monitoring/hertzbeat/events-source.js';
 import { deliveryStore } from './src/workflows/delivery-store.js';
 import { registerMaintenanceRoutes } from './src/maintenance-routes.js';
@@ -321,6 +322,15 @@ async function start() {
       dynamicBindings: true,
       pool: () => dbConnection.getPool(),
       signal,
+      resolveMonitorApp: runtime.client
+        ? async (monitorId: number) => {
+          const client = runtime.client!;
+          const res = runtime.readCache
+            ? await getCachedMonitorDetail(client, monitorId, { cache: runtime.readCache, signal })
+            : await client.getMonitor(monitorId, signal);
+          return res.kind === 'found' && typeof res.data.monitor?.app === 'string' ? res.data.monitor.app : null;
+        }
+        : undefined,
     };
   };
   let hertzBeatTimer: ReturnType<typeof setInterval> | undefined;

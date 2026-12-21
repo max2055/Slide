@@ -182,4 +182,18 @@ describe('agent tool security catalog', () => {
       approval: 'never', network: 'none', credentials: 'none',
     });
   });
+
+  it('defines query_tier2_monitor as read-only internal tool with OR monitoring/config/admin permissions', () => {
+    expect(getToolSecurityDefinition('query_tier2_monitor')).toEqual({
+      audience: 'actor',
+      effect: 'read',
+      resource: 'none',
+      permissions: [],
+      anyPermissions: ['metric:view', 'config:view', 'admin:*'],
+      approval: 'never',
+      network: 'internal',
+      credentials: 'none',
+    });
+    expect(isActorFacingTool('query_tier2_monitor')).toBe(true);
+  });
 });

@@ -87,18 +87,23 @@ function hasRequiredInstanceLevel(
   return INSTANCE_LEVEL_RANK[level] >= INSTANCE_LEVEL_RANK[requiredLevel];
 }
 
+function actorSatisfiesAnyPermission(actor: ActorContext, anyPermissions: readonly string[] | undefined): boolean {
+  if (!anyPermissions || anyPermissions.length === 0) return true;
+  return anyPermissions.some((permission) => actorHasPermission(actor, permission));
+}
+
 export function canActorDiscoverTool(actor: ActorContext, tool: AnyAgentTool): boolean {
   const security = getToolSecurityDefinition(tool.name);
   if (!security || security.audience !== 'actor') return false;
   if (tool.ownerOnly && !actor.roles.includes('admin')) return false;
+  if (tool.name === 'query_tier2_monitor' && (actor.principalKind === 'service' || actor.resourceBoundary)) {
+    return false;
+  }
   const permissions = new Set([...security.permissions, ...(tool.requiredPermissions ?? [])]);
   if (![...permissions].every((permission) => actorHasPermission(actor, permission))) {
     return false;
   }
-  if (security.anyPermissions && security.anyPermissions.length > 0) {
-    return security.anyPermissions.some((permission) => actorHasPermission(actor, permission));
-  }
-  return true;
+  return actorSatisfiesAnyPermission(actor, security.anyPermissions);
 }
 
 const INVENTORY_CREATE_TOOLS = new Set([
@@ -123,6 +128,7 @@ const HERTZBEAT_HUMAN_UNBOUNDED_TOOLS = new Set([
   'slide_get_hertzbeat_config',
   'slide_get_alert_rule_bindings',
   'slide_update_alert_rule_bindings',
+  'query_tier2_monitor',
 ]);
 
 const HERTZBEAT_RESOURCE_WRITE_TOOLS = new Set([
@@ -160,13 +166,9 @@ export function decideToolPolicy(
     ...security.permissions,
     ...(tool.requiredPermissions ?? []),
   ]);
-  if ([...requiredPermissions].some((permission) => !actorHasPermission(actor, permission))) {
-    return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
-  }
   if (
-    security.anyPermissions
-    && security.anyPermissions.length > 0
-    && !security.anyPermissions.some((permission) => actorHasPermission(actor, permission))
+    [...requiredPermissions].some((permission) => !actorHasPermission(actor, permission))
+    || !actorSatisfiesAnyPermission(actor, security.anyPermissions)
   ) {
     return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
   }

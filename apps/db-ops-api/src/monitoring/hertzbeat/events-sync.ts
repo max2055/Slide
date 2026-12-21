@@ -1,6 +1,7 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { alertRuleBindingsService } from './alert-rule-bindings-service.js';
 import type { HertzBeatBinding } from './bindings.js';
+import { isSafeHertzBeatAppName } from './client.js';
 import type { HertzBeatConfigExecutor } from './config-service.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import type { HertzBeatReader } from './transport.js';
@@ -22,6 +23,7 @@ export interface HertzBeatEventOptions {
   now?: () => number;
   tailProgressPage?: Map<EventKind, number>;
   sourceKey?: string;
+  resolveMonitorApp?: (monitorId: number) => Promise<string | null>;
 }
 export interface HertzBeatEventSyncStatus {
   upstreamStatus: 'fresh' | 'stale' | 'unavailable';
@@ -84,19 +86,36 @@ export async function readHertzBeatSyncObservation(pool: Pool, sourceId: string,
   return { upstreamStatus, lastSuccessAt, lastCompleteAt, scanStatus, lastCheckedAt: lastCheckedAt || null, observedAt };
 }
 
+const MAX_TIER2_APP_BACKFILL_PER_POLL = 20;
+
 async function upsertAlert(connection: PoolConnection, sourceId: string, generation: number,
-  time: number, alert: SourceAlert, rule: AlertRuleBinding | undefined) {
+  time: number, alert: SourceAlert, rule: AlertRuleBinding | undefined, resolvedApp: string | null) {
+  const invalidMetadata = (alert.monitorLabel !== null && alert.monitorId === null)
+    || (alert.appLabel !== null && alert.app === null) ? 1 : 0;
   await connection.execute(`UPDATE hertzbeat_alert_occurrences SET verification_pending = TRUE
     WHERE source_id = ? AND upstream_id = ? AND started_ms < ? AND ended_ms IS NULL AND verification_pending = FALSE`,
   [sourceId, alert.upstreamId, alert.startedAt]);
   await connection.execute(`INSERT INTO hertzbeat_alert_occurrences
     (source_id, upstream_id, started_ms, fingerprint_hash, active_ms, ended_ms, source_status, severity,
-      rule_id, binding_key, dimension_key, checked_ms, seen_generation)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS incoming
+      rule_id, monitor_id, app, alert_name, binding_key, dimension_key, checked_ms, seen_generation, verification_pending)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS incoming
     ON DUPLICATE KEY UPDATE
       verification_pending = CASE
-        WHEN hertzbeat_alert_occurrences.fingerprint_hash <> incoming.fingerprint_hash
+        WHEN ? = 1
+          OR hertzbeat_alert_occurrences.fingerprint_hash <> incoming.fingerprint_hash
           OR NOT (hertzbeat_alert_occurrences.rule_id <=> incoming.rule_id)
+          OR (hertzbeat_alert_occurrences.binding_key IS NULL
+            AND hertzbeat_alert_occurrences.monitor_id IS NOT NULL
+            AND NOT (hertzbeat_alert_occurrences.monitor_id <=> incoming.monitor_id))
+          OR (hertzbeat_alert_occurrences.monitor_id IS NOT NULL
+            AND incoming.monitor_id IS NOT NULL
+            AND hertzbeat_alert_occurrences.monitor_id <> incoming.monitor_id)
+          OR (hertzbeat_alert_occurrences.app IS NOT NULL
+            AND incoming.app IS NOT NULL
+            AND hertzbeat_alert_occurrences.app <> incoming.app)
+          OR (hertzbeat_alert_occurrences.verification_pending = ${alertAssociationBlocked}
+            AND hertzbeat_alert_occurrences.binding_key IS NULL
+            AND (incoming.monitor_id IS NULL OR incoming.app IS NULL))
           OR (hertzbeat_alert_occurrences.binding_key IS NOT NULL
             AND (NOT (hertzbeat_alert_occurrences.binding_key <=> incoming.binding_key)
               OR NOT (hertzbeat_alert_occurrences.dimension_key <=> incoming.dimension_key)))
@@ -108,6 +127,15 @@ async function upsertAlert(connection: PoolConnection, sourceId: string, generat
         incoming.source_status, hertzbeat_alert_occurrences.source_status),
       ended_ms = IF(hertzbeat_alert_occurrences.verification_pending = FALSE, COALESCE(hertzbeat_alert_occurrences.ended_ms, incoming.ended_ms),
         hertzbeat_alert_occurrences.ended_ms),
+      monitor_id = IF(hertzbeat_alert_occurrences.verification_pending = FALSE,
+        COALESCE(hertzbeat_alert_occurrences.monitor_id, incoming.monitor_id),
+        hertzbeat_alert_occurrences.monitor_id),
+      app = IF(hertzbeat_alert_occurrences.verification_pending = FALSE,
+        COALESCE(hertzbeat_alert_occurrences.app, incoming.app),
+        hertzbeat_alert_occurrences.app),
+      alert_name = IF(hertzbeat_alert_occurrences.verification_pending = FALSE,
+        COALESCE(hertzbeat_alert_occurrences.alert_name, incoming.alert_name),
+        hertzbeat_alert_occurrences.alert_name),
       dimension_key = IF(hertzbeat_alert_occurrences.verification_pending = FALSE AND hertzbeat_alert_occurrences.binding_key IS NULL,
         incoming.dimension_key, hertzbeat_alert_occurrences.dimension_key),
       binding_key = IF(hertzbeat_alert_occurrences.verification_pending = FALSE, COALESCE(hertzbeat_alert_occurrences.binding_key, incoming.binding_key),
@@ -115,7 +143,9 @@ async function upsertAlert(connection: PoolConnection, sourceId: string, generat
       checked_ms = GREATEST(hertzbeat_alert_occurrences.checked_ms, incoming.checked_ms),
       seen_generation = GREATEST(hertzbeat_alert_occurrences.seen_generation, incoming.seen_generation)`,
   [sourceId, alert.upstreamId, alert.startedAt, digest(alert.fingerprint), alert.activeAt, alert.endedAt,
-    alert.sourceStatus, alert.severity, alert.ruleId, rule?.key ?? null, alertDimensionKey(alert, rule), time, generation]);
+    alert.sourceStatus, alert.severity, alert.ruleId, alert.monitorId, resolvedApp, alert.alertName,
+    rule?.key ?? null, alertDimensionKey(alert, rule), time, generation, invalidMetadata ? alertAssociationBlocked : 0,
+    invalidMetadata]);
 }
 
 async function upsertGroup(connection: PoolConnection, sourceId: string, generation: number, time: number, group: SourceGroup) {
@@ -150,6 +180,36 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
     const rules = await configuredRules(options);
     const monitors = new Map<number, Promise<boolean>>();
     const nativeRules = new Map<string, Promise<boolean>>();
+    const monitorApps = new Map<number, Promise<string | null>>();
+    const knownBindingApps = new Map<number, string>();
+    for (const binding of options.bindings) {
+      knownBindingApps.set(binding.monitorId, binding.app);
+    }
+    for (const rule of rules) {
+      knownBindingApps.set(rule.binding.monitorId, rule.binding.app);
+    }
+    async function resolveAlertApp(alert: SourceAlert, rule: AlertRuleBinding | undefined): Promise<string | null> {
+      if (alert.app) return alert.app;
+      // Do not silently backfill over an explicitly present but malformed __app__ label.
+      if (alert.appLabel !== null) return null;
+      if (rule) return rule.binding.app;
+      if (!alert.monitorId) return null;
+      const knownApp = knownBindingApps.get(alert.monitorId);
+      if (knownApp) return knownApp;
+      if (!options.resolveMonitorApp) return null;
+      let lookup = monitorApps.get(alert.monitorId);
+      if (!lookup) {
+        if (monitorApps.size >= MAX_TIER2_APP_BACKFILL_PER_POLL) return null;
+        lookup = options.resolveMonitorApp(alert.monitorId)
+          .then((value) => {
+            const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+            return normalized && isSafeHertzBeatAppName(normalized) ? normalized : null;
+          })
+          .catch(() => null);
+        monitorApps.set(alert.monitorId, lookup);
+      }
+      return lookup;
+    }
     async function verifiedRule(alert: SourceAlert) {
       signal?.throwIfAborted();
       const rule = matchAlertRule(alert, rules);
@@ -204,8 +264,12 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
       const nextTail = targetPage >= lastPage ? 1 : targetPage + 1;
       tailProgressPage.set(lane, nextTail);
       if (!pageData.items.length) return;
-      const receipts = await Promise.all(pageData.items.map(async item =>
-        ({ item, rule: 'sourceStatus' in item ? await verifiedRule(item) : undefined })));
+      const receipts = await Promise.all(pageData.items.map(async item => {
+        if (!('sourceStatus' in item)) return { item, rule: undefined, app: null as string | null };
+        const rule = await verifiedRule(item);
+        const app = await resolveAlertApp(item, rule);
+        return { item, rule, app };
+      }));
       signal?.throwIfAborted();
       const connection = await pool.getConnection();
       try {
@@ -220,9 +284,9 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
         }
         const checkedAt = now();
         const gen = Number(locked.generation);
-        for (const { item, rule } of receipts) {
+        for (const { item, rule, app } of receipts) {
           signal?.throwIfAborted();
-          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, gen, checkedAt, item, rule);
+          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, gen, checkedAt, item, rule, app);
           else await upsertGroup(connection, sourceId, gen, checkedAt, item);
         }
         await connection.commit();
@@ -237,8 +301,12 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
     async function persist(lane: EventKind, current: Cursor, next: Cursor, page: Page,
       completion: 'complete' | 'restart' | 'keep' = 'keep'): Promise<Cursor | null> {
       signal?.throwIfAborted();
-      const receipts = await Promise.all(page.items.map(async item =>
-        ({ item, rule: 'sourceStatus' in item ? await verifiedRule(item) : undefined })));
+      const receipts = await Promise.all(page.items.map(async item => {
+        if (!('sourceStatus' in item)) return { item, rule: undefined, app: null as string | null };
+        const rule = await verifiedRule(item);
+        const app = await resolveAlertApp(item, rule);
+        return { item, rule, app };
+      }));
       signal?.throwIfAborted();
       const connection = await pool.getConnection();
       try {
@@ -251,9 +319,9 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
         }
         const checkedAt = now();
         const observedGeneration = completion === 'restart' ? next.generation : current.generation;
-        for (const { item, rule } of receipts) {
+        for (const { item, rule, app } of receipts) {
           signal?.throwIfAborted();
-          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, observedGeneration, checkedAt, item, rule);
+          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, observedGeneration, checkedAt, item, rule, app);
           else await upsertGroup(connection, sourceId, observedGeneration, checkedAt, item);
         }
         if (completion === 'complete') {

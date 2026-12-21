@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ToolRegistry, type LLMProvider } from '@slide/agent-core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createVerifyToken } from '../../auth-middleware.js';
+import { signAccessToken } from '../../auth/actor-context.js';
 import { dbConnection } from '../../db-connection.js';
 import { assertSchemaInvariants } from '../../migrations/invariants.js';
 import { loadMigrations, MigrationRunner, splitSqlStatements } from '../../migrations/runner.js';
@@ -11,6 +12,7 @@ import { MysqlWorkflowStore } from '../../workflows/worker-runtime.js';
 import { startFeedbackFixture } from '../../investigations/feedback-test-fixture.js';
 import type { HertzBeatBinding } from './bindings.js';
 import { hertzBeatAnalysisSnapshot, purgeExpiredHertzBeatSnapshotSamples, readHertzBeatInvestigationSource } from './events-investigations.js';
+import { readEventProfiles } from './events-read.js';
 import { registerHertzBeatEventRoutes } from './events-routes.js';
 import { hertzBeatReceiptsPath, registerHertzBeatReceiptIngest } from './delivery-receipts.js';
 import { digest, eventPageSize, readAlertRuleBindings } from './events-source.js';
@@ -39,7 +41,7 @@ const [platformRule] = readAlertRuleBindings(sourceId, bindings, {
   }]),
 });
 const since = Date.now() - 3 * 3_600_000;
-type TestAlert = ReturnType<typeof alert> & { labels: { __monitor_id__?: unknown } };
+type TestAlert = ReturnType<typeof alert> & { labels: { __monitor_id__?: unknown; __app__?: unknown } };
 function alert(id: number, startAt: number, binding: HertzBeatBinding, endAt: number | null = null) {
   return {
     id, fingerprint: `fingerprint-${id}`, status: endAt === null ? 'firing' : 'resolved', startAt, activeAt: startAt, endAt,
@@ -112,8 +114,9 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
   beforeAll(async () => {
     db = await startFeedbackFixture(port, { reuseSchema: true });
     await new MigrationRunner(db.pool).run();
+    await new MigrationRunner(db.pool).run();
     await assertSchemaInvariants(db.pool);
-    for (const migration of (await loadMigrations()).filter(value => /^(17[789]|18[01])_hertzbeat/.test(value.id))) {
+    for (const migration of (await loadMigrations()).filter(value => /^(17[789]|18[01]|192)_hertzbeat/.test(value.id))) {
       expect(await db.rows('SELECT status, checksum FROM app_schema_migrations WHERE migration_id=?', [migration.id]))
         .toMatchObject([{ status: 'completed', checksum: migration.checksum }]);
     }
@@ -588,6 +591,303 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     await db.rows('DELETE FROM instance_permissions WHERE user_id=102 AND instance_id=101');
     try { expect((await read()).json().items).toEqual([]); }
     finally { await db.rows("INSERT INTO instance_permissions (user_id, instance_id, access_level) VALUES (102,101,'read-only')"); }
+  });
+
+  it('associates Tier 2 single alerts read-only, excludes platform/Tier 1/unmapped/list_active_alerts, and quarantines metadata conflicts', async () => {
+    const rawSecret = ['tier2', 'Secr', 'et99'].join('');
+    const alertNameWithSecret = ['Redis Down ', 'https://', 'ops', ':', rawSecret, '@cache.internal/?', 'token', '=', rawSecret].join('');
+    const started = since + 500_000;
+    const backfillCalls: number[] = [];
+    const resolveMonitorApp = async (monitorId: number): Promise<string | null> => {
+      backfillCalls.push(monitorId);
+      if (monitorId === 502) return 'nginx';
+      if (monitorId === 503) return 'mysql';
+      return null;
+    };
+    const tier2Alerts: TestAlert[] = [
+      {
+        id: 81001,
+        fingerprint: 'fp-tier2-redis-501',
+        status: 'firing',
+        startAt: started,
+        activeAt: started,
+        endAt: null,
+        labels: {
+          defineid: '77001',
+          instance: '10.9.0.1:6379',
+          severity: 'critical',
+          alertname: alertNameWithSecret,
+          db_name: '',
+          __monitor_id__: '501',
+          __app__: 'redis',
+        } as any,
+        content: 'untrusted-tier2-content',
+      },
+      {
+        id: 81002,
+        fingerprint: 'fp-tier2-nginx-502',
+        status: 'firing',
+        startAt: started - 1_000,
+        activeAt: started - 1_000,
+        endAt: null,
+        labels: {
+          defineid: '77002',
+          instance: '10.9.0.2:80',
+          severity: 'warning',
+          alertname: 'Nginx 5xx Spike',
+          db_name: '',
+          __monitor_id__: '502',
+        } as any,
+        content: 'untrusted-tier2-content',
+      },
+      {
+        id: 81003,
+        fingerprint: 'fp-unmapped-tier1-mysql-503',
+        status: 'firing',
+        startAt: started - 2_000,
+        activeAt: started - 2_000,
+        endAt: null,
+        labels: {
+          defineid: '77003',
+          instance: '10.9.0.3:3306',
+          severity: 'warning',
+          alertname: 'Unmapped MySQL Alert',
+          db_name: '',
+          __monitor_id__: '503',
+        } as any,
+        content: 'untrusted',
+      },
+      {
+        id: 81004,
+        fingerprint: 'fp-platform-probe-website-9011',
+        status: 'firing',
+        startAt: started - 3_000,
+        activeAt: started - 3_000,
+        endAt: null,
+        labels: {
+          defineid: '77004',
+          instance: 'slide.fixture.invalid:443',
+          severity: 'critical',
+          alertname: 'Platform Probe Website',
+          db_name: '',
+          __monitor_id__: String(platformRule.binding.monitorId),
+          __app__: 'website',
+        } as any,
+        content: 'untrusted',
+      },
+    ];
+    upstream.set(tier2Alerts, []);
+    checkedAt += 1000;
+    const syncWithBackfill = createHertzBeatEventSync({ ...options, resolveMonitorApp });
+    await syncWithBackfill.run();
+
+    // 502 and 503 backfilled; platform probe 9011 already known from rules and skipped backfill
+    expect(backfillCalls).toContain(502);
+    expect(backfillCalls).toContain(503);
+    expect(backfillCalls).not.toContain(platformRule.binding.monitorId);
+
+    // Verify stored alert_name was sanitized at ingest
+    const storedRows = await db.rows(
+      'SELECT id, upstream_id, monitor_id, app, alert_name FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id IN (81001,81002,81003,81004) ORDER BY upstream_id',
+      [sourceId],
+    );
+    expect(storedRows).toHaveLength(4);
+    expect(storedRows[0]).toMatchObject({ upstream_id: 81001, monitor_id: 501, app: 'redis' });
+    expect(String(storedRows[0].alert_name)).toContain('Redis Down');
+    expect(String(storedRows[0].alert_name)).not.toContain(rawSecret);
+    expect(storedRows[1]).toMatchObject({ upstream_id: 81002, monitor_id: 502, app: 'nginx', alert_name: 'Nginx 5xx Spike' });
+    expect(storedRows[2]).toMatchObject({ upstream_id: 81003, monitor_id: 503, app: 'mysql' });
+    const redisAlertId = Number(storedRows[0].id);
+    const nginxAlertId = Number(storedRows[1].id);
+    const unmappedMysqlId = Number(storedRows[2].id);
+    const platformWebsiteId = Number(storedRows[3].id);
+
+    // viewer (has alert:view + metric:view) sees 501 & 502 as tier2_monitor, never sees 503 (mysql) or 9011 (platform probe)
+    const viewerList = await http('?kind=alert&limit=50', db.tokens.viewer);
+    expect(viewerList.statusCode).toBe(200);
+    const viewerItems = viewerList.json().items as Array<{ id: number; resource: unknown; investigationBlock?: string; title: string; sourceHref?: string }>;
+    expect(viewerItems.find(i => i.id === redisAlertId)).toMatchObject({
+      id: redisAlertId,
+      resource: { type: 'tier2_monitor', id: 501, app: 'redis' },
+      investigationBlock: 'tier2',
+      sourceHref: 'https://hertzbeat.example/monitors/501',
+    });
+    expect(viewerItems.find(i => i.id === nginxAlertId)).toMatchObject({
+      id: nginxAlertId,
+      resource: { type: 'tier2_monitor', id: 502, app: 'nginx' },
+      investigationBlock: 'tier2',
+      title: 'Nginx 5xx Spike',
+    });
+    expect(viewerItems.map(i => i.id)).not.toContain(unmappedMysqlId);
+    expect(viewerItems.map(i => i.id)).not.toContain(platformWebsiteId);
+    expect(viewerList.body).not.toContain(rawSecret);
+
+    // Detail readable & formal investigation launch strictly refused (400)
+    const detail = await http(`/alert/${redisAlertId}`, db.tokens.viewer);
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json()).toMatchObject({
+      id: redisAlertId,
+      resource: { type: 'tier2_monitor', id: 501, app: 'redis' },
+      investigationBlock: 'tier2',
+    });
+    expect((await http(`/alert/${redisAlertId}/investigation`, db.tokens.viewer, 'POST')).statusCode).toBe(400);
+    expect(await db.rows('SELECT COUNT(*) AS c FROM hertzbeat_alert_investigations WHERE event_id=?', [redisAlertId]))
+      .toMatchObject([{ c: 0 }]);
+
+    // kind=unmapped excludes associated Tier 2 alerts (501, 502) while retaining unmapped Tier 1 app alert (503)
+    const unmapped = await http('?kind=unmapped&limit=50', db.tokens.owner);
+    expect(unmapped.statusCode).toBe(200);
+    const unmappedIds = (unmapped.json().items as Array<{ id: number }>).map(i => i.id);
+    expect(unmappedIds).not.toContain(redisAlertId);
+    expect(unmappedIds).not.toContain(nginxAlertId);
+    expect(unmappedIds).toContain(unmappedMysqlId);
+
+    // Scoped resource window never returns Tier 2 alerts
+    const windowQuery = new URLSearchParams({
+      resource: 'instance:101',
+      from: new Date(started - 60_000).toISOString(),
+      to: new Date(started + 60_000).toISOString(),
+    });
+    const scoped = await http(`?kind=alert&${windowQuery}`, db.tokens.viewer);
+    expect(scoped.statusCode).toBe(200);
+    expect((scoped.json().items as Array<{ id: number }>).map(i => i.id)).not.toContain(redisAlertId);
+
+    // list_active_alerts path (readEventProfiles without tier2Filter) is never polluted by Tier 2 alerts
+    const investigationProfiles = await readEventProfiles(
+      db.pool as never,
+      sourceId,
+      'alert',
+      rules,
+      [...rules, platformRule],
+      checkedAt,
+      true,
+      { offset: 0, limit: 50, status: 'open', confirmedFiring: true },
+    );
+    expect(investigationProfiles.map(p => p.item.id)).not.toContain(redisAlertId);
+    expect(investigationProfiles.map(p => p.item.id)).not.toContain(nginxAlertId);
+
+    // network-operator (only alert:view + network_devices:view) cannot see Tier 2 list or detail
+    await db.rows("INSERT INTO users (id,username,password_hash) VALUES (104,'t11-netop','no-login')");
+    await db.rows("INSERT INTO roles (id,name) VALUES (107,'t11-netop-role')");
+    await db.rows("INSERT INTO role_permissions (role_id,permission_id) SELECT 107,id FROM permissions WHERE code IN ('alert:view','network_devices:view')");
+    await db.rows('INSERT INTO user_roles (user_id,role_id) VALUES (104,107)');
+    const netopActor = await db.contexts.loadActiveActor(104);
+    const netopToken = signAccessToken(netopActor, db.secret);
+    const netopList = await http('?kind=alert&limit=50', netopToken);
+    expect(netopList.statusCode).toBe(200);
+    expect((netopList.json().items as Array<{ id: number }>).map(i => i.id)).not.toContain(redisAlertId);
+    expect((await http(`/alert/${redisAlertId}`, netopToken)).statusCode).toBe(404);
+
+    // Granting config:view makes Tier 2 visible; revoking config:view immediately returns 404
+    await db.rows("INSERT INTO role_permissions (role_id,permission_id) SELECT 107,id FROM permissions WHERE code='config:view'");
+    const netopWithConfig = signAccessToken(await db.contexts.loadActiveActor(104), db.secret);
+    expect((await http(`/alert/${redisAlertId}`, netopWithConfig)).statusCode).toBe(200);
+    await db.rows("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=107 AND p.code='config:view'");
+    expect((await http(`/alert/${redisAlertId}`, netopWithConfig)).statusCode).toBe(404);
+
+    // Conflicting __monitor_id__ quarantines occurrence to alertAssociationBlocked and hides it
+    checkedAt += 1000;
+    upstream.set([{ ...tier2Alerts[0], labels: { ...tier2Alerts[0].labels, __monitor_id__: '999' } }], []);
+    await syncWithBackfill.run();
+    expect((await http(`/alert/${redisAlertId}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect(await db.rows('SELECT monitor_id, verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [redisAlertId]))
+      .toMatchObject([{ monitor_id: 501, verification_pending: 2 }]);
+
+    // Restoring matching __monitor_id__ and sending conflicting __app__ also quarantines
+    checkedAt += 1000;
+    upstream.set([{ ...tier2Alerts[0], labels: { ...tier2Alerts[0].labels, __app__: 'kafka' } }], []);
+    await syncWithBackfill.run();
+    expect((await http(`/alert/${redisAlertId}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect(await db.rows('SELECT app, verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [redisAlertId]))
+      .toMatchObject([{ app: 'redis', verification_pending: 2 }]);
+
+    // Tampered non-string __monitor_id__ or omitted __monitor_id__ MUST NOT unlock an existing quarantine
+    checkedAt += 1000;
+    upstream.set([{ ...tier2Alerts[0], labels: { ...tier2Alerts[0].labels, __monitor_id__: true } }], []);
+    await syncWithBackfill.run();
+    expect((await http(`/alert/${redisAlertId}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect(await db.rows('SELECT verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [redisAlertId]))
+      .toMatchObject([{ verification_pending: 2 }]);
+
+    const { __monitor_id__: _dropMon, ...labelsWithoutMonitorId } = tier2Alerts[0].labels;
+    checkedAt += 1000;
+    upstream.set([{ ...tier2Alerts[0], labels: labelsWithoutMonitorId }], []);
+    await syncWithBackfill.run();
+    expect((await http(`/alert/${redisAlertId}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect(await db.rows('SELECT verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [redisAlertId]))
+      .toMatchObject([{ verification_pending: 2 }]);
+
+    // On an unblocked Tier 2 alert (#502), invalid __app__ refuses backfill and quarantines; omitted __monitor_id__ quarantines
+    const backfillCountBefore = backfillCalls.length;
+    checkedAt += 1000;
+    upstream.set([{ ...tier2Alerts[1], labels: { ...tier2Alerts[1].labels, __app__: '../evil' } }], []);
+    await syncWithBackfill.run();
+    expect(backfillCalls.length).toBe(backfillCountBefore);
+    expect((await http(`/alert/${nginxAlertId}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect(await db.rows('SELECT app, verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [nginxAlertId]))
+      .toMatchObject([{ app: 'nginx', verification_pending: 2 }]);
+
+    // Even a valid poll on #502 without __app__ cannot unlock quarantine while app is null; only a matching app+monitorId can
+    checkedAt += 1000;
+    const syncWithoutBackfill = createHertzBeatEventSync({ ...options, resolveMonitorApp: async () => null });
+    upstream.set([tier2Alerts[1]], []);
+    await syncWithoutBackfill.run();
+    expect((await http(`/alert/${nginxAlertId}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect(await db.rows('SELECT verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [nginxAlertId]))
+      .toMatchObject([{ verification_pending: 2 }]);
+
+    // Brand-new alert carrying direct-reader's !invalid sentinel or non-string __app__ starts quarantined (app NULL, pending=2)
+    checkedAt += 1000;
+    const tamperedNew: TestAlert[] = [
+      {
+        id: 81005,
+        fingerprint: 'fp-tampered-app-sentinel',
+        status: 'firing',
+        startAt: started + 1_000,
+        activeAt: started + 1_000,
+        endAt: null,
+        labels: {
+          defineid: '77005',
+          instance: '10.9.0.5:3306',
+          severity: 'critical',
+          alertname: 'Tampered App Sentinel',
+          db_name: '',
+          __monitor_id__: '503',
+          __app__: '!invalid',
+        },
+        content: 'untrusted',
+      },
+      {
+        id: 81006,
+        fingerprint: 'fp-tampered-app-bool',
+        status: 'firing',
+        startAt: started + 2_000,
+        activeAt: started + 2_000,
+        endAt: null,
+        labels: {
+          defineid: '77006',
+          instance: '10.9.0.6:6379',
+          severity: 'critical',
+          alertname: 'Tampered App Bool',
+          db_name: '',
+          __monitor_id__: '501',
+          __app__: true,
+        },
+        content: 'untrusted',
+      },
+    ];
+    upstream.set(tamperedNew, []);
+    await syncWithBackfill.run();
+    const tamperedRows = await db.rows(
+      'SELECT id, upstream_id, app, verification_pending FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id IN (81005,81006) ORDER BY upstream_id',
+      [sourceId],
+    );
+    expect(tamperedRows).toMatchObject([
+      { upstream_id: 81005, app: null, verification_pending: 2 },
+      { upstream_id: 81006, app: null, verification_pending: 2 },
+    ]);
+    expect((await http(`/alert/${tamperedRows[0].id}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect((await http(`/alert/${tamperedRows[1].id}`, db.tokens.viewer)).statusCode).toBe(404);
   });
 
 });

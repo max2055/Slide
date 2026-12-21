@@ -7,4 +7,5 @@
 import './get_instance_summary.js';
 import './list_active_alerts.js';
 import './query_metrics.js';
+import './query_tier2_monitor.js';
 import './discover_database_endpoints.js';

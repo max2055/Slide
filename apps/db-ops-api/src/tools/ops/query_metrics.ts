@@ -111,7 +111,7 @@ const defaultResourceInventoryReader: ResourceInventoryReader = {
   },
 };
 type MetricReadData = Awaited<ReturnType<typeof readInvestigationMetrics>>;
-type HistoryPoint = { time: number; value: number | null; min?: number; max?: number };
+export type HistoryPoint = { time: number; value: number | null; min?: number; max?: number };
 type HistorySeries = { dimension: string | null; points: HistoryPoint[] };
 
 // Separate from the runtime's configurable character limit for normalized results.
@@ -170,7 +170,7 @@ function compactPoint(point: HistoryPoint, includeExtremes: boolean): HistoryPoi
   return { time: point.time, value: point.value };
 }
 
-function representativePoints(points: HistoryPoint[], includeExtremes: boolean) {
+export function representativePoints(points: HistoryPoint[], includeExtremes: boolean) {
   const counts = { total: points.length, missing_values: 0 };
   let latestValue: HistoryPoint | undefined, latestMissing: HistoryPoint | undefined;
   let minValue: { point: HistoryPoint; value: number } | undefined;

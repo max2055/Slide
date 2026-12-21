@@ -6,9 +6,17 @@ const instant = Type.Union([id, Type.Null()]);
 const sourceStatus = Type.Union(['firing', 'resolved', 'unknown'].map(value => Type.Literal(value)));
 const state = Type.Union(['firing', 'resolved', 'unknown', 'pending'].map(value => Type.Literal(value)));
 const uuid = Type.String({ pattern: '^[a-f0-9-]{36}$' });
-const resource = Type.Object({
-  type: Type.Union([Type.Literal('instance'), Type.Literal('server'), Type.Literal('network_device'), Type.Literal('platform')]), id,
-}, strict);
+const resource = Type.Union([
+  Type.Object({
+    type: Type.Union([Type.Literal('instance'), Type.Literal('server'), Type.Literal('network_device'), Type.Literal('platform')]),
+    id,
+  }, strict),
+  Type.Object({
+    type: Type.Literal('tier2_monitor'),
+    id,
+    app: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  }, strict),
+]);
 const summary = {
   id, title: Type.String(), status: state, sourceStatus, startedAt: id, activeAt: instant, endedAt: instant,
   lastSeenAt: id, sourceHref: Type.Optional(Type.String()), resource: Type.Union([resource, Type.Null()]),
@@ -24,7 +32,7 @@ const item = {
   members: Type.Optional(Type.Array(member, { maxItems: 500 })),
   upstreamId: Type.Optional(id), ruleId: Type.Optional(instant),
   mappingIssue: Type.Optional(Type.Union([Type.Literal('monitor_unverified'), Type.Literal('binding_changed'), Type.Literal('rule_unmapped')])),
-  investigationBlock: Type.Optional(Type.Union([Type.Literal('resource_limit'), Type.Literal('snapshot_limit'), Type.Literal('platform')])),
+  investigationBlock: Type.Optional(Type.Union([Type.Literal('resource_limit'), Type.Literal('snapshot_limit'), Type.Literal('platform'), Type.Literal('tier2')])),
   ...investigationLink,
 };
 export const HertzBeatEventItem = Type.Object(item, { ...strict, $id: 'HertzBeatEventItem' });
