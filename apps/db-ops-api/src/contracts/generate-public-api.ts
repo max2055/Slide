@@ -14,7 +14,21 @@ import { InvestigationGovernanceSchemas } from '../investigations/governance-con
 import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.js';
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
 import { EventInvestigationResponse, EventInvestigationsResponse, MAX_EVENT_INVESTIGATION_IDS } from './event-investigation.js';
-import { HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery, HertzBeatResourceSummarySchema } from '../monitoring/hertzbeat/contract.js';
+import {
+  HertzBeatCapabilities,
+  HertzBeatMetricProfile,
+  HertzBeatMetricQuery,
+  HertzBeatMetricResult,
+  HertzBeatMonitoringSummary,
+  HertzBeatMonitoringSummaryQuery,
+  HertzBeatResourceSummarySchema,
+  HertzBeatTier2MetricQuerySchema,
+  HertzBeatTier2MetricResultSchema,
+  HertzBeatTier2MonitorListSchema,
+  HertzBeatTier2MonitorMetricsSchema,
+  HertzBeatTier2SummarySchema,
+  Tier2MonitorItemSchema,
+} from '../monitoring/hertzbeat/contract.js';
 import { hertzBeatAlertListStatuses, HertzBeatEventSchemas } from '../monitoring/hertzbeat/events-contract.js';
 
 const DatabaseLogAvailability = Type.Object({
@@ -26,6 +40,12 @@ const DatabaseLogAvailability = Type.Object({
 const hertzBeatSchemas = {
   HertzBeatCapabilities, HertzBeatMetricProfile, HertzBeatMetricQuery, HertzBeatMetricResult, HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery,
   HertzBeatResourceSummary: HertzBeatResourceSummarySchema,
+  HertzBeatTier2MonitorItem: Tier2MonitorItemSchema,
+  HertzBeatTier2Summary: HertzBeatTier2SummarySchema,
+  HertzBeatTier2MonitorList: HertzBeatTier2MonitorListSchema,
+  HertzBeatTier2MonitorMetrics: HertzBeatTier2MonitorMetricsSchema,
+  HertzBeatTier2MetricQuery: HertzBeatTier2MetricQuerySchema,
+  HertzBeatTier2MetricResult: HertzBeatTier2MetricResultSchema,
   DatabaseLogAvailability, ...HertzBeatEventSchemas };
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -50,7 +70,7 @@ function investigationId() {
   return { name: 'id', in: 'path', required: true, schema: { type: 'string', pattern: '^[a-f0-9-]{36}$' } };
 }
 
-function pathId(name: 'id' | 'serverId' | 'backupId') {
+function pathId(name: 'id' | 'serverId' | 'backupId' | 'monitorId') {
   return { name, in: 'path', required: true, schema: { type: 'integer', minimum: 1 } };
 }
 
@@ -123,6 +143,49 @@ export function buildOpenApiDocument() {
         operationId: 'openHertzBeatInvestigation', security: [{ bearerAuth: [] }], parameters: eventParams,
         responses: { '202': { description: 'Accepted or already linked authorized investigation', content: schemaContent(HertzBeatEventSchemas.HertzBeatInvestigationLaunch) },
           '409': { description: 'The event evidence changed during admission' }, ...hertzBeatAccessErrors },
+      } },
+      '/api/monitoring/hertzbeat/tier2/summary': { get: {
+        operationId: 'getHertzBeatTier2Summary', security: [{ bearerAuth: [] }],
+        description: 'Read-only category and app summary for non-Tier-1 HertzBeat monitors. Requires metric:view, config:view, or admin:*; denies service and resource-bounded actors.',
+        responses: {
+          '200': { description: 'Sanitized Tier 2 monitor counts by category and app', content: schemaContent(HertzBeatTier2SummarySchema) },
+          ...hertzBeatAccessErrors,
+        },
+      } },
+      '/api/monitoring/hertzbeat/tier2/monitors': { get: {
+        operationId: 'listHertzBeatTier2Monitors', security: [{ bearerAuth: [] }],
+        description: 'Read-only paginated list of non-Tier-1 HertzBeat monitors with full parameter/credential stripping and post-redaction keyword filtering.',
+        parameters: [
+          { name: 'category', in: 'query', schema: { type: 'string', pattern: '^[a-z0-9][a-z0-9_.-]{0,63}$' } },
+          { name: 'app', in: 'query', schema: { type: 'string', pattern: '^[a-z0-9][a-z0-9_.-]{0,63}$' } },
+          { name: 'status', in: 'query', schema: { type: 'string', enum: ['up', 'down', 'paused'] } },
+          { name: 'keyword', in: 'query', schema: { type: 'string', maxLength: 64 } },
+          { name: 'page', in: 'query', schema: { type: 'integer', minimum: 0, maximum: 1000, default: 0 } },
+          { name: 'pageSize', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 20 } },
+        ],
+        responses: {
+          '200': { description: 'Sanitized Tier 2 monitor list page', content: schemaContent(HertzBeatTier2MonitorListSchema) },
+          ...hertzBeatAccessErrors,
+        },
+      } },
+      '/api/monitoring/hertzbeat/tier2/monitors/{monitorId}/metrics': { get: {
+        operationId: 'getHertzBeatTier2MonitorMetrics', security: [{ bearerAuth: [] }],
+        parameters: [pathId('monitorId')],
+        description: 'Read-only sanitized Tier 2 monitor metadata and visible metric group catalog.',
+        responses: {
+          '200': { description: 'Sanitized Tier 2 monitor metadata and visible display groups', content: schemaContent(HertzBeatTier2MonitorMetricsSchema) },
+          ...hertzBeatMetricReadErrors,
+        },
+      } },
+      '/api/monitoring/hertzbeat/tier2/monitors/{monitorId}/metrics/query': { post: {
+        operationId: 'queryHertzBeatTier2Metric', security: [{ bearerAuth: [] }],
+        parameters: [pathId('monitorId')],
+        description: 'Read-only latest-group metric query for a visible Tier 2 metric group.',
+        requestBody: { required: true, content: schemaContent(HertzBeatTier2MetricQuerySchema) },
+        responses: {
+          '200': { description: 'Projected latest-group metric rows (max 500 rows, sanitized text cells)', content: schemaContent(HertzBeatTier2MetricResultSchema) },
+          ...hertzBeatMetricReadErrors,
+        },
       } },
       ...Object.fromEntries(['scope','retest'].map(kind=>[`/api/investigations/{id}/${kind}`,{post:{operationId:kind==='scope'?'confirmInvestigationScope':'retestInvestigationWithoutAction',security:[{bearerAuth:[]}],parameters:[investigationId(),{name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',minLength:1,maxLength:255}}],description:'Explicit human confirmation, current operator/all-scope authorization, immutable version and idempotent receipt. No model/action/collector/event-state writes.',requestBody:{required:true,content:{'application/json':{schema:refSchema(kind==='scope'?InvestigationWorkflowSchemas.InvestigationScopeCommand:InvestigationWorkflowSchemas.InvestigationRetestCommand)}}},responses:{'200':{description:'Immutable authorized receipt'},'400':{description:'Invalid input'},'404':{description:'Scope not visible'},'409':{description:'Version/active execution or changed source'},'503':{description:'Acceptance unknown; reconcile original key'}}}}])),
       '/api/investigations/{id}/workflow':{get:{operationId:'readInvestigationWorkflow',security:[{bearerAuth:[]}],parameters:[investigationId(),{name:'before',in:'query',schema:{type:'integer',minimum:1}}],responses:{'200':{description:'Authorized current relation suggestions and original scope/retest receipts; 20 per page'},'404':{description:'Scope withdrawn'}}}},

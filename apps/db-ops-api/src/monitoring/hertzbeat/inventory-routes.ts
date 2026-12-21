@@ -11,6 +11,7 @@ import {
   type AdoptMonitorInput,
   type ManagedInventoryService,
 } from './inventory-service.js';
+import { noStore, rejectServiceActor, type AuthedRequest } from './route-guards.js';
 
 const UnclaimedKindCountSchema = Type.Object({
   total: Type.Integer({ minimum: 0 }),
@@ -34,27 +35,10 @@ const DeleteUnclaimedResponseSchema = Type.Object({
   ]),
 }, { additionalProperties: false });
 
-type AuthedRequest = FastifyRequest & { user?: ActorContext };
-
 const ALLOWED_ADOPT_KEYS = new Set([
   'monitorId', 'mode', 'resourceKind', 'resourceId',
   'name', 'environment', 'host', 'port', 'vendor', 'description', 'label', 'site',
 ]);
-
-async function noStore(_request: FastifyRequest, reply: FastifyReply): Promise<void> {
-  reply.header('Cache-Control', 'private, no-store');
-}
-
-async function rejectServiceActor(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-  const actor = (request as AuthedRequest).user;
-  if (!actor) {
-    await reply.code(401).send({ error: 'ACTOR_REQUIRED' });
-    return;
-  }
-  if (actor.principalKind === 'service' || actor.resourceBoundary) {
-    await reply.code(403).send({ error: 'FORBIDDEN' });
-  }
-}
 
 function requireActor(request: FastifyRequest, reply: FastifyReply): ActorContext | null {
   const actor = (request as AuthedRequest).user;

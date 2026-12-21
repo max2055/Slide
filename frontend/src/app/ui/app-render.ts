@@ -12,7 +12,7 @@ import { canAccessSettingsItem, settingsItemById } from "./settings-navigation.t
 
 import { renderChatComposerSelectors, renderChatControls, renderChatMobileToggle, renderChatSessionSelect } from "./app-render.helpers.ts";
 import {
-  hasSlidePermission, sqlConsoleAccess,
+  hasSlidePermission, hasTier2MonitorPermission, sqlConsoleAccess,
 } from "./app-settings.ts";
 import type { AppViewState } from "./app-view-state.ts";
 import { loadAgents, saveAgentsConfig } from "./controllers/agents.ts";
@@ -73,6 +73,8 @@ const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknow
   "instances-db": () => import("./views/instances-db.ts"),
   servers: () => import("./views/servers-page.ts"),
   "network-devices": () => import("./views/network-devices-page.ts"),
+  "more-monitors": () => import("./views/more-monitors-page.ts"),
+  "more-monitor-detail": () => import("./views/more-monitor-detail-page.ts"),
   "server-detail": () => import("./views/server-detail.ts"),
   "network-device-detail": () => import("./views/network-device-detail.ts"),
   "instance-detail": () => import("./views/instance-detail.ts"),
@@ -201,6 +203,9 @@ export function renderApp(state: AppViewState) {
   const canAccessTab = (tab: import("./navigation.ts").Tab) => {
     if (tab === 'investigations') {
       return hasSlidePermission(legacyPermissions, 'chat:view') || hasSlidePermission(legacyPermissions, 'operations:actions:view');
+    }
+    if (tab === 'more-monitors' || tab === 'more-monitor-detail') {
+      return hasTier2MonitorPermission(legacyPermissions);
     }
     if (tab === 'sql-console') return sqlAccess.canQuery || sqlAccess.canViewAudit || sqlAccess.canSubmitAudit;
     const required = TAB_REQUIRED_PERMISSIONS[tab];
@@ -672,6 +677,12 @@ export function renderApp(state: AppViewState) {
           : nothing}
         ${state.tab === "network-device-detail"
           ? html`<network-device-detail .deviceId=${state.networkDeviceId}></network-device-detail>`
+          : nothing}
+        ${state.tab === "more-monitors"
+          ? html`<more-monitors-page></more-monitors-page>`
+          : nothing}
+        ${state.tab === "more-monitor-detail"
+          ? html`<more-monitor-detail-page></more-monitor-detail-page>`
           : nothing}
         ${state.tab === "instance-detail"
           ? html`<instance-detail-page></instance-detail-page>`

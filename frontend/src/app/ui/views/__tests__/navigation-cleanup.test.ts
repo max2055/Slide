@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { icons } from '../../../../icons.ts';
 import { TAB_GROUPS, TAB_REQUIRED_PERMISSIONS, UTILITY_TABS, iconForTab, inferBasePathFromPathname, pathForTab, tabFromPath } from '../../navigation.ts';
-import { hasSlidePermission } from '../../app-settings.ts';
+import { hasSlidePermission, hasTier2MonitorPermission } from '../../app-settings.ts';
 import { SETTINGS_ITEMS } from '../../settings-navigation.ts';
 import { agentLogoUrl } from '../agents-utils.ts';
 
@@ -38,7 +38,7 @@ describe('UI-02: navigation contract', () => {
   it('uses the specified primary navigation groups and fixed utility entries', () => {
     expect(TAB_GROUPS.map((group) => [group.label, [...group.tabs]])).toEqual([
       ['workspace', ['investigations', 'chat']],
-      ['resources', ['dashboard', 'network-devices', 'servers', 'instances-db']],
+      ['resources', ['dashboard', 'network-devices', 'servers', 'instances-db', 'more-monitors']],
       ['operations', ['events', 'sql-console', 'cron-jobs', 'reports', 'operations-knowledge']],
       ['securityGovernance', ['approval', 'audit-center']],
     ]);
@@ -89,5 +89,23 @@ describe('UI-02: navigation contract', () => {
     expect(TAB_REQUIRED_PERMISSIONS.chat).toBe('chat:view');
     expect(hasSlidePermission(new Set(['view_dashboard']), TAB_REQUIRED_PERMISSIONS.chat)).toBe(false);
     expect(hasSlidePermission(new Set(['chat:view']), TAB_REQUIRED_PERMISSIONS.chat)).toBe(true);
+  });
+
+  it('round-trips more-monitors routes and authorizes Tier 2 views with OR permissions', () => {
+    expect(pathForTab('more-monitors')).toBe('/more-monitors');
+    expect(tabFromPath('/more-monitors')).toBe('more-monitors');
+    expect(pathForTab('more-monitor-detail')).toBe('/more-monitor-detail');
+    expect(tabFromPath('/more-monitor-detail')).toBe('more-monitor-detail');
+    expect(TAB_REQUIRED_PERMISSIONS['more-monitors']).toBe('metric:view');
+
+    expect(hasTier2MonitorPermission(new Set(['metric:view']))).toBe(true);
+    expect(hasTier2MonitorPermission(new Set(['config:view']))).toBe(true);
+    expect(hasTier2MonitorPermission(new Set(['admin:*']))).toBe(true);
+    expect(hasTier2MonitorPermission(new Set(['*:view']))).toBe(true);
+    expect(hasTier2MonitorPermission(new Set(['*:*']))).toBe(true);
+    expect(hasTier2MonitorPermission(new Set(['*']))).toBe(true);
+    expect(hasTier2MonitorPermission(new Set(['network_devices:*']))).toBe(false);
+    expect(hasTier2MonitorPermission(new Set(['instance:view']))).toBe(false);
+    expect(hasTier2MonitorPermission(null)).toBe(false);
   });
 });

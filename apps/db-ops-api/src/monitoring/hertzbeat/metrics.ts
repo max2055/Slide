@@ -108,7 +108,7 @@ function dimensionValue(metric: MetricDefinition, raw: unknown): string | null {
   return metric.readDimension?.(raw) ? raw : null;
 }
 
-function uniqueDimensions<T extends { dimension: string | null }>(rows: T[]): T[] {
+export function uniqueDimensions<T extends { dimension: string | null }>(rows: T[]): T[] {
   const seen = new Set<string>();
   const duplicates = new Set<string>();
   for (const { dimension } of rows) {
@@ -138,7 +138,7 @@ function stateValue(metric: MetricDefinition, raw: unknown): string | null {
   return Object.hasOwn(metric.stateValues, name) ? metric.stateValues[name] : null;
 }
 
-function staleAfterMs(snapshot: SourceSnapshot): number | null {
+export function staleAfterMs(snapshot: SourceSnapshot): number | null {
   if (snapshot.status === 0 || snapshot.status === 2) return 0;
   if (snapshot.status !== 1
     || (snapshot.scheduleType != null && snapshot.scheduleType !== '' && snapshot.scheduleType !== 'interval')) return null;
@@ -147,7 +147,7 @@ function staleAfterMs(snapshot: SourceSnapshot): number | null {
     ? seconds * 3000 : null;
 }
 
-function availability(empty: boolean, time: number, staleLimit: number | null, now: number): HertzBeatMetricLatest['status'] {
+export function availability(empty: boolean, time: number, staleLimit: number | null, now: number): HertzBeatMetricLatest['status'] {
   if (empty) return 'empty';
   if (staleLimit === 0 || (staleLimit !== null && now - time > staleLimit)) return 'stale';
   if (staleLimit === null || time > now) return 'unknown';

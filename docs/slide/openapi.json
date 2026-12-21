@@ -5788,6 +5788,9 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "truncated": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -6158,6 +6161,757 @@
           "monitorHost",
           "monitorPort",
           "lastError"
+        ],
+        "type": "object"
+      },
+      "HertzBeatTier2MetricQuery": {
+        "$id": "HertzBeatTier2MetricQuery",
+        "additionalProperties": false,
+        "properties": {
+          "catalogRevision": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "metricId": {
+            "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+            "type": "string"
+          },
+          "operation": {
+            "const": "latest-group",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "metricId"
+        ],
+        "type": "object"
+      },
+      "HertzBeatTier2MetricResult": {
+        "$id": "HertzBeatTier2MetricResult",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": 0,
+            "type": "number"
+          },
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "metricId": {
+                "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "latest-group",
+                "type": "string"
+              },
+              "rows": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "dimension": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "values": {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "dimension",
+                    "values"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "staleAfterMs": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "const": "available",
+                    "type": "string"
+                  },
+                  {
+                    "const": "empty",
+                    "type": "string"
+                  },
+                  {
+                    "const": "stale",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  }
+                ]
+              },
+              "time": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "operation",
+              "status",
+              "metricId",
+              "time",
+              "staleAfterMs",
+              "rows"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "code",
+          "data"
+        ],
+        "type": "object"
+      },
+      "HertzBeatTier2MonitorItem": {
+        "$id": "HertzBeatTier2MonitorItem",
+        "additionalProperties": false,
+        "properties": {
+          "app": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "category": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "instance": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "intervals": {
+            "anyOf": [
+              {
+                "maximum": 2147483647,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "labels": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "value": {
+                  "maxLength": 128,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "name": {
+            "maxLength": 120,
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "const": "up",
+                "type": "string"
+              },
+              {
+                "const": "down",
+                "type": "string"
+              },
+              {
+                "const": "paused",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              }
+            ]
+          },
+          "updatedAt": {
+            "anyOf": [
+              {
+                "description": "HertzBeat local wall-clock time, with no timezone conversion.",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "app",
+          "category",
+          "instance",
+          "status",
+          "intervals",
+          "labels",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "HertzBeatTier2MonitorList": {
+        "$id": "HertzBeatTier2MonitorList",
+        "additionalProperties": false,
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$id": "HertzBeatTier2MonitorItem",
+              "additionalProperties": false,
+              "properties": {
+                "app": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "category": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "instance": {
+                  "anyOf": [
+                    {
+                      "maxLength": 200,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "intervals": {
+                  "anyOf": [
+                    {
+                      "maximum": 2147483647,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "labels": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "key": {
+                        "maxLength": 64,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "value": {
+                        "maxLength": 128,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "key",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 32,
+                  "type": "array"
+                },
+                "name": {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "const": "up",
+                      "type": "string"
+                    },
+                    {
+                      "const": "down",
+                      "type": "string"
+                    },
+                    {
+                      "const": "paused",
+                      "type": "string"
+                    },
+                    {
+                      "const": "unknown",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "updatedAt": {
+                  "anyOf": [
+                    {
+                      "description": "HertzBeat local wall-clock time, with no timezone conversion.",
+                      "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "app",
+                "category",
+                "instance",
+                "status",
+                "intervals",
+                "labels",
+                "updatedAt"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "page": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pageSize": {
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "total": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "configured",
+          "items",
+          "total",
+          "page",
+          "pageSize",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "HertzBeatTier2MonitorMetrics": {
+        "$id": "HertzBeatTier2MonitorMetrics",
+        "additionalProperties": false,
+        "properties": {
+          "catalogRevision": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "groups": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "columns": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "historyMetricId": {
+                        "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                        "type": "string"
+                      },
+                      "id": {
+                        "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "anyOf": [
+                          {
+                            "const": "number",
+                            "type": "string"
+                          },
+                          {
+                            "const": "text",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "unit": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "label",
+                      "unit",
+                      "type"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "id": {
+                  "pattern": "^[a-z][a-z0-9.-]{0,63}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "columns"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "monitor": {
+            "$id": "HertzBeatTier2MonitorItem",
+            "additionalProperties": false,
+            "properties": {
+              "app": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "category": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "id": {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "instance": {
+                "anyOf": [
+                  {
+                    "maxLength": 200,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "intervals": {
+                "anyOf": [
+                  {
+                    "maximum": 2147483647,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "labels": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "value": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "type": "array"
+              },
+              "name": {
+                "maxLength": 120,
+                "type": "string"
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "const": "up",
+                    "type": "string"
+                  },
+                  {
+                    "const": "down",
+                    "type": "string"
+                  },
+                  {
+                    "const": "paused",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "type": "string"
+                  }
+                ]
+              },
+              "updatedAt": {
+                "anyOf": [
+                  {
+                    "description": "HertzBeat local wall-clock time, with no timezone conversion.",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "app",
+              "category",
+              "instance",
+              "status",
+              "intervals",
+              "labels",
+              "updatedAt"
+            ],
+            "type": "object"
+          },
+          "profileVersion": {
+            "const": 1,
+            "type": "number"
+          },
+          "source": {
+            "const": "hertzbeat",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "profileVersion",
+          "monitor",
+          "groups",
+          "catalogRevision"
+        ],
+        "type": "object"
+      },
+      "HertzBeatTier2Summary": {
+        "$id": "HertzBeatTier2Summary",
+        "additionalProperties": false,
+        "properties": {
+          "apps": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "app": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "available": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "category": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "paused": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "total": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "unavailable": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "app",
+                "category",
+                "total",
+                "available",
+                "unavailable",
+                "paused"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "available": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "categories": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "available": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "category": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "paused": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "total": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "unavailable": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "category",
+                "total",
+                "available",
+                "unavailable",
+                "paused"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "paused": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unavailable": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "configured",
+          "total",
+          "available",
+          "unavailable",
+          "paused",
+          "categories",
+          "apps"
         ],
         "type": "object"
       },
@@ -31232,6 +31986,266 @@
           },
           "409": {
             "description": "The event evidence changed during admission"
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/monitoring/hertzbeat/tier2/monitors": {
+      "get": {
+        "description": "Read-only paginated list of non-Tier-1 HertzBeat monitors with full parameter/credential stripping and post-redaction keyword filtering.",
+        "operationId": "listHertzBeatTier2Monitors",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "category",
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "app",
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "enum": [
+                "up",
+                "down",
+                "paused"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "keyword",
+            "schema": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "schema": {
+              "default": 0,
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pageSize",
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatTier2MonitorList"
+                }
+              }
+            },
+            "description": "Sanitized Tier 2 monitor list page"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/monitoring/hertzbeat/tier2/monitors/{monitorId}/metrics": {
+      "get": {
+        "description": "Read-only sanitized Tier 2 monitor metadata and visible metric group catalog.",
+        "operationId": "getHertzBeatTier2MonitorMetrics",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "monitorId",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatTier2MonitorMetrics"
+                }
+              }
+            },
+            "description": "Sanitized Tier 2 monitor metadata and visible display groups"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "409": {
+            "description": "The bound monitor catalog changed. Fetch the current profile and retry."
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/monitoring/hertzbeat/tier2/monitors/{monitorId}/metrics/query": {
+      "post": {
+        "description": "Read-only latest-group metric query for a visible Tier 2 metric group.",
+        "operationId": "queryHertzBeatTier2Metric",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "monitorId",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HertzBeatTier2MetricQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatTier2MetricResult"
+                }
+              }
+            },
+            "description": "Projected latest-group metric rows (max 500 rows, sanitized text cells)"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
+          },
+          "409": {
+            "description": "The bound monitor catalog changed. Fetch the current profile and retry."
+          },
+          "502": {
+            "description": "The authorized monitor read failed"
+          },
+          "503": {
+            "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/monitoring/hertzbeat/tier2/summary": {
+      "get": {
+        "description": "Read-only category and app summary for non-Tier-1 HertzBeat monitors. Requires metric:view, config:view, or admin:*; denies service and resource-bounded actors.",
+        "operationId": "getHertzBeatTier2Summary",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatTier2Summary"
+                }
+              }
+            },
+            "description": "Sanitized Tier 2 monitor counts by category and app"
+          },
+          "400": {
+            "description": "Unsupported request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Current role or resource permission required"
+          },
+          "404": {
+            "description": "Resource has no matching binding or event is not visible"
           },
           "502": {
             "description": "The authorized monitor read failed"

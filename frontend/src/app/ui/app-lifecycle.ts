@@ -8,7 +8,7 @@ import {
   detachThemeListener,
   inferBasePath,
   getTabSelectionRevision,
-  hasSlidePermission, sqlConsoleAccess,
+  hasSlidePermission, hasTier2MonitorPermission, sqlConsoleAccess,
   setTabFromRoute,
   syncUrlWithTab,
   syncTabWithLocation,
@@ -93,6 +93,9 @@ async function loadLandingPermissions(): Promise<Set<string> | null> {
 function canOpenLandingTab(tab: Tab, permissions: Set<string> | null) {
   if (tab === 'investigations') {
     return hasSlidePermission(permissions, 'chat:view') || hasSlidePermission(permissions, 'operations:actions:view');
+  }
+  if (tab === 'more-monitors' || tab === 'more-monitor-detail') {
+    return hasTier2MonitorPermission(permissions);
   }
   if (tab === 'sql-console') {
     const access = sqlConsoleAccess(permissions);

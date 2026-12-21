@@ -1,5 +1,4 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify';
-import type { ActorContext } from '../../auth/actor-context.js';
+import type { FastifyInstance, FastifyReply, preHandlerHookHandler } from 'fastify';
 import { requirePermission } from '../../auth/require-permission.js';
 import { auditLogManager } from '../../audit/audit-log.js';
 import { sensitiveOperationRateLimitConfig } from '../../security/http-security.js';
@@ -15,6 +14,7 @@ import {
   hertzBeatConfigService,
   type HertzBeatConfigService,
 } from './config-service.js';
+import { noStore, rejectServiceActor, type AuthedRequest } from './route-guards.js';
 import { hertzBeatRuntime, type HertzBeatRuntimeManager } from './runtime.js';
 
 const CONFIG_PATH = '/api/monitoring/hertzbeat/config';
@@ -22,23 +22,6 @@ const TEST_PATH = '/api/monitoring/hertzbeat/config/test';
 const ALERT_RULE_BINDINGS_PATH = '/api/monitoring/hertzbeat/alert-rule-bindings';
 const SSO_SESSION_PATH = '/api/monitoring/hertzbeat/sso-session';
 const BODY_LIMIT = 32_768;
-
-type AuthedRequest = FastifyRequest & { user?: ActorContext };
-
-async function noStore(_request: FastifyRequest, reply: FastifyReply): Promise<void> {
-  reply.header('Cache-Control', 'private, no-store');
-}
-
-async function rejectServiceActor(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-  const actor = (request as AuthedRequest).user;
-  if (!actor) {
-    await reply.code(401).send({ error: 'ACTOR_REQUIRED' });
-    return;
-  }
-  if (actor.principalKind === 'service' || actor.resourceBoundary) {
-    await reply.code(403).send({ error: 'FORBIDDEN' });
-  }
-}
 
 function scrubBodySecrets(body: unknown): void {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return;

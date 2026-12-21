@@ -206,13 +206,15 @@ export async function refreshActiveTab(host: SettingsHost) {
     case "instances-db":
     case "servers":
     case "network-devices":
+    case "more-monitors":
     case "alerts":
     case "events":
     case "reports":
       // Only explicit read refresh entrypoints participate. Never remount a
       // page or replay the failed action; local editors and filters survive.
       const selector = { 'instances-db': 'instances-page', servers: 'servers-page',
-        'network-devices': 'network-devices-page', alerts: 'event-center-page', events: 'event-center-page', reports: 'reports-page' }[host.tab];
+        'network-devices': 'network-devices-page', 'more-monitors': 'more-monitors-page',
+        alerts: 'event-center-page', events: 'event-center-page', reports: 'reports-page' }[host.tab];
       const page = host.querySelector?.(selector) as (Element & { refreshReadData?: () => Promise<void> }) | null;
       await page?.refreshReadData?.();
       return;
@@ -451,6 +453,9 @@ export function syncUrlWithTab(host: SettingsHost, tab: Tab, replace: boolean) {
     url.searchParams.delete("session");
   }
 
+  if (tab !== 'more-monitor-detail') {
+    url.searchParams.delete('monitorId');
+  }
   const keepSettingsChildPath = tab === "settings" && isSettingsLocation(currentPath);
   if (currentPath !== targetPath && !keepSettingsChildPath) {
     url.searchParams.delete("detailTab");
@@ -507,6 +512,16 @@ export function hasSlidePermission(
     if (permissions.has(resourcePrefix)) return true;
   }
   return false;
+}
+
+export function hasTier2MonitorPermission(
+  permissions: Set<string> | null | undefined,
+): boolean {
+  if (!permissions) return false;
+  if (permissions.has('*') || permissions.has('*:*') || permissions.has('*:view')) return true;
+  return hasSlidePermission(permissions, 'metric:view')
+    || hasSlidePermission(permissions, 'config:view')
+    || hasSlidePermission(permissions, 'admin:*');
 }
 
 export function sqlConsoleAccess(permissions: Set<string> | null | undefined) {

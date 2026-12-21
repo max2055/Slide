@@ -330,6 +330,7 @@ describe('HertzBeatClient', () => {
       expect(runBridge(badNext, '').redirectedTo, `rawNext=${JSON.stringify(badNext)}`).toBe('/');
     }
 
+    expect(runBridge('/monitors', '').redirectedTo).toBe('/monitors');
     expect(runBridge('/monitors/202', '').redirectedTo).toBe('/monitors/202');
     expect(runBridge('/monitors/202?tab=1#top', '').redirectedTo).toBe('/monitors/202?tab=1#top');
 
@@ -423,5 +424,67 @@ describe('HertzBeatClient', () => {
 
     // Oversized define responses are rejected without parsing.
     expect(await client.getAppDefine('oversized')).toEqual({ kind: 'upstream_unavailable', reason: 'BODY_UNREADABLE' });
+  });
+
+  it('fetches single pages via listMonitorsPage without forwarding search and normalizes pagination metadata', async () => {
+    const seenUrls: string[] = [];
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      seenUrls.push(url.toString());
+      if (url.searchParams.get('app') === 'redis') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            content: [{ id: 101, app: 'redis', name: 'cache-1', status: 1 }],
+            totalElements: 12,
+            totalPages: 2,
+            number: 0,
+            size: 10,
+            last: false,
+          },
+        });
+      }
+      return jsonResponse({
+        code: 0,
+        data: [{ id: 202, app: 'website', name: 'portal', status: 1 }],
+      });
+    });
+
+    const client = new HertzBeatClient({
+      origin: 'http://127.0.0.1:1157',
+      auth: { mode: 'token', token: 'fixture-val' },
+      request: mockFetch,
+    });
+
+    const pageRes = await client.listMonitorsPage({ app: 'redis', status: 1, pageIndex: 0, pageSize: 10 });
+    expect(pageRes).toEqual({
+      kind: 'found',
+      data: {
+        content: [{ id: 101, app: 'redis', name: 'cache-1', status: 1 }],
+        totalElements: 12,
+        totalPages: 2,
+        number: 0,
+        size: 10,
+        last: false,
+      },
+    });
+    expect(seenUrls[0]).toContain('app=redis');
+    expect(seenUrls[0]).toContain('status=1');
+    expect(seenUrls[0]).toContain('pageIndex=0');
+    expect(seenUrls[0]).toContain('pageSize=10');
+    expect(seenUrls[0]).not.toContain('search=');
+
+    const arrayRes = await client.listMonitorsPage({ pageIndex: 0, pageSize: 20 });
+    expect(arrayRes).toEqual({
+      kind: 'found',
+      data: {
+        content: [{ id: 202, app: 'website', name: 'portal', status: 1 }],
+        totalElements: 1,
+        totalPages: 1,
+        number: 0,
+        size: 20,
+        last: true,
+      },
+    });
   });
 });

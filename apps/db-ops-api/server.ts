@@ -15,6 +15,7 @@ import { registerHertzBeatConfigRoutes } from './src/monitoring/hertzbeat/config
 import { registerRuntimeSettingsRoutes } from './src/platform/runtime-settings-routes.js';
 import { registerHertzBeatInventoryRoutes } from './src/monitoring/hertzbeat/inventory-routes.js';
 import { managedInventoryService } from './src/monitoring/hertzbeat/inventory-service.js';
+import { registerHertzBeatTier2Routes } from './src/monitoring/hertzbeat/tier2-routes.js';
 import {
   inventoryMutations,
   shouldIncludeHertzBeatInHttpReply,
@@ -475,6 +476,7 @@ async function start() {
   registerHertzBeatConfigRoutes(fastify, verifyToken);
   registerRuntimeSettingsRoutes(fastify, verifyToken);
   registerHertzBeatInventoryRoutes(fastify, verifyToken);
+  registerHertzBeatTier2Routes(fastify, verifyToken);
   await registerResourceRoutes(fastify, verifyToken, undefined, undefined, readHertzBeatOverview);
   const hertzBeatReceiptConfig = readHertzBeatReceiptConfig();
   registerHertzBeatEventRoutes(fastify, verifyToken, () => resolveHertzBeatEventOptions(), undefined, hertzBeatReceiptConfig,

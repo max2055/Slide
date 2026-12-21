@@ -5,6 +5,8 @@ type NavigationContext = {
   session?: unknown;
   serverId?: unknown;
   networkDeviceId?: unknown;
+  monitorId?: unknown;
+  returnTo?: unknown;
   investigationId?: unknown;
   editResourceId?: unknown;
   alertId?: unknown;
@@ -18,15 +20,20 @@ function positiveIntParam(value: unknown): string | null {
 
 /** Build the URL after a cross-view navigation event without dropping detail context. */
 export function buildNavigationUrl(currentUrl: URL | string, tab: Tab, context: NavigationContext = {}): URL {
-  const { id, session, serverId, networkDeviceId, investigationId, editResourceId, alertId, reportId } = context;
+  const { id, session, serverId, networkDeviceId, monitorId, returnTo, investigationId, editResourceId, alertId, reportId } = context;
   const effectiveServerId = serverId ?? (tab === "server-detail" ? id : undefined);
   const effectiveNetworkDeviceId = networkDeviceId ?? (tab === "network-device-detail" ? id : undefined);
   const effectiveInstanceId = tab === "instance-detail" ? id : undefined;
+  const effectiveMonitorId = tab === "more-monitor-detail" ? positiveIntParam(monitorId ?? id) : null;
+  const effectiveReturnTo = tab === "more-monitor-detail" && typeof returnTo === "string"
+    && returnTo.startsWith("/") && !returnTo.startsWith("//") && !returnTo.includes("\\")
+    ? returnTo
+    : null;
   const effectiveAlertId = (tab === "alerts" || tab === "events") ? positiveIntParam(alertId) : null;
   const effectiveReportId = tab === "reports" ? positiveIntParam(reportId) : null;
   const url = new URL(currentUrl.toString());
 
-  const targetId = effectiveNetworkDeviceId ?? effectiveServerId ?? effectiveInstanceId;
+  const targetId = effectiveNetworkDeviceId ?? effectiveServerId ?? effectiveInstanceId ?? effectiveMonitorId;
   if (targetId) {
     const sourceId = url.searchParams.get("networkDeviceId") ?? url.searchParams.get("id");
     if (sourceId !== String(targetId)) url.searchParams.delete("detailTab");
@@ -45,6 +52,10 @@ export function buildNavigationUrl(currentUrl: URL | string, tab: Tab, context: 
   else url.searchParams.delete("id");
   if (effectiveNetworkDeviceId) url.searchParams.set("networkDeviceId", String(effectiveNetworkDeviceId));
   else url.searchParams.delete("networkDeviceId");
+  if (effectiveMonitorId) url.searchParams.set("monitorId", effectiveMonitorId);
+  else url.searchParams.delete("monitorId");
+  if (effectiveReturnTo) url.searchParams.set("returnTo", effectiveReturnTo);
+  else if (tab !== "more-monitor-detail") url.searchParams.delete("returnTo");
   if (effectiveAlertId) url.searchParams.set("alertId", effectiveAlertId);
   else url.searchParams.delete("alertId");
   if (effectiveReportId) url.searchParams.set("reportId", effectiveReportId);
