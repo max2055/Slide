@@ -81,6 +81,52 @@ describe('agent tool security catalog', () => {
       permissions: ['network_devices:manage'], approval: 'mandatory',
       network: 'internal', credentials: 'none',
     });
+    expect(getToolSecurityDefinition('slide_list_unclaimed_monitors')).toEqual({
+      audience: 'actor', effect: 'read', resource: 'none',
+      permissions: [], anyPermissions: ['instance:manage', 'servers:manage', 'network_devices:manage'],
+      approval: 'never', network: 'internal', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_adopt_monitor')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'none',
+      resourceTypes: ['instance', 'server', 'network_device'],
+      permissions: [], anyPermissions: ['instance:manage', 'servers:manage', 'network_devices:manage'],
+      requiredInstanceLevel: 'read-write',
+      approval: 'always', network: 'internal', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_delete_unclaimed_monitor')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'none',
+      permissions: [], anyPermissions: ['instance:manage', 'servers:manage', 'network_devices:manage'],
+      approval: 'mandatory', network: 'internal', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_sync_monitor')).toEqual({
+      audience: 'actor', effect: 'execute', resource: 'none',
+      resourceTypes: ['instance', 'server', 'network_device'],
+      permissions: [], anyPermissions: ['instance:update', 'servers:manage', 'network_devices:manage'],
+      requiredInstanceLevel: 'read-write',
+      approval: 'always', network: 'internal', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_rebuild_monitor')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'none',
+      resourceTypes: ['instance', 'server', 'network_device'],
+      permissions: [], anyPermissions: ['instance:update', 'servers:manage', 'network_devices:manage'],
+      requiredInstanceLevel: 'read-write',
+      approval: 'always', network: 'internal', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_get_hertzbeat_config')).toEqual({
+      audience: 'actor', effect: 'read', resource: 'none',
+      permissions: ['config:view'], approval: 'never',
+      network: 'none', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_get_alert_rule_bindings')).toEqual({
+      audience: 'actor', effect: 'read', resource: 'none',
+      permissions: ['config:view'], approval: 'never',
+      network: 'none', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('slide_update_alert_rule_bindings')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'none',
+      permissions: ['config:manage'], approval: 'always',
+      network: 'internal', credentials: 'none',
+    });
     expect(getToolSecurityDefinition('list_server_instances')).toEqual({
       audience: 'actor', effect: 'read', resource: 'server',
       permissions: ['servers:view'], approval: 'never',

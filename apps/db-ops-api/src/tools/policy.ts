@@ -9,6 +9,13 @@ import {
   rejectPlaintextCredentialArgs,
   toolAcceptsCredentialRef,
 } from './credential-guard.js';
+import {
+  ALLOWED_HERTZBEAT_RESOURCE_KINDS,
+  validateAdoptMonitorArgs,
+  validateDeleteUnclaimedMonitorArgs,
+  validateSyncOrRebuildMonitorArgs,
+  validateUpdateAlertRuleBindingsArgs,
+} from './hertzbeat-tool-validation.js';
 import type { ToolPolicyResource } from './types.js';
 import { getAgentToolApprovalService } from '../security/agent-tool-approval-service.js';
 import type { ApprovalConsumeOptions, ApprovalConsumeResult, ApprovalRequestOptions } from '../security/agent-tool-approval-service.js';
@@ -85,7 +92,13 @@ export function canActorDiscoverTool(actor: ActorContext, tool: AnyAgentTool): b
   if (!security || security.audience !== 'actor') return false;
   if (tool.ownerOnly && !actor.roles.includes('admin')) return false;
   const permissions = new Set([...security.permissions, ...(tool.requiredPermissions ?? [])]);
-  return [...permissions].every((permission) => actorHasPermission(actor, permission));
+  if (![...permissions].every((permission) => actorHasPermission(actor, permission))) {
+    return false;
+  }
+  if (security.anyPermissions && security.anyPermissions.length > 0) {
+    return security.anyPermissions.some((permission) => actorHasPermission(actor, permission));
+  }
+  return true;
 }
 
 const INVENTORY_CREATE_TOOLS = new Set([
@@ -99,6 +112,22 @@ const INVENTORY_DIRECT_MUTATION_RESOURCES = new Set([
   'instance',
   'server',
   'network_device',
+]);
+
+const HERTZBEAT_HUMAN_UNBOUNDED_TOOLS = new Set([
+  'slide_list_unclaimed_monitors',
+  'slide_adopt_monitor',
+  'slide_delete_unclaimed_monitor',
+  'slide_sync_monitor',
+  'slide_rebuild_monitor',
+  'slide_get_hertzbeat_config',
+  'slide_get_alert_rule_bindings',
+  'slide_update_alert_rule_bindings',
+]);
+
+const HERTZBEAT_RESOURCE_WRITE_TOOLS = new Set([
+  'slide_sync_monitor',
+  'slide_rebuild_monitor',
 ]);
 
 /**
@@ -134,17 +163,106 @@ export function decideToolPolicy(
   if ([...requiredPermissions].some((permission) => !actorHasPermission(actor, permission))) {
     return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
   }
+  if (
+    security.anyPermissions
+    && security.anyPermissions.length > 0
+    && !security.anyPermissions.some((permission) => actorHasPermission(actor, permission))
+  ) {
+    return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
+  }
+  const isHertzBeatHumanUnbounded = HERTZBEAT_HUMAN_UNBOUNDED_TOOLS.has(tool.name);
   const isInventoryWriteOrProbe = (
     security.effect === 'write' && INVENTORY_DIRECT_MUTATION_RESOURCES.has(security.resource)
   ) || tool.name === 'slide_probe_database';
-  if (isInventoryWriteOrProbe && actor.principalKind === 'service') {
+  if ((isInventoryWriteOrProbe || isHertzBeatHumanUnbounded) && actor.principalKind === 'service') {
     return deny('SERVICE_ACTOR_DENIED', actor, tool, args, resolvedResource);
   }
-  if (INVENTORY_CREATE_TOOLS.has(tool.name) && actor.resourceBoundary) {
+  if ((INVENTORY_CREATE_TOOLS.has(tool.name) || isHertzBeatHumanUnbounded) && actor.resourceBoundary) {
     return deny('RESOURCE_BOUNDARY_DENIED', actor, tool, args, resolvedResource);
   }
   if (resolvedResource.error) {
     return deny(resolvedResource.error, actor, tool, args, resolvedResource);
+  }
+  if (HERTZBEAT_RESOURCE_WRITE_TOOLS.has(tool.name)) {
+    const validated = validateSyncOrRebuildMonitorArgs(args);
+    if (!validated.ok) {
+      return deny('RESOURCE_INVALID', actor, tool, args, resolvedResource);
+    }
+    const neededPerm = resolvedResource.type === 'instance'
+      ? 'instance:update'
+      : resolvedResource.type === 'server'
+        ? 'servers:manage'
+        : resolvedResource.type === 'network_device'
+          ? 'network_devices:manage'
+          : null;
+    if (!neededPerm) {
+      return deny('RESOURCE_INVALID', actor, tool, args, resolvedResource);
+    }
+    if (!actorHasPermission(actor, neededPerm)) {
+      return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
+    }
+  }
+  if (tool.name === 'slide_list_unclaimed_monitors') {
+    const canListInstance = actorHasPermission(actor, 'instance:create') && actorHasPermission(actor, 'instance:manage');
+    const canListServer = actorHasPermission(actor, 'servers:manage');
+    const canListNet = actorHasPermission(actor, 'network_devices:manage');
+    if (args.resource_kind !== undefined) {
+      if (typeof args.resource_kind !== 'string' || !ALLOWED_HERTZBEAT_RESOURCE_KINDS.has(args.resource_kind as any)) {
+        return deny('RESOURCE_INVALID', actor, tool, args, resolvedResource);
+      }
+      const allowedKind = args.resource_kind === 'instance'
+        ? canListInstance
+        : args.resource_kind === 'server'
+          ? canListServer
+          : canListNet;
+      if (!allowedKind) {
+        return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
+      }
+    } else if (!canListInstance && !canListServer && !canListNet) {
+      return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
+    }
+  }
+  if (tool.name === 'slide_adopt_monitor') {
+    const validated = validateAdoptMonitorArgs(args);
+    if (!validated.ok) {
+      return deny('RESOURCE_INVALID', actor, tool, args, resolvedResource);
+    }
+    const { resourceKind: kind, mode, resourceId: targetId } = validated.value;
+    if (kind === 'instance') {
+      if (mode === 'create' && !(actorHasPermission(actor, 'instance:create') && actorHasPermission(actor, 'instance:manage'))) {
+        return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
+      }
+      if (mode === 'link') {
+        if (!actorHasPermission(actor, 'instance:manage')) {
+          return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
+        }
+        if (targetId === undefined) {
+          return deny('RESOURCE_INVALID', actor, tool, args, resolvedResource);
+        }
+        if (!hasRequiredInstanceLevel(actor, targetId, 'read-only')) {
+          return deny('INSTANCE_SCOPE_DENIED', actor, tool, args, resolvedResource);
+        }
+        if (!hasRequiredInstanceLevel(actor, targetId, 'read-write')) {
+          return deny('INSTANCE_SCOPE_LEVEL_DENIED', actor, tool, args, resolvedResource);
+        }
+      }
+    } else if (kind === 'server' && !actorHasPermission(actor, 'servers:manage')) {
+      return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
+    } else if (kind === 'network-device' && !actorHasPermission(actor, 'network_devices:manage')) {
+      return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
+    }
+  }
+  if (tool.name === 'slide_delete_unclaimed_monitor') {
+    const validated = validateDeleteUnclaimedMonitorArgs(args);
+    if (!validated.ok) {
+      return deny('RESOURCE_INVALID', actor, tool, args, resolvedResource);
+    }
+  }
+  if (tool.name === 'slide_update_alert_rule_bindings') {
+    const validated = validateUpdateAlertRuleBindingsArgs(args);
+    if (!validated.ok) {
+      return deny('RESOURCE_INVALID', actor, tool, args, resolvedResource);
+    }
   }
   if (
     resolvedResource.serverId !== undefined

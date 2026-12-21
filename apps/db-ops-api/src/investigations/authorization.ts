@@ -238,6 +238,7 @@ export class InvestigationAuthorization {
       return (!this.toolCeiling || this.toolCeiling.includes(name)) && !!security && security.audience === 'actor' && security.effect === 'read'
         && security.credentials !== 'read' && security.approval === 'never' && this.toolPolicy(name)
         && (!frozen || frozen.toolAllowlist.includes(name)) && security.permissions.every(permitted)
+        && (!security.anyPermissions?.length || security.anyPermissions.some(permitted))
         && (name !== 'get_server_alerts' || permitted('alert:view'));
     });
     // Downstream tools see a bounded actor with exact effective permissions,

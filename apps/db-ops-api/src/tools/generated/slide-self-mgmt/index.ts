@@ -9,6 +9,17 @@ export { addDatabaseTool, deleteDatabaseTool, probeDatabaseTool, databaseCrudToo
 export { addNetworkDeviceTool } from './add_network_device.js';
 export { updateNetworkDeviceTool, deleteNetworkDeviceTool, networkDeviceCrudTools } from './network_device_crud_tools.js';
 export { addServerTool, updateServerTool, deleteServerTool, serverCrudTools } from './server_crud_tools.js';
+export {
+  listUnclaimedMonitorsTool,
+  adoptMonitorTool,
+  deleteUnclaimedMonitorTool,
+  syncMonitorTool,
+  rebuildMonitorTool,
+  getHertzBeatConfigTool,
+  getAlertRuleBindingsTool,
+  updateAlertRuleBindingsTool,
+  hertzbeatTools,
+} from './hertzbeat_tools.js';
 export { updateDbConfigTool } from './update_db_config.js';
 export { completeAnalysisTool } from './complete_analysis.js';
 export { listDatabaseInstancesTool } from './list_database_instances.js';
@@ -30,6 +41,7 @@ import { databaseCrudTools } from './database_crud_tools.js';
 import { addNetworkDeviceTool } from './add_network_device.js';
 import { networkDeviceCrudTools } from './network_device_crud_tools.js';
 import { serverCrudTools } from './server_crud_tools.js';
+import { hertzbeatTools } from './hertzbeat_tools.js';
 import { updateDbConfigTool } from './update_db_config.js';
 import { completeAnalysisTool } from './complete_analysis.js';
 import { listDatabaseInstancesTool } from './list_database_instances.js';
@@ -52,6 +64,7 @@ export const slideSelfMgmtTools = [
   addNetworkDeviceTool,
   ...networkDeviceCrudTools,
   ...serverCrudTools,
+  ...hertzbeatTools,
   updateDbConfigTool,
   completeAnalysisTool,
   listDatabaseInstancesTool,

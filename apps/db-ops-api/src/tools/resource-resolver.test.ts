@@ -95,6 +95,25 @@ describe('Agent tool resource resolver', () => {
     expect(resolveToolResourceFromArgs('slide_delete_network_device', { network_device_id: 31 }))
       .toEqual({ type: 'network_device', networkDeviceId: 31 });
   });
+
+  it('resolves slide_adopt_monitor concrete targets for link mode and typed resources for create mode', () => {
+    expect(resolveToolResourceFromArgs('slide_adopt_monitor', { monitorId: 10, mode: 'create', resourceKind: 'instance' }))
+      .toEqual({ type: 'instance' });
+    expect(resolveToolResourceFromArgs('slide_adopt_monitor', { monitorId: 10, mode: 'create', resourceKind: 'server' }))
+      .toEqual({ type: 'server' });
+    expect(resolveToolResourceFromArgs('slide_adopt_monitor', { monitorId: 10, mode: 'create', resourceKind: 'network-device' }))
+      .toEqual({ type: 'network_device' });
+    expect(resolveToolResourceFromArgs('slide_adopt_monitor', { monitorId: 10, mode: 'link', resourceKind: 'instance', resourceId: 99 }))
+      .toEqual({ type: 'instance', instanceId: 99 });
+    expect(resolveToolResourceFromArgs('slide_adopt_monitor', { monitorId: 10, mode: 'link', resourceKind: 'server', resourceId: 88 }))
+      .toEqual({ type: 'server', serverId: 88 });
+    expect(resolveToolResourceFromArgs('slide_adopt_monitor', { monitorId: 10, mode: 'link', resourceKind: 'network-device', resourceId: 77 }))
+      .toEqual({ type: 'network_device', networkDeviceId: 77 });
+    expect(resolveToolResourceFromArgs('slide_adopt_monitor', { monitorId: 10, mode: 'link', resourceKind: 'server' }))
+      .toMatchObject({ type: 'none', error: 'RESOURCE_INVALID' });
+    expect(resolveToolResourceFromArgs('slide_adopt_monitor', { monitorId: 10, mode: 'unknown', resourceKind: 'server' }))
+      .toMatchObject({ type: 'none', error: 'RESOURCE_INVALID' });
+  });
 });
 
 // GitHub #623 / OCR-1364 / #1186: all evidence tools must carry a concrete policy subject.
@@ -104,6 +123,8 @@ describe.each([
   'evaluate_evidence',
   'record_evidence_decision',
   'verify_operation_recovery',
+  'slide_sync_monitor',
+  'slide_rebuild_monitor',
 ])('%s resource scope', (toolName) => {
   it.each([
     ['instance', 'instanceId'], ['server', 'serverId'], ['network_device', 'networkDeviceId'],

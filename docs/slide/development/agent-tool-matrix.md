@@ -4,18 +4,18 @@
 
 ---
 
-## 1. 当前已注册工具总览（PR 2 完成后）
+## 1. 当前已注册工具总览（PR 3 完成后）
 
 | 集合 | 数量 | 位置 | 说明 |
 |---|---:|---|---|
-| `TOOL_SECURITY_CATALOG` | **46** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
-| `toolCatalog`（`loadPlatformTools()` 后） | **43** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 41 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
-| Actor 可见 `ToolRegistry` | **41** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
+| `TOOL_SECURITY_CATALOG` | **54** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
+| `toolCatalog`（`loadPlatformTools()` 后） | **51** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 49 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
+| Actor 可见 `ToolRegistry` | **49** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
 | 后台调查专用工具（不在 `toolCatalog`） | **3** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity` |
 
-> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 PR 1 移除；PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`。
+> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 PR 1 移除；PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）。
 
-### 1.1 Actor 可见平台工具（41 项）
+### 1.1 Actor 可见平台工具（49 项）
 
 | 工具名 | `effect` | `resource` | `permissions` / `instanceLevel` | `approval` | `network` / `credentials` | `concurrencySafe` |
 |---|---|---|---|---|---|---|
@@ -40,6 +40,14 @@
 | `slide_add_network_device` | `write` | `network_device` | `network_devices:manage` | `always` | `none` / `none` | `false` |
 | `slide_update_network_device` | `write` | `network_device` | `network_devices:manage` | `always` | `none` / `none` | `false` |
 | `slide_delete_network_device` | `write` | `network_device` | `network_devices:manage` | **`mandatory`** | `internal` / `none` | `false` |
+| `slide_list_unclaimed_monitors` | `read` | `none` | `any(instance\|servers\|network_devices:manage)` | `never` | `internal` / `none` | `true` |
+| `slide_adopt_monitor` | `write` | `none` *(跨资源)* | `any(instance\|servers\|network_devices:manage)` / `read-write` | `always` | `internal` / `none` | `false` |
+| `slide_delete_unclaimed_monitor` | `write` | `none` | `any(instance\|servers\|network_devices:manage)` | **`mandatory`** | `internal` / `none` | `false` |
+| `slide_sync_monitor` | `execute` | `none` *(跨资源)* | `any(instance:update, servers/net:manage)` / `read-write` | `always` | `internal` / `none` | `false` |
+| `slide_rebuild_monitor` | `write` | `none` *(跨资源)* | `any(instance:update, servers/net:manage)` / `read-write` | `always` | `internal` / `none` | `false` |
+| `slide_get_hertzbeat_config` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
+| `slide_get_alert_rule_bindings` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
+| `slide_update_alert_rule_bindings` | `write` | `none` | `config:manage` | `always` | `internal` / `none` | `false` |
 | `list_resources` | `read` | `none` | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_observations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_relations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
@@ -91,7 +99,6 @@
 ## 3. 演进契约（待后续 PR 实施）
 
 - **`#1186` 后续批次（详见 Issue `#1186` 定稿评论）**：
-  - **PR 3**：新增 HertzBeat 未认领列表、认领、孤儿删除（`mandatory`）、同步、重建、只读配置与告警规则绑定读写工具。
   - **PR 4**：新增 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`）、受控单条 `SELECT` 只读 SQL、四引擎 `EXPLAIN`/Schema/快照诊断、固定服务器诊断与强类型白名单只读 SSH（均 `approval: 'never'`，零自由命令，摘要审计）。
   - **PR 5**：前端 Chat 审批卡片内联操作与轻量 `credential_ref` 安全签发弹框。
 - **`#1196 PR 2`（Tier 2 通用监控只读工具冻结契约）**：
