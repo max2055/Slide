@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ToolRegistry } from '@slide/agent-core';
-import { createQueryMetricsTool } from './query_metrics.js';
-import { ActorAuthenticationError, type ActorContext } from '../../auth/actor-context.js';
+import { createQueryMetricsTool, queryMetricsTool } from './query_metrics.js';
+import { ActorAuthenticationError, actorContextService, type ActorContext } from '../../auth/actor-context.js';
 import { recordVerifiedCredential } from '../../auth/chat-credential.js';
 import { ChatExecution, guardedChatTools, withChatExecution } from '../../auth/chat-execution.js';
 import { PolicyError } from '../../resources/policy-primitives.js';
+import { resourceService } from '../../resources/resource-service.js';
 import * as monitoring from '../../monitoring/hertzbeat/investigation-monitoring.js';
 import { normalizeToolResult, type PolicyDecision } from '../types.js';
 
@@ -97,6 +98,12 @@ describe('query_metrics error codes', () => {
     const result = await createQueryMetricsTool(s as any).handler({ instance_id: 1, mode: 'inventory' }, { actor: admin });
     expect(result).toMatchObject({ success: false, errorCode: code });
     expect(JSON.stringify(result)).not.toContain('secret SQL details');
+  });
+  it('#1188 default inventory reader maps resourceService.detail RESOURCE_NOT_FOUND to RESOURCE_NOT_FOUND (not QUERY_METRICS_FAILED)', async () => {
+    vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(admin);
+    vi.spyOn(resourceService, 'detail').mockRejectedValueOnce(new Error('RESOURCE_NOT_FOUND'));
+    const result = await queryMetricsTool.handler({ resourceType: 'server', resourceId: 999, mode: 'inventory' }, { actor: admin });
+    expect(result).toMatchObject({ success: false, status: 'error', errorCode: 'RESOURCE_NOT_FOUND' });
   });
   it.each([
     [new Error('HERTZBEAT_NOT_BOUND'), 'HERTZBEAT_NOT_BOUND'],

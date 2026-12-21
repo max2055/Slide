@@ -28,14 +28,18 @@ const deletionRoute = serverSource.slice(
 const deleteMethod = serviceSource.slice(serviceSource.indexOf('async deleteServer'), serviceSource.indexOf('async testConnection'));
 
 describe('MAX-368 server deletion keeps historical reports', () => {
-  it('checks reports inside the server lock and leaves the runs_on guard ahead of delete', () => {
+  it('checks reports inside the server lock and leaves the active-relation guard ahead of delete', () => {
+    const resourceSource = readFileSync(new URL('./resources/resource-service.ts', import.meta.url), 'utf8');
+    const relationHelper = resourceSource.slice(resourceSource.indexOf('export async function hasActiveServerRelations'));
     expect(deleteMethod).toContain('beginTransaction()');
-    expect(deleteMethod).toMatch(/SELECT id FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
-    expect(deleteMethod).toContain("relation_type = 'runs_on'");
+    expect(deleteMethod).toMatch(/SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
+    // #1188 P2: guards all active relations (runs_on, connected_to, serves, depends_on) via shared helper.
+    expect(deleteMethod).toContain('hasActiveServerRelations(connection, id)');
+    expect(relationHelper).toMatch(/valid_until IS NULL OR valid_until > NOW\(6\)/);
     expect(deleteMethod).toContain('SELECT id FROM reports WHERE server_id = ? LIMIT 1 FOR UPDATE');
     expect(deleteMethod).toContain('SERVER_HAS_HISTORICAL_REPORTS');
     expect(deleteMethod).toContain('ER_ROW_IS_REFERENCED_2');
-    const relationAt = deleteMethod.indexOf("relation_type = 'runs_on'");
+    const relationAt = deleteMethod.indexOf('hasActiveServerRelations(connection, id)');
     const reportAt = deleteMethod.indexOf('SELECT id FROM reports WHERE server_id = ? LIMIT 1 FOR UPDATE');
     const deleteAt = deleteMethod.indexOf("UPDATE servers");
     expect(deleteMethod).toContain("lifecycle_state = 'deleted'");

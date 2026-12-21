@@ -13,6 +13,33 @@ import { Client } from 'ssh2';
 import { authorizeServerTarget, ServerTargetPolicyError } from './security/server-target-policy.js';
 import { createCredentialSshHostVerifier, normalizeOptionalSshHostKeyFingerprint } from './security/ssh-host-key.js';
 import { normalizeServerOs } from './server-os-profile.js';
+import { hasActiveServerRelations } from './resources/resource-service.js';
+import sshSessionPool from './ssh-session-pool.js';
+
+/** Revoke pooled and in-flight SSH sessions for a deleted or rotated server (#1188 F4). */
+export function revokeServerSshSessions(target: {
+  host?: string | null;
+  port?: number | null;
+  credential_type?: string | null;
+  host_key_fingerprint?: string | null;
+}): number {
+  const host = typeof target.host === 'string' ? target.host.trim() : '';
+  const port = Number(target.port);
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return 0;
+  const criteria: Parameters<typeof sshSessionPool.revokeSessions>[0] = { host, port };
+  if (typeof target.credential_type === 'string' && target.credential_type.length > 0) {
+    criteria.credentialType = target.credential_type;
+  }
+  if (typeof target.host_key_fingerprint === 'string' && target.host_key_fingerprint.trim().length > 0) {
+    try {
+      const normalized = normalizeOptionalSshHostKeyFingerprint(target.host_key_fingerprint);
+      if (normalized) criteria.hostKeyFingerprint = normalized;
+    } catch {
+      // Legacy/malformed stored fingerprint: fall back to host+port(+credentialType) revocation without throwing.
+    }
+  }
+  return sshSessionPool.revokeSessions(criteria);
+}
 
 /** Stable refusal when deleting a server would drop historical reports. */
 export const SERVER_HAS_HISTORICAL_REPORTS = 'SERVER_HAS_HISTORICAL_REPORTS';
@@ -390,6 +417,13 @@ class ServerDatabaseService {
       return { success: false, error: 'SERVER_ENVIRONMENT_INVALID' };
     }
 
+    let sshTargetToRevoke: {
+      host?: string | null;
+      port?: number | null;
+      credential_type?: string | null;
+      host_key_fingerprint?: string | null;
+    } | null = null;
+
     const apply = async (sql: { execute(statement: string, values?: any[]): Promise<any> }) => {
       const [rows] = await sql.execute(
         `SELECT id, host, port, label, os_type, credential_type,
@@ -511,6 +545,21 @@ class ServerDatabaseService {
         return { success: true };
       }
 
+      const sshIdentityChanged = Boolean(target)
+        || data.credential_type !== undefined
+        || (data.credential_username !== undefined && data.credential_username !== '')
+        || (data.credential_value !== undefined && data.credential_value !== '')
+        || data.ssh_trust_mode !== undefined
+        || data.host_key_fingerprint !== undefined;
+      if (sshIdentityChanged) {
+        sshTargetToRevoke = {
+          host: existingServer.host,
+          port: existingServer.port,
+          credential_type: existingServer.credential_type,
+          host_key_fingerprint: existingServer.host_key_fingerprint,
+        };
+      }
+
       values.push(id);
       const [result] = await sql.execute(
         `UPDATE servers SET ${updates.join(', ')} WHERE id = ? AND lifecycle_state <> 'deleted'`,
@@ -549,6 +598,7 @@ class ServerDatabaseService {
         if (result.success) {
           await connection.commit();
           reusable = true;
+          if (sshTargetToRevoke) revokeServerSshSessions(sshTargetToRevoke);
           return result;
         }
         try {
@@ -581,19 +631,16 @@ class ServerDatabaseService {
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
-      const [servers] = await connection.execute("SELECT id FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE", [id]) as any;
+      const [servers] = await connection.execute(
+        "SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE",
+        [id],
+      ) as any;
       if (!Array.isArray(servers) || servers.length === 0) {
         await connection.rollback();
         return { success: false, error: '服务器不存在' };
       }
-      const [relations] = await connection.execute(
-        `SELECT id FROM resource_relations
-         WHERE source_type = 'instance' AND target_type = 'server' AND target_id = ?
-           AND relation_type = 'runs_on' AND (valid_until IS NULL OR valid_until > NOW(6))
-         LIMIT 1`,
-        [id],
-      ) as any;
-      if (Array.isArray(relations) && relations.length > 0) {
+      const deletedServer = servers[0];
+      if (await hasActiveServerRelations(connection, id)) {
         await connection.rollback();
         return { success: false, error: 'SERVER_HAS_INSTANCE_RELATIONS' };
       }
@@ -617,6 +664,8 @@ class ServerDatabaseService {
                 removal_requested_at = COALESCE(removal_requested_at, NOW(6)),
                 removed_at = NOW(6),
                 removed_by = ?,
+                credential_encrypted = '',
+                host_key_fingerprint = NULL,
                 collection_enabled = 0,
                 hertzbeat_monitor_id = NULL,
                 hertzbeat_app = NULL,
@@ -633,8 +682,18 @@ class ServerDatabaseService {
         await connection.rollback();
         return { success: false, error: '服务器不存在' };
       }
+      await connection.execute(
+        `UPDATE resource_capabilities SET state = 'unsupported', reason = 'SERVER_REMOVED',
+           valid_until = NOW(6) WHERE resource_type = 'server' AND resource_id = ?`,
+        [id],
+      );
       await connection.execute('UPDATE report_configs SET enabled = 0 WHERE server_id = ? AND enabled = 1', [id]);
       await connection.commit();
+      try {
+        revokeServerSshSessions(deletedServer);
+      } catch {
+        // Post-commit pool revocation is best-effort and must not report the committed deletion as failed.
+      }
       return { success: true };
     } catch (error: any) {
       await connection.rollback().catch(() => undefined);
@@ -754,6 +813,7 @@ class ServerDatabaseService {
       if (!updated?.affectedRows) {
         return { success: false, message: '服务器不存在' };
       }
+      revokeServerSshSessions(server);
 
       return { success: true, message: '密钥轮换成功' };
     } catch (error: any) {

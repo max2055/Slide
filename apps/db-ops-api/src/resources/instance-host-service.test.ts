@@ -399,15 +399,18 @@ describe('MysqlInstanceHostStore current relation integrity', () => {
     expect(committed).toBe(true);
   });
 
-  it('requires server deletion to lock the server and check all unended runs_on rows in the same transaction', () => {
+  it('requires server deletion to lock the server and check all unended relations in the same transaction', () => {
     const source = readFileSync(new URL('../server-database-service.ts', import.meta.url), 'utf8');
+    const resourceSource = readFileSync(new URL('./resource-service.ts', import.meta.url), 'utf8');
     const method = source.slice(source.indexOf('async deleteServer'), source.indexOf('async testConnection'));
+    const relationHelper = resourceSource.slice(resourceSource.indexOf('export async function hasActiveServerRelations'));
     expect(method).toContain('getConnection()');
     expect(method).toContain('beginTransaction()');
-    expect(method).toMatch(/SELECT id FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
-    expect(method).toContain("relation_type = 'runs_on'");
-    expect(method).toMatch(/valid_until IS NULL OR valid_until > NOW\(6\)/);
-    expect(method).not.toContain('valid_from <=');
+    expect(method).toMatch(/SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
+    // #1188 P2: expanded from runs_on-only to all active bidirectional server relations.
+    expect(method).toContain('hasActiveServerRelations(connection, id)');
+    expect(relationHelper).toMatch(/valid_until IS NULL OR valid_until > NOW\(6\)/);
+    expect(relationHelper).not.toContain('valid_from <=');
     expect(method).toContain("lifecycle_state = 'deleted'");
     expect(method.indexOf('FOR UPDATE')).toBeLessThan(method.indexOf('UPDATE servers'));
   });

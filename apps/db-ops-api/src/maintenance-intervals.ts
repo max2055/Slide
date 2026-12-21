@@ -338,8 +338,10 @@ export class MaintenanceIntervals {
    let next:Interval = input.cancel ? {...previous!,cancelled_at:previous!.cancelled_at??at} :
     {...input.value!,id:id??randomUUID(),revision:previous?.revision??0,cancelled_at:null,changed_at:at,actor_id:actor.userId};
    this.access(await live(),next,true);
-   const assets=new MysqlResourceRelationStore(()=>c as any);
-   for(const ref of next.resources??[]) rule(await assets.exists(ref),'MAINTENANCE_RESOURCE_MISSING',404);
+   if(!input.cancel){
+    const assets=new MysqlResourceRelationStore(()=>c as any);
+    for(const ref of next.resources??[]) rule(await assets.exists(ref),'MAINTENANCE_RESOURCE_MISSING',404);
+   }
    const unchanged=previous && (input.cancel?!!previous.cancelled_at:stable({name:previous.name,reason:previous.reason,resources:previous.resources,starts_at:previous.starts_at,ends_at:previous.ends_at,timezone:previous.timezone})===stable(input.value));
    if(unchanged)next=previous; else {
     next={...next,revision:(previous?.revision??0)+1,changed_at:at,actor_id:actor.userId};
@@ -367,8 +369,10 @@ export class MaintenanceIntervals {
    rule(input.cancel||!previous.cancelled_at,'MAINTENANCE_CANCELLED',409);
    const value=input.cancel?previous:input.value!;
    this.access(await live(),value as any,true);
-   const assets=new MysqlResourceRelationStore(()=>c as any);
-   for(const ref of value.resources??[])rule(await assets.exists(ref as Ref),'MAINTENANCE_RESOURCE_MISSING',404);
+   if(!input.cancel){
+    const assets=new MysqlResourceRelationStore(()=>c as any);
+    for(const ref of value.resources??[])rule(await assets.exists(ref as Ref),'MAINTENANCE_RESOURCE_MISSING',404);
+   }
    const normalize=(v:any)=>({name:v.name,reason:v.reason,resources:v.resources,timezone:v.timezone,day_of_week:v.day_of_week,start_time:v.start_time.length===5?v.start_time+':00':v.start_time,end_time:v.end_time.length===5?v.end_time+':00':v.end_time});
    const noop=input.cancel?!!previous.cancelled_at:stable(normalize(previous))===stable(normalize(value));
    if(!noop){
@@ -391,7 +395,7 @@ export class MaintenanceIntervals {
  async resources(actor:ActorContext){return this.transaction(actor,async(c,live)=>{
   const result:Array<Ref&{name:string}>=[];
   for(const [type,table,label] of [['instance','database_instances','name'],['server','servers','label'],['network_device','network_devices','name']] as const){
-   const [rows]=await c.execute<RowDataPacket[]>(`SELECT id,${label} AS name FROM ${table} ORDER BY id`);
+   const [rows]=await c.execute<RowDataPacket[]>(`SELECT id,${label} AS name FROM ${table} WHERE lifecycle_state = 'available' ORDER BY id`);
    const current=await live();for(const row of rows){const ref={type,id:Number(row.id)};if(canManageResource(current,ref))result.push({...ref,name:String(row.name??`${type}:${row.id}`)});}
   }
   const final=await live();return result.filter(r=>canManageResource(final,r));

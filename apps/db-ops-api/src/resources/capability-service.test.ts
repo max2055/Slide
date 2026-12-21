@@ -54,3 +54,26 @@ describe('GitHub #550 validate capability times before storage', () => {
     await service.put(actor, row); expect(store.put).toHaveBeenCalledWith(row);
   });
 });
+
+describe('GitHub #1188 capability soft-delete resource guard', () => {
+  it('rejects get/list when resource is deleted or missing and put when unavailable', async () => {
+    const store = { get: vi.fn(async () => value), list: vi.fn(async () => [value]), put: vi.fn(async () => {}) };
+    const resources = { describe: vi.fn(async () => null), exists: vi.fn(async () => false) };
+    const service = new CapabilityService(store as CapabilityStore, resources);
+
+    await expect(service.get(actor, resource, value.key)).rejects.toThrow('RESOURCE_NOT_FOUND');
+    await expect(service.list(actor, resource)).rejects.toThrow('RESOURCE_NOT_FOUND');
+    await expect(service.put(actor, value)).rejects.toThrow('RESOURCE_NOT_FOUND');
+    expect(store.get).not.toHaveBeenCalled();
+    expect(store.list).not.toHaveBeenCalled();
+    expect(store.put).not.toHaveBeenCalled();
+
+    // Input validation and permission checks still run before resource existence lookup.
+    resources.exists.mockClear();
+    await expect(service.put(actor, { ...value, checkedAt: new Date('abc') })).rejects.toThrow('CAPABILITY_TIME_INVALID');
+    expect(resources.exists).not.toHaveBeenCalled();
+    resources.describe.mockClear();
+    await expect(service.get({ ...actor, permissions: [] }, resource, value.key)).rejects.toThrow('RESOURCE_FORBIDDEN');
+    expect(resources.describe).not.toHaveBeenCalled();
+  });
+});

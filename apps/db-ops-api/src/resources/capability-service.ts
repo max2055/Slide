@@ -1,7 +1,7 @@
 import type { ActorContext } from '../auth/actor-context.js';
 import { dbConnection } from '../db-connection.js';
 import type { ResourceRef } from './types.js';
-import { canManageResource, canReadResource } from './resource-service.js';
+import { canManageResource, canReadResource, MysqlResourceRelationStore, type ResourceRelationStore } from './resource-service.js';
 
 export type CapabilityState = 'declared' | 'configured' | 'verified' | 'degraded' | 'unsupported';
 export interface ResourceCapability {
@@ -31,16 +31,21 @@ export const NETWORK_DEVICE_CAPABILITIES = [
 ] as const;
 
 export class CapabilityService {
-  constructor(private readonly store: CapabilityStore) {}
+  constructor(
+    private readonly store: CapabilityStore,
+    private readonly resources?: Pick<ResourceRelationStore, 'exists' | 'describe'>,
+  ) {}
 
   async get(actor: ActorContext, resource: ResourceRef, key: string, now = new Date()): Promise<ResourceCapability | null> {
     if (!canReadResource(actor, resource)) throw new Error('RESOURCE_FORBIDDEN');
+    if (this.resources?.describe && !(await this.resources.describe(resource))) throw new Error('RESOURCE_NOT_FOUND');
     const value = await this.store.get(resource, key);
     return value ? this.current(value, now) : null;
   }
 
   async list(actor: ActorContext, resource: ResourceRef, now = new Date()): Promise<ResourceCapability[]> {
     if (!canReadResource(actor, resource)) throw new Error('RESOURCE_FORBIDDEN');
+    if (this.resources?.describe && !(await this.resources.describe(resource))) throw new Error('RESOURCE_NOT_FOUND');
     return (await this.store.list(resource)).map(value => this.current(value, now));
   }
 
@@ -60,6 +65,7 @@ export class CapabilityService {
     }
     if (Number.isNaN(capability.checkedAt.getTime())
       || (capability.validUntil != null && Number.isNaN(capability.validUntil.getTime()))) throw new Error('CAPABILITY_TIME_INVALID');
+    if (this.resources && !(await this.resources.exists(capability.resource))) throw new Error('RESOURCE_NOT_FOUND');
     await this.store.put(capability);
   }
 }
@@ -119,4 +125,4 @@ export class MysqlCapabilityStore implements CapabilityStore {
   }
 }
 
-export const capabilityService = new CapabilityService(new MysqlCapabilityStore());
+export const capabilityService = new CapabilityService(new MysqlCapabilityStore(), new MysqlResourceRelationStore());

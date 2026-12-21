@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { MysqlResourceRelationStore, ResourceService, canManageResource, canReadResource } from './resource-service.js';
+import {
+  MysqlResourceRelationStore,
+  ResourceService,
+  canManageResource,
+  canReadResource,
+  hasActiveServerRelations,
+} from './resource-service.js';
 import { CapabilityService } from './capability-service.js';
 import type { ActorContext } from '../auth/actor-context.js';
 
@@ -174,6 +180,45 @@ describe('MysqlResourceRelationStore', () => {
     expect(calls.find((sql) => sql.includes('FROM resource_relations'))).toContain('valid_until > ?');
     expect(rolledBack).toBe(true);
     expect(calls.some((sql) => sql.includes('INSERT INTO resource_relations'))).toBe(false);
+  });
+
+  it('filters soft-deleted assets in existsOn, describe, and checks all active server relations (#1188)', async () => {
+    const queries: Array<{ sql: string; values?: unknown[] }> = [];
+    const store = new MysqlResourceRelationStore(() => ({
+      execute: async (sql: string, values?: unknown[]) => {
+        queries.push({ sql, values });
+        return [[]];
+      },
+      getConnection: async () => { throw new Error('unused'); },
+    } as any));
+
+    for (const ref of [
+      { type: 'instance' as const, id: 1 },
+      { type: 'server' as const, id: 2 },
+      { type: 'network_device' as const, id: 3 },
+    ]) {
+      expect(await store.exists(ref)).toBe(false);
+      expect(await store.describe(ref)).toBeNull();
+    }
+    const existsQueries = queries.filter((q) => q.sql.includes("lifecycle_state = 'available'"));
+    const describeQueries = queries.filter((q) => q.sql.includes("lifecycle_state <> 'deleted'"));
+    expect(existsQueries).toHaveLength(3);
+    expect(describeQueries).toHaveLength(3);
+
+    let relSql = '';
+    let relValues: unknown[] | undefined;
+    const active = await hasActiveServerRelations({
+      execute: async (sql: string, values?: unknown[]) => {
+        relSql = sql;
+        relValues = values;
+        return [[{ id: 99 }]];
+      },
+    }, 42);
+    expect(active).toBe(true);
+    expect(relSql).toContain("source_type = 'server'");
+    expect(relSql).toContain("target_type = 'server'");
+    expect(relSql).not.toContain("relation_type = 'runs_on'");
+    expect(relValues).toEqual([42, 42]);
   });
 });
 

@@ -93,4 +93,79 @@ describe('ServerDatabaseService SSH security', () => {
       'ssh.internal.example', 22, null, 'centos', 'password', expect.any(String), null, null, null,
     ]);
   });
+
+  it('#1188 revokes pooled SSH sessions on credential rotation via updateServer and rotateKey, but not on label-only edits', async () => {
+    const sshMod = await import('./ssh-session-pool.js');
+    const revokeSpy = vi.spyOn(sshMod.default, 'revokeSessions').mockReturnValue(1);
+    const prevKey = process.env.ENCRYPTION_KEY;
+    process.env.ENCRYPTION_KEY = prevKey || '0'.repeat(64);
+    try {
+      const serverRow = {
+        id: 15,
+        host: '192.0.2.15',
+        port: 2200,
+        label: 'srv-15',
+        os_type: 'centos',
+        credential_type: 'password',
+        credential_encrypted: '',
+        host_key_fingerprint: null,
+        ssh_trust_mode: null,
+        status: 'online',
+        last_check_at: null,
+        collection_enabled: 1,
+        created_at: new Date(),
+        updated_at: new Date(),
+        hertzbeat_sync_status: 'none',
+      };
+      const conn = {
+        beginTransaction: vi.fn(async () => {}),
+        execute: vi.fn(async (sql: string) => (sql.startsWith('SELECT') ? [[serverRow], []] : [{ affectedRows: 1 }, []])),
+        commit: vi.fn(async () => {}),
+        rollback: vi.fn(async () => {}),
+        release: vi.fn(),
+        destroy: vi.fn(),
+      };
+      vi.mocked(dbConnection.getPool).mockReturnValue({
+        getConnection: vi.fn(async () => conn),
+        execute: vi.fn(async (sql: string) => (sql.startsWith('SELECT') ? [[serverRow], []] : [{ affectedRows: 1 }, []])),
+      } as any);
+
+      // Label-only update must not disrupt active SSH sessions.
+      expect(await serverDatabaseService.updateServer(15, { label: 'srv-15-renamed' })).toEqual({ success: true });
+      expect(revokeSpy).not.toHaveBeenCalled();
+
+      // Credential update revokes old SSH sessions without passing undefined hostKeyFingerprint.
+      expect(await serverDatabaseService.updateServer(15, {
+        credential_username: 'ops',
+        credential_value: 'rotated-secret',
+      })).toEqual({ success: true });
+      expect(revokeSpy).toHaveBeenCalledWith({
+        host: '192.0.2.15',
+        port: 2200,
+        credentialType: 'password',
+      });
+
+      revokeSpy.mockClear();
+      expect(await serverDatabaseService.rotateKey(15, 'password', 'ops', 'rotated-secret-2')).toMatchObject({ success: true });
+      expect(revokeSpy).toHaveBeenCalledWith({
+        host: '192.0.2.15',
+        port: 2200,
+        credentialType: 'password',
+      });
+
+      // Legacy/malformed stored fingerprint falls back to host+port(+credentialType) revocation without throwing.
+      revokeSpy.mockClear();
+      const { revokeServerSshSessions } = await import('./server-database-service.js');
+      revokeServerSshSessions({ host: '192.0.2.15', port: 2200, credential_type: 'key', host_key_fingerprint: 'malformed-fp' });
+      expect(revokeSpy).toHaveBeenCalledWith({
+        host: '192.0.2.15',
+        port: 2200,
+        credentialType: 'key',
+      });
+    } finally {
+      revokeSpy.mockRestore();
+      if (prevKey === undefined) delete process.env.ENCRYPTION_KEY;
+      else process.env.ENCRYPTION_KEY = prevKey;
+    }
+  });
 });

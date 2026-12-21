@@ -80,8 +80,15 @@ describe.skipIf(!enabled)('MAX-607 real capability validity HTTP/MySQL', () => {
       expect(await snapshot()).toEqual(before);
     }
     expect((await call('/api/network-devices/7/capabilities?key=missing')).capabilities).toEqual([]);
-    expect((await call('/api/network-devices/999/capabilities')).capabilities).toEqual([]);
-    mark('#549 effective/expired/null/other states; list,key,generic agree; SQL unchanged; resource isolation');
+    // #1188 F3: non-existent or soft-deleted devices must return 404 rather than empty 200.
+    await call('/api/network-devices/999/capabilities', 404);
+    await call('/api/resources/network_device/999/capabilities/metrics.core', 404);
+    await call('/api/resources/network_device/999/capabilities/metrics.core', 404, { state: 'configured' });
+    await pool.query("INSERT INTO network_devices(id,name,host,lifecycle_state) VALUES(9,'MAX607 soft-deleted fixture','192.0.2.9','deleted')");
+    await call('/api/network-devices/9/capabilities', 404);
+    await call('/api/resources/network_device/9/capabilities/metrics.core', 404);
+    await call('/api/resources/network_device/9/capabilities/metrics.core', 404, { state: 'configured' });
+    mark('#549/#1188 effective/expired/null/other states; list,key,generic agree; SQL unchanged; resource isolation & soft-delete 404');
   });
   it('#550 rejects either invalid date before calling the SQL store and preserves valid dates/null', async () => {
     const put = vi.spyOn(MysqlCapabilityStore.prototype, 'put');

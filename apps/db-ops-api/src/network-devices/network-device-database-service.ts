@@ -244,6 +244,12 @@ export class NetworkDeviceDatabaseService {
         [actorId, id],
       );
       if (!updated?.affectedRows) { await connection.rollback(); return { success: false, error: '网络设备不存在' }; }
+      await connection.execute('DELETE FROM network_device_credentials WHERE device_id = ?', [id]);
+      await connection.execute(
+        `UPDATE resource_capabilities SET state = 'unsupported', reason = 'NETWORK_DEVICE_REMOVED',
+           valid_until = NOW(6) WHERE resource_type = 'network_device' AND resource_id = ?`,
+        [id],
+      );
       await connection.execute('UPDATE report_configs SET enabled = 0 WHERE network_device_id = ? AND enabled = 1', [id]);
       await connection.commit();
       return { success: true };

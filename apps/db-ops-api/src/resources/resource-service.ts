@@ -132,7 +132,10 @@ export class MysqlResourceRelationStore implements ResourceRelationStore {
 
   async existsOn(executor: SqlQueryExecutor, ref: ResourceRef): Promise<boolean> {
     const table = resourceTable(ref.type);
-    const [rows] = await executor.execute(`SELECT id FROM ${table} WHERE id = ? LIMIT 1`, [ref.id]);
+    const [rows] = await executor.execute(
+      `SELECT id FROM ${table} WHERE id = ? AND lifecycle_state = 'available' LIMIT 1`,
+      [ref.id],
+    );
     return (rows as Array<{ id: number }>).length > 0;
   }
 
@@ -201,10 +204,10 @@ export class MysqlResourceRelationStore implements ResourceRelationStore {
 
   async describe(ref: ResourceRef): Promise<ResourceDetail | null> {
     const [rows] = ref.type === 'instance'
-      ? await this.pool().execute<Array<any>>('SELECT id, name, db_type, environment, host, port, status, health_status FROM database_instances WHERE id = ? LIMIT 1', [ref.id])
+      ? await this.pool().execute<Array<any>>("SELECT id, name, db_type, environment, host, port, status, health_status FROM database_instances WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [ref.id])
       : ref.type === 'server'
-        ? await this.pool().execute<Array<any>>('SELECT id, label, host, port, os_type, status, last_check_at, collection_enabled FROM servers WHERE id = ? LIMIT 1', [ref.id])
-        : await this.pool().execute<Array<any>>('SELECT id, name, label, host, site, vendor, model, os_version, status, last_check_at, collection_enabled FROM network_devices WHERE id = ? LIMIT 1', [ref.id]);
+        ? await this.pool().execute<Array<any>>("SELECT id, label, host, port, os_type, status, last_check_at, collection_enabled FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [ref.id])
+        : await this.pool().execute<Array<any>>("SELECT id, name, label, host, site, vendor, model, os_version, status, last_check_at, collection_enabled FROM network_devices WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [ref.id]);
     const row = rows[0];
     if (!row) return null;
     const lastCheckAt = row.last_check_at ? new Date(row.last_check_at).toISOString() : null;
@@ -229,6 +232,21 @@ function resourceTable(type: ResourceRef['type']): string {
     case 'server': return 'servers';
     case 'network_device': return 'network_devices';
   }
+}
+
+/** Single source of truth for blocking server soft-delete when any active relation exists (#1188 P2). */
+export async function hasActiveServerRelations(
+  executor: { execute(sql: string, values?: any[]): Promise<[unknown, unknown?]> },
+  serverId: number,
+): Promise<boolean> {
+  const [rows] = await executor.execute(
+    `SELECT id FROM resource_relations
+     WHERE ((source_type = 'server' AND source_id = ?) OR (target_type = 'server' AND target_id = ?))
+       AND (valid_until IS NULL OR valid_until > NOW(6))
+     LIMIT 1`,
+    [serverId, serverId],
+  );
+  return Array.isArray(rows) && rows.length > 0;
 }
 
 export const resourceService = new ResourceService(new MysqlResourceRelationStore());

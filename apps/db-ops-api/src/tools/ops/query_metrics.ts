@@ -87,7 +87,18 @@ const defaultResourceInventoryReader: ResourceInventoryReader = {
     if (!hasPermission(new Set(live.permissions), 'metric:view') || !canReadResource(live, ref)) {
       throw new PolicyError('RESOURCE_FORBIDDEN', 403);
     }
-    const detail = await resourceService.detail(live, ref);
+    let detail;
+    try {
+      detail = await resourceService.detail(live, ref);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'RESOURCE_NOT_FOUND') {
+        throw new PolicyError('RESOURCE_NOT_FOUND', 404);
+      }
+      if (error instanceof Error && error.message === 'RESOURCE_FORBIDDEN') {
+        throw new PolicyError('RESOURCE_FORBIDDEN', 403);
+      }
+      throw error;
+    }
     if (!detail) {
       throw new PolicyError('RESOURCE_NOT_FOUND', 404);
     }

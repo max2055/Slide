@@ -21,7 +21,7 @@ import { HuaweiAdapter } from './huawei-adapter.js';
 import { SnmpClient, SnmpClientError } from './snmp-client.js';
 import { validateNetworkHost, validatePort, validateSnmpV2Credential, validateSnmpV3Credential, validateSshCredential } from '../resources/network-device-types.js';
 import { capabilityService } from '../resources/capability-service.js';
-import { canManageResource, resourceService } from '../resources/resource-service.js';
+import { canManageResource, canReadResource, resourceService } from '../resources/resource-service.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { authorizeNetworkDeviceTarget } from '../security/network-device-target-policy.js';
@@ -61,7 +61,7 @@ export async function registerNetworkDeviceRoutes(
   const actor = (request: any): ActorContext => request.user as ActorContext;
   const safeNetworkError = (error: unknown): { status: number; error: string } => {
     const code = error instanceof ConfigBackupError ? error.code : error instanceof SnmpClientError ? error.code : error instanceof Error ? error.message : '';
-    if (code === 'NETWORK_DEVICE_NOT_FOUND' || code === 'CONFIG_BACKUP_NOT_FOUND') return { status: 404, error: code };
+    if (code === 'NETWORK_DEVICE_NOT_FOUND' || code === 'CONFIG_BACKUP_NOT_FOUND' || code === 'RESOURCE_NOT_FOUND') return { status: 404, error: code };
     if (code === 'RESOURCE_FORBIDDEN') return { status: 403, error: code };
     if (/^(?:SNMP(?:V2C|V3)?_|SSH_|CONFIG_|NETWORK_DEVICE_|RESOURCE_)[A-Z0-9_]*$/.test(code)) return { status: 400, error: code };
     return { status: 500, error: 'NETWORK_DEVICE_OPERATION_FAILED' };
@@ -202,12 +202,18 @@ export async function registerNetworkDeviceRoutes(
     const id = routeId(request);
     if (id === null) return reply.code(400).send({ error: '资源 ID 无效' });
     try {
+      const currentActor = actor(request);
+      if (!canReadResource(currentActor, { type: 'network_device', id })) {
+        return reply.code(403).send({ error: 'RESOURCE_FORBIDDEN' });
+      }
+      const device = await networkDeviceDatabaseService.getDeviceById(id);
+      if (!device) return reply.code(404).send({ error: '网络设备不存在' });
       const key = typeof (request.query as any)?.key === 'string' ? String((request.query as any).key) : undefined;
       if (key) {
-        const value = await capabilityService.get(actor(request), { type: 'network_device', id }, key);
+        const value = await capabilityService.get(currentActor, { type: 'network_device', id }, key);
         return reply.send({ deviceId: id, capabilities: value ? [serializeCapability(value)] : [] });
       }
-      const values = await capabilityService.list(actor(request), { type: 'network_device', id });
+      const values = await capabilityService.list(currentActor, { type: 'network_device', id });
       return reply.send({ deviceId: id, capabilities: values.map(serializeCapability) });
     } catch (error) {
       const failure = safeNetworkError(error);
