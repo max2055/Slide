@@ -14,6 +14,7 @@ import mysql from 'mysql2/promise';
 import { WebSocket } from 'ws';
 import { ToolRegistry } from '@slide/agent-core';
 import { DirectAdapter } from '../src/adapter/direct-adapter.js';
+import { recordVerifiedCredential } from '../src/auth/chat-credential.js';
 import { dbConnection } from '../src/db-connection.js';
 import { agentRunService, AgentRunService } from '../src/adapter/agent-run-service.js';
 import { MigrationRunner } from '../src/migrations/runner.js';
@@ -33,7 +34,11 @@ const rejectedBody = '正在分析数据库状态……\n'.repeat(20);
 const modelContexts: unknown[] = [];
 let hold: Promise<void> = Promise.resolve();
 let release = () => {};
-const actor = { userId: 74, username: 'fixture', roles: ['viewer'], permissions: [], sessionVersion: 1, instanceScopes: {}, requestId: 'max56' };
+const actor = recordVerifiedCredential(
+  { userId: 74, username: 'fixture', roles: ['viewer'], permissions: ['chat:view', 'chat:send'], sessionVersion: 1, instanceScopes: {}, requestId: 'max56' },
+  'fixture',
+  Math.floor(Date.now() / 1000) + 3600,
+);
 const answer = { content: 'durable answer', finishReason: 'stop', toolCalls: [], usage: {}, shouldExecuteTools: false, hasToolCalls: false };
 async function start() {
   adapter = new DirectAdapter({ workspace, tools: new ToolRegistry(), llmProvider: {
@@ -83,6 +88,14 @@ try {
   process.env.JWT_SECRET_KEY = 'isolated-max56-fixture-secret-long-enough';
   assert.equal(await dbConnection.initialize({ ...config, database }), true);
   await new MigrationRunner(dbConnection.getPool() as unknown as MigrationPool).run();
+  await admin.query(
+    "INSERT INTO users (id, username, password_hash, status, session_version) VALUES (?, ?, 'fixture-not-for-login', 'active', 1)",
+    [actor.userId, actor.username],
+  );
+  await admin.query(
+    "INSERT INTO user_roles (user_id, role_id) SELECT ?, id FROM roles WHERE name = 'admin' LIMIT 1",
+    [actor.userId],
+  );
   let port = await start();
   console.log(JSON.stringify({ pid: process.pid, port, cwd: process.cwd(), command: process.argv.slice(1),
     commit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), database }));
@@ -172,7 +185,7 @@ try {
   // Simulate lost COMMIT acknowledgement after the server committed.
   const session = randomUUID();
   await admin.query('INSERT INTO chat_sessions (session_id, user_id, title) VALUES (?, ?, ?)', [session, actor.userId, 'commit-ack']);
-  const claimed = await agentRunService.claim(actor.userId, session, randomUUID(), randomUUID());
+  const claimed = await agentRunService.claim(actor.userId, session, randomUUID(), randomUUID(), actor);
   const pool = dbConnection.getPool()!;
   const ambiguous = new AgentRunService(() => ({ query: pool.query.bind(pool), getConnection: async () => {
     const connection = await pool.getConnection();
@@ -189,7 +202,7 @@ try {
   console.log('PASS lost commit acknowledgement: replay confirms completed, exactly one durable answer');
 
   // Two independent service instances race to submit the same durable intent.
-  const concurrent = await agentRunService.claim(actor.userId, session, randomUUID(), randomUUID());
+  const concurrent = await agentRunService.claim(actor.userId, session, randomUUID(), randomUUID(), actor);
   const event = { type: 'complete' as const, finalContent: answer.content };
   const results = await Promise.all([
     new AgentRunService().complete(concurrent.run, event),
@@ -198,7 +211,7 @@ try {
   assert.equal(results.every(run => run.state === 'completed'), true);
   const [deduped] = await pool.query<any[]>('SELECT COUNT(*) n FROM chat_messages WHERE message_id = ?', [`run_${concurrent.run.id}_assistant`]);
   assert.equal(deduped[0].n, 1);
-  const cancelled = await agentRunService.claim(actor.userId, session, randomUUID(), randomUUID());
+  const cancelled = await agentRunService.claim(actor.userId, session, randomUUID(), randomUUID(), actor);
   assert.equal(await agentRunService.cancelForActor(cancelled.run.id, actor.userId, session), true);
   assert.equal((await agentRunService.complete(cancelled.run, event)).state, 'cancelled');
   const [absent] = await pool.query<any[]>('SELECT COUNT(*) n FROM chat_messages WHERE message_id = ?', [`run_${cancelled.run.id}_assistant`]);

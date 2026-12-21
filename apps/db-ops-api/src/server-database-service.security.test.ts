@@ -147,21 +147,38 @@ describe('ServerDatabaseService SSH security', () => {
 
       revokeSpy.mockClear();
       expect(await serverDatabaseService.rotateKey(15, 'password', 'ops', 'rotated-secret-2')).toMatchObject({ success: true });
+      expect(conn.beginTransaction).toHaveBeenCalled();
+      expect(conn.execute).toHaveBeenCalledWith(
+        expect.stringContaining('FOR UPDATE'),
+        [15],
+      );
+      expect(conn.commit).toHaveBeenCalled();
       expect(revokeSpy).toHaveBeenCalledWith({
         host: '192.0.2.15',
         port: 2200,
         credentialType: 'password',
       });
 
-      // Legacy/malformed stored fingerprint falls back to host+port(+credentialType) revocation without throwing.
+      // Legacy/malformed stored fingerprint and non-allowlisted credential_type fall back safely without throwing.
       revokeSpy.mockClear();
       const { revokeServerSshSessions } = await import('./server-database-service.js');
-      revokeServerSshSessions({ host: '192.0.2.15', port: 2200, credential_type: 'key', host_key_fingerprint: 'malformed-fp' });
+      revokeServerSshSessions({ host: '192.0.2.15', port: 2200, credential_type: '  key  ', host_key_fingerprint: 'malformed-fp' });
       expect(revokeSpy).toHaveBeenCalledWith({
         host: '192.0.2.15',
         port: 2200,
         credentialType: 'key',
       });
+
+      revokeSpy.mockClear();
+      revokeServerSshSessions({ host: '192.0.2.15', port: 2200, credential_type: 'UNKNOWN' });
+      expect(revokeSpy).toHaveBeenCalledWith({
+        host: '192.0.2.15',
+        port: 2200,
+      });
+
+      // Unexpected pool errors never escape best-effort post-commit revocation.
+      revokeSpy.mockImplementationOnce(() => { throw new Error('pool-revoke-failure'); });
+      expect(revokeServerSshSessions({ host: '192.0.2.15', port: 2200, credential_type: 'key' })).toBe(0);
     } finally {
       revokeSpy.mockRestore();
       if (prevKey === undefined) delete process.env.ENCRYPTION_KEY;

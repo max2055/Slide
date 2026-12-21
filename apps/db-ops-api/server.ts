@@ -1063,8 +1063,9 @@ async function start() {
   fastify.get('/api/resources/:type/:id/capabilities/:key', { preHandler: [verifyToken] }, async (request, reply) => {
     try {
       const { type, id, key } = request.params as { type: 'instance' | 'server' | 'network_device'; id: string; key: string };
-      if (!['instance', 'server', 'network_device'].includes(type) || !Number.isInteger(Number(id)) || !key) return reply.code(400).send({ error: 'Invalid capability reference' });
-      const capability = await capabilityService.get((request as any).user, { type, id: Number(id) }, key);
+      const parsedId = /^[1-9]\d*$/.test(id) ? Number(id) : NaN;
+      if (!['instance', 'server', 'network_device'].includes(type) || !Number.isSafeInteger(parsedId) || !key) return reply.code(400).send({ error: 'Invalid capability reference' });
+      const capability = await capabilityService.get((request as any).user, { type, id: parsedId }, key);
       return reply.send({ capability });
     } catch (error: any) {
       return reply.code(error?.message === 'RESOURCE_FORBIDDEN' || error?.message === 'RESOURCE_NOT_FOUND' ? 404 : 500).send({ error: error?.message || 'Capability lookup failed' });
@@ -1075,9 +1076,10 @@ async function start() {
     try {
       const { type, id, key } = request.params as { type: 'instance' | 'server' | 'network_device'; id: string; key: string };
       const body = request.body as Record<string, unknown>;
-      if (!['instance', 'server', 'network_device'].includes(type) || !Number.isInteger(Number(id)) || !key || typeof body.state !== 'string') return reply.code(400).send({ error: 'Invalid capability payload' });
+      const parsedId = /^[1-9]\d*$/.test(id) ? Number(id) : NaN;
+      if (!['instance', 'server', 'network_device'].includes(type) || !Number.isSafeInteger(parsedId) || !key || typeof body.state !== 'string') return reply.code(400).send({ error: 'Invalid capability payload' });
       await capabilityService.put((request as any).user, {
-        resource: { type, id: Number(id) }, key, state: body.state as any,
+        resource: { type, id: parsedId }, key, state: body.state as any,
         evidence: body.evidence as Record<string, unknown> | undefined, reason: typeof body.reason === 'string' ? body.reason : undefined,
         checkedAt: body.checkedAt ? new Date(String(body.checkedAt)) : new Date(), validUntil: body.validUntil ? new Date(String(body.validUntil)) : null,
       });

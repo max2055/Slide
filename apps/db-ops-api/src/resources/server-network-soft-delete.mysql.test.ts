@@ -80,10 +80,10 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
       `INSERT IGNORE INTO users (id, username, password_hash, status) VALUES (1, 'ops', 'disabled-hash', 'active')`,
     );
     await pool.execute(
-      `INSERT INTO servers (id, host, port, label, os_type, credential_type, credential_encrypted, host_key_fingerprint, collection_enabled,
+      `INSERT INTO servers (id, host, port, label, os_type, credential_type, credential_encrypted, host_key_fingerprint, ssh_trust_mode, collection_enabled,
          hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
          hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_bound_at_ms, hertzbeat_last_error)
-       VALUES (10, '10.10.0.10', 22, 'srv-a', 'rhel', 'key', 'cipher-srv-secret', 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 1,
+       VALUES (10, '10.10.0.10', 22, 'srv-a', 'rhel', 'key', 'cipher-srv-secret', 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'pinned', 1,
          5010, 'linux', 'synced', 'owner-srv-10', '10.10.0.10', 22, 1000, 'old-err')`,
     );
     await pool.execute(
@@ -187,6 +187,12 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
       `UPDATE resource_relations SET valid_until = '2000-01-01 00:00:00.000000'
         WHERE source_type = 'server' AND source_id = 10 AND target_type = 'network_device' AND target_id = 20`,
     );
+    // #1188 review hardening: a zero-width detached future relation (valid_until = valid_from > NOW(6))
+    // left by a soft-deleted instance must NOT block server deletion.
+    await pool.execute(
+      `INSERT INTO resource_relations (source_type, source_id, target_type, target_id, relation_type, provenance, valid_from, valid_until)
+       VALUES ('instance', 999, 'server', 10, 'runs_on', 'test', '2099-01-01 00:00:00.000000', '2099-01-01 00:00:00.000000')`,
+    );
 
     const deleted = await serverDatabaseService.deleteServer(10, 1);
     expect(deleted).toEqual({ success: true });
@@ -230,6 +236,7 @@ describe.skipIf(!enabled)('migration 189 soft-delete tombstones for servers and 
     expect(raw.removal_requested_at).not.toBeNull();
     expect(raw.credential_encrypted).toBe('');
     expect(raw.host_key_fingerprint).toBeNull();
+    expect(raw.ssh_trust_mode).toBeNull();
     expect(raw.collection_enabled).toBe(0);
     expect(raw.hertzbeat_monitor_id).toBeNull();
     expect(raw.hertzbeat_app).toBeNull();
