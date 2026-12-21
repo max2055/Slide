@@ -73,8 +73,27 @@ describe('app-profiles', () => {
     });
     expect(v3.supported).toBe(true);
     expect(v3.value?.params.find((p) => p.field === 'snmpVersion')?.paramValue).toBe('3');
+    expect(v3.value?.params.find((p) => p.field === 'contextName')).toEqual({ field: 'contextName', type: 1, paramValue: null });
+    expect(v3.value?.params.find((p) => p.field === 'community')).toEqual({ field: 'community', type: 1, paramValue: null });
     expect(v3.value?.params.find((p) => p.field === 'authPasswordEncryption')?.paramValue).toBe('0');
     expect(v3.value?.params.find((p) => p.field === 'privPasswordEncryption')?.paramValue).toBe('0');
+
+    const v3AuthNoPriv = buildNetworkMonitorParams({
+      vendor: 'huawei', host: '192.0.2.31', snmpPort: 161,
+      credentials: {
+        protocol: 'snmpv3', username: 'snmpmon', securityLevel: 'authNoPriv',
+        authProtocol: 'SHA', authSecret: 'auth-val-1234',
+      },
+    });
+    expect(v3AuthNoPriv).toEqual({ supported: false, reason: 'HUAWEI_SWITCH_V3_REQUIRES_AUTHPRIV' });
+
+    const v3NoAuth = buildNetworkMonitorParams({
+      vendor: 'huawei', host: '192.0.2.31', snmpPort: 161,
+      credentials: {
+        protocol: 'snmpv3', username: 'snmpmon', securityLevel: 'noAuthNoPriv',
+      },
+    });
+    expect(v3NoAuth).toEqual({ supported: false, reason: 'HUAWEI_SWITCH_V3_REQUIRES_AUTHPRIV' });
 
     const ciscoBad = buildNetworkMonitorParams({
       vendor: 'cisco', host: '192.0.2.32', snmpPort: 161,
@@ -240,5 +259,33 @@ describe('app-profiles', () => {
     );
     expect(byField(noClear).get('authPassphrase')).toEqual({ id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: null });
     expect(byField(noClear).get('privPassphrase')).toEqual({ id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: null });
+
+    // Upgrading an existing v2c monitor that lacked contextName to SNMPv3 clears community to null
+    // and appends contextName: null so HertzBeat does not retain literal ^_^contextName^_^ (#1154).
+    const existingV2WithoutContext = [
+      { id: 1, monitorId: 88, field: 'host', type: 1, paramValue: '192.0.2.1' },
+      { id: 2, monitorId: 88, field: 'port', type: 0, paramValue: '161' },
+      { id: 3, monitorId: 88, field: 'timeout', type: 0, paramValue: '6000' },
+      { id: 4, monitorId: 88, field: 'snmpVersion', type: 1, paramValue: '1' },
+      { id: 5, monitorId: 88, field: 'community', type: 1, paramValue: 'dummy-comm-1' },
+    ];
+    const v3Desired = buildNetworkMonitorParams({
+      vendor: 'huawei',
+      host: '192.0.2.1',
+      snmpPort: 161,
+      credentials: {
+        protocol: 'snmpv3', username: 'dummy-v3-user', securityLevel: 'authPriv',
+        authProtocol: 'SHA', authSecret: 'dummy-auth-val-2', privacyProtocol: 'AES', privacySecret: 'dummy-priv-val-2',
+      },
+    });
+    expect(v3Desired.supported).toBe(true);
+    const upgradedToV3 = mergeMonitorParams(existingV2WithoutContext, v3Desired.value!.params, {
+      updateSecrets: true,
+      clearFields: SNMP_CREDENTIAL_PARAM_FIELDS,
+    });
+    const v3Map = byField(upgradedToV3);
+    expect(v3Map.get('community')).toEqual({ id: 5, monitorId: 88, field: 'community', type: 1, paramValue: null });
+    expect(v3Map.get('contextName')).toEqual({ field: 'contextName', type: 1, paramValue: null });
+    expect(v3Map.get('snmpVersion')).toEqual({ id: 4, monitorId: 88, field: 'snmpVersion', type: 1, paramValue: '3' });
   });
 });

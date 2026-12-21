@@ -177,6 +177,7 @@ describe('instances-page HertzBeat v3 integration', () => {
     expect(formatHertzBeatSyncError('DB_TARGET_DENIED')).toContain('host.docker.internal');
     expect(formatHertzBeatSyncError('MONITOR_UNSUPPORTED_OR_INCOMPLETE')).toContain('不受支持');
     expect(formatHertzBeatSyncError('CREDENTIAL_REQUIRED_FOR_MONITOR')).toContain('缺少可用的监控凭据');
+    expect(formatHertzBeatSyncError('HUAWEI_SWITCH_V3_REQUIRES_AUTHPRIV')).toContain('authPriv');
     expect(formatHertzBeatSyncError('SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES')).toContain('authPriv');
     expect(formatHertzBeatSyncError('HERTZBEAT_ALERT_RULE_CONFIG_INVALID')).toContain('JSON');
   });

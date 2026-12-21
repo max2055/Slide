@@ -83,6 +83,31 @@ describe('HTTP security boundary', () => {
     await fastify.close();
   });
 
+  it('preserves allowlisted SNMP probe 502 codes while masking unknown probe errors (#1154)', async () => {
+    const fastify = Fastify();
+    await registerHttpSecurity(fastify, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
+    fastify.post<{ Params: { code: string } }>('/probe-failure/:code', async (request, reply) =>
+      reply.code(502).send({ success: false, error: request.params.code, stack: 'internal' }));
+    const publicCodes = [
+      'SNMP_TIMEOUT',
+      'SNMP_AUTH_FAILED',
+      'SNMP_RESPONSE_INVALID',
+      'SNMP_TARGET_DENIED',
+      'SNMP_TARGET_POLICY_NOT_CONFIGURED',
+      'SNMP_UNSUPPORTED_SECURITY',
+      'COLLECTION_DISABLED',
+      'RESOURCE_STORE_UNAVAILABLE',
+    ];
+    try {
+      for (const code of [...publicCodes, 'SNMP_INTERNAL_SECRET']) {
+        const response = await fastify.inject({ method: 'POST', url: `/probe-failure/${code}` });
+        expect(response.statusCode).toBe(502);
+        expect(response.json()).toEqual({ error: publicCodes.includes(code) ? code : 'INTERNAL_ERROR' });
+        expect(response.body).not.toContain('internal');
+      }
+    } finally { await fastify.close(); }
+  });
+
   it('preserves only fixed capability evidence refusals and strips storage details', async () => {
     const fastify = Fastify();
     await registerHttpSecurity(fastify, { NODE_ENV: 'test' });
