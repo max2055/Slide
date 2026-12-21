@@ -1258,17 +1258,17 @@
 @media (max-width: 1100px) {
   /* Resource detail pages keep the compact fixed rail visible. Reserve its
      width so investigation links and resource facts remain reachable. */
-  .shell--nav-collapsed:not(.shell--nav-drawer-open):has(instance-detail-page, server-detail, network-device-detail) {
+  .shell--nav-collapsed:not(.shell--nav-drawer-open):has(instance-detail-page, server-detail, network-device-detail, more-monitor-detail-page) {
     grid-template-columns: var(--shell-nav-rail-width) minmax(0, 1fr);
     grid-template-areas: "nav topbar" "nav content";
   }
 
-  :root[data-sidebar-position="right"] .shell--nav-collapsed:not(.shell--nav-drawer-open):has(instance-detail-page, server-detail, network-device-detail) {
+  :root[data-sidebar-position="right"] .shell--nav-collapsed:not(.shell--nav-drawer-open):has(instance-detail-page, server-detail, network-device-detail, more-monitor-detail-page) {
     grid-template-columns: minmax(0, 1fr) var(--shell-nav-rail-width);
     grid-template-areas: "topbar nav" "content nav";
   }
 
-  :root[data-sidebar-position="right"] .shell--nav-collapsed:not(.shell--nav-drawer-open):has(instance-detail-page, server-detail, network-device-detail) .shell-nav {
+  :root[data-sidebar-position="right"] .shell--nav-collapsed:not(.shell--nav-drawer-open):has(instance-detail-page, server-detail, network-device-detail, more-monitor-detail-page) .shell-nav {
     left: auto;
     right: 0;
   }

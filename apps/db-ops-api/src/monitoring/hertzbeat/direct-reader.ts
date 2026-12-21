@@ -167,12 +167,12 @@ function pick(raw: unknown, keys: readonly string[]): Record<string, unknown> {
   return Object.fromEntries(keys.filter((key) => Object.hasOwn(value, key)).map((key) => [key, value[key]]));
 }
 
-function textValue(value: unknown, max: number): string | undefined {
+export function textValue(value: unknown, max: number): string | undefined {
   if (typeof value === 'string' && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value)) return value;
   return undefined;
 }
 
-function formatLocalTime(raw: unknown): string | null {
+export function formatLocalTime(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const parts = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$/u.exec(raw);
   if (!parts) return null;
@@ -183,7 +183,7 @@ function formatLocalTime(raw: unknown): string | null {
     : null;
 }
 
-function displayNumber(raw: unknown, unit?: string | null): number | null {
+export function displayNumber(raw: unknown, unit?: string | null): number | null {
   if (typeof raw !== 'string') return null;
   const value = unit === '%' && raw.endsWith('%') ? raw.slice(0, -1) : raw;
   if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/iu.test(value)) return null;
@@ -191,17 +191,17 @@ function displayNumber(raw: unknown, unit?: string | null): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
-function displayLatestNumber(raw: unknown, unit: string | null): string | number | null {
+export function displayLatestNumber(raw: unknown, unit: string | null): string | number | null {
   const num = displayNumber(raw, unit);
   if (num === null || typeof raw !== 'string') return num;
   return raw.length <= 64 && /^-?\d+(?:\.\d+)?$/u.test(raw) && String(num) !== raw ? raw : num;
 }
 
-function upstreamHistoryRange(range: HertzBeatMetricRange): string {
+export function upstreamHistoryRange(range: HertzBeatMetricRange): string {
   return range.endsWith('d') || range.endsWith('w') ? range.toUpperCase() : range;
 }
 
-function displayDimension(group: NativeGroup, labels: Record<string, unknown>): string | null {
+export function displayDimension(group: NativeGroup, labels: Record<string, unknown>): string | null {
   const values = group.columns
     .filter((column) => column.dimension)
     .map((column) => textValue(labels[column.name], 1024));
@@ -274,11 +274,11 @@ function jdbcValue(raw: unknown, binding: HertzBeatBinding): '' | 'verified' | '
   return target === `${expectedHost}:${binding.monitorPort}/${binding.database}` ? 'verified' : 'configured';
 }
 
-function isSensitiveFieldName(name: string): boolean {
+export function isSensitiveFieldName(name: string): boolean {
   return SENSITIVE_FIELD_SUBSTRING.test(name.replace(/[_-]/gu, '')) || SENSITIVE_FIELD_EXACT.test(name.toLowerCase());
 }
 
-function resolveI18nLabel(raw: unknown): string | undefined {
+export function resolveI18nLabel(raw: unknown): string | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const record = raw as Record<string, unknown>;
   for (const key of ['zh-CN', 'zh_CN', 'en-US', 'en_US', 'en']) {

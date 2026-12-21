@@ -382,7 +382,7 @@ export class SlideApp extends LitElement {
 
   private readonly navigateHandler = (e: Event) => {
     const connectionGeneration = this.connectGeneration;
-    const { tab, id, session, serverId, networkDeviceId, investigationId, editResourceId, alertId, reportId } = (e as CustomEvent).detail;
+    const { tab, id, session, serverId, networkDeviceId, monitorId, returnTo, investigationId, editResourceId, alertId, reportId } = (e as CustomEvent).detail;
     const effectiveServerId = serverId ?? (tab === "server-detail" ? id : undefined);
     const effectiveNetworkDeviceId = networkDeviceId ?? (tab === "network-device-detail" ? id : undefined);
     if (tab) {
@@ -422,6 +422,8 @@ export class SlideApp extends LitElement {
         session,
         serverId: effectiveServerId,
         networkDeviceId: effectiveNetworkDeviceId,
+        monitorId,
+        returnTo,
         investigationId,
         editResourceId,
         alertId,
@@ -429,6 +431,7 @@ export class SlideApp extends LitElement {
       });
       // setTab already created this history entry; enrich it with view context.
       window.history.replaceState({}, "", url);
+      window.dispatchEvent(new CustomEvent('slide-url-sync'));
     }
   };
 
@@ -504,12 +507,12 @@ export class SlideApp extends LitElement {
     // Check URL params for tab navigation
     const urlParams = new URLSearchParams(window.location.search);
     const tabParam = urlParams.get("tab");
-    if (tabParam && ["dashboard", "instances-db", "instance-detail", "alerts", "reports", "events", "llm-config", "health-center", "feedback", "servers", "server-detail", "network-devices", "network-device-detail"].includes(tabParam)) {
+    if (tabParam && ["dashboard", "instances-db", "instance-detail", "alerts", "reports", "events", "llm-config", "health-center", "feedback", "servers", "server-detail", "network-devices", "network-device-detail", "more-monitors", "more-monitor-detail"].includes(tabParam)) {
       const initialId = urlParams.get("id");
       const initialNetworkId = urlParams.get("networkDeviceId") ?? (tabParam === "network-device-detail" ? initialId : null);
       if (tabParam === "server-detail" && initialId) (this as any).serverId = Number(initialId);
       if (tabParam === "network-device-detail" && initialNetworkId) (this as any).networkDeviceId = Number(initialNetworkId);
-      if (tabParam === "instance-detail" || tabParam === "server-detail" || tabParam === "network-device-detail") {
+      if (tabParam === "instance-detail" || tabParam === "server-detail" || tabParam === "network-device-detail" || tabParam === "more-monitor-detail") {
         const url = new URL(location.href);
         url.pathname = pathForTab(tabParam, this.basePath);
         if (url.href !== location.href) history.replaceState(history.state, "", url);
@@ -600,6 +603,8 @@ export class SlideApp extends LitElement {
     const url = new URL(window.location.href);
     const preserveId = url.searchParams.get("id");
     const preserveNetworkId = url.searchParams.get("networkDeviceId") ?? (next === "network-device-detail" ? preserveId : null);
+    const preserveMonitorId = url.searchParams.get("monitorId");
+    const preserveReturnTo = url.searchParams.get("returnTo");
     url.search = "";
     url.searchParams.set("tab", next);
     if (preserveId && (next === "instance-detail" || next === "chat" || next === "server-detail")) {
@@ -608,6 +613,10 @@ export class SlideApp extends LitElement {
     if (preserveNetworkId && next === "network-device-detail") {
       url.searchParams.set("networkDeviceId", preserveNetworkId);
       url.searchParams.delete("id");
+    }
+    if (next === "more-monitor-detail") {
+      if (preserveMonitorId) url.searchParams.set("monitorId", preserveMonitorId);
+      if (preserveReturnTo) url.searchParams.set("returnTo", preserveReturnTo);
     }
     window.history.replaceState({}, "", url);
   }

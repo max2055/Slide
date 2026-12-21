@@ -10,7 +10,7 @@ export const TAB_GROUPS = [
   },
   {
     label: "resources",
-    tabs: ["dashboard", "network-devices", "servers", "instances-db"],
+    tabs: ["dashboard", "network-devices", "servers", "instances-db", "more-monitors"],
   },
   {
     label: "operations",
@@ -49,6 +49,8 @@ export type Tab =
   | "server-detail"
   | "network-devices"
   | "network-device-detail"
+  | "more-monitors"
+  | "more-monitor-detail"
   | "alerts"
   | "schema"
   | "indexes"
@@ -80,6 +82,8 @@ const TAB_PATHS: Record<Tab, string> = {
   "server-detail": "/server-detail",
   "network-devices": "/network-devices",
   "network-device-detail": "/network-device-detail",
+  "more-monitors": "/more-monitors",
+  "more-monitor-detail": "/more-monitor-detail",
   sessions: "/sessions",
   chat: "/chat",
   attention: "/attention",
@@ -145,6 +149,8 @@ export const TAB_REQUIRED_PERMISSIONS: Partial<Record<Tab, string>> = {
   'servers': 'servers:view',
   'network-devices': 'network_devices:view',
   'network-device-detail': 'network_devices:view',
+  'more-monitors': 'metric:view',
+  'more-monitor-detail': 'metric:view',
   'sql-console': 'instance:query',
   'schema': 'schema:view',
   'approval': 'approval:view',
@@ -276,6 +282,9 @@ export function iconForTab(tab: Tab): IconName {
     case "network-devices":
     case "network-device-detail":
       return "globe";
+    case "more-monitors":
+    case "more-monitor-detail":
+      return "monitor";
     case "alerts":
       return "bell";
     case "schema":

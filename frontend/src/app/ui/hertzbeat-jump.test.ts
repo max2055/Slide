@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildHertzBeatJumpPath,
+  buildHertzBeatTargetJumpPath,
   isHertzBeatJumpPath,
   normalizeJumpBasePath,
+  parseHertzBeatJumpTarget,
   parseHertzBeatMonitorId,
 } from './hertzbeat-jump-path.js';
 import { runHertzBeatJump } from './hertzbeat-jump.js';
@@ -77,6 +79,18 @@ describe('hertzbeat-jump-path', () => {
     expect(buildHertzBeatJumpPath(42, 'javascript:alert(1)', '/ops')).toBe('/ops/hertzbeat-jump?monitorId=42');
     expect(buildHertzBeatJumpPath(42, null)).toBe('/hertzbeat-jump?monitorId=42');
   });
+
+  it('validates and builds allowlisted target=monitors jump paths', () => {
+    expect(parseHertzBeatJumpTarget('monitors')).toBe('monitors');
+    for (const bad of [null, '', 'monitor', '/monitors', 'alerts', 'admin']) {
+      expect(parseHertzBeatJumpTarget(bad), `raw=${String(bad)}`).toBeNull();
+    }
+    expect(buildHertzBeatTargetJumpPath('monitors', 'http://localhost:1157/')).toBe(
+      '/hertzbeat-jump?target=monitors&expectedOrigin=http%3A%2F%2Flocalhost%3A1157',
+    );
+    expect(buildHertzBeatTargetJumpPath('monitors', 'javascript:alert(1)', '/ops')).toBe('/ops/hertzbeat-jump?target=monitors');
+    expect(buildHertzBeatTargetJumpPath('monitors', null)).toBe('/hertzbeat-jump?target=monitors');
+  });
 });
 
 describe('runHertzBeatJump', () => {
@@ -125,8 +139,23 @@ describe('runHertzBeatJump', () => {
     expect(navigate.mock.calls[0][0]).toBe('https://hb.internal:1157/slide-sso.html?next=%2Fmonitors%2F202#t=tok-2');
   });
 
-  it('rejects invalid monitorId or invalid expectedOrigin before issuing any request', async () => {
-    for (const search of ['', '?monitorId=abc', '?monitorId=0', '?monitorId=1&expectedOrigin=javascript:alert(1)']) {
+  it('rejects invalid monitorId, invalid target, mutually exclusive params, arbitrary next, or invalid expectedOrigin before issuing any request', async () => {
+    for (const search of [
+      '',
+      '?monitorId=abc',
+      '?monitorId=0',
+      '?monitorId=1&expectedOrigin=javascript:alert(1)',
+      '?target=other',
+      '?target=/monitors',
+      '?monitorId=42&target=monitors',
+      '?next=/monitors',
+      '?target=monitors&next=/evil',
+      '?monitorId=42&next=/monitors',
+      '?target=monitors&target=evil',
+      '?monitorId=42&monitorId=99',
+      '?target=monitors&foo=bar',
+      '?monitorId=42&expectedOrigin=http%3A%2F%2Fa&expectedOrigin=http%3A%2F%2Fb',
+    ]) {
       const win = makeFakeWindow(search);
       const fetchFn = vi.fn();
       const navigate = vi.fn();
@@ -135,6 +164,25 @@ describe('runHertzBeatJump', () => {
       expect(navigate, search).not.toHaveBeenCalled();
       expect(win.document.querySelector('[role="alert"]')?.textContent).toContain('参数无效');
     }
+  });
+
+  it('supports target=monitors for both SSO bridge navigation and direct fallback', async () => {
+    const winSso = makeFakeWindow('?target=monitors&expectedOrigin=http%3A%2F%2Flocalhost%3A1157');
+    const navSso = vi.fn();
+    await runHertzBeatJump(winSso, {
+      fetchFn: vi.fn(async () => jsonResponse({ token: 'tok-m', uiOrigin: 'http://localhost:1157' })),
+      navigate: navSso,
+    });
+    expect(navSso).toHaveBeenCalledWith('http://localhost:1157/slide-sso.html?next=%2Fmonitors#t=tok-m');
+
+    const winFallback = makeFakeWindow('?target=monitors');
+    const navFallback = vi.fn();
+    await runHertzBeatJump(winFallback, {
+      fetchFn: vi.fn(async () => jsonResponse({ error: 'HERTZBEAT_SSO_BRIDGE_UNAVAILABLE' }, 409)),
+      fetchCapabilities: vi.fn(async () => okCaps('http://localhost:1157')),
+      navigate: navFallback,
+    });
+    expect(navFallback).toHaveBeenCalledWith('http://localhost:1157/monitors');
   });
 
   it('blocks navigation and never leaks mintedOrigin or navigates to expectedOrigin on mismatch', async () => {

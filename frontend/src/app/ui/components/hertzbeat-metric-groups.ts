@@ -38,6 +38,7 @@ export type HertzBeatMetricGroupFetchResult =
       time: number | null;
       staleAfterMs?: number | null;
       rows: readonly HertzBeatMetricGroupRow[];
+      truncated?: boolean;
       catalogChanged?: false;
     }
   | {
@@ -63,6 +64,7 @@ interface GroupRuntimeState {
   time: number | null;
   staleAfterMs: number | null;
   rows: readonly HertzBeatMetricGroupRow[];
+  truncated?: boolean;
   reason?: string;
   catalogStale?: boolean;
 }
@@ -625,6 +627,7 @@ export class HertzbeatMetricGroups extends LitElement {
         time: typeof result.time === 'number' && Number.isFinite(result.time) ? result.time : null,
         staleAfterMs: typeof result.staleAfterMs === 'number' && Number.isFinite(result.staleAfterMs) ? result.staleAfterMs : null,
         rows: Array.isArray(result.rows) ? result.rows : [],
+        ...(result.truncated === true ? { truncated: true } : {}),
       };
       this.groupStates = { ...this.groupStates, [groupId]: next };
       this.reportSampleTime();
@@ -806,6 +809,7 @@ export class HertzbeatMetricGroups extends LitElement {
           <h3 class="group-title" id=${headingId}>${group.label}</h3>
           <div class="group-meta">
             ${isMultiRow && entry ? html`<span>${entry.rows.length} 条记录</span>` : nothing}
+            ${entry?.truncated ? html`<app-badge variant="warn">已截断（仅展示前 ${entry.rows.length} 条）</app-badge>` : nothing}
             ${timeText ? html`<span class="group-time">${timeText}</span>` : nothing}
             ${badge}
           </div>

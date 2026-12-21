@@ -5,7 +5,11 @@ import {
   safeHttpOrigin,
   type HertzBeatCapabilitiesState,
 } from './components/hertzbeat-resource-helpers.js';
-import { normalizeJumpBasePath, parseHertzBeatMonitorId } from './hertzbeat-jump-path.js';
+import {
+  normalizeJumpBasePath,
+  parseHertzBeatJumpTarget,
+  parseHertzBeatMonitorId,
+} from './hertzbeat-jump-path.js';
 
 export interface HertzBeatJumpDeps {
   fetchFn?: typeof authFetch;
@@ -42,7 +46,7 @@ function createJumpView(doc: Document, homePath: string, onReload: () => void) {
 
   const detailEl = doc.createElement('p');
   detailEl.className = 'hb-jump-detail';
-  detailEl.textContent = '正在验证会话并打开监控详情，请稍候。';
+  detailEl.textContent = '正在验证会话并打开 HertzBeat 监控页面，请稍候。';
 
   card.append(titleEl, detailEl);
   shell.appendChild(card);
@@ -76,7 +80,7 @@ function createJumpView(doc: Document, homePath: string, onReload: () => void) {
 
 function buildSsoBridgeUrl(
   origin: string,
-  monitorId: number,
+  nextPath: string,
   data: { token: string; refreshToken?: unknown; user?: unknown },
 ): string {
   const hash = new URLSearchParams();
@@ -87,8 +91,7 @@ function buildSsoBridgeUrl(
   if (data.user && typeof data.user === 'object' && !Array.isArray(data.user)) {
     hash.set('u', JSON.stringify(data.user));
   }
-  const next = `/monitors/${monitorId}`;
-  return `${origin}/slide-sso.html?next=${encodeURIComponent(next)}#${hash.toString()}`;
+  return `${origin}/slide-sso.html?next=${encodeURIComponent(nextPath)}#${hash.toString()}`;
 }
 
 /**
@@ -115,11 +118,33 @@ export async function runHertzBeatJump(win: Window, deps: HertzBeatJumpDeps = {}
   const { showError } = createJumpView(doc, homePath, reload);
 
   const params = new URLSearchParams(win.location.search);
-  const monitorId = parseHertzBeatMonitorId(params.get('monitorId'));
+  const allowedKeys = new Set(['monitorId', 'target', 'expectedOrigin']);
+  const seenCounts = new Map<string, number>();
+  let hasInvalidQueryKey = false;
+  for (const [key] of params.entries()) {
+    if (!allowedKeys.has(key)) {
+      hasInvalidQueryKey = true;
+      break;
+    }
+    const nextCount = (seenCounts.get(key) ?? 0) + 1;
+    seenCounts.set(key, nextCount);
+    if (nextCount > 1) {
+      hasInvalidQueryKey = true;
+      break;
+    }
+  }
+  const rawMonitorId = params.get('monitorId');
+  const rawTarget = params.get('target');
+  const monitorId = parseHertzBeatMonitorId(rawMonitorId);
+  const target = parseHertzBeatJumpTarget(rawTarget);
   const rawExpected = params.get('expectedOrigin');
   const expectedOrigin = rawExpected === null ? null : safeHttpOrigin(rawExpected);
-  if (!monitorId || (rawExpected !== null && !expectedOrigin)) {
-    showError('监控跳转参数无效', '请返回 Slide 资源详情页重新点击打开。');
+  const hasBoth = rawMonitorId !== null && rawTarget !== null;
+  const nextPath = !hasInvalidQueryKey && !hasBoth
+    ? (monitorId ? `/monitors/${monitorId}` : target === 'monitors' ? '/monitors' : null)
+    : null;
+  if (!nextPath || (rawExpected !== null && !expectedOrigin)) {
+    showError('监控跳转参数无效', '请返回 Slide 页面重新点击打开。');
     return;
   }
 
@@ -160,14 +185,14 @@ export async function runHertzBeatJump(win: Window, deps: HertzBeatJumpDeps = {}
           return;
         }
         if (body && typeof body.token === 'string' && body.token) {
-          navigate(buildSsoBridgeUrl(mintedOrigin, monitorId, {
+          navigate(buildSsoBridgeUrl(mintedOrigin, nextPath, {
             token: body.token,
             refreshToken: body.refreshToken,
             user: body.user,
           }));
           return;
         }
-        navigate(`${mintedOrigin}/monitors/${monitorId}`);
+        navigate(`${mintedOrigin}${nextPath}`);
         return;
       }
     }
@@ -188,7 +213,7 @@ export async function runHertzBeatJump(win: Window, deps: HertzBeatJumpDeps = {}
         mismatchMessage();
         return;
       }
-      navigate(`${fallbackOrigin}/monitors/${monitorId}`);
+      navigate(`${fallbackOrigin}${nextPath}`);
       return;
     }
 

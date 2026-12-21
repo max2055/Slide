@@ -31,10 +31,20 @@ export interface HertzBeatSsoSession {
 
 export interface HertzBeatSummaryEntry {
   app: string;
+  category?: string;
   size?: number;
   availableSize?: number;
   unAvailableSize?: number;
   unManageSize?: number;
+}
+
+export interface HertzBeatMonitorPage {
+  content: HertzBeatMonitorRecord[];
+  totalElements: number;
+  totalPages: number;
+  number: number;
+  size: number;
+  last: boolean;
 }
 
 export interface HertzBeatMonitorRecord {
@@ -428,6 +438,80 @@ export class HertzBeatClient {
       data: {
         ...detail,
         params: Array.isArray(detail.params) ? detail.params : [],
+      },
+    };
+  }
+
+  /**
+   * Reads a single page from `GET /api/monitors` without accepting an upstream `search` parameter
+   * (prevents side-channel oracle queries against unredacted upstream `instance` fields).
+   */
+  async listMonitorsPage(
+    options: {
+      app?: string;
+      status?: number;
+      pageIndex?: number;
+      pageSize?: number;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<HertzBeatResult<HertzBeatMonitorPage>> {
+    const pageIndex = typeof options.pageIndex === 'number' && Number.isInteger(options.pageIndex) && options.pageIndex >= 0
+      ? options.pageIndex
+      : 0;
+    const pageSize = typeof options.pageSize === 'number' && Number.isInteger(options.pageSize) && options.pageSize >= 1
+      ? Math.min(100, options.pageSize)
+      : 20;
+    const query: Record<string, string> = {
+      pageIndex: String(pageIndex),
+      pageSize: String(pageSize),
+      sort: 'id',
+      order: 'desc',
+    };
+    if (options.app !== undefined) query.app = options.app;
+    if (options.status !== undefined && Number.isInteger(options.status)) {
+      query.status = String(options.status);
+    }
+    const res = await this.requestEnvelope<unknown>('/api/monitors', { query, signal });
+    if (res.kind !== 'found') return res;
+    if (Array.isArray(res.data)) {
+      const content = res.data.filter((entry): entry is HertzBeatMonitorRecord => Boolean(entry && typeof entry === 'object'));
+      return {
+        kind: 'found',
+        data: {
+          content,
+          totalElements: content.length,
+          totalPages: content.length > 0 ? 1 : 0,
+          number: pageIndex,
+          size: pageSize,
+          last: true,
+        },
+      };
+    }
+    const page = res.data && typeof res.data === 'object' ? res.data as Record<string, unknown> : null;
+    if (!page || !Array.isArray(page.content)) {
+      return { kind: 'upstream_unavailable', reason: 'MONITORS_PAGE_INVALID' };
+    }
+    const content = page.content.filter((entry): entry is HertzBeatMonitorRecord => Boolean(entry && typeof entry === 'object'));
+    const totalElements = typeof page.totalElements === 'number' && Number.isSafeInteger(page.totalElements) && page.totalElements >= 0
+      ? page.totalElements
+      : content.length;
+    const size = typeof page.size === 'number' && Number.isInteger(page.size) && page.size > 0 ? page.size : pageSize;
+    const number = typeof page.number === 'number' && Number.isInteger(page.number) && page.number >= 0 ? page.number : pageIndex;
+    const totalPages = typeof page.totalPages === 'number' && Number.isInteger(page.totalPages) && page.totalPages >= 0
+      ? page.totalPages
+      : (totalElements === 0 ? 0 : Math.ceil(totalElements / size));
+    const last = typeof page.last === 'boolean'
+      ? page.last
+      : (totalPages > 0 ? number + 1 >= totalPages : content.length < size);
+    return {
+      kind: 'found',
+      data: {
+        content,
+        totalElements,
+        totalPages,
+        number,
+        size,
+        last,
       },
     };
   }

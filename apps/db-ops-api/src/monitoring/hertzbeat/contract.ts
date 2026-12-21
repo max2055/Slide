@@ -189,6 +189,7 @@ const groupLatest = Type.Object({
     dimension: nullableString,
     values: Type.Array(sampleCell),
   }, strict)),
+  truncated: Type.Optional(Type.Boolean()),
 }, strict);
 
 const metricHistory = Type.Object({
@@ -218,3 +219,87 @@ export type HertzBeatGroupLatest = Static<typeof groupLatest>;
 export type HertzBeatDisplayGroup = Static<typeof nativeDisplayGroup>;
 export type HertzBeatMetricHistory = Static<typeof metricHistory>;
 export type HertzBeatMetricRange = Static<typeof relativeRange>;
+
+const nonNegInt = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+
+export const Tier2MonitorLabelSchema = Type.Object({
+  key: Type.String({ minLength: 1, maxLength: 64 }),
+  value: Type.String({ maxLength: 128 }),
+}, strict);
+
+export const Tier2MonitorItemSchema = Type.Object({
+  id: timestamp,
+  name: Type.String({ maxLength: 120 }),
+  app: Type.String({ minLength: 1, maxLength: 64 }),
+  category: Type.String({ minLength: 1, maxLength: 64 }),
+  instance: Type.Union([Type.String({ maxLength: 200 }), Type.Null()]),
+  status: monitorTaskState,
+  intervals: Type.Union([Type.Integer({ minimum: 1, maximum: 2147483647 }), Type.Null()]),
+  labels: Type.Array(Tier2MonitorLabelSchema, { maxItems: 32 }),
+  updatedAt: monitorLocalTime,
+}, { ...strict, $id: 'HertzBeatTier2MonitorItem' });
+
+export const HertzBeatTier2CategorySummarySchema = Type.Object({
+  category: Type.String({ minLength: 1, maxLength: 64 }),
+  total: nonNegInt,
+  available: nonNegInt,
+  unavailable: nonNegInt,
+  paused: nonNegInt,
+}, strict);
+
+export const HertzBeatTier2AppSummarySchema = Type.Object({
+  app: Type.String({ minLength: 1, maxLength: 64 }),
+  category: Type.String({ minLength: 1, maxLength: 64 }),
+  total: nonNegInt,
+  available: nonNegInt,
+  unavailable: nonNegInt,
+  paused: nonNegInt,
+}, strict);
+
+export const HertzBeatTier2SummarySchema = Type.Object({
+  configured: Type.Boolean(),
+  total: nonNegInt,
+  available: nonNegInt,
+  unavailable: nonNegInt,
+  paused: nonNegInt,
+  categories: Type.Array(HertzBeatTier2CategorySummarySchema),
+  apps: Type.Array(HertzBeatTier2AppSummarySchema),
+}, { ...strict, $id: 'HertzBeatTier2Summary' });
+
+export const HertzBeatTier2MonitorListSchema = Type.Object({
+  configured: Type.Boolean(),
+  items: Type.Array(Tier2MonitorItemSchema),
+  total: nonNegInt,
+  page: nonNegInt,
+  pageSize: Type.Integer({ minimum: 1, maximum: 50 }),
+  truncated: Type.Boolean(),
+}, { ...strict, $id: 'HertzBeatTier2MonitorList' });
+
+export const HertzBeatTier2MonitorMetricsSchema = Type.Object({
+  source: Type.Literal('hertzbeat'),
+  profileVersion: Type.Literal(1),
+  monitor: Tier2MonitorItemSchema,
+  groups: Type.Array(nativeDisplayGroup),
+  catalogRevision,
+}, { ...strict, $id: 'HertzBeatTier2MonitorMetrics' });
+
+export const HertzBeatTier2MetricQuerySchema = Type.Object({
+  operation: Type.Literal('latest-group'),
+  metricId,
+  catalogRevision: Type.Optional(catalogRevision),
+}, { ...strict, $id: 'HertzBeatTier2MetricQuery' });
+
+export const HertzBeatTier2MetricResultSchema = Type.Object({
+  code: Type.Literal(0),
+  data: groupLatest,
+}, { ...strict, $id: 'HertzBeatTier2MetricResult' });
+
+export type Tier2MonitorLabel = Static<typeof Tier2MonitorLabelSchema>;
+export type Tier2MonitorItem = Static<typeof Tier2MonitorItemSchema>;
+export type HertzBeatTier2CategorySummary = Static<typeof HertzBeatTier2CategorySummarySchema>;
+export type HertzBeatTier2AppSummary = Static<typeof HertzBeatTier2AppSummarySchema>;
+export type HertzBeatTier2Summary = Static<typeof HertzBeatTier2SummarySchema>;
+export type HertzBeatTier2MonitorList = Static<typeof HertzBeatTier2MonitorListSchema>;
+export type HertzBeatTier2MonitorMetrics = Static<typeof HertzBeatTier2MonitorMetricsSchema>;
+export type HertzBeatTier2MetricQuery = Static<typeof HertzBeatTier2MetricQuerySchema>;
+export type HertzBeatTier2MetricResult = Static<typeof HertzBeatTier2MetricResultSchema>;

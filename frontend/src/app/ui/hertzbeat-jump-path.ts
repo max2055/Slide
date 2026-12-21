@@ -39,3 +39,30 @@ export function buildHertzBeatJumpPath(
   }
   return `${path}?${params.toString()}`;
 }
+
+export type HertzBeatJumpTarget = 'monitors';
+
+export function parseHertzBeatJumpTarget(raw: string | null): HertzBeatJumpTarget | null {
+  return raw === 'monitors' ? 'monitors' : null;
+}
+
+export function buildHertzBeatTargetJumpPath(
+  target: HertzBeatJumpTarget,
+  expectedOrigin?: string | null,
+  basePath?: string,
+): string {
+  const base = normalizeJumpBasePath(basePath);
+  const path = base ? `${base}${HERTZBEAT_JUMP_PATH}` : HERTZBEAT_JUMP_PATH;
+  const params = new URLSearchParams({ target });
+  if (expectedOrigin) {
+    try {
+      const parsed = new URL(expectedOrigin.trim());
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password && parsed.origin !== 'null') {
+        params.set('expectedOrigin', parsed.origin);
+      }
+    } catch {
+      // Omit invalid origin; the jump route always resolves the target origin from the server.
+    }
+  }
+  return `${path}?${params.toString()}`;
+}
