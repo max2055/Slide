@@ -512,6 +512,46 @@ describe('actor tool policy', () => {
     expect(canActorDiscoverTool(actor(['admin'], ['ai:execute']), tool({ name: 'execute_code' }))).toBe(true);
   });
 
+  it('enforces OR permissions and rejects service and resource-bounded actors for query_tier2_monitor', () => {
+    const tier2Tool = tool({ name: 'query_tier2_monitor' });
+    for (const allowedActor of [
+      actor(['viewer'], ['metric:view']),
+      actor(['viewer'], ['config:view']),
+      actor(['viewer'], ['admin:*']),
+      actor(['admin'], []),
+    ]) {
+      expect(canActorDiscoverTool(allowedActor, tier2Tool)).toBe(true);
+      expect(decideToolPolicy(allowedActor, tier2Tool, { mode: 'summary' })).toMatchObject({
+        allow: true,
+        reasonCode: 'ALLOW',
+      });
+    }
+
+    const networkOperator = actor(['network-operator'], ['alert:view', 'network_devices:view']);
+    expect(canActorDiscoverTool(networkOperator, tier2Tool)).toBe(false);
+    expect(decideToolPolicy(networkOperator, tier2Tool, { mode: 'summary' })).toMatchObject({
+      allow: false,
+      reasonCode: 'MISSING_PERMISSION',
+    });
+
+    const serviceActor = { ...actor(['admin'], ['admin:*']), principalKind: 'service' as const };
+    expect(canActorDiscoverTool(serviceActor, tier2Tool)).toBe(false);
+    expect(decideToolPolicy(serviceActor, tier2Tool, { mode: 'summary' })).toMatchObject({
+      allow: false,
+      reasonCode: 'SERVICE_ACTOR_DENIED',
+    });
+
+    const boundedActor = {
+      ...actor(['viewer'], ['metric:view']),
+      resourceBoundary: { instanceIds: [1], serverIds: [], networkDeviceIds: [] },
+    };
+    expect(canActorDiscoverTool(boundedActor, tier2Tool)).toBe(false);
+    expect(decideToolPolicy(boundedActor, tier2Tool, { mode: 'summary' })).toMatchObject({
+      allow: false,
+      reasonCode: 'RESOURCE_BOUNDARY_DENIED',
+    });
+  });
+
   it('fails closed for tools without operator-owned security metadata', () => {
     const decision = decideToolPolicy(actor(['admin']), tool({ name: 'unclassified_tool' }), {});
     expect(decision).toMatchObject({

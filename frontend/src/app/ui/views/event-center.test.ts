@@ -244,6 +244,78 @@ describe("event center navigation", () => {
     expect(detail.textContent).not.toContain('发起调查');
   });
 
+  it('renders Tier 2 alerts with monitor detail and HertzBeat SSO jump links while hiding investigation launch', async () => {
+    const tier2Alert = {
+      ...external(41, 'Redis 连接数过高', 20_000),
+      resource: { type: 'tier2_monitor', id: 501, app: 'redis' },
+      sourceHref: 'https://hb.internal/monitors/501',
+      investigationBlock: 'tier2',
+    };
+    vi.spyOn(api, 'authFetch').mockImplementation(async (path) => {
+      if (path === `${base}/alert/41`) return Response.json(tier2Alert);
+      return normalized([tier2Alert]);
+    });
+
+    // List row shows sanitized Tier 2 resource label
+    const listPage = await renderAt('/events?view=active', ['alert:view', 'metric:view', 'chat:view']);
+    const listRoot = listPage.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
+    await vi.waitFor(() => expect(listRoot.querySelector('[data-event-key="hertzbeat:alert:41"]')?.textContent).toBe('Redis 连接数过高'));
+    expect(listRoot.textContent).toContain('redis #501');
+
+    // Detail view hides 「发起调查」 and renders 「查看监控」 + 「在 HertzBeat 中查看」
+    document.body.replaceChildren();
+    const detailPage = await renderAt('/events?view=active&hertzbeat=alert%3A41', ['alert:view', 'metric:view', 'chat:view']);
+    const detailRoot = detailPage.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
+    await vi.waitFor(() => expect(detailRoot.querySelector('h2')?.textContent).toBe('Redis 连接数过高'));
+    expect(detailRoot.textContent).not.toContain('发起调查');
+    const monitorLink = detailRoot.querySelector<HTMLAnchorElement>('.actions a.btn-primary');
+    expect(monitorLink?.textContent).toBe('查看监控');
+    const monitorUrl = new URL(monitorLink!.getAttribute('href')!, location.origin);
+    expect(monitorUrl.pathname).toBe('/more-monitor-detail');
+    expect(monitorUrl.searchParams.get('monitorId')).toBe('501');
+    expect(monitorUrl.searchParams.get('returnTo')).toBe('/events?view=active&hertzbeat=alert%3A41');
+
+    const hbJumpLink = detailRoot.querySelector<HTMLAnchorElement>('.actions a.btn');
+    expect(hbJumpLink?.textContent).toBe('在 HertzBeat 中查看');
+    expect(hbJumpLink?.getAttribute('target')).toBe('_blank');
+    expect(hbJumpLink?.getAttribute('rel')).toBe('noopener noreferrer');
+    const jumpUrl = new URL(hbJumpLink!.getAttribute('href')!, location.origin);
+    expect(jumpUrl.pathname).toBe('/hertzbeat-jump');
+    expect(jumpUrl.searchParams.get('monitorId')).toBe('501');
+    expect(jumpUrl.searchParams.get('expectedOrigin')).toBe('https://hb.internal');
+
+    // When sourceHref is omitted, external jump link is omitted while 「查看监控」 remains
+    document.body.replaceChildren();
+    vi.spyOn(api, 'authFetch').mockResolvedValue(Response.json({
+      ...tier2Alert,
+      sourceHref: undefined,
+      investigationId: 'stale-should-not-render',
+      investigationStatus: 'running',
+    }));
+    const noOriginPage = await renderAt('/events?view=active&hertzbeat=alert%3A41', ['alert:view', 'metric:view', 'chat:view']);
+    const noOriginRoot = noOriginPage.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
+    await vi.waitFor(() => expect(noOriginRoot.querySelector('.actions a.btn-primary')?.textContent).toBe('查看监控'));
+    expect(noOriginRoot.querySelector('.actions a.btn')).toBeNull();
+    expect(noOriginRoot.textContent).not.toContain('调查中');
+
+    // Subpath deployment preserves basePath on monitor link and strips basePath in returnTo
+    document.body.replaceChildren();
+    (window as unknown as { __SLIDE_CONTROL_UI_BASE_PATH__?: string }).__SLIDE_CONTROL_UI_BASE_PATH__ = '/slide';
+    try {
+      vi.spyOn(api, 'authFetch').mockResolvedValue(Response.json(tier2Alert));
+      const subpathPage = await renderAt('/slide/events?view=active&hertzbeat=alert%3A41', ['alert:view', 'metric:view']);
+      const subpathRoot = subpathPage.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
+      await vi.waitFor(() => expect(subpathRoot.querySelector('.actions a.btn-primary')?.textContent).toBe('查看监控'));
+      const subMonitorUrl = new URL(subpathRoot.querySelector<HTMLAnchorElement>('.actions a.btn-primary')!.getAttribute('href')!, location.origin);
+      expect(subMonitorUrl.pathname).toBe('/slide/more-monitor-detail');
+      expect(subMonitorUrl.searchParams.get('returnTo')).toBe('/events?view=active&hertzbeat=alert%3A41');
+      const subJumpUrl = new URL(subpathRoot.querySelector<HTMLAnchorElement>('.actions a.btn')!.getAttribute('href')!, location.origin);
+      expect(subJumpUrl.pathname).toBe('/slide/hertzbeat-jump');
+    } finally {
+      delete (window as unknown as { __SLIDE_CONTROL_UI_BASE_PATH__?: string }).__SLIDE_CONTROL_UI_BASE_PATH__;
+    }
+  });
+
   it('puts alert state and investigation beside the title and only shows relevant times', async () => {
     const alert = { ...external(26, '实例连接总数', 30_000), investigationId: 'example', investigationStatus: 'succeeded' };
     const fetch = vi.spyOn(api, 'authFetch').mockImplementation(async () => Response.json(alert));

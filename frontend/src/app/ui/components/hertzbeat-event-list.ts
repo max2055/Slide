@@ -8,6 +8,9 @@ import { workspaceReturnTo } from '../workbench-routing.ts';
 import { navigateWorkbenchLink } from '../workbench-position.ts';
 import { safeDashboardReturn } from '../views/dashboard-model.js';
 import { resourceDetailUrl } from './resource-investigation-links.js';
+import { safeHttpOrigin } from './hertzbeat-resource-helpers.js';
+import { buildHertzBeatJumpPath } from '../hertzbeat-jump-path.js';
+import { inferBasePath } from '../app-settings.ts';
 import {
   hertzBeatEventsPath, hertzBeatEventUrl, hertzBeatResourceLabel, hertzBeatStatuses, hertzBeatSyncNotice,
   initialEventCursor, monitoringEventTitle, readEventFeed, readHertzBeatEventPage, type EventFeedRow, type EventKind,
@@ -244,7 +247,8 @@ export class HertzBeatEventList extends LitElement {
   }
 
   private investigationLink(record: HertzBeatEvent) {
-    if (!record.investigationId || record.investigationBlock === 'platform' || record.resource?.type === 'platform') return '—';
+    if (!record.investigationId || record.investigationBlock === 'platform' || record.investigationBlock === 'tier2'
+      || record.resource?.type === 'platform' || record.resource?.type === 'tier2_monitor') return '—';
     const href = workbench(record.investigationId);
     return html`<a class="record-link action-link" href=${href} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, href)}>查看调查</a>
       ${this.investigationProgress(record)}`;
@@ -316,8 +320,31 @@ export class HertzBeatEventList extends LitElement {
     </div>`;
   }
 
+  private tier2MonitorHref(monitorId: number): string | null {
+    if (!Number.isSafeInteger(monitorId) || monitorId <= 0) return null;
+    const basePath = inferBasePath();
+    const rawPathname = basePath && location.pathname.startsWith(`${basePath}/`)
+      ? location.pathname.slice(basePath.length)
+      : location.pathname;
+    const params = new URLSearchParams({ monitorId: String(monitorId) });
+    const returnTo = workspaceReturnTo(rawPathname + location.search);
+    if (returnTo) params.set('returnTo', returnTo);
+    return `${basePath}/more-monitor-detail?${params.toString()}`;
+  }
+
+  private tier2JumpHref(detail: HertzBeatEvent): string | null {
+    if (detail.resource?.type !== 'tier2_monitor' || !detail.sourceHref) return null;
+    if (!Number.isSafeInteger(detail.resource.id) || detail.resource.id <= 0) return null;
+    const origin = safeHttpOrigin(detail.sourceHref);
+    if (!origin) return null;
+    return buildHertzBeatJumpPath(detail.resource.id, origin, inferBasePath());
+  }
+
   private renderDetail(detail: HertzBeatEvent) {
     const resource = detail.resource;
+    const isTier2 = detail.investigationBlock === 'tier2' || resource?.type === 'tier2_monitor';
+    const tier2Href = resource?.type === 'tier2_monitor' ? this.tier2MonitorHref(resource.id) : null;
+    const tier2ExternalHref = this.tier2JumpHref(detail);
     const investigationBlocked = detail.investigationBlock === 'resource_limit' || detail.investigationBlock === 'snapshot_limit';
     return html`<app-card class="event-record">
         <div slot="header" class="record-header">
@@ -327,16 +354,22 @@ export class HertzBeatEventList extends LitElement {
             ${detail.severity ? html`<app-badge variant=${detail.severity === 'emergency' ? 'danger' : alertLevelVariant(detail.severity)}>${severityText[detail.severity]}</app-badge>` : nothing}
           </div>
           <div class="actions">
-          ${this.investigationProgress(detail)}
+          ${!isTier2 ? this.investigationProgress(detail) : nothing}
           ${detail.investigationBlock === 'platform' ? html`<a class="btn-primary" href="/health?view=observations">查看平台诊断</a>` : nothing}
-          ${detail.investigationId ? html`<a class="btn-primary" href=${workbench(detail.investigationId)}>查看调查</a>`
-            : this.canInvestigate && !detail.investigationBlock ? html`<button class="btn-primary" ?disabled=${this.launching || Boolean(this.error || this.investigationError)}
+          ${isTier2 && tier2Href ? html`<a class="btn-primary" href=${tier2Href}>查看监控</a>` : nothing}
+          ${isTier2 && tier2ExternalHref ? html`<a class="btn" href=${tier2ExternalHref} target="_blank" rel="noopener noreferrer">在 HertzBeat 中查看</a>` : nothing}
+          ${!isTier2 && detail.investigationId ? html`<a class="btn-primary" href=${workbench(detail.investigationId)}>查看调查</a>`
+            : !isTier2 && this.canInvestigate && !detail.investigationBlock ? html`<button class="btn-primary" ?disabled=${this.launching || Boolean(this.error || this.investigationError)}
               @click=${() => void this.openInvestigation(detail)}>${this.launching ? '正在发起…' : '发起调查'}</button>` : nothing}
           </div>
         </div>
         <dl class="facts">
           ${resource ? html`<div><dt>资源</dt><dd>${resource.type === 'platform' ? hertzBeatResourceLabel(resource)
-            : html`<a class="record-link" href=${resourceDetailUrl(resource.type, resource.id)}>${hertzBeatResourceLabel(resource)}</a>`}</dd></div>` : nothing}
+            : resource.type === 'tier2_monitor' && tier2Href
+              ? html`<a class="record-link" href=${tier2Href}>${hertzBeatResourceLabel(resource)}</a>`
+              : resource.type !== 'tier2_monitor'
+                ? html`<a class="record-link" href=${resourceDetailUrl(resource.type, resource.id)}>${hertzBeatResourceLabel(resource)}</a>`
+                : hertzBeatResourceLabel(resource)}</dd></div>` : nothing}
           <div><dt>开始时间</dt><dd>${timeCell(detail.startedAt)}</dd></div>
           ${detail.endedAt !== null ? html`<div><dt>恢复时间</dt><dd>${timeCell(detail.endedAt)}</dd></div>` : nothing}
         </dl>

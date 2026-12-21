@@ -186,6 +186,7 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
   }
 
   return async function launch(actor: ActorContext, profile: EventProfile, reload: (connection: TransactionConnection) => Promise<EventProfile>) {
+    if (profile.item.investigationBlock === 'tier2') throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
     if (!profile.members.length || !canReadEvent(actor, 'chat:view')) throw hidden();
     if (eventInvestigationBlock(profile.members)) throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
     const keys = linkKeys(options.sourceId, profile, actor);
@@ -194,6 +195,9 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
 
     return bridge.storeFor(actor).transaction(async (connection, append) => {
       const current = await reload(connection);
+      if (current.item.investigationBlock === 'tier2' || !current.members.length) {
+        throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
+      }
       if (!current.snapshotKey.equals(profile.snapshotKey)) throw new InvestigationStoreError('VERSION_CONFLICT');
       await connection.execute(`INSERT INTO hertzbeat_alert_investigations
         (source_id, kind, event_id, member_snapshot_hash, owner_id) VALUES (?, ?, ?, ?, ?)

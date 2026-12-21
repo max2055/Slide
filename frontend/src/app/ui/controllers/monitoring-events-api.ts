@@ -24,14 +24,14 @@ export interface HertzBeatEvent {
   startedAt: number;
   endedAt: number | null;
   lastSeenAt: number;
-  resource: { type: ResourceType | 'platform'; id: number } | null;
+  resource: { type: ResourceType | 'platform'; id: number } | { type: 'tier2_monitor'; id: number; app?: string } | null;
   severity: 'emergency' | 'critical' | 'warning' | 'info' | null;
   members?: HertzBeatEvent[];
   memberCount?: number;
   sourceHref?: string;
   investigationId?: string;
   investigationStatus?: string;
-  investigationBlock?: 'resource_limit' | 'snapshot_limit' | 'platform';
+  investigationBlock?: 'resource_limit' | 'snapshot_limit' | 'platform' | 'tier2';
   mappingIssue?: 'monitor_unverified' | 'binding_changed' | 'rule_unmapped';
   upstreamId?: number;
   ruleId?: number | null;
@@ -62,8 +62,12 @@ export function hertzBeatSyncNotice(
 }
 
 const targets = { instance: '数据库', server: '服务器', network_device: '网络设备', platform: 'Slide 平台' };
-export const hertzBeatResourceLabel = (resource: HertzBeatEvent['resource']) =>
-  resource ? resource.type === 'platform' ? targets.platform : `${targets[resource.type]} #${resource.id}` : '—';
+export const hertzBeatResourceLabel = (resource: HertzBeatEvent['resource']) => {
+  if (!resource) return '—';
+  if (resource.type === 'platform') return targets.platform;
+  if (resource.type === 'tier2_monitor') return `${resource.app ?? '通用监控'} #${resource.id}`;
+  return `${targets[resource.type]} #${resource.id}`;
+};
 export const hertzBeatStatuses: Record<HertzBeatEvent['status'], string> = {
   firing: '告警中', resolved: '已恢复', unknown: '待核对', pending: '待核对',
 };

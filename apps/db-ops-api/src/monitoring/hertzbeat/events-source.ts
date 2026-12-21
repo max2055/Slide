@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto';
 import { Value } from '@sinclair/typebox/value';
 import { Type } from '@sinclair/typebox';
 import type { HertzBeatBinding } from './bindings.js';
+import { isSafeHertzBeatAppName } from './client.js';
 import { findHertzBeatAlertMetric, type MetricDefinition } from './metric-catalog.js';
 import type { HertzBeatReader } from './transport.js';
 import { readHertzBeatPlatformBindings, type HertzBeatPlatformBinding } from './platform-alerts.js';
+import { sanitizeTier2DisplayText } from './tier2-redaction.js';
 
 export type EventKind = 'alert' | 'group';
 export type SourceStatus = 'firing' | 'resolved' | 'unknown';
@@ -29,6 +31,10 @@ export interface SourceAlert extends SourceOccurrence {
   sourceStatus: SourceStatus;
   severity: Severity | null;
   ruleId: number | null;
+  monitorId: number | null;
+  app: string | null;
+  appLabel: string | null;
+  alertName: string | null;
   instance: string | null;
   monitorLabel: string | null;
   dimensions: Readonly<Record<string, string>>;
@@ -63,15 +69,31 @@ function alert(value: unknown, now: number): SourceAlert | null {
   const end = timestamp(row.endAt, now);
   const validActiveAt = activeAt && activeAt >= startedAt ? activeAt : null;
   const sourceStatus = row.status === 'firing' || row.status === 'resolved' ? row.status : 'unknown';
+  const monitorLabel = labels && Object.hasOwn(labels, '__monitor_id__')
+    ? typeof labels.__monitor_id__ === 'string' ? labels.__monitor_id__ : '' : null;
+  const monitorId = monitorLabel !== null && /^[1-9]\d{0,15}$/.test(monitorLabel)
+    ? positive(Number(monitorLabel))
+    : null;
+  const appLabel = labels && Object.hasOwn(labels, '__app__')
+    ? typeof labels.__app__ === 'string' ? labels.__app__ : ''
+    : null;
+  const rawApp = appLabel !== null ? appLabel.trim().toLowerCase() : '';
+  const app = rawApp && isSafeHertzBeatAppName(rawApp) ? rawApp : null;
+  const cleanAlertName = typeof labels?.alertname === 'string'
+    ? sanitizeTier2DisplayText(labels.alertname, 128)
+    : '';
   return {
     upstreamId, startedAt, fingerprint: row.fingerprint, sourceStatus,
     activeAt: validActiveAt,
     endedAt: sourceStatus === 'resolved' && end && end >= (validActiveAt ?? startedAt) ? end : null,
     severity: allowedSeverities.find(severity => severity === labels?.severity) ?? null,
     ruleId: typeof labels?.defineid === 'string' && /^[1-9]\d{0,15}$/.test(labels.defineid) ? positive(Number(labels.defineid)) : null,
+    monitorId,
+    app,
+    appLabel,
+    alertName: cleanAlertName || null,
     instance: safeText(labels?.instance, 100) ? labels.instance : null,
-    monitorLabel: labels && Object.hasOwn(labels, '__monitor_id__')
-      ? typeof labels.__monitor_id__ === 'string' ? labels.__monitor_id__ : '' : null,
+    monitorLabel,
     dimensions: Object.fromEntries(['db_name', 'state', 'mounted', 'descr', 'ifIndex'].flatMap(key => {
       const value = labels?.[key];
       return safeText(value, 1024) ? [[key, value]] : [];

@@ -31,7 +31,7 @@ const RETAINED_MONITOR_FIELDS = [
   'id', 'app', 'instance', 'intervals', 'status', 'scheduleType', 'scrape', 'type', 'jobId', 'gmtCreate', 'gmtUpdate',
 ] as const;
 const RETAINED_PARAMS = new Set(['host', 'port', 'database', 'enableSshTunnel', 'useProxy', 'contextName', 'url']);
-const RETAINED_ALERT_LABELS = ['defineid', 'instance', 'severity', 'alertname', 'db_name', 'state', 'mounted', 'descr', 'ifIndex', '__monitor_id__'] as const;
+const RETAINED_ALERT_LABELS = ['defineid', 'instance', 'severity', 'alertname', 'db_name', 'state', 'mounted', 'descr', 'ifIndex', '__monitor_id__', '__app__'] as const;
 const RETAINED_NATIVE_ALERTS = ['id', 'fingerprint', 'status', 'startAt', 'activeAt', 'endAt'] as const;
 const DAY_MS = 24 * 60 * 60_000;
 const RAW_HISTORY_LIMIT = 20_000;
@@ -234,7 +234,10 @@ function projectAlert(raw: unknown): Record<string, unknown> {
     ...pick(raw, RETAINED_NATIVE_ALERTS),
     labels: Object.fromEntries(Object.entries(labels).flatMap(([key, value]) => {
       const text = textValue(value, 240);
-      return text === undefined ? (key === '__monitor_id__' ? [[key, 'invalid']] : []) : [[key, text]];
+      if (text !== undefined) return [[key, text]];
+      if (key === '__monitor_id__') return [[key, 'invalid']];
+      if (key === '__app__') return [[key, '!invalid']];
+      return [];
     })),
   };
 }

@@ -1,6 +1,4 @@
 import { createHash } from 'node:crypto';
-import { redactJsonSensitiveValues } from '@slide/agent-core/tool-stream';
-import { redactSensitiveText } from '../../security/log-redaction.js';
 import { ALLOWED_HERTZBEAT_APP_SET } from './app-profiles.js';
 import {
   isSafeHertzBeatAppName,
@@ -25,16 +23,32 @@ import {
   APP_DEFINE_CACHE_TTL_MS,
   createDirectHertzBeatReaderCache,
   displayLatestNumber,
+  displayNumber,
   formatLocalTime,
   getCachedMonitorDetail,
   isSensitiveFieldName,
   resolveI18nLabel,
   textValue,
+  upstreamHistoryRange,
   type DirectHertzBeatReaderCache,
 } from './direct-reader.js';
+import { hertzBeatMetricRanges, type HertzBeatMetricRange } from './contract.js';
 import { availability, staleAfterMs, uniqueDimensions } from './metrics.js';
+import { readHertzBeatPlatformBindings } from './platform-alerts.js';
 import { hertzBeatRuntime, type ActiveHertzBeatRuntime, type HertzBeatRuntimeManager } from './runtime.js';
+import {
+  COMPACT_SENSITIVE_CORE_RE,
+  CONTROL_CHARS_RE,
+  SENSITIVE_KV_TOKENS,
+  isSensitiveKeyToken,
+  isSensitiveTier2LabelKey,
+  sanitizeTier2DisplayText,
+  sanitizeTier2Instance,
+  tokenizeKeyName,
+} from './tier2-redaction.js';
 import { object } from './transport.js';
+
+export { isSensitiveTier2LabelKey, sanitizeTier2DisplayText, sanitizeTier2Instance };
 
 export const TIER2_SUMMARY_CACHE_TTL_MS = 15_000;
 export const TIER2_LIST_CACHE_TTL_MS = 12_000;
@@ -52,63 +66,10 @@ const MAX_DEFINE_COLUMNS = 96;
 
 const SAFE_CATEGORY_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,63}$/u;
 const SAFE_RAW_DEFINE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/u;
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/gu;
+const HAS_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/u;
 
-const COMPACT_SENSITIVE_CORE_RE = /password|passwd|passphrase|credential|secret|token|apikey|accesskey|privatekey|secretkey|clientsecret|subscriptionkey|subscription|authorization|cookie|community|webhook|connectionstring|connstr|bearer|sessionid|sessionkey|signature/iu;
-const COMPACT_SENSITIVE_LABEL_EXTRA_RE = /private|pem|ssh|cert|dsn|url|uri|session/iu;
 const COMPACT_SENSITIVE_FIELD_EXTRA_RE = /sqltext|sqlfulltext|digesttext|sqlquery|querytext|command|cmdline|argv|processargs|statementtext|payload|authentication|authstring|pem|ssh/iu;
-
-const SENSITIVE_KV_TOKENS = new Set(['pwd', 'pass', 'jwt', 'dsn', 'auth', 'sig', 'cert', 'bearer', 'salt', 'hash']);
 const SENSITIVE_FIELD_EXTRA_TOKENS = new Set(['sql', 'query', 'cmd', 'command', 'statement']);
-const SENSITIVE_LABEL_EXTRA_TOKENS = new Set(['url', 'uri', 'session', 'private', 'pem', 'ssh']);
-const BENIGN_KEY_SUFFIX_TOKENS = new Set(['name', 'count', 'size', 'space', 'type', 'ttl', 'hits', 'misses', 'evicted', 'expired']);
-
-const URL_TOKEN_RE = /(?:jdbc:[a-z0-9+.-]+:(?:[a-z0-9+.-]+:)?(?:\/\/)?|[a-z][a-z0-9+.-]*:\/\/)[^\s"'<>]+/giu;
-const JDBC_USERINFO_RE = /(jdbc:[a-z0-9+.-]+:(?:[a-z0-9+.-]+:)?)(?!\/\/)([^\s:@][^?\s#]*\/[^?\s#]*|[^\s:@][^?\s#]*:[^?\s#]+)@/giu;
-const SCHEME_USERINFO_RE = /:\/\/[^/\s?#;]*@/gu;
-const BARE_USERINFO_RE = /(?:^|(?<=[\s=,(]))(?!(?:https?|jdbc|redis|rediss|mongodb(?:\+srv)?|amqp|amqps|postgres|postgresql|mysql|ftp|ftps|ssh|tcp|udp|ws|wss):)(?:[^\s/@=,("']*):(?:[^\s/,)"']*)@(?=[a-zA-Z0-9\[])/giu;
-const RELATIVE_PATH_QUERY_RE = /(\/[^\s"'<>?#]*)\?[^\s"'<>#]+/gu;
-const BASIC_AUTH_RE = /\b(Basic\s+)[A-Za-z0-9+/=_-]{4,}/giu;
-const BARE_JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/gu;
-const KV_PAIR_RE = /(^|[\s,&({;?\[])([a-zA-Z0-9_.:-]{1,64})(\s*[=:]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\]|[^\s&#;,\]}"']+)/gu;
-const SENSITIVE_KV_KEY_MATCHER = { test: (key: string) => isSensitiveKvKey(key) } as unknown as RegExp;
-
-function tokenizeKeyName(rawKey: string): string[] {
-  return rawKey
-    .replace(/([a-z0-9])([A-Z])/gu, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1 $2')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/u)
-    .filter(Boolean);
-}
-
-function isSensitiveKeyToken(tokens: readonly string[]): boolean {
-  if (!tokens.includes('key')) return false;
-  if (tokens.length > 1 && BENIGN_KEY_SUFFIX_TOKENS.has(tokens[tokens.length - 1])) {
-    return false;
-  }
-  return true;
-}
-
-function isSensitiveKvKey(rawKey: string): boolean {
-  const compact = rawKey.replace(/[_.:-]/gu, '').toLowerCase();
-  if (!compact) return false;
-  if (COMPACT_SENSITIVE_CORE_RE.test(compact)) return true;
-  const tokens = tokenizeKeyName(rawKey);
-  if (tokens.some((tok) => SENSITIVE_KV_TOKENS.has(tok))) return true;
-  return isSensitiveKeyToken(tokens);
-}
-
-export function isSensitiveTier2LabelKey(rawKey: string): boolean {
-  const trimmed = rawKey.replace(CONTROL_CHARS_RE, '').trim();
-  if (!trimmed) return true;
-  if (trimmed.toLowerCase() === 'slide_owner') return true;
-  const compact = trimmed.replace(/[_.:-]/gu, '').toLowerCase();
-  if (COMPACT_SENSITIVE_CORE_RE.test(compact) || COMPACT_SENSITIVE_LABEL_EXTRA_RE.test(compact)) return true;
-  const tokens = tokenizeKeyName(trimmed);
-  if (tokens.some((tok) => SENSITIVE_KV_TOKENS.has(tok) || SENSITIVE_LABEL_EXTRA_TOKENS.has(tok))) return true;
-  return tokens.includes('key');
-}
 
 export function isSensitiveTier2FieldName(rawField: string): boolean {
   if (isSensitiveFieldName(rawField)) return true;
@@ -173,6 +134,7 @@ export interface ListTier2MonitorsOptions {
   keyword?: string;
   page?: number;
   pageSize?: number;
+  offset?: number;
 }
 
 function isPositiveSafeId(value: unknown): value is number {
@@ -190,90 +152,6 @@ export function normalizeTier2Category(raw: unknown): string {
     return 'other';
   }
   return lowered;
-}
-
-function sanitizeUrlToken(token: string): string {
-  let cleaned = token
-    .replace(SCHEME_USERINFO_RE, '://')
-    .replace(JDBC_USERINFO_RE, '$1');
-  const cutIdx = cleaned.search(/[?#;]/u);
-  if (cutIdx >= 0) {
-    cleaned = cleaned.slice(0, cutIdx);
-  }
-  return cleaned;
-}
-
-function redactSemicolonSegments(text: string): string {
-  if (!text.includes(';') || !text.includes('=')) return text;
-  return text
-    .split(';')
-    .map((segment) => {
-      const match = /^(\s*)([a-zA-Z0-9_.:-]{1,64})(\s*=\s*)(.+)$/u.exec(segment);
-      if (!match) return segment;
-      const [, leading, key, sep, value] = match;
-      if (!isSensitiveKvKey(key)) return segment;
-      if (value.trim() === '[REDACTED]') return segment;
-      return `${leading}${key}${sep}[REDACTED]`;
-    })
-    .join(';');
-}
-
-/**
- * Deny-by-default text sanitizer for all Tier 2 user-visible fields (`name`,
- * `labels[].value`, and text metric cells):
- * - Strips ASCII control chars.
- * - Strips URL/JDBC userinfo segments (including `,`/`;` inside JDBC passwords) and bare `:secret@` / `user:secret@` prefixes.
- * - Strips the entire `?query`, `#fragment`, and JDBC `;attr=val` tail from URL/JDBC tokens and relative-path queries.
- * - Redacts JSON, ODBC `;`-delimited, and quoted/unquoted key-value secrets via normalized key stems,
- *   plus standalone Basic auth credentials, bare JWTs, and `redactSensitiveText`.
- */
-export function sanitizeTier2DisplayText(raw: unknown, maxLen: number): string {
-  if (typeof raw !== 'string') return '';
-  let text = raw.replace(CONTROL_CHARS_RE, '').trim();
-  if (!text) return '';
-
-  text = text.replace(URL_TOKEN_RE, (token) => sanitizeUrlToken(token));
-  text = text.replace(SCHEME_USERINFO_RE, '://');
-  text = text.replace(JDBC_USERINFO_RE, '$1');
-  text = text.replace(BARE_USERINFO_RE, '');
-  text = text.replace(RELATIVE_PATH_QUERY_RE, '$1');
-
-  text = text.replace(BASIC_AUTH_RE, '$1[REDACTED]');
-  text = text.replace(BARE_JWT_RE, '[REDACTED]');
-
-  text = redactJsonSensitiveValues(text, SENSITIVE_KV_KEY_MATCHER);
-
-  text = redactSemicolonSegments(text);
-
-  text = text.replace(KV_PAIR_RE, (full, prefix: string, key: string, sep: string, val: string) => {
-    if (!isSensitiveKvKey(key)) return full;
-    if (val === '[REDACTED]' || val === '"[REDACTED]"' || val === "'[REDACTED]'") return full;
-    if (val.startsWith('"') && val.endsWith('"')) return `${prefix}${key}${sep}"[REDACTED]"`;
-    if (val.startsWith("'") && val.endsWith("'")) return `${prefix}${key}${sep}'[REDACTED]'`;
-    return `${prefix}${key}${sep}[REDACTED]`;
-  });
-
-  text = redactSensitiveText(text).trim();
-  return text.length > maxLen ? text.slice(0, maxLen) : text;
-}
-
-/**
- * Stricter deny-by-default sanitizer for `monitor.instance`: strips any URL/JDBC/bare userinfo
- * first, then truncates unconditionally at the first `?`, `#`, or `;` even when no scheme is present.
- */
-export function sanitizeTier2Instance(raw: unknown, maxLen: number): string {
-  if (typeof raw !== 'string') return '';
-  let text = raw.replace(CONTROL_CHARS_RE, '').trim();
-  if (!text) return '';
-  text = text.replace(URL_TOKEN_RE, (token) => sanitizeUrlToken(token));
-  text = text.replace(SCHEME_USERINFO_RE, '://');
-  text = text.replace(JDBC_USERINFO_RE, '$1');
-  text = text.replace(BARE_USERINFO_RE, '');
-  const cutIdx = text.search(/[?#;]/u);
-  if (cutIdx >= 0) {
-    text = text.slice(0, cutIdx);
-  }
-  return sanitizeTier2DisplayText(text, maxLen);
 }
 
 export function sanitizeTier2Labels(raw: unknown): Tier2MonitorLabel[] {
@@ -499,6 +377,71 @@ export interface Tier2RuntimeSource {
   onChange?(listener: () => void): () => void;
 }
 
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function rebuildSummaryFromApps(apps: readonly HertzBeatTier2AppSummary[]): HertzBeatTier2Summary {
+  const sortedApps = [...apps]
+    .filter((entry) => entry.total > 0)
+    .sort((a, b) => b.total - a.total || a.app.localeCompare(b.app));
+  const categoryMap = new Map<string, HertzBeatTier2CategorySummary>();
+  let total = 0;
+  let available = 0;
+  let unavailable = 0;
+  let paused = 0;
+  for (const appEntry of sortedApps) {
+    total += appEntry.total;
+    available += appEntry.available;
+    unavailable += appEntry.unavailable;
+    paused += appEntry.paused;
+    const cat = categoryMap.get(appEntry.category);
+    if (cat) {
+      cat.total += appEntry.total;
+      cat.available += appEntry.available;
+      cat.unavailable += appEntry.unavailable;
+      cat.paused += appEntry.paused;
+    } else {
+      categoryMap.set(appEntry.category, {
+        category: appEntry.category,
+        total: appEntry.total,
+        available: appEntry.available,
+        unavailable: appEntry.unavailable,
+        paused: appEntry.paused,
+      });
+    }
+  }
+  const categories = [...categoryMap.values()].sort((a, b) => b.total - a.total || a.category.localeCompare(b.category));
+  return {
+    configured: true,
+    total,
+    available,
+    unavailable,
+    paused,
+    categories,
+    apps: sortedApps,
+  };
+}
+
 export class HertzBeatTier2Service {
   private cacheGeneration = 0;
   private readonly summaryCache = new Map<string, TtlEntry<HertzBeatTier2Summary>>();
@@ -512,11 +455,21 @@ export class HertzBeatTier2Service {
   constructor(
     private readonly runtime: Tier2RuntimeSource = hertzBeatRuntime as HertzBeatRuntimeManager,
     private readonly now: () => number = Date.now,
+    private readonly env: NodeJS.ProcessEnv = process.env,
   ) {
     this.fallbackReadCache = createDirectHertzBeatReaderCache();
     this.runtime.onChange?.(() => {
       this.clearCaches();
     });
+  }
+
+  private resolvePlatformProbeMonitorIds(sourceId: string): ReadonlySet<number> {
+    try {
+      const bindings = readHertzBeatPlatformBindings(sourceId, this.env);
+      return new Set(bindings.map((binding) => binding.monitorId));
+    } catch {
+      throw new Tier2ActionError(503, 'HERTZBEAT_CONFIG_UNAVAILABLE');
+    }
   }
 
   clearCaches(): void {
@@ -555,7 +508,12 @@ export class HertzBeatTier2Service {
     return active as ActiveHertzBeatRuntime & { client: HertzBeatClient };
   }
 
-  private async readSummaryFromRuntime(active: ActiveHertzBeatRuntime & { client: HertzBeatClient }): Promise<HertzBeatTier2Summary> {
+  private async readSummaryFromRuntime(
+    active: ActiveHertzBeatRuntime & { client: HertzBeatClient },
+    signal?: AbortSignal,
+  ): Promise<HertzBeatTier2Summary> {
+    signal?.throwIfAborted();
+    const platformIds = this.resolvePlatformProbeMonitorIds(active.sourceId);
     const key = active.sourceId;
     const currentTime = this.now();
     const cached = this.summaryCache.get(key);
@@ -570,7 +528,33 @@ export class HertzBeatTier2Service {
       pending = (async () => {
         const res = await active.client.summary();
         if (res.kind !== 'found') throw mapUpstreamFailure(res);
-        const summary = buildTier2Summary(res.data.apps);
+        let summary = buildTier2Summary(res.data.apps);
+        if (platformIds.size > 0 && summary.apps.some((entry) => entry.app === 'website')) {
+          const websiteEntry = summary.apps.find((entry) => entry.app === 'website')!;
+          const websiteSnap = await this.getScannedSnapshot(
+            active,
+            new Map([['website', websiteEntry.category]]),
+            platformIds,
+            'website',
+            undefined,
+          );
+          let available = 0;
+          let unavailable = 0;
+          let paused = 0;
+          for (const item of websiteSnap.items) {
+            if (item.status === 'up') available += 1;
+            else if (item.status === 'down') unavailable += 1;
+            else if (item.status === 'paused') paused += 1;
+          }
+          const adjustedApps = summary.apps.flatMap((entry) => {
+            if (entry.app !== 'website') return [entry];
+            const total = websiteSnap.items.length;
+            return total > 0
+              ? [{ app: 'website', category: entry.category, total, available, unavailable, paused }]
+              : [];
+          });
+          summary = rebuildSummaryFromApps(adjustedApps);
+        }
         if (this.cacheGeneration === generation) {
           this.summaryCache.set(key, { value: summary, expiresAt: this.now() + TIER2_SUMMARY_CACHE_TTL_MS });
         }
@@ -583,13 +567,15 @@ export class HertzBeatTier2Service {
       this.summaryInFlight.set(key, pending);
       void pending.catch(() => undefined);
     }
-    return pending;
+    return awaitWithAbort(pending, signal);
   }
 
   private async resolveDefine(
     active: ActiveHertzBeatRuntime & { client: HertzBeatClient },
     app: string,
+    signal?: AbortSignal,
   ): Promise<Tier2ParsedDefine> {
+    signal?.throwIfAborted();
     if (!isSafeHertzBeatAppName(app)) {
       throw new Tier2ActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
     }
@@ -623,15 +609,18 @@ export class HertzBeatTier2Service {
       this.defineInFlight.set(cacheKey, pending);
       void pending.catch(() => undefined);
     }
-    return pending;
+    return awaitWithAbort(pending, signal);
   }
 
   private async getScannedSnapshot(
     active: ActiveHertzBeatRuntime & { client: HertzBeatClient },
     categoryByApp: ReadonlyMap<string, string>,
+    platformIds: ReadonlySet<number>,
     app?: string,
     statusCode?: number,
+    signal?: AbortSignal,
   ): Promise<ListSnapshot> {
+    signal?.throwIfAborted();
     const cacheKey = `${active.sourceId}|${app ?? '*'}|${statusCode ?? '*'}`;
     const currentTime = this.now();
     const cached = this.listCache.get(cacheKey);
@@ -656,9 +645,10 @@ export class HertzBeatTier2Service {
           });
           if (res.kind !== 'found') throw mapUpstreamFailure(res);
           for (const raw of res.data.content) {
+            if (app !== undefined && raw.app !== app) continue;
             const category = categoryByApp.get(raw.app) ?? 'other';
             const projected = projectTier2MonitorItem(raw, category);
-            if (!projected || seenIds.has(projected.id)) continue;
+            if (!projected || platformIds.has(projected.id) || seenIds.has(projected.id)) continue;
             seenIds.add(projected.id);
             items.push(projected);
           }
@@ -686,15 +676,21 @@ export class HertzBeatTier2Service {
       this.listInFlight.set(cacheKey, pending);
       void pending.catch(() => undefined);
     }
-    return pending;
+    return awaitWithAbort(pending, signal);
   }
 
   private async fetchTier2MonitorDetail(
     active: ActiveHertzBeatRuntime & { client: HertzBeatClient },
     monitorId: number,
+    signal?: AbortSignal,
   ): Promise<HertzBeatMonitorDetail> {
+    signal?.throwIfAborted();
+    const platformIds = this.resolvePlatformProbeMonitorIds(active.sourceId);
+    if (platformIds.has(monitorId)) {
+      throw new Tier2ActionError(404, 'MONITOR_NOT_FOUND');
+    }
     const cache = active.readCache ?? this.fallbackReadCache;
-    const res = await getCachedMonitorDetail(active.client, monitorId, { cache, now: this.now });
+    const res = await awaitWithAbort(getCachedMonitorDetail(active.client, monitorId, { cache, now: this.now }), signal);
     if (res.kind !== 'found') throw mapUpstreamFailure(res, true);
     const app = res.data.monitor?.app;
     if (typeof app !== 'string') {
@@ -709,7 +705,8 @@ export class HertzBeatTier2Service {
     return res.data;
   }
 
-  async getSummary(): Promise<HertzBeatTier2Summary> {
+  async getSummary(signal?: AbortSignal): Promise<HertzBeatTier2Summary> {
+    signal?.throwIfAborted();
     const active = await this.resolveActiveRuntime();
     if (!active?.client) {
       return {
@@ -722,10 +719,11 @@ export class HertzBeatTier2Service {
         apps: [],
       };
     }
-    return this.readSummaryFromRuntime(active as ActiveHertzBeatRuntime & { client: HertzBeatClient });
+    return this.readSummaryFromRuntime(active as ActiveHertzBeatRuntime & { client: HertzBeatClient }, signal);
   }
 
-  async listMonitors(options: ListTier2MonitorsOptions = {}): Promise<HertzBeatTier2MonitorList> {
+  async listMonitors(options: ListTier2MonitorsOptions = {}, signal?: AbortSignal): Promise<HertzBeatTier2MonitorList> {
+    signal?.throwIfAborted();
     const page = options.page ?? 0;
     const pageSize = options.pageSize ?? 20;
     const active = await this.resolveActiveRuntime();
@@ -741,7 +739,8 @@ export class HertzBeatTier2Service {
     }
 
     const typedRuntime = active as ActiveHertzBeatRuntime & { client: HertzBeatClient };
-    const summary = await this.readSummaryFromRuntime(typedRuntime);
+    const platformIds = this.resolvePlatformProbeMonitorIds(typedRuntime.sourceId);
+    const summary = await this.readSummaryFromRuntime(typedRuntime, signal);
     const categoryByApp = new Map(summary.apps.map((entry) => [entry.app, entry.category]));
 
     if (summary.total === 0) {
@@ -759,40 +758,43 @@ export class HertzBeatTier2Service {
     const statusCode = statusFilterToCode(options.status);
     const keyword = options.keyword?.trim() || '';
 
-    // Single-page fast path: explicit `app` without keyword filter issues exactly 1 upstream request.
-    if (options.app && !keyword) {
+    // Single-page fast path: explicit `app` without keyword filter, aligned offset, and no platform probe overlap.
+    const alignedFastPath = options.offset === undefined || options.offset % pageSize === 0;
+    const hasPlatformOverlap = options.app === 'website' && platformIds.size > 0;
+    if (options.app && !keyword && alignedFastPath && !hasPlatformOverlap) {
+      const effectivePage = options.offset !== undefined ? Math.floor(options.offset / pageSize) : page;
       const res = await typedRuntime.client.listMonitorsPage({
         app: options.app,
         ...(statusCode !== undefined ? { status: statusCode } : {}),
-        pageIndex: page,
+        pageIndex: effectivePage,
         pageSize,
-      });
+      }, signal);
       if (res.kind !== 'found') throw mapUpstreamFailure(res);
       const fallbackCategory = categoryByApp.get(options.app) ?? 'other';
       const items: Tier2MonitorItem[] = [];
       for (const raw of res.data.content) {
         if (raw.app !== options.app) continue;
         const projected = projectTier2MonitorItem(raw, fallbackCategory);
-        if (projected) items.push(projected);
+        if (projected && !platformIds.has(projected.id)) items.push(projected);
       }
       return {
         configured: true,
         items,
         total: res.data.totalElements,
-        page,
+        page: effectivePage,
         pageSize,
         truncated: false,
       };
     }
 
-    const snapshot = await this.getScannedSnapshot(typedRuntime, categoryByApp, options.app, statusCode);
+    const snapshot = await this.getScannedSnapshot(typedRuntime, categoryByApp, platformIds, options.app, statusCode, signal);
     const needleLower = keyword.toLowerCase();
     const filtered = snapshot.items.filter((item) => {
       if (options.category && item.category !== options.category) return false;
       if (needleLower && !matchesKeyword(item, needleLower)) return false;
       return true;
     });
-    const offset = page * pageSize;
+    const offset = options.offset ?? page * pageSize;
     return {
       configured: true,
       items: filtered.slice(offset, offset + pageSize),
@@ -830,10 +832,12 @@ export class HertzBeatTier2Service {
     monitorId: number,
     metricId: string,
     catalogRevision?: string,
+    signal?: AbortSignal,
   ): Promise<HertzBeatGroupLatest> {
+    signal?.throwIfAborted();
     const active = await this.resolveRequiredRuntime();
-    const detail = await this.fetchTier2MonitorDetail(active, monitorId);
-    const define = await this.resolveDefine(active, detail.monitor.app);
+    const detail = await this.fetchTier2MonitorDetail(active, monitorId, signal);
+    const define = await this.resolveDefine(active, detail.monitor.app, signal);
     if (catalogRevision !== undefined && catalogRevision !== define.revision) {
       throw new Tier2ActionError(409, 'HERTZBEAT_CATALOG_CHANGED');
     }
@@ -856,7 +860,7 @@ export class HertzBeatTier2Service {
       rows: [],
     };
 
-    const rawRes = await active.client.getLatestMetrics(monitorId, group.name);
+    const rawRes = await active.client.getLatestMetrics(monitorId, group.name, signal);
     if (rawRes.kind === 'not_found') return emptyResult;
     if (rawRes.kind !== 'found') throw mapUpstreamFailure(rawRes);
     if (rawRes.data == null) return emptyResult;
@@ -945,6 +949,256 @@ export class HertzBeatTier2Service {
       rows: projectedRows,
       ...(truncated ? { truncated: true } : {}),
     };
+  }
+
+  private resolveMonitorCategoryFromCache(sourceId: string, app: string, fallback: string): string {
+    const cachedSummary = this.summaryCache.get(sourceId);
+    if (cachedSummary && cachedSummary.expiresAt > this.now()) {
+      const matched = cachedSummary.value.apps.find((entry) => entry.app === app);
+      if (matched) return matched.category;
+    }
+    return fallback;
+  }
+
+  async inspectMonitorGroupsForTool(monitorId: number, signal?: AbortSignal): Promise<{
+    monitor: Tier2MonitorItem;
+    groups: readonly Tier2ParsedGroup[];
+    catalogRevision: string;
+  }> {
+    signal?.throwIfAborted();
+    const active = await this.resolveRequiredRuntime();
+    const detail = await this.fetchTier2MonitorDetail(active, monitorId, signal);
+    const define = await this.resolveDefine(active, detail.monitor.app, signal);
+    const category = this.resolveMonitorCategoryFromCache(active.sourceId, detail.monitor.app, define.category);
+    const monitor = projectTier2MonitorItem(detail.monitor, category);
+    if (!monitor) throw new Tier2ActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+    return { monitor, groups: define.visibleGroups, catalogRevision: define.revision };
+  }
+
+  async queryMonitorRealtimeGroupForTool(monitorId: number, metricGroup: string, signal?: AbortSignal): Promise<{
+    monitor: Tier2MonitorItem;
+    group: Tier2ParsedGroup;
+    result: HertzBeatGroupLatest;
+  }> {
+    signal?.throwIfAborted();
+    const { monitor, groups, catalogRevision } = await this.inspectMonitorGroupsForTool(monitorId, signal);
+    const group = groups.find((entry) => entry.id === metricGroup || entry.name === metricGroup);
+    if (!group) throw new Tier2ActionError(400, 'HERTZBEAT_METRIC_UNAVAILABLE');
+    const result = await this.queryMonitorMetricGroup(monitorId, group.id, catalogRevision, signal);
+    return { monitor, group, result };
+  }
+
+  async queryMonitorHistoryGroupForTool(
+    monitorId: number,
+    metricGroup: string,
+    requestedFields: readonly string[],
+    period: '1h' | '6h' | '24h' | '7d',
+    signal?: AbortSignal,
+  ): Promise<{
+    monitor: Tier2MonitorItem;
+    group: Tier2ParsedGroup;
+    period: '1h' | '6h' | '24h' | '7d';
+    metrics: Array<{
+      id: string;
+      name: string;
+      label: string;
+      unit: string | null;
+      status: 'available' | 'empty';
+      series: Array<{
+        dimension: string | null;
+        points: Array<{ time: number; value: number | null; min?: number; max?: number }>;
+      }>;
+    }>;
+  }> {
+    signal?.throwIfAborted();
+    const active = await this.resolveRequiredRuntime();
+    const detail = await this.fetchTier2MonitorDetail(active, monitorId, signal);
+    const app = detail.monitor.app;
+    const define = await this.resolveDefine(active, app, signal);
+    const group = define.visibleGroups.find((entry) => entry.id === metricGroup || entry.name === metricGroup);
+    if (!group) throw new Tier2ActionError(400, 'HERTZBEAT_METRIC_UNAVAILABLE');
+
+    const selectedCols: Tier2ParsedColumn[] = [];
+    const seenColNames = new Set<string>();
+    for (const fieldRef of requestedFields) {
+      const col = group.columns.find((entry) => entry.name === fieldRef || entry.id === fieldRef);
+      if (!col || col.type !== 0) {
+        throw new Tier2ActionError(400, 'INVALID_ARGUMENTS');
+      }
+      if (!seenColNames.has(col.name)) {
+        seenColNames.add(col.name);
+        selectedCols.push(col);
+      }
+    }
+    if (selectedCols.length === 0) {
+      throw new Tier2ActionError(400, 'INVALID_ARGUMENTS');
+    }
+
+    const rawInstance = typeof detail.monitor.instance === 'string' ? detail.monitor.instance.trim() : '';
+    if (!rawInstance || rawInstance === '.' || rawInstance === '..' || HAS_CONTROL_CHARS_RE.test(rawInstance)) {
+      throw new Tier2ActionError(409, 'TIER2_HISTORY_UNAVAILABLE');
+    }
+
+    // Prove exclusive `(app, instance)` ownership across all pages of `app` (fail closed on partial/malformed/case-colliding scans).
+    const targetKey = rawInstance.toLowerCase();
+    const matchingPeerIds = new Set<number>();
+    let completed = false;
+    let seenCount = 0;
+    for (let pageIndex = 0; pageIndex < TIER2_MAX_SCAN_PAGES; pageIndex++) {
+      signal?.throwIfAborted();
+      const pageRes = await active.client.listMonitorsPage({
+        app,
+        pageIndex,
+        pageSize: TIER2_SCAN_PAGE_SIZE,
+      }, signal);
+      if (pageRes.kind !== 'found') throw mapUpstreamFailure(pageRes);
+      const content = pageRes.data.content;
+      for (const entry of content) {
+        if (
+          !entry
+          || typeof entry !== 'object'
+          || !isPositiveSafeId(entry.id)
+          || entry.app !== app
+          || (entry.instance !== undefined && entry.instance !== null && typeof entry.instance !== 'string')
+        ) {
+          throw new Tier2ActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+        }
+        if (typeof entry.instance === 'string' && entry.instance.trim().toLowerCase() === targetKey) {
+          matchingPeerIds.add(entry.id);
+        }
+      }
+      seenCount += content.length;
+      if (matchingPeerIds.size > 1) {
+        throw new Tier2ActionError(409, 'TIER2_HISTORY_KEY_AMBIGUOUS');
+      }
+      if (pageRes.data.last) {
+        if (pageRes.data.totalElements > seenCount) {
+          throw new Tier2ActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+        }
+        completed = true;
+        break;
+      }
+      if (content.length === 0) {
+        break;
+      }
+    }
+    if (!completed || matchingPeerIds.size !== 1 || !matchingPeerIds.has(monitorId)) {
+      throw new Tier2ActionError(409, 'TIER2_HISTORY_KEY_AMBIGUOUS');
+    }
+
+    const category = this.resolveMonitorCategoryFromCache(active.sourceId, app, define.category);
+    const monitor = projectTier2MonitorItem(detail.monitor, category);
+    if (!monitor) throw new Tier2ActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+
+    const rangeMap: Record<'1h' | '6h' | '24h' | '7d', HertzBeatMetricRange> = {
+      '1h': '1h',
+      '6h': '6h',
+      '24h': '1d',
+      '7d': '1w',
+    };
+    const range = rangeMap[period];
+    const durationMs = hertzBeatMetricRanges[range];
+    const aggregate = period === '7d';
+    const currentNow = this.now();
+    const startMs = Math.max(1, currentNow - durationMs);
+    const dimCols = group.columns.filter((col) => col.dimension);
+
+    const metrics = await Promise.all(selectedCols.map(async (col) => {
+      signal?.throwIfAborted();
+      const historyRes = await active.client.getHistoryMetrics(
+        rawInstance,
+        `${app}.${group.name}.${col.name}`,
+        { history: upstreamHistoryRange(range), interval: String(aggregate) },
+        signal,
+      );
+      if (historyRes.kind === 'not_found') {
+        return { id: col.id, name: col.name, label: col.label, unit: col.unit, status: 'empty' as const, series: [] };
+      }
+      if (historyRes.kind !== 'found') throw mapUpstreamFailure(historyRes);
+      if (historyRes.data == null) {
+        return { id: col.id, name: col.name, label: col.label, unit: col.unit, status: 'empty' as const, series: [] };
+      }
+      let data: Record<string, unknown>;
+      let fieldObj: Record<string, unknown>;
+      try {
+        data = object(historyRes.data);
+        fieldObj = object(data.field);
+      } catch {
+        throw new Tier2ActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+      }
+      if (
+        data.instance !== rawInstance
+        || (data.app != null && data.app !== app)
+        || data.metrics !== group.name
+        || fieldObj.name !== col.name
+        || fieldObj.type !== 0
+      ) {
+        throw new Tier2ActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+      }
+
+      const rawValues = data.values && typeof data.values === 'object' && !Array.isArray(data.values)
+        ? data.values as Record<string, unknown>
+        : {};
+      const series = uniqueDimensions(Object.entries(rawValues).map(([labelKey, rawPoints]) => {
+        let labels: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(labelKey);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            labels = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Unlabelled or opaque key.
+        }
+        let dimension: string | null = null;
+        if (dimCols.length > 0) {
+          const parts: string[] = [];
+          let ok = true;
+          for (const dCol of dimCols) {
+            const rawVal = labels[dCol.name];
+            const clean = typeof rawVal === 'string' && rawVal !== '&nbsp;'
+              ? sanitizeTier2DisplayText(rawVal, 256)
+              : '';
+            if (!clean) {
+              ok = false;
+              break;
+            }
+            parts.push(clean);
+          }
+          if (ok && parts.length > 0) dimension = parts.join(' · ').slice(0, 256);
+        }
+        const rawList = Array.isArray(rawPoints) ? rawPoints : [];
+        const points = rawList.flatMap((rawPt) => {
+          if (!rawPt || typeof rawPt !== 'object' || Array.isArray(rawPt)) return [];
+          const pt = rawPt as Record<string, unknown>;
+          const time = pt.time;
+          if (typeof time !== 'number' || !Number.isSafeInteger(time) || time < startMs || time > currentNow + 60_000) {
+            return [];
+          }
+          const value = displayNumber(aggregate ? pt.mean : pt.origin, col.unit);
+          const min = aggregate ? displayNumber(pt.min, col.unit) : null;
+          const max = aggregate ? displayNumber(pt.max, col.unit) : null;
+          return [{
+            time,
+            value,
+            ...(min === null ? {} : { min }),
+            ...(max === null ? {} : { max }),
+          }];
+        }).sort((a, b) => a.time - b.time);
+        return { dimension, points };
+      }).filter((entry) => entry.points.length > 0));
+
+      const hasValidValue = series.some((entry) => entry.points.some((pt) => pt.value !== null));
+      return {
+        id: col.id,
+        name: col.name,
+        label: col.label,
+        unit: col.unit,
+        status: hasValidValue ? 'available' as const : 'empty' as const,
+        series,
+      };
+    }));
+
+    return { monitor, group, period, metrics };
   }
 }
 

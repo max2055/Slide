@@ -4,18 +4,18 @@
 
 ---
 
-## 1. 当前已注册工具总览（PR 3 完成后）
+## 1. 当前已注册工具总览（`#1186` PR 3 + `#1196` PR 2 后）
 
 | 集合 | 数量 | 位置 | 说明 |
 |---|---:|---|---|
-| `TOOL_SECURITY_CATALOG` | **54** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
-| `toolCatalog`（`loadPlatformTools()` 后） | **51** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 49 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
-| Actor 可见 `ToolRegistry` | **49** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
+| `TOOL_SECURITY_CATALOG` | **55** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
+| `toolCatalog`（`loadPlatformTools()` 后） | **52** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 50 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
+| Actor 可见 `ToolRegistry` | **50** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
 | 后台调查专用工具（不在 `toolCatalog`） | **3** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity` |
 
-> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 PR 1 移除；PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）。
+> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`（OR 权限 `metric:view`/`config:view`/`admin:*`，拒绝服务主体与 `resourceBoundary`）。
 
-### 1.1 Actor 可见平台工具（49 项）
+### 1.1 Actor 可见平台工具（50 项）
 
 | 工具名 | `effect` | `resource` | `permissions` / `instanceLevel` | `approval` | `network` / `credentials` | `concurrencySafe` |
 |---|---|---|---|---|---|---|
@@ -58,6 +58,7 @@
 | `record_evidence_decision` | `write` | `none` *(跨资源)* | `[]` / `read-only` | `never` | `none` / `none` | `false` |
 | `verify_operation_recovery` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
 | `query_metrics` | `read` | `instance` *(跨资源)* | `metric:view` | `never` | `none` / `none` | `true` |
+| `query_tier2_monitor` | `read` | `none` | `anyOf(metric:view, config:view, admin:*)` | `never` | `internal` / `none` | `true` |
 | `list_active_alerts` | `read` | `instance` | `alert:view` | `never` | `none` / `none` | `true` |
 | `get_deployment_manifest` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
 | `search_source` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
@@ -101,6 +102,6 @@
 - **`#1186` 后续批次（详见 Issue `#1186` 定稿评论）**：
   - **PR 4**：新增 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`）、受控单条 `SELECT` 只读 SQL、四引擎 `EXPLAIN`/Schema/快照诊断、固定服务器诊断与强类型白名单只读 SSH（均 `approval: 'never'`，零自由命令，摘要审计）。
   - **PR 5**：前端 Chat 审批卡片内联操作与轻量 `credential_ref` 安全签发弹框。
-- **`#1196 PR 2`（Tier 2 通用监控只读工具冻结契约）**：
-  - 独立只读工具 `query_tier2_monitor`（`effect: 'read'`, `resource: 'none'`, `permissions: ['metric:view']`, `approval: 'never'`, `network: 'internal'`, `credentials: 'none'`），拒绝 `service` 与 `resourceBoundary`，严格排除 9 类 Tier 1 `app`。
-  - 分层按需 `mode: 'summary' | 'list' | 'groups' | 'metrics'`，单次仅允许查单个 `metricGroup`；强白名单投影零 `params` 泄露；Chat 返回复用 `16 KiB` / `currentChatToolResultCharLimit()` 预算；HertzBeat 不可用时显式报错不伪装空列表。
+- **`#1196 PR 2`（已落地）**：
+  - 已注册 `query_tier2_monitor`（`effect: 'read'`, `resource: 'none'`, `permissions: []`, `anyPermissions: ['metric:view', 'config:view', 'admin:*']`, `approval: 'never'`, `network: 'internal'`, `credentials: 'none'`），拒绝 `service` 主体与 `resourceBoundary`，自动排除出 Cron 与 `BACKGROUND_SAFE`，严格排除 9 类 Tier 1 `app`。
+  - 支持 `mode: 'summary' | 'list' | 'groups' | 'metrics'`（`realtime` / `history`），单次仅允许单个 `metricGroup`（`history` 限 1–4 数值字段并校验同 `app` `instance` 独占性），复用 `16 KiB` / `currentChatToolResultCharLimit()` 与 `representativePoints` 降采样护栏。

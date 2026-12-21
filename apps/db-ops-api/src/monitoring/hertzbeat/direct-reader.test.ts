@@ -751,4 +751,31 @@ describe('createDirectHertzBeatReader', () => {
     });
     expect(defineCalls).toBe(callsBeforeApproved);
   });
+
+  it('emits non-app-name sentinel !invalid for malformed __app__ alert labels while keeping valid __app__', async () => {
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === '/api/alerts') {
+        return json({
+          code: 0,
+          data: {
+            content: [
+              { id: 1, fingerprint: 'f1', status: 'firing', startAt: 1_700_000_000_000, labels: { __monitor_id__: '501', __app__: true } },
+              { id: 2, fingerprint: 'f2', status: 'firing', startAt: 1_700_000_000_000, labels: { __monitor_id__: '502', __app__: 'mysql\n' } },
+              { id: 3, fingerprint: 'f3', status: 'firing', startAt: 1_700_000_000_000, labels: { __monitor_id__: '503', __app__: 'redis' } },
+            ],
+            last: true,
+            totalElements: 3,
+            number: 0,
+            size: 100,
+          },
+        });
+      }
+      return new Response('nope', { status: 404 });
+    });
+    const client = new HertzBeatClient({ origin: 'http://127.0.0.1:1157', auth: { mode: 'token', token: 'fixture' }, request: mockFetch });
+    const reader = createDirectHertzBeatReader({ client, sourceId: 'default', bindings: () => [ubuntuBinding] });
+    const page = await reader.read('alerts', { page: 0, pageSize: 100 }) as { content: Array<{ labels: Record<string, string> }> };
+    expect(page.content.map((row) => row.labels.__app__)).toEqual(['!invalid', '!invalid', 'redis']);
+  });
 });

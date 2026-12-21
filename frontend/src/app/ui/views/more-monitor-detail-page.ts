@@ -292,15 +292,19 @@ export class MoreMonitorDetailPage extends LitElement {
 
   private navigateBack(): void {
     const target = this.returnTo;
-    if (target === '/more-monitors' || target.startsWith('/more-monitors?')) {
+    if (target === '/more-monitors') {
       window.dispatchEvent(new CustomEvent('slide-navigate', { detail: { tab: 'more-monitors' } }));
       return;
     }
-    if (target === '/events' || target.startsWith('/events?')) {
+    if (target === '/events') {
       window.dispatchEvent(new CustomEvent('slide-navigate', { detail: { tab: 'events' } }));
       return;
     }
-    window.history.pushState({}, '', target);
+    const basePath = inferBasePath();
+    const fullTarget = basePath && !target.startsWith(`${basePath}/`) && target !== basePath
+      ? `${basePath}${target}`
+      : target;
+    window.history.pushState({}, '', fullTarget);
     window.dispatchEvent(new PopStateEvent('popstate'));
   }
 

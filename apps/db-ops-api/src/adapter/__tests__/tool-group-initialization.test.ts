@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { createActorBoundToolRegistry, loadPlatformTools } from '../get-agent-engine.js';
+import { createActorBoundToolRegistry, createCronToolRegistry, loadPlatformTools } from '../get-agent-engine.js';
 import { registerPredefinedToolGroups, toolCatalog } from '../../tools/catalog.js';
 import { slideSelfMgmtTools } from '../../tools/generated/slide-self-mgmt/index.js';
 import { decideToolPolicy } from '../../tools/policy.js';
@@ -101,6 +101,7 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
   for (const concurrent of [
     'list_database_instances',
     'query_metrics',
+    'query_tier2_monitor',
     'evaluate_evidence',
     'slide_list_unclaimed_monitors',
     'slide_get_hertzbeat_config',
@@ -109,4 +110,6 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
     expect(registry.get(concurrent)?.concurrencySafe, `registry:${concurrent}`).toBe(true);
     expect(adminRegistry.get(concurrent)?.concurrencySafe, `actor:${concurrent}`).toBe(true);
   }
+  const cronRegistry = await createCronToolRegistry({ actor: admin, refreshActor: async () => admin });
+  expect(cronRegistry.toolNames).not.toContain('query_tier2_monitor');
 });

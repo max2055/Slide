@@ -474,7 +474,10 @@ export class HertzBeatClient {
     const res = await this.requestEnvelope<unknown>('/api/monitors', { query, signal });
     if (res.kind !== 'found') return res;
     if (Array.isArray(res.data)) {
-      const content = res.data.filter((entry): entry is HertzBeatMonitorRecord => Boolean(entry && typeof entry === 'object'));
+      if (res.data.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry))) {
+        return { kind: 'upstream_unavailable', reason: 'MONITORS_PAGE_INVALID' };
+      }
+      const content = res.data as HertzBeatMonitorRecord[];
       return {
         kind: 'found',
         data: {
@@ -491,7 +494,10 @@ export class HertzBeatClient {
     if (!page || !Array.isArray(page.content)) {
       return { kind: 'upstream_unavailable', reason: 'MONITORS_PAGE_INVALID' };
     }
-    const content = page.content.filter((entry): entry is HertzBeatMonitorRecord => Boolean(entry && typeof entry === 'object'));
+    if (page.content.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry))) {
+      return { kind: 'upstream_unavailable', reason: 'MONITORS_PAGE_INVALID' };
+    }
+    const content = page.content as HertzBeatMonitorRecord[];
     const totalElements = typeof page.totalElements === 'number' && Number.isSafeInteger(page.totalElements) && page.totalElements >= 0
       ? page.totalElements
       : content.length;

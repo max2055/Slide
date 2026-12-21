@@ -112,6 +112,10 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   list_active_alerts: definition('actor', 'read', 'instance', ['alert:view'], 'never', 'none', 'none'),
   query_metrics: Object.freeze({ ...definition('actor', 'read', 'instance', ['metric:view'], 'never', 'none', 'none'),
     resourceTypes: Object.freeze(['instance', 'server', 'network_device'] as const) }),
+  query_tier2_monitor: Object.freeze({
+    ...definition('actor', 'read', 'none', [], 'never', 'internal', 'none'),
+    anyPermissions: Object.freeze(['metric:view', 'config:view', 'admin:*']),
+  }),
   slide_complete_cron: definition('internal', 'write', 'cron', [], 'never', 'none', 'none'),
   execute_code: definition('actor', 'execute', 'none', ['ai:execute'], 'always', 'none', 'none'),
   discover_database_endpoints: definition('actor', 'execute', 'network-scan', ['network:discover'], 'always', 'restricted', 'none'),
