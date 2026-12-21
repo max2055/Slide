@@ -255,20 +255,28 @@ export class ChatDatabaseService {
     };
   }
 
+  private async requireChatAccess(actor: ActorContext, executor: AuthorityExecutor): Promise<void> {
+    try {
+      await this.chatAccess.require(actor, executor);
+    } catch (error) {
+      rethrowAuthorityReadError(error);
+    }
+  }
+
   async getSessions(actor: ActorContext, limit = 20): Promise<ChatSessionRecord[]> {
     const normalizedLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 200) : 20;
     const pool = this.getPool();
     const executor: AuthorityExecutor = { execute: (sql, values) => pool.query(sql, values) };
-    await this.chatAccess.require(actor, executor);
+    await this.requireChatAccess(actor, executor);
 
     const batchSize = Math.min(Math.max(normalizedLimit * 2, 40), 200);
     const visible: ChatSessionRecord[] = [];
-    const ownerReadableCache = new Map<number, boolean>();
     const seenSessionIds = new Set<string>();
     let offset = 0;
     let fetchedBatches = 0;
 
     while (visible.length < normalizedLimit) {
+      const ownerReadableCache = new Map<number, boolean>();
       // Project only cs.session_id during ORDER BY so large JSON metadata columns
       // never enter MySQL's sort buffer (ER_OUT_OF_SORTMEMORY when metadata > sort_buffer_size).
       // cs.id DESC guarantees deterministic cross-batch pagination on tied timestamps.
@@ -348,9 +356,9 @@ export class ChatDatabaseService {
       offset += idRows.length;
     }
 
-    // Final TOCTOU revalidation so concurrent actor/permission revocation fails closed before returning rows.
-    if (fetchedBatches > 0 && visible.length > 0) {
-      await this.chatAccess.require(actor, executor);
+    // Final TOCTOU revalidation so concurrent actor/permission revocation fails closed before returning.
+    if (fetchedBatches > 0) {
+      await this.requireChatAccess(actor, executor);
     }
 
     return visible;

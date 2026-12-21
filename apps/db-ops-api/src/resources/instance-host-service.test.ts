@@ -409,7 +409,7 @@ describe('MysqlInstanceHostStore current relation integrity', () => {
     expect(method).toMatch(/SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
     // #1188 P2: expanded from runs_on-only to all active bidirectional server relations.
     expect(method).toContain('hasActiveServerRelations(connection, id)');
-    expect(relationHelper).toMatch(/valid_until IS NULL OR valid_until > NOW\(6\)/);
+    expect(relationHelper).toMatch(/valid_until IS NULL OR \(valid_until > NOW\(6\) AND valid_until > valid_from\)/);
     expect(relationHelper).not.toContain('valid_from <=');
     expect(method).toContain("lifecycle_state = 'deleted'");
     expect(method.indexOf('FOR UPDATE')).toBeLessThan(method.indexOf('UPDATE servers'));

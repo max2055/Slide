@@ -27,8 +27,9 @@ export function revokeServerSshSessions(target: {
   const port = Number(target.port);
   if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return 0;
   const criteria: Parameters<typeof sshSessionPool.revokeSessions>[0] = { host, port };
-  if (typeof target.credential_type === 'string' && target.credential_type.length > 0) {
-    criteria.credentialType = target.credential_type;
+  const normalizedCredentialType = typeof target.credential_type === 'string' ? target.credential_type.trim() : '';
+  if (normalizedCredentialType === 'password' || normalizedCredentialType === 'key') {
+    criteria.credentialType = normalizedCredentialType;
   }
   if (typeof target.host_key_fingerprint === 'string' && target.host_key_fingerprint.trim().length > 0) {
     try {
@@ -38,7 +39,12 @@ export function revokeServerSshSessions(target: {
       // Legacy/malformed stored fingerprint: fall back to host+port(+credentialType) revocation without throwing.
     }
   }
-  return sshSessionPool.revokeSessions(criteria);
+  try {
+    return sshSessionPool.revokeSessions(criteria);
+  } catch {
+    // Post-commit pool revocation is best-effort and must never turn a committed DB mutation into failure.
+    return 0;
+  }
 }
 
 /** Stable refusal when deleting a server would drop historical reports. */
@@ -666,6 +672,7 @@ class ServerDatabaseService {
                 removed_by = ?,
                 credential_encrypted = '',
                 host_key_fingerprint = NULL,
+                ssh_trust_mode = NULL,
                 collection_enabled = 0,
                 hertzbeat_monitor_id = NULL,
                 hertzbeat_app = NULL,
@@ -689,11 +696,7 @@ class ServerDatabaseService {
       );
       await connection.execute('UPDATE report_configs SET enabled = 0 WHERE server_id = ? AND enabled = 1', [id]);
       await connection.commit();
-      try {
-        revokeServerSshSessions(deletedServer);
-      } catch {
-        // Post-commit pool revocation is best-effort and must not report the committed deletion as failed.
-      }
+      revokeServerSshSessions(deletedServer);
       return { success: true };
     } catch (error: any) {
       await connection.rollback().catch(() => undefined);
@@ -790,32 +793,68 @@ class ServerDatabaseService {
     }
 
     try {
-      // Validate server exists
-      const server = await this.getServerById(serverId);
-      if (!server) {
-        return { success: false, message: '服务器不存在' };
-      }
+      const connection = await pool.getConnection();
+      let reusable = false;
+      const destroyAfterFailedRollback = (cleanupError: unknown) => {
+        console.error('密钥轮换回滚失败:', cleanupError);
+        try {
+          connection.destroy();
+        } catch (destroyError) {
+          console.error('密钥轮换连接销毁失败:', destroyError);
+        }
+      };
+      const rollbackOrDestroy = async () => {
+        try {
+          await connection.rollback();
+          reusable = true;
+        } catch (cleanupError) {
+          destroyAfterFailedRollback(cleanupError);
+        }
+      };
+      try {
+        await connection.beginTransaction();
+        const [rows] = await connection.execute(
+          `SELECT id, host, port, credential_type, host_key_fingerprint
+             FROM servers
+            WHERE id = ? AND lifecycle_state <> 'deleted'
+            FOR UPDATE`,
+          [serverId]
+        ) as [any[], unknown];
+        const server = rows[0];
+        if (!server) {
+          await rollbackOrDestroy();
+          return { success: false, message: '服务器不存在' };
+        }
 
-      // Re-encrypt credentials with new key
-      const credentialPayload: Record<string, string> = { username: newCredentialUsername };
-      if (newCredentialType === 'password') {
-        credentialPayload.password = newCredentialValue;
-      } else {
-        credentialPayload.privateKey = newCredentialValue;
-      }
-      const encrypted = encryptData(JSON.stringify(credentialPayload));
+        // Re-encrypt credentials with new key
+        const credentialPayload: Record<string, string> = { username: newCredentialUsername };
+        if (newCredentialType === 'password') {
+          credentialPayload.password = newCredentialValue;
+        } else {
+          credentialPayload.privateKey = newCredentialValue;
+        }
+        const encrypted = encryptData(JSON.stringify(credentialPayload));
 
-      // Credential rotation must not change the independently trusted host key.
-      const [updated] = await pool.execute(
-        `UPDATE servers SET credential_encrypted = ?, credential_type = ? WHERE id = ? AND lifecycle_state <> 'deleted'`,
-        [encrypted, newCredentialType, serverId]
-      ) as [{ affectedRows?: number }, unknown];
-      if (!updated?.affectedRows) {
-        return { success: false, message: '服务器不存在' };
-      }
-      revokeServerSshSessions(server);
+        // Credential rotation must not change the independently trusted host key.
+        const [updated] = await connection.execute(
+          `UPDATE servers SET credential_encrypted = ?, credential_type = ? WHERE id = ? AND lifecycle_state <> 'deleted'`,
+          [encrypted, newCredentialType, serverId]
+        ) as [{ affectedRows?: number }, unknown];
+        if (!updated?.affectedRows) {
+          await rollbackOrDestroy();
+          return { success: false, message: '服务器不存在' };
+        }
+        await connection.commit();
+        reusable = true;
+        revokeServerSshSessions(server);
 
-      return { success: true, message: '密钥轮换成功' };
+        return { success: true, message: '密钥轮换成功' };
+      } catch (error) {
+        if (!reusable) await rollbackOrDestroy();
+        throw error;
+      } finally {
+        if (reusable) connection.release();
+      }
     } catch (error: any) {
       console.error('密钥轮换失败:', error);
       return { success: false, message: `密钥轮换失败：${error.message}` };

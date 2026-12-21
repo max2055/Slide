@@ -88,6 +88,11 @@ describe.skipIf(!enabled)('MAX-607 real capability validity HTTP/MySQL', () => {
     await call('/api/network-devices/9/capabilities', 404);
     await call('/api/resources/network_device/9/capabilities/metrics.core', 404);
     await call('/api/resources/network_device/9/capabilities/metrics.core', 404, { state: 'configured' });
+    // #1188 review hardening: non-positive or non-canonical numeric IDs return 400 (not 404).
+    for (const badId of ['0', '-1', '1e2']) {
+      await call(`/api/resources/network_device/${badId}/capabilities/metrics.core`, 400);
+      await call(`/api/resources/network_device/${badId}/capabilities/metrics.core`, 400, { state: 'configured' });
+    }
     mark('#549/#1188 effective/expired/null/other states; list,key,generic agree; SQL unchanged; resource isolation & soft-delete 404');
   });
   it('#550 rejects either invalid date before calling the SQL store and preserves valid dates/null', async () => {

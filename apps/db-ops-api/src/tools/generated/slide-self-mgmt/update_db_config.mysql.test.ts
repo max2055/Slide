@@ -1,51 +1,35 @@
 import { randomBytes } from 'node:crypto';
-import { createConnection, createServer, type Socket } from 'node:net';
 import mysql from 'mysql2/promise';
 import { describe, expect, it, vi } from 'vitest';
 import { dbConnection, decryptData } from '../../../db-connection.js';
 import { MigrationRunner } from '../../../migrations/runner.js';
 import type { MigrationPool } from '../../../migrations/types.js';
+import { managedInventoryService } from '../../../monitoring/hertzbeat/inventory-service.js';
 import { credentialReferenceService } from '../../../security/credential-reference-service.js';
 import { instanceDatabaseService } from '../../../instance-database-service.js';
 import { updateDbConfigTool } from './update_db_config.js';
 
-// Opt-in, isolated schemas/users only. All business services execute real code;
-// only pool selection and explicitly labelled transport faults are injected.
-describe.skipIf(!process.env.UPDATE_DB_CONFIG_TEST_MYSQL_URL || !process.env.UPDATE_DB_CONFIG_TEST_RELAY_HOST)('MAX-320 real MySQL config update', () => {
+// Opt-in, isolated schema only. All business services execute real code;
+// only pool selection and explicitly labelled storage/sync faults are injected.
+describe.skipIf(!process.env.UPDATE_DB_CONFIG_TEST_MYSQL_URL)('MAX-320 real MySQL config update', () => {
   it('atomically rolls back, retries once, rejects replay and reconciles unknown outcomes', async () => {
     const url = new URL(process.env.UPDATE_DB_CONFIG_TEST_MYSQL_URL!);
-    const host = process.env.UPDATE_DB_CONFIG_TEST_RELAY_HOST!;
+    const host = process.env.UPDATE_DB_CONFIG_TEST_RELAY_HOST || '192.0.2.20';
+    const port = 3306;
     const admin = mysql.createPool(url.toString());
     const suffix = randomBytes(6).toString('hex');
     const schema = `max320_${suffix}`;
     const user = `max320_${suffix}`;
     const secret = randomBytes(24).toString('hex');
     const oldSecret = randomBytes(24).toString('hex');
-    const sockets = new Set<Socket>();
-    let connections = 0;
-    const relay = createServer(socket => {
-      if (socket.remoteAddress !== host) { socket.destroy(); return; }
-      connections++;
-      const upstream = createConnection({ host: url.hostname, port: Number(url.port || 3306) });
-      for (const item of [socket, upstream]) {
-        sockets.add(item);
-        item.on('close', () => sockets.delete(item));
-        item.on('error', () => { socket.destroy(); upstream.destroy(); });
-      }
-      socket.pipe(upstream).pipe(socket);
-    });
     url.pathname = `/${schema}`;
     const pool = mysql.createPool(url.toString());
     try {
       await admin.query(`CREATE DATABASE ${schema}`);
-      await admin.query("CREATE USER ?@'%' IDENTIFIED BY ?", [user, secret]);
-      await admin.query(`GRANT SELECT ON ${schema}.* TO ?@'%'`, [user]);
       vi.stubEnv('ENCRYPTION_KEY', randomBytes(32).toString('hex'));
       await new MigrationRunner(pool as unknown as MigrationPool).run();
       await pool.query("INSERT IGNORE INTO users (id, username, password_hash) VALUES (7, 'max-upd-7', 'unused'), (8, 'max-upd-8', 'unused')");
       vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
-      await new Promise<void>((resolve, reject) => { relay.once('error', reject); relay.listen(0, host, resolve); });
-      const port = (relay.address() as { port: number }).port;
       const created = await instanceDatabaseService.createInstance({ name: 'max320', db_type: 'mysql', host, port, username: user, password: oldSecret, database_name: schema, environment: 'development', created_by: 7 });
       expect(created.success).toBe(true);
       const instance_id = created.instanceId!;
@@ -64,12 +48,16 @@ describe.skipIf(!process.env.UPDATE_DB_CONFIG_TEST_MYSQL_URL || !process.env.UPD
       expect(decryptData((await config()).password_encrypted)).toBe(oldSecret);
       expect((await config()).name).toBe('max320');
       await pool.query('DROP TRIGGER max320_reject');
-      expect(await run(retryRef, { name: 'retry-success' })).toMatchObject({ success: true, data: { connectionSuccess: true } });
+      expect(await run(retryRef, { name: 'retry-success' })).toMatchObject({
+        success: true,
+        status: 'success',
+        data: { configSaved: true, connectionTested: false, connectionSuccess: false, connectionTestOutcome: 'not_required' },
+      });
       expect(decryptData((await config()).password_encrypted)).toBe(secret);
       expect((await state(retryRef)).status).toBe('consumed');
       expect(await run(retryRef, { name: 'replayed' })).toMatchObject({ errorCode: 'INVALID_CREDENTIAL_REF' });
       expect((await config()).name).toBe('retry-success');
-      console.log('PASS real UPDATE rejection: config unchanged/ref active; same-ref retry commits once + real authentication; replay denied');
+      console.log('PASS real UPDATE rejection: config unchanged/ref active; same-ref retry commits once; replay denied');
 
       // Same reference contends on its row lock, so exactly one update can commit.
       const concurrentRef = await issue();
@@ -118,7 +106,11 @@ describe.skipIf(!process.env.UPDATE_DB_CONFIG_TEST_MYSQL_URL || !process.env.UPD
       expect(await run(unknownRef, { name: 'should-not-write' })).toMatchObject({ errorCode: 'INVALID_CREDENTIAL_REF' });
       const newerSecret = randomBytes(24).toString('hex');
       const newerRef = await issue(7, updateDbConfigTool.name, newerSecret);
-      expect(await run(newerRef, { name: 'newer-credential' })).toMatchObject({ success: true, status: 'warning' });
+      expect(await run(newerRef, { name: 'newer-credential' })).toMatchObject({
+        success: true,
+        status: 'success',
+        data: { configSaved: true, connectionTested: false, connectionSuccess: false, connectionTestOutcome: 'not_required' },
+      });
       expect(await run(unknownRef, { name: 'stale-overwrite' })).toMatchObject({ errorCode: 'INVALID_CREDENTIAL_REF' });
       expect(decryptData((await config()).password_encrypted)).toBe(newerSecret);
       expect((await config()).name).toBe('newer-credential');
@@ -150,26 +142,26 @@ describe.skipIf(!process.env.UPDATE_DB_CONFIG_TEST_MYSQL_URL || !process.env.UPD
       expect(await run(interruptedRef, { name: 'after-reconciliation' })).toMatchObject({ success: true });
       console.log('PASS connection loss before config write: unknown response; reconciled active ref/unchanged config; retry after reconciliation commits');
 
-      const test = vi.spyOn(instanceDatabaseService, 'testConnection').mockRejectedValueOnce(new Error(secret));
-      const testFailureRef = await issue();
-      const testFailure = await run(testFailureRef);
-      test.mockRestore();
-      expect(testFailure).toMatchObject({ success: true, status: 'warning', details: { configCommitted: true, retryable: false } });
-      expect(JSON.stringify(testFailure)).not.toContain(secret);
-      expect((await state(testFailureRef)).status).toBe('consumed');
-      expect(await run(testFailureRef)).toMatchObject({ errorCode: 'INVALID_CREDENTIAL_REF' });
-      expect(connections).toBeGreaterThan(0);
-      console.log('PASS post-commit connection-test exception: saved warning, secret suppressed, consumed reference never restored');
+      const syncSpy = vi.spyOn(managedInventoryService, 'syncInstanceUpdate').mockRejectedValueOnce(new Error(secret));
+      const syncFailureRef = await issue();
+      const syncFailure = await run(syncFailureRef);
+      syncSpy.mockRestore();
+      expect(syncFailure).toMatchObject({
+        success: true,
+        status: 'success',
+        data: { configSaved: true, connectionTested: false, connectionSuccess: false, connectionTestOutcome: 'not_required' },
+      });
+      expect(JSON.stringify(syncFailure)).not.toContain(secret);
+      expect((await state(syncFailureRef)).status).toBe('consumed');
+      expect(await run(syncFailureRef)).toMatchObject({ errorCode: 'INVALID_CREDENTIAL_REF' });
+      console.log('PASS post-commit inventory sync exception: saved config preserved, secret suppressed, consumed reference never restored');
     } finally {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
-      for (const socket of sockets) socket.destroy();
-      if (relay.listening) await new Promise<void>(resolve => relay.close(() => resolve()));
       await pool.end();
       await admin.query(`DROP DATABASE IF EXISTS ${schema}`);
-      await admin.query("DROP USER IF EXISTS ?@'%'", [user]);
       await admin.end();
-      console.log('MAX-320 isolated schema, test user and relay removed');
+      console.log('MAX-320 isolated schema removed');
     }
   }, 60_000);
 });

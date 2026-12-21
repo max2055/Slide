@@ -530,15 +530,62 @@ describe('chat ownership repository boundary', () => {
     expect(rows.map((r) => r.session_id)).toEqual(['visible-5', 'visible-4', 'visible-3', 'visible-2']);
     expect(invAuth.load).toHaveBeenCalledTimes(2);
 
-    // Owner 50's status was checked only ONCE despite 45 shared rows across 2 batches.
+    // Owner 50's status is cached within each batch (2 batches -> 2 lookups instead of 45 N+1 queries)
+    // while re-validating across batch boundaries to tighten TOCTOU.
     const ownerLookups = pool.query.mock.calls.filter(
       ([sql, values]) => String(sql).includes('FROM users u') && Number((values as unknown[])?.[0]) === 50,
     );
-    expect(ownerLookups).toHaveLength(1);
+    expect(ownerLookups).toHaveLength(2);
   });
 
   it('#1188 fails closed when actor loses chat:view permission during getSessions', async () => {
     pool.revokedChatUsers.add(7);
     await expect(service.getSessions(owner, 20)).rejects.toThrow('权限不足');
+  });
+
+  it('#1188 review hardening: exit TOCTOU rejects empty scans and maps transient DB errors to 503', async () => {
+    // 1. Actor loses chat:view during a scan that yields 0 visible rows -> still fails closed on exit.
+    pool.sessions = [];
+    const origQuery = pool.query.getMockImplementation() as (sql: string, values?: unknown[]) => Promise<any>;
+    let seenIdScan = false;
+    pool.query.mockImplementation(async (sql: string, values: unknown[] = []) => {
+      const compact = sql.replace(/\s+/g, ' ').trim();
+      if (compact.startsWith('SELECT cs.session_id')) {
+        seenIdScan = true;
+        pool.revokedChatUsers.add(7);
+      }
+      return origQuery(sql, values);
+    });
+    try {
+      await expect(service.getSessions(owner, 20)).rejects.toThrow('权限不足');
+      expect(seenIdScan).toBe(true);
+    } finally {
+      pool.query.mockImplementation(origQuery);
+    }
+
+    // 2. Actor deactivated mid-scan fails closed with ActorAuthenticationError (never mapped to 503).
+    pool.revokedChatUsers.delete(7);
+    pool.query.mockImplementation(async (sql: string, values: unknown[] = []) => {
+      const compact = sql.replace(/\s+/g, ' ').trim();
+      if (compact.startsWith('SELECT cs.session_id')) {
+        pool.inactiveUsers.add(7);
+      }
+      return origQuery(sql, values);
+    });
+    try {
+      await expect(service.getSessions(owner, 20)).rejects.toThrow('Authentication failed');
+    } finally {
+      pool.inactiveUsers.delete(7);
+      pool.query.mockImplementation(origQuery);
+    }
+
+    // 3. Transient DB error in chatAccess.require maps to PlatformUnavailableError (503).
+    pool.query.mockImplementationOnce(async () => {
+      throw Object.assign(new Error('Connection lost'), { code: 'ECONNRESET' });
+    });
+    await expect(service.getSessions(owner, 20)).rejects.toMatchObject({
+      code: 'PLATFORM_UNAVAILABLE',
+      statusCode: 503,
+    });
   });
 });

@@ -41,6 +41,9 @@ function hasPermission(actor: ActorContext, permission: string): boolean {
 }
 
 export function canReadResource(actor: ActorContext, ref: ResourceRef): boolean {
+  if (ref.type !== 'instance' && ref.type !== 'server' && ref.type !== 'network_device') {
+    return false;
+  }
   if (actor.resourceBoundary) {
     const ids = ref.type === 'instance' ? actor.resourceBoundary.instanceIds
       : ref.type === 'server' ? actor.resourceBoundary.serverIds : actor.resourceBoundary.networkDeviceIds;
@@ -54,6 +57,9 @@ export function canReadResource(actor: ActorContext, ref: ResourceRef): boolean 
 }
 
 export function canManageResource(actor: ActorContext, ref: ResourceRef): boolean {
+  if (ref.type !== 'instance' && ref.type !== 'server' && ref.type !== 'network_device') {
+    return false;
+  }
   if (actor.resourceBoundary) {
     const ids = ref.type === 'instance' ? actor.resourceBoundary.instanceIds
       : ref.type === 'server' ? actor.resourceBoundary.serverIds : actor.resourceBoundary.networkDeviceIds;
@@ -203,6 +209,9 @@ export class MysqlResourceRelationStore implements ResourceRelationStore {
   }
 
   async describe(ref: ResourceRef): Promise<ResourceDetail | null> {
+    if (ref.type !== 'instance' && ref.type !== 'server' && ref.type !== 'network_device') {
+      throw new Error('RESOURCE_TYPE_INVALID');
+    }
     const [rows] = ref.type === 'instance'
       ? await this.pool().execute<Array<any>>("SELECT id, name, db_type, environment, host, port, status, health_status FROM database_instances WHERE id = ? AND lifecycle_state <> 'deleted' LIMIT 1", [ref.id])
       : ref.type === 'server'
@@ -231,6 +240,7 @@ function resourceTable(type: ResourceRef['type']): string {
     case 'instance': return 'database_instances';
     case 'server': return 'servers';
     case 'network_device': return 'network_devices';
+    default: throw new Error('RESOURCE_TYPE_INVALID');
   }
 }
 
@@ -242,7 +252,7 @@ export async function hasActiveServerRelations(
   const [rows] = await executor.execute(
     `SELECT id FROM resource_relations
      WHERE ((source_type = 'server' AND source_id = ?) OR (target_type = 'server' AND target_id = ?))
-       AND (valid_until IS NULL OR valid_until > NOW(6))
+       AND (valid_until IS NULL OR (valid_until > NOW(6) AND valid_until > valid_from))
      LIMIT 1`,
     [serverId, serverId],
   );

@@ -217,8 +217,16 @@ describe('MysqlResourceRelationStore', () => {
     expect(active).toBe(true);
     expect(relSql).toContain("source_type = 'server'");
     expect(relSql).toContain("target_type = 'server'");
+    expect(relSql).toContain('valid_until > valid_from');
     expect(relSql).not.toContain("relation_type = 'runs_on'");
     expect(relValues).toEqual([42, 42]);
+
+    // Defense-in-depth default-deny for unknown resource types.
+    const admin = actor({}, ['*']);
+    expect(canReadResource(admin, { type: 'unknown' as any, id: 1 })).toBe(false);
+    expect(canManageResource(admin, { type: 'unknown' as any, id: 1 })).toBe(false);
+    await expect(store.exists({ type: 'unknown' as any, id: 1 })).rejects.toThrow('RESOURCE_TYPE_INVALID');
+    await expect(store.describe({ type: 'unknown' as any, id: 1 })).rejects.toThrow('RESOURCE_TYPE_INVALID');
   });
 });
 

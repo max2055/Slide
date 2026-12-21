@@ -147,20 +147,65 @@ describe('ServerDatabaseService SSH security', () => {
 
       revokeSpy.mockClear();
       expect(await serverDatabaseService.rotateKey(15, 'password', 'ops', 'rotated-secret-2')).toMatchObject({ success: true });
+      expect(conn.beginTransaction).toHaveBeenCalled();
+      expect(conn.execute).toHaveBeenCalledWith(
+        expect.stringContaining('FOR UPDATE'),
+        [15],
+      );
+      expect(conn.commit).toHaveBeenCalled();
       expect(revokeSpy).toHaveBeenCalledWith({
         host: '192.0.2.15',
         port: 2200,
         credentialType: 'password',
       });
 
-      // Legacy/malformed stored fingerprint falls back to host+port(+credentialType) revocation without throwing.
+      // Legacy/malformed stored fingerprint and non-allowlisted credential_type fall back safely without throwing.
       revokeSpy.mockClear();
       const { revokeServerSshSessions } = await import('./server-database-service.js');
-      revokeServerSshSessions({ host: '192.0.2.15', port: 2200, credential_type: 'key', host_key_fingerprint: 'malformed-fp' });
+      revokeServerSshSessions({ host: '192.0.2.15', port: 2200, credential_type: '  key  ', host_key_fingerprint: 'malformed-fp' });
       expect(revokeSpy).toHaveBeenCalledWith({
         host: '192.0.2.15',
         port: 2200,
         credentialType: 'key',
+      });
+
+      revokeSpy.mockClear();
+      revokeServerSshSessions({ host: '192.0.2.15', port: 2200, credential_type: 'UNKNOWN' });
+      expect(revokeSpy).toHaveBeenCalledWith({
+        host: '192.0.2.15',
+        port: 2200,
+      });
+
+      // Unexpected pool errors never escape best-effort post-commit revocation.
+      revokeSpy.mockImplementationOnce(() => { throw new Error('pool-revoke-failure'); });
+      expect(revokeServerSshSessions({ host: '192.0.2.15', port: 2200, credential_type: 'key' })).toBe(0);
+
+      // Failed rollback in rotateKey destroys the connection instead of returning a dirty session to the pool.
+      const brokenConn = {
+        beginTransaction: vi.fn(async () => {}),
+        execute: vi.fn(async (sql: string) => {
+          if (sql.startsWith('SELECT')) return [[serverRow], []];
+          throw new Error('update-failed');
+        }),
+        commit: vi.fn(async () => {}),
+        rollback: vi.fn(async () => { throw new Error('rollback-failed'); }),
+        release: vi.fn(),
+        destroy: vi.fn(),
+      };
+      vi.mocked(dbConnection.getPool).mockReturnValueOnce({
+        getConnection: vi.fn(async () => brokenConn),
+      } as any);
+      expect(await serverDatabaseService.rotateKey(15, 'password', 'ops', 'rotated-secret-3')).toMatchObject({ success: false });
+      expect(brokenConn.destroy).toHaveBeenCalledTimes(1);
+      expect(brokenConn.release).not.toHaveBeenCalled();
+
+      // Pool checkout failure in rotateKey resolves { success: false } rather than throwing unhandled.
+      vi.mocked(dbConnection.getPool).mockReturnValueOnce({
+        getConnection: vi.fn(async () => { throw new Error('pool-exhausted'); }),
+      } as any);
+      expect(await serverDatabaseService.rotateKey(15, 'password', 'ops', 'rotated-secret-4')).toEqual({
+        success: false,
+        message: '密钥轮换失败：pool-exhausted',
       });
     } finally {
       revokeSpy.mockRestore();
