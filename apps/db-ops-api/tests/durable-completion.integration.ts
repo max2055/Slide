@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -16,6 +16,8 @@ import { ToolRegistry } from '@slide/agent-core';
 import { DirectAdapter } from '../src/adapter/direct-adapter.js';
 import { dbConnection } from '../src/db-connection.js';
 import { agentRunService, AgentRunService } from '../src/adapter/agent-run-service.js';
+import { MigrationRunner } from '../src/migrations/runner.js';
+import type { MigrationPool } from '../src/migrations/types.js';
 
 const database = `max88_${randomUUID().replaceAll('-', '')}`;
 const config = { host: process.env.DB_HOST || '127.0.0.1', port: Number(process.env.DB_PORT || 3306),
@@ -77,19 +79,10 @@ async function check(runId: string, state: string, assistantCount: number) {
 try {
   await admin.query(`CREATE DATABASE ${mysql.escapeId(database)}`); created = true;
   await admin.query(`USE ${mysql.escapeId(database)}`);
-  const schema = await readFile(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-  for (const table of ['chat_sessions', 'chat_messages']) {
-    const ddl = schema.match(new RegExp('CREATE TABLE IF NOT EXISTS `' + table + '`[\\s\\S]*?;'))![0];
-    await admin.query(ddl);
-  }
-  await admin.query('CREATE TABLE users (id INT UNSIGNED PRIMARY KEY)');
-  const shares = await readFile(new URL('../sql/migrations/025_security_actor_context.sql', import.meta.url), 'utf8');
-  await admin.query(shares.match(/CREATE TABLE IF NOT EXISTS `chat_session_shares`[\s\S]*?;/)![0]);
-  await admin.query(await readFile(new URL('../sql/migrations/028_agent_runs.sql', import.meta.url), 'utf8'));
-  await admin.query(await readFile(new URL('../sql/migrations/086_agent_run_global_idempotency.sql', import.meta.url), 'utf8'));
-  assert.equal(await dbConnection.initialize({ ...config, database }), true);
   process.env.AGENT_WS_PORT = '0'; process.env.AGENT_WS_HOST = '127.0.0.1';
   process.env.JWT_SECRET_KEY = 'isolated-max56-fixture-secret-long-enough';
+  assert.equal(await dbConnection.initialize({ ...config, database }), true);
+  await new MigrationRunner(dbConnection.getPool() as unknown as MigrationPool).run();
   let port = await start();
   console.log(JSON.stringify({ pid: process.pid, port, cwd: process.cwd(), command: process.argv.slice(1),
     commit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), database }));

@@ -2,12 +2,13 @@
  * MAX493_MYSQL=1 MAX493_MYSQL_CONFIG=<JSON connection options> MAX493_EVIDENCE_DIR=<owned output dir>
  * pnpm --filter slide-api exec vitest run src/llm-database-service.default-provider.mysql.test.ts
  */
-import { readFileSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import mysql from 'mysql2/promise';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dbConnection } from './db-connection.js';
 import { llmDatabaseService } from './llm-database-service.js';
+import { MigrationRunner } from './migrations/runner.js';
+import type { MigrationPool } from './migrations/types.js';
 import { createOwnedDatabase, generateRunNonce, type OwnedDatabase } from './testing/owned-fixture.js';
 
 describe.skipIf(process.env.MAX493_MYSQL !== '1')('default Provider real MySQL (#523)', () => {
@@ -25,14 +26,11 @@ describe.skipIf(process.env.MAX493_MYSQL !== '1')('default Provider real MySQL (
       nonce: generateRunNonce(), purpose: 'max493', handleDir: process.env.MAX493_EVIDENCE_DIR,
     });
     pool = mysql.createPool({ ...config, database: owned.database, connectionLimit: 2, connectTimeout: 3000 });
-    // Use the repository's actual Provider schema (indexes, collation and InnoDB included).
-    const schema = readFileSync(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-    const ddl = schema.match(/CREATE TABLE IF NOT EXISTS `llm_providers` \([\s\S]*?ENGINE=InnoDB[^;]*;/)?.[0];
-    if (!ddl) throw new Error('Provider schema not found');
-    await pool.query(ddl);
+    // Use the repository's actual migrated Provider schema (indexes, collation and InnoDB included).
+    await new MigrationRunner(pool as unknown as MigrationPool).run();
     const [server] = await admin.query('SELECT VERSION() AS version, @@transaction_isolation AS isolation');
     console.log('MAX493 environment', { schema: owned.database, poolLimit: 2, server });
-  }, 10000);
+  }, 60_000);
 
   beforeEach(async () => {
     await pool.query('DROP TRIGGER IF EXISTS fail_default');
@@ -51,7 +49,7 @@ describe.skipIf(process.env.MAX493_MYSQL !== '1')('default Provider real MySQL (
     } finally {
       await admin?.end();
     }
-  }, 10000);
+  }, 30_000);
 
   async function defaults() {
     const [rows] = await pool.query<mysql.RowDataPacket[]>(

@@ -21,17 +21,10 @@ DB_NAME=db_ops_ai
 
 ### 2. 执行初始化脚本
 
-在项目根目录执行：
+在项目根目录执行（通过 `MigrationRunner` 顺序应用 `sql/migrations/` 下的全部迁移，为唯一受支持的库表初始化入口；旧版 `sql/schema.sql` 已冻结退役）：
 
 ```bash
-cd apps/db-ops-api
-npm run init-db
-```
-
-或者手动执行 SQL：
-
-```bash
-mysql -u root -p < sql/schema.sql
+pnpm --filter slide-api init-db
 ```
 
 ### 3. 验证初始化

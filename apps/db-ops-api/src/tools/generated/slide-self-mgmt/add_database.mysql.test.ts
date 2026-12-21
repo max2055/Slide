@@ -5,6 +5,8 @@ import mysql from 'mysql2/promise';
 import { describe, expect, it, vi } from 'vitest';
 import { dbConnection } from '../../../db-connection.js';
 import { instanceDatabaseService } from '../../../instance-database-service.js';
+import { MigrationRunner } from '../../../migrations/runner.js';
+import type { MigrationPool } from '../../../migrations/types.js';
 import { credentialReferenceService } from '../../../security/credential-reference-service.js';
 import { addDatabaseTool } from './add_database.js';
 
@@ -98,14 +100,8 @@ describe.skipIf(!process.env.ADD_DATABASE_TEST_MYSQL_URL || !process.env.ADD_DAT
       await admin.query("CREATE USER ?@'%' IDENTIFIED BY ?", [targetUser, secret]);
       for (const name of [schema, targetSchema]) await admin.query(`GRANT SELECT ON ${name}.* TO ?@'%'`, [targetUser]);
       vi.stubEnv('ENCRYPTION_KEY', randomBytes(32).toString('hex'));
-      await pool.execute('CREATE TABLE users (id INT UNSIGNED PRIMARY KEY)');
-      await pool.execute('INSERT INTO users VALUES (7)');
-      const schemaSql = readFileSync(new URL('../../../../sql/schema.sql', import.meta.url), 'utf8');
-      const instanceDdl = schemaSql.match(/CREATE TABLE IF NOT EXISTS `database_instances`[\s\S]*?;\s/);
-      if (!instanceDdl) throw new Error('INSTANCE_SCHEMA_NOT_FOUND');
-      await pool.query(instanceDdl[0]);
-      await pool.query(readFileSync(new URL('../../../../sql/migrations/111_instance_removal_lifecycle.sql', import.meta.url), 'utf8'));
-      await pool.query(readFileSync(new URL('../../../../sql/migrations/056_agent_credential_references.sql', import.meta.url), 'utf8'));
+      await new MigrationRunner(pool as unknown as MigrationPool).run();
+      await pool.execute("INSERT IGNORE INTO users (id, username, password_hash) VALUES (7, 'max-add-db', 'unused')");
       // Configuration injection only: enumeration, consume, connection test,
       // target authorization and createInstance all execute their real code.
       vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
@@ -204,5 +200,5 @@ describe.skipIf(!process.env.ADD_DATABASE_TEST_MYSQL_URL || !process.env.ADD_DAT
         console.log('CLEANUP schemas=0, test users=0, relay closed');
       } finally { await admin.end(); }
     }
-  });
+  }, 60_000);
 });

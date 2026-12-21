@@ -42,17 +42,14 @@ try {
   created = true;
   pool = executor(true);
   console.log('Environment:', (await pool.query('SELECT VERSION() AS version, @@transaction_isolation AS isolation_level'))[0]);
-  const tables = new Set(['users', 'database_instances', 'chat_sessions', 'roles', 'permissions', 'role_permissions', 'user_roles', 'instance_permissions']);
+  const tables = new Set(['users', 'database_instances', 'chat_sessions', 'roles', 'permissions', 'role_permissions', 'user_roles', 'instance_permissions', 'system_config']);
   const baseline = readFileSync(new URL('../sql/migrations/000_schema_baseline.sql', import.meta.url), 'utf8');
   for (const sql of splitSqlStatements(baseline)) {
     if (tables.has(sql.match(/CREATE TABLE IF NOT EXISTS `([^`]+)`/i)?.[1] ?? '')) await pool.query(sql);
   }
   for (const sql of splitSqlStatements(readFileSync(new URL('../sql/migrations/005_add_refresh_tokens_and_grant_expiry.sql', import.meta.url), 'utf8'))) await pool.query(sql);
+  for (const sql of splitSqlStatements(readFileSync(new URL('../sql/migrations/065_persistent_audit_log.sql', import.meta.url), 'utf8'))) await pool.query(sql);
   await applyActorSecuritySchema(pool);
-  const schema = readFileSync(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-  for (const table of ['system_config', 'audit_log_entries']) {
-    await pool.query(schema.match(new RegExp('CREATE TABLE IF NOT EXISTS `' + table + '` \\([\\s\\S]*?;'))![0]);
-  }
   await pool.query("INSERT INTO users (id, username, password_hash) VALUES (7, 'audit-admin', 'not-a-login-hash')");
   await pool.query("INSERT INTO roles (id, name) VALUES (1, 'admin')");
   await pool.query('INSERT INTO user_roles (user_id, role_id) VALUES (7, 1)');

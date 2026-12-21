@@ -2,7 +2,7 @@
  * (JSON mysql2 options), MAX496_EVIDENCE_DIR (owned handle directory).
  * pnpm --filter slide-api exec vitest run src/llm-database-service.usage.mysql.test.ts
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import mysql from 'mysql2/promise';
@@ -10,6 +10,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { dbConnection } from './db-connection.js';
 import { llmDatabaseService } from './llm-database-service.js';
 import { llmService } from './llm-service.js';
+import { MigrationRunner } from './migrations/runner.js';
+import type { MigrationPool } from './migrations/types.js';
 import { createOwnedDatabase, generateRunNonce, type OwnedDatabase } from './testing/owned-fixture.js';
 
 describe.skipIf(process.env.MAX496_MYSQL !== '1')('usage daily distinct real MySQL (#524)', () => {
@@ -26,22 +28,11 @@ describe.skipIf(process.env.MAX496_MYSQL !== '1')('usage daily distinct real MyS
     admin = mysql.createPool({ ...config, connectionLimit: 1, connectTimeout: 3000 });
     owned = await createOwnedDatabase(admin, { nonce: generateRunNonce(), purpose: 'max496', handleDir: process.env.MAX496_EVIDENCE_DIR });
     pool = mysql.createPool({ ...config, database: owned.database, connectionLimit: 4, connectTimeout: 3000, timezone: '+08:00' });
-    const schema = readFileSync(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-    for (const table of ['llm_providers', 'system_config', 'llm_usage_records', 'llm_usage_daily_stats']) {
-      const ddl = schema.match(new RegExp('CREATE TABLE IF NOT EXISTS `' + table + '` \\([\\s\\S]*?ENGINE=InnoDB[^;]*;'))?.[0];
-      if (!ddl) throw new Error(`Missing schema for ${table}`);
-      await pool.query(ddl);
-    }
-    await pool.query("ALTER TABLE llm_providers ADD COLUMN api_format ENUM('openai-completions', 'anthropic-messages', 'google-generative-ai') DEFAULT NULL AFTER deployment_type");
-    await pool.query(`CREATE TABLE IF NOT EXISTS llm_scene_bindings (
-      scene VARCHAR(32) NOT NULL PRIMARY KEY,
-      provider_id INT UNSIGNED NOT NULL,
-      model VARCHAR(100) NOT NULL
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+    await new MigrationRunner(pool as unknown as MigrationPool).run();
     const [env] = await admin.query('SELECT VERSION() version, @@transaction_isolation isolation, @@global.time_zone time_zone');
     evidence.environment = { schema: owned.database, host: config.host, port: config.port, env, poolLimit: 4 };
     console.log('MAX496 environment', evidence.environment);
-  }, 10000);
+  }, 60_000);
   beforeEach(async () => {
     await pool.query('DROP TRIGGER IF EXISTS fail_usage');
     await pool.query('DELETE FROM llm_usage_records');
@@ -61,7 +52,7 @@ describe.skipIf(process.env.MAX496_MYSQL !== '1')('usage daily distinct real MyS
       console.log('MAX496 cleanup: owned database dropped');
     }
     finally { await admin?.end(); }
-  }, 10000);
+  }, 30_000);
 
   async function write(overrides: Partial<Parameters<typeof llmDatabaseService.recordUsage>[0]> = {}) {
     expect(await llmDatabaseService.recordUsage({ ...base, ...overrides })).toEqual({ success: true });
