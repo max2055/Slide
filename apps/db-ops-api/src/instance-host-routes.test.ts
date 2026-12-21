@@ -485,7 +485,7 @@ describe('instance-host public contract', () => {
     expect(method).toMatch(/SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
     // #1188 P2: server deletion guards all active relations (runs_on, connected_to, serves, depends_on) via shared helper.
     expect(method).toContain('hasActiveServerRelations(connection, id)');
-    expect(relationHelper).toMatch(/source_type = 'server'.*target_type = 'server'.*valid_until IS NULL OR valid_until > NOW\(6\)/s);
+    expect(relationHelper).toMatch(/source_type = 'server'.*target_type = 'server'.*valid_until IS NULL OR \(valid_until > NOW\(6\) AND valid_until > valid_from\)/s);
     expect(relationHelper).not.toContain('valid_from <=');
     expect(method).toContain("lifecycle_state = 'deleted'");
     expect(method.indexOf('FOR UPDATE')).toBeLessThan(method.indexOf('UPDATE servers'));

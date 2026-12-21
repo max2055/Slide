@@ -792,50 +792,72 @@ class ServerDatabaseService {
       return { success: false, message: '数据库未连接' };
     }
 
-    const connection = await pool.getConnection();
     try {
-      await connection.beginTransaction();
-      const [rows] = await connection.execute(
-        `SELECT id, host, port, credential_type, host_key_fingerprint
-           FROM servers
-          WHERE id = ? AND lifecycle_state <> 'deleted'
-          FOR UPDATE`,
-        [serverId]
-      ) as [any[], unknown];
-      const server = rows[0];
-      if (!server) {
-        await connection.rollback();
-        return { success: false, message: '服务器不存在' };
-      }
+      const connection = await pool.getConnection();
+      let reusable = false;
+      const destroyAfterFailedRollback = (cleanupError: unknown) => {
+        console.error('密钥轮换回滚失败:', cleanupError);
+        try {
+          connection.destroy();
+        } catch (destroyError) {
+          console.error('密钥轮换连接销毁失败:', destroyError);
+        }
+      };
+      const rollbackOrDestroy = async () => {
+        try {
+          await connection.rollback();
+          reusable = true;
+        } catch (cleanupError) {
+          destroyAfterFailedRollback(cleanupError);
+        }
+      };
+      try {
+        await connection.beginTransaction();
+        const [rows] = await connection.execute(
+          `SELECT id, host, port, credential_type, host_key_fingerprint
+             FROM servers
+            WHERE id = ? AND lifecycle_state <> 'deleted'
+            FOR UPDATE`,
+          [serverId]
+        ) as [any[], unknown];
+        const server = rows[0];
+        if (!server) {
+          await rollbackOrDestroy();
+          return { success: false, message: '服务器不存在' };
+        }
 
-      // Re-encrypt credentials with new key
-      const credentialPayload: Record<string, string> = { username: newCredentialUsername };
-      if (newCredentialType === 'password') {
-        credentialPayload.password = newCredentialValue;
-      } else {
-        credentialPayload.privateKey = newCredentialValue;
-      }
-      const encrypted = encryptData(JSON.stringify(credentialPayload));
+        // Re-encrypt credentials with new key
+        const credentialPayload: Record<string, string> = { username: newCredentialUsername };
+        if (newCredentialType === 'password') {
+          credentialPayload.password = newCredentialValue;
+        } else {
+          credentialPayload.privateKey = newCredentialValue;
+        }
+        const encrypted = encryptData(JSON.stringify(credentialPayload));
 
-      // Credential rotation must not change the independently trusted host key.
-      const [updated] = await connection.execute(
-        `UPDATE servers SET credential_encrypted = ?, credential_type = ? WHERE id = ? AND lifecycle_state <> 'deleted'`,
-        [encrypted, newCredentialType, serverId]
-      ) as [{ affectedRows?: number }, unknown];
-      if (!updated?.affectedRows) {
-        await connection.rollback();
-        return { success: false, message: '服务器不存在' };
-      }
-      await connection.commit();
-      revokeServerSshSessions(server);
+        // Credential rotation must not change the independently trusted host key.
+        const [updated] = await connection.execute(
+          `UPDATE servers SET credential_encrypted = ?, credential_type = ? WHERE id = ? AND lifecycle_state <> 'deleted'`,
+          [encrypted, newCredentialType, serverId]
+        ) as [{ affectedRows?: number }, unknown];
+        if (!updated?.affectedRows) {
+          await rollbackOrDestroy();
+          return { success: false, message: '服务器不存在' };
+        }
+        await connection.commit();
+        reusable = true;
+        revokeServerSshSessions(server);
 
-      return { success: true, message: '密钥轮换成功' };
+        return { success: true, message: '密钥轮换成功' };
+      } catch (error) {
+        if (!reusable) await rollbackOrDestroy();
+        throw error;
+      } finally {
+        if (reusable) connection.release();
+      }
     } catch (error: any) {
-      await connection.rollback().catch(() => undefined);
       console.error('密钥轮换失败:', error);
       return { success: false, message: `密钥轮换失败：${error.message}` };
-    } finally {
-      connection.release();
     }
   }
 

@@ -563,8 +563,23 @@ describe('chat ownership repository boundary', () => {
       pool.query.mockImplementation(origQuery);
     }
 
-    // 2. Transient DB error in chatAccess.require maps to PlatformUnavailableError (503).
+    // 2. Actor deactivated mid-scan fails closed with ActorAuthenticationError (never mapped to 503).
     pool.revokedChatUsers.delete(7);
+    pool.query.mockImplementation(async (sql: string, values: unknown[] = []) => {
+      const compact = sql.replace(/\s+/g, ' ').trim();
+      if (compact.startsWith('SELECT cs.session_id')) {
+        pool.inactiveUsers.add(7);
+      }
+      return origQuery(sql, values);
+    });
+    try {
+      await expect(service.getSessions(owner, 20)).rejects.toThrow('Authentication failed');
+    } finally {
+      pool.inactiveUsers.delete(7);
+      pool.query.mockImplementation(origQuery);
+    }
+
+    // 3. Transient DB error in chatAccess.require maps to PlatformUnavailableError (503).
     pool.query.mockImplementationOnce(async () => {
       throw Object.assign(new Error('Connection lost'), { code: 'ECONNRESET' });
     });

@@ -35,7 +35,7 @@ describe('MAX-368 server deletion keeps historical reports', () => {
     expect(deleteMethod).toMatch(/SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
     // #1188 P2: guards all active relations (runs_on, connected_to, serves, depends_on) via shared helper.
     expect(deleteMethod).toContain('hasActiveServerRelations(connection, id)');
-    expect(relationHelper).toMatch(/valid_until IS NULL OR valid_until > NOW\(6\)/);
+    expect(relationHelper).toMatch(/valid_until IS NULL OR \(valid_until > NOW\(6\) AND valid_until > valid_from\)/);
     expect(deleteMethod).toContain('SELECT id FROM reports WHERE server_id = ? LIMIT 1 FOR UPDATE');
     expect(deleteMethod).toContain('SERVER_HAS_HISTORICAL_REPORTS');
     expect(deleteMethod).toContain('ER_ROW_IS_REFERENCED_2');
