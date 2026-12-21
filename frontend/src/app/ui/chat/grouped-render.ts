@@ -26,10 +26,14 @@ import {
 import {
   extractToolCards,
   toolLifecycleLabel,
+  renderCredentialRefShortcut,
   renderExpandedToolCardContent,
   renderRawOutputToggle,
+  renderToolApprovalPanel,
   renderToolCard,
   renderToolPreview,
+  resolveApprovalSummaryLabel,
+  type ToolCardApprovalContext,
 } from "./tool-cards.ts";
 import { firstReasoningLine, inferReasoningVerb, latestCompletedReasoningLine, resolveChatToolIcon } from "./turn-process.ts";
 import { renderResourceLinks, type VerifiedResource } from "./resource-links.ts";
@@ -205,6 +209,7 @@ export function renderMessageGroup(
     contextWindow?: number | null;
     backLinks?: readonly VerifiedResource[];
     onDelete?: () => void;
+    approvalContext?: ToolCardApprovalContext;
   },
 ) {
   const normalizedRole = normalizeRoleForGrouping(group.role);
@@ -281,6 +286,7 @@ export function renderMessageGroup(
               localMediaPreviewRoots: opts.localMediaPreviewRoots,
               assistantAttachmentAuthToken: opts.assistantAttachmentAuthToken,
               embedSandboxMode: opts.embedSandboxMode,
+              approvalContext: opts.approvalContext,
             },
             opts.onOpenSidebar,
           ),
@@ -955,6 +961,7 @@ function renderInlineToolCards(
     canvasHostUrl?: string | null;
     embedSandboxMode?: EmbedSandboxMode;
     allowExternalEmbedUrls?: boolean;
+    approvalContext?: ToolCardApprovalContext;
   },
 ) {
   return html`
@@ -969,6 +976,7 @@ function renderInlineToolCards(
           canvasHostUrl: opts.canvasHostUrl,
           embedSandboxMode: opts.embedSandboxMode ?? "scripts",
           allowExternalEmbedUrls: opts.allowExternalEmbedUrls ?? false,
+          approvalContext: opts.approvalContext,
         }),
       )}
     </div>
@@ -1041,6 +1049,7 @@ function renderGroupedMessage(
     assistantAttachmentAuthToken?: string | null;
     embedSandboxMode?: EmbedSandboxMode;
     allowExternalEmbedUrls?: boolean;
+    approvalContext?: ToolCardApprovalContext;
   },
   onOpenSidebar?: (content: SidebarContent) => void,
 ) {
@@ -1114,8 +1123,14 @@ function renderGroupedMessage(
   const toolPreview =
     markdown && !toolSummaryLabel ? markdown.trim().replace(/\s+/g, " ").slice(0, 120) : "";
   const singleToolCard = toolCards.length === 1 ? toolCards[0] : null;
-  const toolMessageLabel = (singleToolCard ? toolLifecycleLabel(singleToolCard) : null) ?? (
-    singleToolCard && !markdown && !hasImages
+  const firstApprovalLabel =
+    toolCards
+      .map((card) => resolveApprovalSummaryLabel(card, opts.approvalContext))
+      .find((label): label is string => Boolean(label)) ?? null;
+  const toolMessageLabel =
+    firstApprovalLabel
+    ?? (singleToolCard ? toolLifecycleLabel(singleToolCard) : null)
+    ?? (singleToolCard && !markdown && !hasImages
       ? singleToolCard.outputText?.trim()
         ? "返回结果"
         : "调用参数"
@@ -1126,9 +1141,13 @@ function renderGroupedMessage(
     singleToolCard?.phase === "queued" ||
     singleToolCard?.phase === "running";
   const singleToolApproval = Boolean(
-    singleToolCard?.outputText &&
-      (singleToolCard.outputText.includes("APPROVAL_REQUIRED") ||
-        singleToolCard.outputText.includes("APPROVAL_PENDING")),
+    firstApprovalLabel ||
+      toolCards.some(
+        (card) =>
+          card.outputText &&
+          (card.outputText.includes("APPROVAL_REQUIRED") ||
+            card.outputText.includes("APPROVAL_PENDING")),
+      ),
   );
   const singleToolError =
     singleToolCard?.outcome === "error" ||
@@ -1179,6 +1198,12 @@ function renderGroupedMessage(
                       <span class="chat-tool-msg-summary__preview">${toolPreview}</span>`
                   : nothing}
               </button>
+              ${toolCards.map(
+                (card) => html`
+                  ${renderToolApprovalPanel(card, opts.approvalContext)}
+                  ${renderCredentialRefShortcut(card, opts.approvalContext)}
+                `,
+              )}
               ${toolMessageExpanded
                 ? html`
                     <div class="chat-tool-msg-body">
@@ -1228,6 +1253,7 @@ function renderGroupedMessage(
                               canvasHostUrl: opts.canvasHostUrl,
                               embedSandboxMode: opts.embedSandboxMode ?? "scripts",
                               allowExternalEmbedUrls: opts.allowExternalEmbedUrls ?? false,
+                              approvalContext: undefined,
                             })
                         : nothing}
                     </div>
@@ -1280,6 +1306,7 @@ function renderGroupedMessage(
                   canvasHostUrl: opts.canvasHostUrl,
                   embedSandboxMode: opts.embedSandboxMode ?? "scripts",
                   allowExternalEmbedUrls: opts.allowExternalEmbedUrls ?? false,
+                  approvalContext: opts.approvalContext,
                 })
               : nothing}
           `}

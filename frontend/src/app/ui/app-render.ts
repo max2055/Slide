@@ -826,7 +826,9 @@ export function renderApp(state: AppViewState) {
               },
               onRequestUpdate: requestHostUpdate,
               onSend: () => state.handleSendChat(),
+              onSendMessage: (message, opts) => state.handleSendChat(message, opts),
               onAbort: () => state.handleAbortChat(),
+              permissions: legacyPermissions,
               onNewSession: () => state.handleSendChat("/new", { restoreDraft: true }),
               onReconnect: () => {
                 state.client?.reconnect();
