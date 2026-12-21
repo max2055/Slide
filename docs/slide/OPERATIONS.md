@@ -337,7 +337,7 @@ Gateway 对 Agent 可用的工具进行控制（`openclaw-runtime.ts` 第 113-11
 | 告警升级 | `alertEscalationService.start()` | cron | 根据升级规则定时检查 |
 | TopSQL 自动分析 | CronJob `*/10 * * * * *` | 10 秒 | 仅当 `ENABLE_AUTO_AI_ANALYSIS=true` 时生效 |
 | 告警 RCA 自动分析 | CronJob `*/10 * * * * *` | 10 秒 | 仅当 `ENABLE_AUTO_AI_ANALYSIS=true` 时生效 |
-| 通知推送 | `notificationService.start()` | — | 暂不自动启动，需待通知渠道配置 UI 完善 |
+| 通知推送 | 工作流 `report.notify` / HertzBeat | 按需 | 旧版轮询已退役；监控告警由 HertzBeat 投递，定时报表与 SQL 审批复用 `notificationService` 外发 |
 
 ---
 

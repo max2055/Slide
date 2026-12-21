@@ -90,21 +90,6 @@ export class MysqlWorkflowStore implements WorkflowStore {
       [input.id, input.type, input.schemaVersion, JSON.stringify(input.payload), input.idempotencyKey, input.maxAttempts ?? 5, input.availableAt ?? new Date()],
     );
   }
-  async replayDeadLetter(jobId: string): Promise<boolean> {
-    const [result] = await this.pool().execute<{ affectedRows: number }>(
-      `UPDATE workflow_jobs SET state = 'queued', attempts = 0, available_at = NOW(),
-       lease_owner = NULL, lease_expires_at = NULL, last_error = NULL
-       WHERE id = ? AND state = 'dead_letter'
-       AND job_type = 'report.notify'
-       AND NOT EXISTS (SELECT 1 FROM notification_delivery_states d
-         WHERE d.business_key = CONCAT(IF(workflow_jobs.job_type = 'notification.deliver', 'notification:', 'report:'),
-           JSON_UNQUOTE(JSON_EXTRACT(workflow_jobs.payload, IF(workflow_jobs.job_type = 'notification.deliver', '$.alertId', '$.reportId'))),
-           ':', JSON_UNQUOTE(JSON_EXTRACT(workflow_jobs.payload, '$.channelId')),
-           IF(JSON_EXTRACT(workflow_jobs.payload,'$.transition.id') IS NULL,'',CONCAT(':',JSON_UNQUOTE(JSON_EXTRACT(workflow_jobs.payload,'$.transition.id')))))
-         AND d.state IN ('sending', 'unknown'))`, [jobId],
-    );
-    return Number(result.affectedRows) === 1;
-  }
   async isDeadLetter(jobId: string): Promise<boolean> {
     const [rows] = await this.pool().execute<Array<{ id: string }>>(
       "SELECT id FROM workflow_jobs WHERE id = ? AND state = 'dead_letter' LIMIT 1", [jobId],
