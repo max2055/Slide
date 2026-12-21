@@ -1,7 +1,8 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from './actor-context.js';
 import { dbConnection } from '../db-connection.js';
-import { chatDatabaseService } from '../chat-database-service.js';
+import { ChatDatabaseService, chatDatabaseService } from '../chat-database-service.js';
+import { InvestigationStoreError } from '../investigations/store.js';
 
 interface StoredSession {
   id: number;
@@ -69,6 +70,9 @@ class ChatAclPool {
   sessions: StoredSession[] = [];
   messages: StoredMessage[] = [];
   shares: StoredShare[] = [];
+  investigations = new Map<string, string>();
+  inactiveUsers = new Set<number>();
+  revokedChatUsers = new Set<number>();
   persistenceCount = 0;
   query = vi.fn(this.execute.bind(this));
 
@@ -93,6 +97,9 @@ class ChatAclPool {
       permission: 'read',
       created_at: new Date('2026-07-17T00:00:02.000Z'),
     }];
+    this.investigations.clear();
+    this.inactiveUsers.clear();
+    this.revokedChatUsers.clear();
     this.persistenceCount = 0;
     this.query.mockClear();
   }
@@ -115,9 +122,27 @@ class ChatAclPool {
   }
 
   private async execute(sql: string, values: unknown[] = []): Promise<any> {
-    if (sql.includes('FROM users u')) return [[{ id: values[0], username: `user-${values[0]}`, status: 'active', session_version: 1, role_name: null, permission_code: 'chat:view', instance_id: null, access_level: null }]];
+    if (sql.includes('FROM users u')) {
+      const uid = Number(values[0]);
+      if (this.inactiveUsers.has(uid)) {
+        return [[{ id: uid, username: `user-${uid}`, status: 'inactive', session_version: 1, role_name: null, permission_code: 'chat:view', instance_id: null, access_level: null }]];
+      }
+      return [[{
+        id: uid,
+        username: `user-${uid}`,
+        status: 'active',
+        session_version: 1,
+        role_name: null,
+        permission_code: this.revokedChatUsers.has(uid) ? null : 'chat:view',
+        instance_id: null,
+        access_level: null,
+      }]];
+    }
     const compact = sql.replace(/\s+/g, ' ').trim();
-    if (compact.startsWith('SELECT id FROM investigations WHERE session_id')) return [[]];
+    if (compact.startsWith('SELECT id FROM investigations WHERE session_id')) {
+      const invId = this.investigations.get(String(values[0]));
+      return [invId ? [{ id: invId }] : []];
+    }
 
     if (compact.startsWith('INSERT INTO chat_sessions')) {
       const [sessionId, ownerId, title, instanceId] = values as [string, number, string, number | null];
@@ -142,8 +167,31 @@ class ChatAclPool {
 
     if (compact.startsWith('SELECT cs.session_id') && compact.includes('ORDER BY')) {
       const actorId = Number(values[0]);
-      const limit = compact.includes('LIMIT') ? Number(values.at(-1)) : this.sessions.length;
-      return [this.sessions.filter((item) => this.canRead(item, actorId)).slice(0, limit).map((item) => ({ session_id: item.session_id }))];
+      const sorted = [...this.sessions]
+        .filter((item) => this.canRead(item, actorId))
+        .sort((a, b) => {
+          const lm = (b.last_message_at?.getTime() ?? 0) - (a.last_message_at?.getTime() ?? 0);
+          if (lm !== 0) return lm;
+          const ca = b.created_at.getTime() - a.created_at.getTime();
+          if (ca !== 0) return ca;
+          return b.id - a.id;
+        });
+      if (compact.includes('LIMIT ? OFFSET ?')) {
+        const limit = Number(values.at(-2));
+        const offset = Number(values.at(-1));
+        return [sorted.slice(offset, offset + limit).map((item) => ({ session_id: item.session_id }))];
+      }
+      const limit = compact.includes('LIMIT') ? Number(values.at(-1)) : sorted.length;
+      return [sorted.slice(0, limit).map((item) => ({ session_id: item.session_id }))];
+    }
+
+    if (compact.startsWith('SELECT cs.*, i.id AS linked_investigation_id') && compact.includes('WHERE cs.session_id IN (')) {
+      const actorId = Number(values.at(-1));
+      const ids = new Set(values.slice(0, -2).map(String));
+      const matched = this.sessions
+        .filter((candidate) => ids.has(candidate.session_id) && this.canRead(candidate, actorId))
+        .map((candidate) => ({ ...candidate, linked_investigation_id: this.investigations.get(candidate.session_id) ?? null }));
+      return [matched];
     }
 
     if (compact.startsWith('SELECT cs.*') && compact.includes('WHERE cs.session_id')) {
@@ -374,5 +422,123 @@ describe('chat ownership repository boundary', () => {
 
     await expect(service.deleteOldSessionsForMaintenance(30)).resolves.toBe(2);
     expect(service.deleteOldSessions).toBeUndefined();
+  });
+
+  it('#1188 batches getSessions with LIMIT/OFFSET, cs.id DESC tie-breaker, ownerReadable cache, and constant SQL count', async () => {
+    const tiedAt = new Date('2026-07-17T00:10:00.000Z');
+    pool.sessions = [];
+    pool.shares = [];
+    // Seed 25 sessions owned by actor 7 with identical timestamps to verify deterministic id DESC order and constant SQL count.
+    for (let i = 1; i <= 25; i += 1) {
+      pool.sessions.push({
+        id: i,
+        session_id: `own-${i}`,
+        user_id: 7,
+        title: `own-${i}`,
+        instance_id: null,
+        message_count: 1,
+        last_message_at: tiedAt,
+        metadata: { payload: 'm'.repeat(256) },
+        created_at: tiedAt,
+        updated_at: tiedAt,
+      });
+    }
+    pool.query.mockClear();
+
+    const rows = await service.getSessions(owner, 20);
+    expect(rows).toHaveLength(20);
+    expect(rows.map((r: any) => r.session_id)).toEqual(Array.from({ length: 20 }, (_, idx) => `own-${25 - idx}`));
+
+    const sqlCalls = pool.query.mock.calls.map((call) => String(call[0]).replace(/\s+/g, ' ').trim());
+    // Constant query count: initial require + 1 ID scan + 1 IN hydrate + final require = 4 SQL queries (was 60-100+).
+    expect(sqlCalls.length).toBeLessThanOrEqual(5);
+    const idScan = sqlCalls.find((sql) => sql.startsWith('SELECT cs.session_id'));
+    expect(idScan).toContain('ORDER BY cs.last_message_at DESC, cs.created_at DESC, cs.id DESC');
+    expect(idScan).toContain('LIMIT ? OFFSET ?');
+    expect(idScan).not.toContain('metadata');
+    expect(sqlCalls.some((sql) => sql.includes('LEFT JOIN investigations'))).toBe(true);
+  });
+
+  it('#1188 paginates across batches when invisible shared or denied-investigation sessions precede visible rows', async () => {
+    const tiedAt = new Date('2026-07-17T00:20:00.000Z');
+    pool.sessions = [];
+    pool.shares = [];
+    // 45 newest rows shared by inactive owner 50 (more than one batch of 40) + 2 denied investigations + 5 visible rows.
+    let nextId = 1;
+    for (let i = 1; i <= 5; i += 1) {
+      pool.sessions.push({
+        id: nextId++,
+        session_id: `visible-${i}`,
+        user_id: 9,
+        title: `visible-${i}`,
+        instance_id: null,
+        message_count: 1,
+        last_message_at: tiedAt,
+        metadata: null,
+        created_at: tiedAt,
+        updated_at: tiedAt,
+      });
+    }
+    for (let i = 1; i <= 2; i += 1) {
+      const sid = `denied-inv-${i}`;
+      pool.sessions.push({
+        id: nextId++,
+        session_id: sid,
+        user_id: 9,
+        title: sid,
+        instance_id: null,
+        message_count: 1,
+        last_message_at: tiedAt,
+        metadata: null,
+        created_at: tiedAt,
+        updated_at: tiedAt,
+      });
+      pool.investigations.set(sid, `inv-${i}`);
+    }
+    for (let i = 1; i <= 45; i += 1) {
+      const sid = `hidden-share-${i}`;
+      pool.sessions.push({
+        id: nextId++,
+        session_id: sid,
+        user_id: 50,
+        title: sid,
+        instance_id: null,
+        message_count: 1,
+        last_message_at: tiedAt,
+        metadata: null,
+        created_at: tiedAt,
+        updated_at: tiedAt,
+      });
+      pool.shares.push({
+        session_id: sid,
+        granted_by: 50,
+        recipient_user_id: 9,
+        permission: 'read',
+        created_at: tiedAt,
+      });
+    }
+    pool.inactiveUsers.add(50);
+
+    const invAuth = {
+      load: vi.fn(async (_c: any, id: string) => ({ id })),
+      authorize: vi.fn(async () => { throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND', 404); }),
+    };
+    const batched = new ChatDatabaseService(() => pool as any, invAuth as any);
+    pool.query.mockClear();
+
+    const rows = await batched.getSessions(reader, 4);
+    expect(rows.map((r) => r.session_id)).toEqual(['visible-5', 'visible-4', 'visible-3', 'visible-2']);
+    expect(invAuth.load).toHaveBeenCalledTimes(2);
+
+    // Owner 50's status was checked only ONCE despite 45 shared rows across 2 batches.
+    const ownerLookups = pool.query.mock.calls.filter(
+      ([sql, values]) => String(sql).includes('FROM users u') && Number((values as unknown[])?.[0]) === 50,
+    );
+    expect(ownerLookups).toHaveLength(1);
+  });
+
+  it('#1188 fails closed when actor loses chat:view permission during getSessions', async () => {
+    pool.revokedChatUsers.add(7);
+    await expect(service.getSessions(owner, 20)).rejects.toThrow('权限不足');
   });
 });
