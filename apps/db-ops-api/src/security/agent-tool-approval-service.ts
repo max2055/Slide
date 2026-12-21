@@ -156,9 +156,10 @@ export class AgentToolApprovalService {
     const options: ApprovalRequestOptions = typeof expiresInOrOptions === 'number'
       ? { expiresInMs: expiresInOrOptions }
       : expiresInOrOptions;
-    const riskLevel = options.riskLevel ?? 'high';
-    const scope = normalizeApprovalScope(options.scope, riskLevel, options.sessionKey);
-    const maxUses = Math.min(Math.max(Math.trunc(options.maxUses ?? (scope === 'once' ? 1 : 100)), 1), 1000);
+    const mandatory = binding.policySnapshot.security?.approval === 'mandatory';
+    const riskLevel = mandatory ? 'high' : (options.riskLevel ?? 'high');
+    const scope = mandatory ? 'once' : normalizeApprovalScope(options.scope, riskLevel, options.sessionKey);
+    const maxUses = mandatory ? 1 : Math.min(Math.max(Math.trunc(options.maxUses ?? (scope === 'once' ? 1 : 100)), 1), 1000);
     const defaultExpiry = scope === 'window' ? 5 * 60_000 : scope === 'session' ? 30 * 60_000 : 30 * 60_000;
     const expiresInMs = options.expiresInMs ?? defaultExpiry;
     const expiresAt = new Date(Date.now() + Math.min(Math.max(expiresInMs, 60_000), 24 * 60 * 60_000));
@@ -376,9 +377,10 @@ export class AgentToolApprovalService {
 
     if (options) {
       const riskRank: Record<ExecuteCodeRiskLevel, number> = { low: 1, medium: 2, high: 3 };
-      const storedRisk = riskRank[row.risk_level as ExecuteCodeRiskLevel] ?? 3;
+      const storedRisk = riskRank[row.risk_level as ExecuteCodeRiskLevel] ?? 0;
       const requestedRisk = riskRank[options.riskLevel ?? 'high'] ?? 3;
       if (requestedRisk > storedRisk) return { approved: false, failure: 'INVALID_APPROVAL' };
+      if (requestedRisk >= 3 && row.scope !== 'once') return { approved: false, failure: 'INVALID_APPROVAL' };
       if (row.scope === 'once') {
         if (row.binding_hash !== bindingHash) return { approved: false, failure: 'INVALID_APPROVAL' };
         const [result] = await this.executor().execute(

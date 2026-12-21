@@ -106,7 +106,7 @@ function analysisCompletionTools(analysisId?: number, completion?: InvokeOptions
     description: completeAnalysisTool.description,
     parameters: completeAnalysisTool.parameters as ToolSchema['parameters'],
     readOnly: false,
-    concurrencySafe: true,
+    concurrencySafe: false,
     exclusive: false,
     scope: completeAnalysisTool.scope,
     execute: async (args: Record<string, unknown>) => {

@@ -83,6 +83,10 @@ export const updateDbConfigTool: AnyAgentTool = {
         type: 'string',
         description: '新描述',
       },
+      approvalId: {
+        type: 'string',
+        description: '可选：经审批通过后服务端签发的审批 ID',
+      },
     },
     required: [],
   },
@@ -275,7 +279,7 @@ export const updateDbConfigTool: AnyAgentTool = {
         status: 'error',
         error: updateSubmitted ? '更新结果未知，必须先对账' : '更新失败，尚未提交配置',
         errorCode: updateSubmitted ? 'UPDATE_OUTCOME_UNKNOWN' : 'UPDATE_CONFIG_FAILED',
-        details: { configCommitted: false, retryable: false },
+        details: { configCommitted: updateSubmitted ? 'unknown' : false, retryable: false },
         next_actions: ['先核对实例配置及引用状态，确认结果前不要重放写请求'],
       };
     }

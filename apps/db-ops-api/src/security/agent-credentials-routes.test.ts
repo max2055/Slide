@@ -48,9 +48,23 @@ describe('Credential creation input and failure boundary', () => {
     expect(response.body).not.toContain(secret);
   });
 
-  it.each(['slide_add_database', 'slide_add_database_batch', 'slide_test_connection'])('rejects credential issuance for retired internal tool %s', async (retiredTool) => {
+  it.each(['slide_add_database', 'slide_add_database_batch', 'slide_test_connection'])('rejects credential issuance for removed retired tool %s', async (retiredTool) => {
     const pool = vi.spyOn(dbConnection, 'getPool').mockImplementation(() => { throw new Error('must not access storage'); });
     const response = await request('synthetic-secret', retiredTool);
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ reasonCode: 'TOOL_NOT_AVAILABLE' });
+    expect(pool).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'list_server_instances',
+    'get_server_metrics',
+    'get_server_alerts',
+    'analyze_server_health',
+    'get_server_diagnostics',
+  ])('rejects credential issuance for read-only server tool %s that does not consume credentials', async (serverTool) => {
+    const pool = vi.spyOn(dbConnection, 'getPool').mockImplementation(() => { throw new Error('must not access storage'); });
+    const response = await request('synthetic-secret', serverTool);
     expect(response.statusCode).toBe(403);
     expect(response.json()).toEqual({ reasonCode: 'TOOL_NOT_AVAILABLE' });
     expect(pool).not.toHaveBeenCalled();

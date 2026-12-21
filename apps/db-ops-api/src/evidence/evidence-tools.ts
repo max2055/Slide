@@ -14,7 +14,7 @@ export function createEvidenceEvaluationTools(service: EvaluationTools = evidenc
     parameters: { type: 'object', properties: { resourceType: { type: 'string', enum: ['instance', 'server', 'network_device'] }, resourceId: { type: 'number' }, ...(name === 'record_evidence_decision' ? { statement: { type: 'string' as const }, status: { type: 'string' as const, enum: ['inference', 'hypothesis'] }, evidenceRefs: { type: 'array' as const, items: { type: 'string' as const } }, from: { type: 'string' as const }, to: { type: 'string' as const } } : name === 'verify_operation_recovery' ? { operationId: { type: 'string' as const } } : {}) }, required: ['resourceType', 'resourceId', ...(name === 'record_evidence_decision' ? ['statement', 'status', 'evidenceRefs', 'from', 'to'] : name === 'verify_operation_recovery' ? ['operationId'] : [])] },
     handler: async (args, context) => {
       if (!context?.actor) return { success: false, errorCode: 'MISSING_ACTOR', error: 'Authenticated actor required' };
-      if (!['instance', 'server', 'network_device'].includes(String(args.resourceType)) || !Number.isSafeInteger(args.resourceId) || Number(args.resourceId) < 1) return { success: false, errorCode: 'RESOURCE_REF_INVALID', error: 'Invalid resource' };
+      if (typeof args.resourceType !== 'string' || !['instance', 'server', 'network_device'].includes(args.resourceType) || !Number.isSafeInteger(args.resourceId) || Number(args.resourceId) < 1) return { success: false, errorCode: 'RESOURCE_REF_INVALID', error: 'Invalid resource' };
       const ref = { type: args.resourceType, id: args.resourceId } as ResourceRef;
       try {
         const data = name === 'evaluate_evidence' ? await service.evaluate(context.actor, ref)

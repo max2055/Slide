@@ -38,11 +38,12 @@ export const addNetworkDeviceTool: AnyAgentTool = {
       serial_number: { type: 'string', description: '序列号（可选）' },
       snmp_port: { type: 'number', description: 'SNMP 端口，默认 161', default: 161 },
       ssh_port: { type: 'number', description: 'SSH 端口，默认 22', default: 22 },
+      approvalId: { type: 'string', description: '可选：经审批通过后服务端签发的审批 ID' },
     },
     required: ['name', 'host'],
   },
   group: 'db_ops',
-  requiresApproval: false,
+  requiresApproval: true,
   dangerLevel: 3,
   requiredPermissions: ['network_devices:manage'],
   handler: async (args, context): Promise<ToolResult> => {

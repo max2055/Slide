@@ -3,7 +3,8 @@ import type { AnyAgentTool } from './types.js';
 export type ToolAudience = 'actor' | 'internal';
 export type ToolEffect = 'read' | 'write' | 'execute' | 'secret' | 'delegate';
 export type ToolResource = 'none' | 'instance' | 'server' | 'network_device' | 'database-target' | 'network-scan' | 'cron' | 'analysis';
-export type ToolApproval = 'never' | 'on-risk' | 'always';
+export type ToolApproval = 'never' | 'on-risk' | 'always' | 'mandatory';
+export type ToolInstanceAccessLevel = 'read-only' | 'read-write' | 'admin';
 export type ToolNetwork = 'none' | 'registered-database' | 'registered-server' | 'registered-network-device' | 'configured-provider' | 'restricted' | 'internal';
 export type ToolCredentialAccess = 'none' | 'use' | 'read';
 
@@ -15,6 +16,8 @@ export interface ToolSecurityDefinition {
    * legacy argument default; neither field grants access to an actual target. */
   resourceTypes?: readonly ('instance' | 'server' | 'network_device')[];
   permissions: readonly string[];
+  /** Explicit minimum instance scope level; defaults to 'read-write' for write tools and 'read-only' otherwise. */
+  requiredInstanceLevel?: ToolInstanceAccessLevel;
   approval: ToolApproval;
   network: ToolNetwork;
   credentials: ToolCredentialAccess;
@@ -26,20 +29,17 @@ export interface ToolSecurityDefinition {
  */
 const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = Object.freeze({
   slide_check_status: definition('actor', 'execute', 'none', ['config:view'], 'on-risk', 'configured-provider', 'use'),
-  slide_add_database: definition('internal', 'write', 'database-target', ['instance:create'], 'always', 'registered-database', 'use'),
-  slide_add_database_batch: definition('internal', 'write', 'database-target', ['instance:create'], 'always', 'registered-database', 'use'),
   slide_add_network_device: definition('actor', 'write', 'network_device', ['network_devices:manage'], 'always', 'none', 'none'),
-  slide_test_connection: definition('internal', 'execute', 'database-target', ['instance:view'], 'always', 'registered-database', 'use'),
   slide_update_db_config: definition('actor', 'write', 'instance', ['instance:update'], 'always', 'registered-database', 'use'),
   slide_record_feedback: definition('actor', 'write', 'none', [], 'never', 'none', 'none'),
   slide_complete_analysis: definition('internal', 'write', 'analysis', [], 'never', 'none', 'none'),
   list_database_instances: definition('actor', 'read', 'instance', ['instance:view'], 'never', 'none', 'none'),
   get_instance_connection: definition('actor', 'secret', 'instance', ['instance:view'], 'always', 'none', 'use'),
-  list_server_instances: definition('actor', 'read', 'server', ['servers:view'], 'never', 'registered-server', 'use'),
-  get_server_metrics: definition('actor', 'read', 'server', ['servers:view'], 'never', 'registered-server', 'use'),
-  get_server_alerts: definition('actor', 'read', 'server', ['servers:view'], 'never', 'registered-server', 'use'),
-  analyze_server_health: definition('actor', 'read', 'server', ['servers:view'], 'never', 'registered-server', 'use'),
-  get_server_diagnostics: definition('actor', 'read', 'server', ['servers:view'], 'never', 'registered-server', 'use'),
+  list_server_instances: definition('actor', 'read', 'server', ['servers:view'], 'never', 'none', 'none'),
+  get_server_metrics: definition('actor', 'read', 'server', ['servers:view'], 'never', 'internal', 'none'),
+  get_server_alerts: definition('actor', 'read', 'server', ['servers:view'], 'never', 'internal', 'none'),
+  analyze_server_health: definition('actor', 'read', 'server', ['servers:view'], 'never', 'internal', 'none'),
+  get_server_diagnostics: definition('actor', 'read', 'server', ['servers:view'], 'never', 'none', 'none'),
   list_resources: definition('actor', 'read', 'none', [], 'never', 'none', 'none'),
   get_resource_observations: definition('actor', 'read', 'none', [], 'never', 'none', 'none'),
   get_resource_relations: definition('actor', 'read', 'none', [], 'never', 'none', 'none'),
@@ -48,7 +48,10 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   get_evidence_bundle: definition('actor', 'read', 'none', [], 'never', 'none', 'none'),
   get_evidence_item: definition('actor', 'read', 'none', [], 'never', 'none', 'none'),
   evaluate_evidence: definition('actor', 'read', 'none', [], 'never', 'none', 'none'),
-  record_evidence_decision: definition('actor', 'write', 'none', [], 'never', 'none', 'none'),
+  record_evidence_decision: Object.freeze({
+    ...definition('actor', 'write', 'none', [], 'never', 'none', 'none'),
+    requiredInstanceLevel: 'read-only' as const,
+  }),
   verify_operation_recovery: definition('actor', 'read', 'none', [], 'never', 'none', 'none'),
   get_deployment_manifest: definition('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),
   search_source: definition('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),

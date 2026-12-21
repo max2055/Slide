@@ -21,7 +21,7 @@ describe('agent tool security catalog', () => {
       .toThrow(/unclassified_tool/);
   });
 
-  it('defines the complete security posture for active actor-facing tools and retires legacy db creation/probe tools to internal audience', () => {
+  it('defines the complete security posture for active actor-facing tools and removes retired zombie tools', () => {
     expect(getToolSecurityDefinition('slide_update_db_config')).toMatchObject({
       audience: 'actor',
       effect: 'write',
@@ -32,32 +32,36 @@ describe('agent tool security catalog', () => {
       credentials: 'use',
     });
     expect(isActorFacingTool('slide_update_db_config')).toBe(true);
-    expect(getToolSecurityDefinition('slide_add_database')).toMatchObject({
-      audience: 'internal',
-      effect: 'write',
-      resource: 'database-target',
-      approval: 'always',
-      network: 'registered-database',
-      credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('slide_add_database')?.permissions.length).toBeGreaterThan(0);
-    expect(getToolSecurityDefinition('slide_add_database_batch')).toMatchObject({
-      audience: 'internal', effect: 'write', resource: 'database-target',
-      permissions: ['instance:create'], approval: 'always',
-      network: 'registered-database', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('slide_test_connection')).toMatchObject({
-      audience: 'internal', effect: 'execute', resource: 'database-target',
-      permissions: ['instance:view'], approval: 'always',
-      network: 'registered-database', credentials: 'use',
-    });
-    expect(isActorFacingTool('slide_add_database')).toBe(false);
-    expect(isActorFacingTool('slide_add_database_batch')).toBe(false);
-    expect(isActorFacingTool('slide_test_connection')).toBe(false);
+    for (const retired of ['slide_add_database', 'slide_add_database_batch', 'slide_test_connection']) {
+      expect(getToolSecurityDefinition(retired)).toBeUndefined();
+      expect(isActorFacingTool(retired)).toBe(false);
+    }
     expect(getToolSecurityDefinition('slide_add_network_device')).toEqual({
       audience: 'actor', effect: 'write', resource: 'network_device',
       permissions: ['network_devices:manage'], approval: 'always',
       network: 'none', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('list_server_instances')).toEqual({
+      audience: 'actor', effect: 'read', resource: 'server',
+      permissions: ['servers:view'], approval: 'never',
+      network: 'none', credentials: 'none',
+    });
+    expect(getToolSecurityDefinition('get_server_diagnostics')).toEqual({
+      audience: 'actor', effect: 'read', resource: 'server',
+      permissions: ['servers:view'], approval: 'never',
+      network: 'none', credentials: 'none',
+    });
+    for (const metricTool of ['get_server_metrics', 'get_server_alerts', 'analyze_server_health']) {
+      expect(getToolSecurityDefinition(metricTool)).toEqual({
+        audience: 'actor', effect: 'read', resource: 'server',
+        permissions: ['servers:view'], approval: 'never',
+        network: 'internal', credentials: 'none',
+      });
+    }
+    expect(getToolSecurityDefinition('record_evidence_decision')).toEqual({
+      audience: 'actor', effect: 'write', resource: 'none',
+      permissions: [], requiredInstanceLevel: 'read-only',
+      approval: 'never', network: 'none', credentials: 'none',
     });
   });
 

@@ -62,18 +62,10 @@ describe('Agent tool resource resolver', () => {
     expect(resolveToolResourceFromArgs('query_metrics', { instance_id: -1 }))
       .toMatchObject({ error: 'RESOURCE_INVALID' });
     await expect(resolveToolResource(
-      'slide_test_connection',
+      'slide_update_db_config',
       { instance_name: 'missing' },
       { findInstanceIdByName: async () => null },
     )).resolves.toMatchObject({ error: 'RESOURCE_NOT_FOUND' });
-  });
-
-  it('captures direct database targets without treating model input as an instance id', () => {
-    expect(resolveToolResourceFromArgs('slide_add_database', { host: 'db.internal', port: 5432 }))
-      .toMatchObject({
-        type: 'database-target',
-        databaseTarget: { host: 'db.internal', port: 5432 },
-      });
   });
 
   it('binds cross-resource tool arguments to the concrete resource subject', () => {
@@ -84,8 +76,14 @@ describe('Agent tool resource resolver', () => {
   });
 });
 
-// GitHub #623 / OCR-1364: evidence reads must carry a concrete policy subject.
-describe.each(['get_evidence_bundle', 'get_evidence_item'])('%s resource scope', (toolName) => {
+// GitHub #623 / OCR-1364 / #1186: all evidence tools must carry a concrete policy subject.
+describe.each([
+  'get_evidence_bundle',
+  'get_evidence_item',
+  'evaluate_evidence',
+  'record_evidence_decision',
+  'verify_operation_recovery',
+])('%s resource scope', (toolName) => {
   it.each([
     ['instance', 'instanceId'], ['server', 'serverId'], ['network_device', 'networkDeviceId'],
   ])('resolves %s', (resourceType, key) => {
@@ -95,8 +93,22 @@ describe.each(['get_evidence_bundle', 'get_evidence_item'])('%s resource scope',
   it.each([
     {}, { resourceId: 12 }, { resourceType: 'server' },
     { resourceType: 'unknown', resourceId: 12 },
+    { resourceType: ['instance'], resourceId: 12 },
+    { resourceType: ['server'], resourceId: 12 },
+    { resourceType: ['network_device'], resourceId: 12 },
+    { resourceType: {}, resourceId: 12 },
     ...[0, -1, 1.5, '12', null, Number.MAX_SAFE_INTEGER + 1].map(resourceId => ({ resourceType: 'server', resourceId })),
   ])('rejects invalid or missing reference %j', (args) => {
     expect(resolveToolResourceFromArgs(toolName, args)).toMatchObject({ error: 'RESOURCE_INVALID' });
+  });
+
+  it('ignores extraneous instance_name on resolved server or network_device subjects', async () => {
+    const findInstanceIdByName = vi.fn().mockResolvedValue(99);
+    await expect(resolveToolResource(
+      toolName,
+      { resourceType: 'server', resourceId: 5, instance_name: 'orders-prod' },
+      { findInstanceIdByName },
+    )).resolves.toEqual({ type: 'server', serverId: 5 });
+    expect(findInstanceIdByName).not.toHaveBeenCalled();
   });
 });

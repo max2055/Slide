@@ -171,9 +171,7 @@ export const DANGER_OPERATIONS: Record<string, DangerLevel> = {
   slide_check_status: 2,
 
   // 实例管理
-  slide_add_database: 3,
   slide_add_network_device: 3,
-  slide_test_connection: 2,
   get_instance_connection: 4,
   slide_delete_instance: 3,
   slide_update_db_credentials: 3,

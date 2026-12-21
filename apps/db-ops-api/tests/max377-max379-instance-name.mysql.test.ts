@@ -206,7 +206,6 @@ describe.skipIf(!acceptanceEnabled())('MAX-377/MAX-379 name identity on isolated
   let pool: mysql.Pool;
   let initError: unknown;
   const ownedSchemas = new Set<string>();
-  let addTool: AnyAgentTool;
   let updateTool: AnyAgentTool;
   let writer: ActorContext;
   let limited: ActorContext;
@@ -303,12 +302,19 @@ describe.skipIf(!acceptanceEnabled())('MAX-377/MAX-379 name identity on isolated
        (3, 4)`,
     );
     vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool as unknown as ReturnType<typeof dbConnection.getPool>);
-    addTool = (await getPlatformTool('slide_add_database'))!;
     updateTool = (await getPlatformTool('slide_update_db_config'))!;
     writer = await login(21);
     limited = await login(22);
     noscope = await login(23);
     noperm = await login(24);
+    await pool.query(
+      `INSERT INTO database_instances
+        (name, environment, db_type, host, port, username, password_encrypted, database_name, lifecycle_state, description)
+       VALUES
+        ('orders', 'development', 'mysql', '192.0.2.40', 3306, 'slide', '', 'app-a', 'available', 'dev-row'),
+        ('orders', 'production', 'mysql', '192.0.2.41', 3306, 'slide', '', 'app-b', 'available', ?)`,
+      [hiddenMarker],
+    );
     } catch (error) {
       initError = error;
       throw error;
@@ -348,48 +354,6 @@ describe.skipIf(!acceptanceEnabled())('MAX-377/MAX-379 name identity on isolated
     throw cleanupError;
   });
 
-  it('creates the same trimmed name in two environments and rejects the same environment', async () => {
-    const dev = await run(addTool, writer, {
-      db_type: 'mysql', name: '  orders  ', host: '192.0.2.40', port: 3306, username: 'slide', database_name: 'app-a', description: 'dev-row',
-    });
-    expect(dev.result).toMatchObject({ success: true, data: { name: 'orders' } });
-    expect(dev.decision.reasonCode).toBe('ALLOW');
-    const prod = await run(addTool, writer, {
-      db_type: 'mysql', name: 'orders', host: '192.0.2.41', port: 3306, username: 'slide', database_name: 'app-b', environment: 'production', description: hiddenMarker,
-    });
-    expect(prod.result).toMatchObject({ success: true, data: { name: 'orders' } });
-    const duplicate = await run(addTool, writer, {
-      db_type: 'mysql', name: 'orders', host: '192.0.2.42', port: 3306, username: 'slide', database_name: 'app-c',
-    });
-    expect(duplicate.result).toMatchObject({
-      success: false,
-      errorCode: 'INSTANCE_EXISTS',
-      data: { instanceId: Number((await instances())[0].id) },
-    });
-    expect(duplicate.result.artifacts).toMatchObject({ instanceId: Number((await instances())[0].id) });
-    expect(duplicate.result.next_actions?.join(' ')).toContain(`复用已有实例 ID ${(await instances())[0].id}`);
-    const blank = await run(addTool, writer, {
-      db_type: 'mysql', name: '   ', host: '192.0.2.43', port: 3306, username: 'slide', database_name: 'app-d',
-    });
-    expect(blank.result).toMatchObject({ success: false, errorCode: 'INVALID_ARGUMENTS' });
-    const rows = await instances();
-    expect(rows.map((row) => [row.name, row.environment, row.host, row.database_name])).toEqual([
-      ['orders', 'development', '192.0.2.40', 'app-a'],
-      ['orders', 'production', '192.0.2.41', 'app-b'],
-    ]);
-    expect(rows[0].description).toBe('dev-row');
-    expect(rows[1].description).toBe(hiddenMarker);
-  });
-
-  it('still rejects a second name for the same physical target', async () => {
-    const before = await instances();
-    const conflict = await run(addTool, writer, {
-      db_type: 'mysql', name: 'orders-other', host: '192.0.2.40', port: 3306, username: 'slide', database_name: 'app-a', environment: 'staging',
-    });
-    expect(conflict.result).toMatchObject({ success: false, errorCode: 'INSTANCE_EXISTS' });
-    expect(await instances()).toEqual(before);
-  });
-
   it('rejects an ambiguous name without changing either environment', async () => {
     const before = await instances();
     const result = await run(updateTool, writer, { instance_name: ' orders ', environment: 'production', description: 'should-not-write' });
@@ -421,10 +385,11 @@ describe.skipIf(!acceptanceEnabled())('MAX-377/MAX-379 name identity on isolated
   });
 
   it('updates a unique padded name and leaves the other environment unchanged', async () => {
-    const created = await run(addTool, writer, {
-      db_type: 'mysql', name: '  ledger  ', host: '192.0.2.50', port: 3306, username: 'slide', database_name: 'ledger', environment: 'staging',
-    });
-    expect(created.result).toMatchObject({ success: true, data: { name: 'ledger' } });
+    await pool.query(
+      `INSERT INTO database_instances
+        (name, environment, db_type, host, port, username, password_encrypted, database_name, lifecycle_state)
+       VALUES ('ledger', 'staging', 'mysql', '192.0.2.50', 3306, 'slide', '', 'ledger', 'available')`,
+    );
     const before = await instances();
     const updated = await run(updateTool, writer, { instance_name: ' ledger ', description: 'ledger-updated' });
     expect(updated.result).toMatchObject({ success: true });
@@ -454,14 +419,6 @@ describe.skipIf(!acceptanceEnabled())('MAX-377/MAX-379 name identity on isolated
     expect(missingPermission.decision.reasonCode).toBe('MISSING_PERMISSION');
     expect(await instances()).toEqual(before);
   });
-
-  function packedDenial(value: unknown): string {
-    return JSON.stringify(value);
-  }
-
-  function disclosesInstance(packed: string, id: number): boolean {
-    return [`"instanceId":${id}`, `"instanceId": ${id}`, `(ID: ${id})`, `ID ${id},`, `ID ${id}，`].some((token) => packed.includes(token));
-  }
 
   it('keeps a preexisting database when create fails or the receipt is unknown', async () => {
     const preexisting = `max377_pre_${suffix}`;
@@ -500,59 +457,6 @@ describe.skipIf(!acceptanceEnabled())('MAX-377/MAX-379 name identity on isolated
     }
   });
 
-  it('does not disclose a hidden same-environment instance through the production tool entry', async () => {
-    const rows = await instances();
-    const hidden = rows.find((row) => row.name === 'orders' && row.environment === 'development');
-    expect(hidden?.id).toBeTruthy();
-    const before = await instances();
-    const denied = await run(addTool, noscope, {
-      db_type: 'mysql', name: 'orders', host: '192.0.2.77', port: 3306, username: 'slide', database_name: 'app-hidden',
-    });
-    const packed = packedDenial(denied);
-    expect(denied.decision.reasonCode).toBe('ALLOW');
-    expect(denied.result).toMatchObject({ success: false, errorCode: 'INSTANCE_CREATE_DENIED', error: '无法完成纳管' });
-    expect(denied.result.data).toBeUndefined();
-    expect(denied.result.artifacts).toEqual({});
-    expect(denied.result.details).not.toHaveProperty('instanceId');
-    expect(denied.result.next_actions?.join(' ')).not.toContain(`ID ${hidden!.id}`);
-    expect(disclosesInstance(packed, Number(hidden!.id))).toBe(false);
-    expect(packed).not.toContain('已存在');
-    expect(packed).not.toContain('INSTANCE_EXISTS');
-    expect(await instances()).toEqual(before);
-    const [audits] = await pool.query<mysql.RowDataPacket[]>(
-      `SELECT result_redacted, resource_json, reason_code FROM agent_tool_audit
-       WHERE tool_name = 'slide_add_database' AND actor_id = 23 AND reason_code = 'ALLOW'
-       ORDER BY id DESC LIMIT 2`,
-    );
-    expect(audits.length).toBeGreaterThan(0);
-    const auditText = JSON.stringify(audits);
-    expect(disclosesInstance(auditText, Number(hidden!.id))).toBe(false);
-    expect(auditText).not.toContain('已存在');
-    expect(auditText).not.toContain('hidden-orders');
-  });
-
-  it('rejects a hidden physical occupant without disclosing it and still creates another environment', async () => {
-    const rows = await instances();
-    const hidden = rows.find((row) => row.environment === 'development' && row.name === 'orders');
-    const before = rows.length;
-    const physical = await run(addTool, noscope, {
-      db_type: 'mysql', name: 'orders-shadow', host: '192.0.2.40', port: 3306, username: 'slide', database_name: 'app-a',
-    });
-    const packed = packedDenial(physical);
-    expect(physical.result.errorCode).toBe('INSTANCE_CREATE_DENIED');
-    expect(disclosesInstance(packed, Number(hidden!.id))).toBe(false);
-    expect(packed).not.toContain('id-updated');
-    expect(packed).not.toContain('已被实例');
-    expect((await instances()).length).toBe(before);
-    const staged = await run(addTool, noscope, {
-      db_type: 'mysql', name: 'orders', host: '192.0.2.78', port: 3306, username: 'slide', database_name: 'app-stage', environment: 'staging',
-    });
-    expect(staged.result).toMatchObject({ success: true, data: { name: 'orders' } });
-    const after = await instances();
-    expect(after.some((row) => row.environment === 'staging' && row.host === '192.0.2.78')).toBe(true);
-    expect(after.find((row) => row.id === hidden!.id)?.description).toBe('id-updated');
-  });
-
   it('does not select a tombstone or the wrong environment when the candidate set changes', async () => {
     const marker = `tomb-${suffix}`;
     await pool.query(
@@ -562,17 +466,6 @@ describe.skipIf(!acceptanceEnabled())('MAX-377/MAX-379 name identity on isolated
       [marker],
     );
     const deleted = (await instances()).find((row) => row.name === marker);
-    const recreated = await run(addTool, writer, {
-      db_type: 'mysql', name: `${marker}-live`, host: '192.0.2.60', port: 3306, username: 'slide', database_name: 'app-tomb', environment: 'staging',
-    });
-    expect(recreated.result).toMatchObject({ success: true });
-    const sameName = await run(addTool, noscope, {
-      db_type: 'mysql', name: marker, host: '192.0.2.62', port: 3306, username: 'slide', database_name: 'app-tomb-2', environment: 'staging',
-    });
-    expect(sameName.result.errorCode).toBe('CREATE_INSTANCE_FAILED');
-    expect(disclosesInstance(packedDenial(sameName), Number(deleted!.id))).toBe(false);
-    expect(packedDenial(sameName)).not.toContain('tomb-secret');
-    expect((await instances()).filter((row) => row.name === marker)).toHaveLength(1);
     const named = await run(updateTool, writer, { instance_name: marker, description: 'should-not-touch-tomb' });
     expect(named.decision.reasonCode).toBe('RESOURCE_NOT_FOUND');
     expect((await instances()).find((row) => row.id === deleted!.id)?.description).toBe('tomb-secret');
@@ -582,13 +475,6 @@ describe.skipIf(!acceptanceEnabled())('MAX-377/MAX-379 name identity on isolated
         (name, environment, db_type, host, port, username, password_encrypted, database_name, lifecycle_state)
        VALUES ('orders', 'testing', 'mysql', '192.0.2.63', 3306, 'slide', '', 'app-del', 'deleting')`,
     );
-    const deleting = (await instances()).find((row) => row.database_name === 'app-del');
-    const blocked = await run(addTool, noscope, {
-      db_type: 'mysql', name: 'orders-deleting', host: '192.0.2.63', port: 3306, username: 'slide', database_name: 'app-del',
-    });
-    expect(blocked.result.errorCode).not.toBe('INSTANCE_EXISTS');
-    expect(disclosesInstance(packedDenial(blocked), Number(deleting!.id))).toBe(false);
-    expect((await instances()).find((row) => row.id === deleting!.id)?.database_name).toBe('app-del');
 
     const original = instanceDatabaseService.listAvailableInstancesByNormalizedName.bind(instanceDatabaseService);
     let resolutionCalls = 0;

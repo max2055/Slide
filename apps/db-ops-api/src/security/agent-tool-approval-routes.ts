@@ -79,6 +79,7 @@ export async function registerAgentToolApprovalRoutes(
           files: Array.isArray(args.files) ? args.files : undefined,
         })
         : undefined;
+      const mandatoryApproval = security?.approval === 'mandatory';
       const approvalConfigEnabled = (await agentExecutionConfigService.get()).approvalEnabled;
       const approvalBaseRequired = risk?.requiresApproval
         ?? Boolean(tool.requiresApproval || (security && security.approval !== 'never'));
@@ -88,7 +89,7 @@ export async function registerAgentToolApprovalRoutes(
         args,
         resource,
         false,
-        Boolean(approvalConfigEnabled && approvalBaseRequired),
+        mandatoryApproval || Boolean(approvalConfigEnabled && approvalBaseRequired),
       );
       if (decision.reasonCode !== 'APPROVAL_REQUIRED') {
         const status = decision.allow ? 409 : 403;
@@ -100,14 +101,16 @@ export async function registerAgentToolApprovalRoutes(
       const expiresInMs = Number.isSafeInteger(body.expiresInMs) ? Number(body.expiresInMs) : undefined;
       const approval = await getAgentToolApprovalService().submit(actor, tool, args, resource, {
         expiresInMs,
-        scope: risk?.scope,
-        riskLevel: risk?.level,
+        scope: mandatoryApproval ? 'once' : risk?.scope,
+        riskLevel: mandatoryApproval ? 'high' : risk?.level,
       });
       return reply.code(201).send({
         approvalId: approval.id,
         toolName: tool.name,
         resource,
-        ...(risk ? { riskLevel: risk.level, approvalScope: risk.scope } : {}),
+        ...(mandatoryApproval
+          ? { riskLevel: 'high', approvalScope: 'once' }
+          : risk ? { riskLevel: risk.level, approvalScope: risk.scope } : {}),
         expiresAt: approval.expiresAt.toISOString(),
       });
     } catch {

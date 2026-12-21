@@ -137,8 +137,21 @@ describe('slide_update_db_config boundary scenarios', () => {
   it('suppresses update error text and requests reconciliation for an unconfirmed noncredential update', async () => {
     instanceService.updateInstance.mockRejectedValue(new Error('synthetic password with spaces'));
     const result = await updateDbConfigTool.handler({ instance_id: 42, description: '' }, { actor });
-    expect(result).toMatchObject({ errorCode: 'UPDATE_OUTCOME_UNKNOWN', details: { retryable: false } });
+    expect(result).toMatchObject({
+      errorCode: 'UPDATE_OUTCOME_UNKNOWN',
+      details: { configCommitted: 'unknown', retryable: false },
+    });
     expect(JSON.stringify(result)).not.toContain('synthetic password');
+  });
+
+  it('reports configCommitted=false when lookup fails before submitting the update', async () => {
+    instanceService.listAvailableInstancesByNormalizedName.mockRejectedValue(new Error('storage offline'));
+    const result = await updateDbConfigTool.handler({ instance_name: 'orders', description: 'note' }, { actor });
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: 'UPDATE_CONFIG_FAILED',
+      details: { configCommitted: false, retryable: false },
+    });
   });
 
   const writer = { userId: 7, username: 'operator', roles: ['dba'], permissions: ['instance:update'], instanceScopes: { 8: 'read-write', 9: 'read-write' }, sessionVersion: 1, requestId: 'r' } as any;
