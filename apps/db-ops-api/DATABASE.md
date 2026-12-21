@@ -21,7 +21,7 @@ DB_NAME=db_ops_ai
 
 ### 2. 执行初始化脚本
 
-在项目根目录执行（通过 `MigrationRunner` 顺序应用 `sql/migrations/` 下的全部迁移，为唯一受支持的库表初始化入口；旧版 `sql/schema.sql` 已冻结退役）：
+在项目根目录执行（通过 `MigrationRunner` 顺序应用 `sql/migrations/` 下的全部迁移，为唯一受支持的库表初始化入口）：
 
 ```bash
 pnpm --filter slide-api init-db
