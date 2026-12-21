@@ -136,6 +136,14 @@ const HERTZBEAT_RESOURCE_WRITE_TOOLS = new Set([
   'slide_rebuild_monitor',
 ]);
 
+const DIRECT_READONLY_DIAGNOSTIC_TOOLS = new Set([
+  'execute_sql_readonly',
+  'slide_explain_sql',
+  'slide_get_schema_objects',
+  'collect_server_diagnostics',
+  'execute_ssh_readonly',
+]);
+
 /**
  * Deterministic, fail-closed policy check for an LLM tool call. The caller must
  * invoke this immediately before the handler; it is deliberately independent
@@ -176,7 +184,8 @@ export function decideToolPolicy(
   const isInventoryWriteOrProbe = (
     security.effect === 'write' && INVENTORY_DIRECT_MUTATION_RESOURCES.has(security.resource)
   ) || tool.name === 'slide_probe_database';
-  if ((isInventoryWriteOrProbe || isHertzBeatHumanUnbounded) && actor.principalKind === 'service') {
+  const isDirectDiagnostic = DIRECT_READONLY_DIAGNOSTIC_TOOLS.has(tool.name);
+  if ((isInventoryWriteOrProbe || isHertzBeatHumanUnbounded || isDirectDiagnostic) && actor.principalKind === 'service') {
     return deny('SERVICE_ACTOR_DENIED', actor, tool, args, resolvedResource);
   }
   if ((INVENTORY_CREATE_TOOLS.has(tool.name) || isHertzBeatHumanUnbounded) && actor.resourceBoundary) {

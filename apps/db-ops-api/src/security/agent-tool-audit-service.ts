@@ -2,6 +2,7 @@ import { dbConnection } from '../db-connection.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import type { PolicyDecision, ToolResult } from '../tools/types.js';
+import { redactSensitiveText } from './log-redaction.js';
 import { redactSensitiveData } from './sensitive-data.js';
 import type { AgentSecurityPolicy } from './agent-security-policy-service.js';
 
@@ -102,6 +103,182 @@ function codeExecutionAuditResult(result: ToolResult | undefined): unknown {
   };
 }
 
+const SUMMARY_AUDIT_DIRECT_TOOLS = new Set([
+  'execute_sql_readonly',
+  'slide_explain_sql',
+  'slide_get_schema_objects',
+  'collect_server_diagnostics',
+  'execute_ssh_readonly',
+]);
+
+function boundedPreview(value: unknown, maxChars: number): string | null {
+  if (typeof value !== 'string') return null;
+  const scrubbed = redactSensitiveText(value).trim();
+  return scrubbed.length <= maxChars ? scrubbed : `${scrubbed.slice(0, maxChars)}...`;
+}
+
+const ALLOWED_AUDIT_OBJECT_TYPES = new Set(['all', 'schema', 'table']);
+const ALLOWED_AUDIT_SECTIONS = new Set(['services', 'listeningPorts', 'topProcesses', 'systemLogs', 'interfaceErrors']);
+const ALLOWED_AUDIT_SSH_PRESETS = new Set([
+  'uptime', 'uname', 'free', 'df', 'vmstat', 'ss_listen', 'ps_top', 'systemctl_status', 'journalctl_tail',
+]);
+const ALLOWED_AUDIT_SSH_SORTS = new Set(['cpu', 'mem']);
+const ALLOWED_AUDIT_JOURNAL_PRIORITIES = new Set(['emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info']);
+
+function auditAllowlistedEnum(value: unknown, allowlist: ReadonlySet<string>): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') return 'invalid';
+  return allowlist.has(value) ? value : 'invalid';
+}
+
+function directDiagnosticAuditArgs(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (toolName === 'execute_sql_readonly') {
+    return {
+      instance_id: typeof args.instance_id === 'number' ? args.instance_id : null,
+      database: typeof args.database === 'string' ? boundedPreview(args.database, 128) : null,
+      sqlPreview: boundedPreview(args.sql, 500),
+      sqlBytes: typeof args.sql === 'string' ? Buffer.byteLength(args.sql, 'utf8') : 0,
+      maxRows: typeof args.maxRows === 'number' ? args.maxRows : null,
+      timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : null,
+    };
+  }
+  if (toolName === 'slide_explain_sql') {
+    return {
+      instance_id: typeof args.instance_id === 'number' ? args.instance_id : null,
+      database: typeof args.database === 'string' ? boundedPreview(args.database, 128) : null,
+      sqlPreview: boundedPreview(args.sql, 500),
+      sqlBytes: typeof args.sql === 'string' ? Buffer.byteLength(args.sql, 'utf8') : 0,
+    };
+  }
+  if (toolName === 'slide_get_schema_objects') {
+    return {
+      instance_id: typeof args.instance_id === 'number' ? args.instance_id : null,
+      database: typeof args.database === 'string' ? boundedPreview(args.database, 128) : null,
+      objectType: auditAllowlistedEnum(args.objectType, ALLOWED_AUDIT_OBJECT_TYPES),
+      keyword: typeof args.keyword === 'string' ? boundedPreview(args.keyword, 128) : null,
+      include_columns: typeof args.include_columns === 'boolean' ? args.include_columns : null,
+      limit: typeof args.limit === 'number' ? args.limit : null,
+      offset: typeof args.offset === 'number' ? args.offset : null,
+    };
+  }
+  if (toolName === 'collect_server_diagnostics') {
+    return {
+      serverId: typeof args.serverId === 'number' ? args.serverId : null,
+      section: auditAllowlistedEnum(args.section, ALLOWED_AUDIT_SECTIONS),
+      maxRows: typeof args.maxRows === 'number' ? args.maxRows : null,
+    };
+  }
+  // execute_ssh_readonly
+  return {
+    serverId: typeof args.serverId === 'number' ? args.serverId : null,
+    preset: auditAllowlistedEnum(args.preset, ALLOWED_AUDIT_SSH_PRESETS),
+    sort: auditAllowlistedEnum(args.sort, ALLOWED_AUDIT_SSH_SORTS),
+    unit: typeof args.unit === 'string' ? boundedPreview(args.unit, 128) : null,
+    priority: auditAllowlistedEnum(args.priority, ALLOWED_AUDIT_JOURNAL_PRIORITIES),
+    since_minutes: typeof args.since_minutes === 'number' ? args.since_minutes : null,
+    lines: typeof args.lines === 'number' ? args.lines : null,
+    timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : null,
+  };
+}
+
+function directDiagnosticAuditResult(toolName: string, result: ToolResult | undefined): unknown {
+  if (!result) return null;
+  if (!result.success) {
+    return {
+      success: false,
+      status: result.status ?? 'error',
+      errorCode: result.errorCode ?? 'TOOL_EXECUTION_FAILED',
+    };
+  }
+  const data = (result.data && typeof result.data === 'object' ? result.data : {}) as Record<string, unknown>;
+  const details = (result.details && typeof result.details === 'object' ? result.details : {}) as Record<string, unknown>;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const str = (v: unknown) => (typeof v === 'string' ? v : null);
+
+  if (toolName === 'execute_sql_readonly') {
+    return {
+      success: true,
+      status: result.status ?? 'success',
+      data: {
+        instanceId: num(data.instanceId ?? details.instanceId),
+        dbType: str(data.dbType ?? details.dbType),
+        rowCount: num(data.rowCount ?? details.rowCount),
+        columnCount: Array.isArray(data.columns) ? data.columns.length : num(details.columnCount),
+        truncated: Boolean(data.truncated ?? details.truncated),
+        budgetTruncated: Boolean(data.budgetTruncated ?? details.budgetTruncated),
+        omittedRows: num(data.omittedRows ?? details.omittedRows) ?? 0,
+        durationMs: num(data.durationMs ?? details.durationMs),
+      },
+    };
+  }
+  if (toolName === 'slide_explain_sql') {
+    return {
+      success: true,
+      status: result.status ?? 'success',
+      data: {
+        instanceId: num(data.instanceId ?? details.instanceId),
+        dbType: str(data.dbType ?? details.dbType),
+        planBytes: num(data.planBytes ?? details.planBytes),
+        planTruncated: Boolean(data.planTruncated ?? details.planTruncated),
+        durationMs: num(data.durationMs ?? details.durationMs),
+      },
+    };
+  }
+  if (toolName === 'slide_get_schema_objects') {
+    return {
+      success: true,
+      status: result.status ?? 'success',
+      data: {
+        instanceId: num(data.instanceId ?? details.instanceId),
+        total: num(data.total ?? details.total),
+        totalSchemas: num(data.totalSchemas ?? details.totalSchemas),
+        returned: Array.isArray(data.items) ? data.items.length : num(details.returned),
+        hasMore: Boolean(data.hasMore ?? details.hasMore),
+        truncated: Boolean(data.truncated ?? details.truncated),
+        columnsOmitted: Boolean(data.columnsOmitted ?? details.columnsOmitted),
+        durationMs: num(data.durationMs ?? details.durationMs),
+      },
+    };
+  }
+  if (toolName === 'collect_server_diagnostics') {
+    const rawCounts = (data.sectionCounts ?? details.sectionCounts) as Record<string, unknown> | undefined;
+    const sectionCounts = rawCounts && typeof rawCounts === 'object' && !Array.isArray(rawCounts)
+      ? Object.fromEntries(
+        Object.entries(rawCounts).filter(([, count]) => typeof count === 'number' && Number.isFinite(count)),
+      )
+      : {};
+    return {
+      success: true,
+      status: result.status ?? 'success',
+      data: {
+        serverId: num(data.serverId ?? details.serverId),
+        osType: str(data.osType ?? details.osType),
+        quality: str(data.quality ?? details.quality),
+        truncated: Boolean(data.truncated ?? details.truncated),
+        budgetTruncated: Boolean(data.budgetTruncated ?? details.budgetTruncated),
+        sectionCounts,
+        gapCount: Array.isArray(data.gaps) ? data.gaps.length : num(details.gapCount),
+        durationMs: num(data.durationMs ?? details.durationMs),
+      },
+    };
+  }
+  // execute_ssh_readonly
+  return {
+    success: true,
+    status: result.status ?? 'success',
+    data: {
+      serverId: num(data.serverId ?? details.serverId),
+      preset: str(data.preset ?? details.preset),
+      exitCode: num(data.exitCode ?? details.exitCode),
+      signal: str(data.signal ?? details.signal),
+      outputTruncated: Boolean(data.outputTruncated ?? details.outputTruncated),
+      stdoutBytes: num(data.stdoutBytes ?? details.stdoutBytes) ?? 0,
+      stderrBytes: num(data.stderrBytes ?? details.stderrBytes) ?? 0,
+      durationMs: num(data.durationMs ?? details.durationMs),
+    },
+  };
+}
+
 export interface AgentToolAuditRecord {
   phase: 'decision' | 'result';
   actor: ActorContext;
@@ -140,12 +317,17 @@ export class AgentToolAuditService {
     const executor = transaction ?? this.executorProvider();
     if (!executor) throw new Error('AGENT_TOOL_AUDIT_STORE_UNAVAILABLE');
     const security = getToolSecurityDefinition(record.decision.tool);
+    const isSummaryDirectTool = SUMMARY_AUDIT_DIRECT_TOOLS.has(record.decision.tool);
     const auditArgs = record.decision.tool === 'execute_code'
       ? codeExecutionAuditArgs(record.args)
-      : redactSensitiveData(record.args);
+      : isSummaryDirectTool
+        ? directDiagnosticAuditArgs(record.decision.tool, record.args)
+        : redactSensitiveData(record.args);
     const auditResult = record.decision.tool === 'execute_code'
       ? codeExecutionAuditResult(record.result)
-      : record.result === undefined ? null : redactSensitiveData(record.result);
+      : isSummaryDirectTool
+        ? directDiagnosticAuditResult(record.decision.tool, record.result)
+        : record.result === undefined ? null : redactSensitiveData(record.result);
     const [result] = await executor.execute(
       `INSERT INTO agent_tool_audit
        (phase, actor_id, agent_id, request_id, tool_name, allowed, reason_code, resource_json,

@@ -33,6 +33,7 @@ export { getServerMetricsTool } from './server_tools.js';
 export { getServerAlertsTool } from './server_tools.js';
 export { analyzeServerHealthTool } from './server_tools.js';
 export { getServerDiagnosticsTool } from './server_tools.js';
+export { collectServerDiagnosticsTool, executeSshReadonlyTool, sshReadonlyTools } from './ssh_readonly_tools.js';
 export { listResourcesTool, getResourceObservationsTool, getResourceRelationsTool, diagnoseResourceTool } from './resource_tools.js';
 
 // 导出工具数组，方便批量注册
@@ -55,6 +56,7 @@ import { getServerMetricsTool } from './server_tools.js';
 import { getServerAlertsTool } from './server_tools.js';
 import { analyzeServerHealthTool } from './server_tools.js';
 import { getServerDiagnosticsTool } from './server_tools.js';
+import { sshReadonlyTools } from './ssh_readonly_tools.js';
 import { resourceTools } from './resource_tools.js';
 import { platformTools } from './platform_tools.js';
 
@@ -78,6 +80,7 @@ export const slideSelfMgmtTools = [
   getServerAlertsTool,
   analyzeServerHealthTool,
   getServerDiagnosticsTool,
+  ...sshReadonlyTools,
   ...resourceTools,
   ...platformTools,
 ];

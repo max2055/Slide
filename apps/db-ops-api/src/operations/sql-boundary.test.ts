@@ -131,4 +131,35 @@ describe('SQL read-only boundary', () => {
     });
   });
 
+  // PR 4 H1 regressions: non-MySQL standard string literals, CR line comments, and nested PG block comments.
+  it.each([
+    ['postgresql', "SELECT 'x\\'; COMMIT; DROP TABLE users; --'"],
+    ['postgresql', "SELECT 'x\\' || pg_read_file(chr(47)) --'"],
+    ['postgresql', "SELECT 'x\\' || pg_sleep(10)::text --'"],
+    ['postgresql', "SELECT * FROM users WHERE name = 'x\\' FOR UPDATE --'"],
+    ['postgresql', 'SELECT id -- x\r INTO evil_table FROM users'],
+    ['postgresql', 'SELECT 1 /* /* */ */ ; DROP TABLE users'],
+    ['postgresql', 'SELECT 1 /* /* */'],
+    ['oracle', "SELECT 'x\\'; DROP TABLE users; --' FROM DUAL"],
+    ['oracle', "SELECT 'x\\' || UTL_HTTP.REQUEST(CHR(104)) FROM DUAL --'"],
+    ['oracle', "SELECT id FROM users WHERE name = 'x\\' FOR UPDATE --'"],
+    ['dameng', "SELECT 'x\\'; DROP TABLE users; --' FROM DUAL"],
+    ['dameng', "SELECT 'x\\' || UTL_HTTP.REQUEST(CHR(104)) FROM DUAL --'"],
+    ['dameng', "SELECT id FROM users WHERE name = 'x\\' FOR UPDATE --'"],
+  ] as const)('rejects %s backslash-quote / CR-comment / nested-comment escape: %s', (dialect, sql) => {
+    const res = classifySql(sql, dialect);
+    expect(res.commandType).not.toBe('read');
+  });
+
+  it('allows valid PostgreSQL double-quoted identifiers and E-escaped string literals', () => {
+    expect(classifySql('SELECT "id", "name" FROM "users" WHERE "name" LIKE \'a%\'', 'postgresql')).toMatchObject({
+      commandType: 'read',
+      reasonCode: 'READ_ONLY',
+    });
+    expect(classifySql("SELECT E'it\\'s ok' AS msg", 'postgresql')).toMatchObject({
+      commandType: 'read',
+      reasonCode: 'READ_ONLY',
+    });
+  });
+
 });

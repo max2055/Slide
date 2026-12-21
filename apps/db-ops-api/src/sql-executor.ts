@@ -7,6 +7,7 @@ import { sqlExecutionIntent } from './audit/sql-execution-intent.js';
 import { databaseService } from './database-service';
 import { auditLogManager } from './audit/audit-log';
 import { classifySql } from './sql-validator.js';
+import { redactSensitiveText } from './security/log-redaction.js';
 import { dbConnection } from './db-connection.js';
 import {
   authorizeApprovedSqlExecution,
@@ -392,6 +393,11 @@ class SqlExecutor {
   private normalizeTimeout(timeoutMs?: number): number {
     if (!Number.isFinite(timeoutMs)) return DEFAULT_SQL_TIMEOUT_MS;
     return Math.max(100, Math.min(Math.trunc(timeoutMs!), MAX_SQL_TIMEOUT_MS));
+  }
+
+  private normalizeMaxRows(maxRows?: number): number {
+    if (!Number.isFinite(maxRows)) return MAX_SQL_ROWS;
+    return Math.max(1, Math.min(Math.trunc(maxRows!), MAX_SQL_ROWS));
   }
 
   private serializeForInstance<T>(instanceId: number, action: () => Promise<T>): Promise<T> {
@@ -797,7 +803,7 @@ class SqlExecutor {
       instanceId,
       instanceName,
       dbType: 'dameng',
-      sqlText: sql.substring(0, 500),
+      sqlText: redactSensitiveText(sql).substring(0, 500),
       durationMs: 0,
       status: 'error',
       errorMessage: `${detail} reconnect=${rebuilt ? 'ok' : 'failed'}`,
@@ -811,6 +817,8 @@ class SqlExecutor {
    */
   async executeSql(instanceId: number, sql: string, context?: {
     userId?: string; username?: string; ipAddress?: string; database?: string; timeoutMs?: number;
+    maxRows?: number;
+    dialectHint?: 'mysql' | 'postgresql' | 'oracle' | 'dameng';
     requiredDbType?: 'mysql';
     approvalGrant?: ApprovalExecutionGrant;
   }): Promise<{
@@ -872,8 +880,10 @@ class SqlExecutor {
     };
 
     // Classify SQL BEFORE connection check — reject non-read statements even
-    // when the target instance is unreachable.
-    const classification = classifySql(sql, 'mysql'); // db_type hint; re-classified after connection
+    // when the target instance is unreachable. Use caller-supplied dialectHint
+    // when available so valid PG/Oracle/Dameng SELECTs are not falsely rejected;
+    // executeSqlOnConnection always re-classifies with the live conn.db_type.
+    const classification = classifySql(sql, context?.dialectHint ?? 'mysql');
     if (classification.commandType !== 'read') {
       if (
         classification.reasonCode === 'MULTI_STATEMENT' ||
@@ -916,6 +926,7 @@ class SqlExecutor {
     sql: string,
     context: {
       userId?: string; username?: string; ipAddress?: string; database?: string; timeoutMs?: number;
+      maxRows?: number;
       requiredDbType?: 'mysql';
       approvalGrant?: ApprovalExecutionGrant;
     } | undefined,
@@ -1012,6 +1023,7 @@ class SqlExecutor {
       let result: { rows?: unknown; fields?: unknown; affectedRows?: unknown };
       const isReadOnly = reclassification.commandType === 'read';
       const timeoutMs = this.normalizeTimeout(context?.timeoutMs);
+      const effectiveMaxRows = this.normalizeMaxRows(context?.maxRows);
 
       if (conn.db_type === 'mysql' && conn.pool) {
         const pool = conn.pool as unknown as MysqlPool;
@@ -1037,7 +1049,7 @@ class SqlExecutor {
           try {
             // MySQL max_execution_time bounds SELECT only, not DML/DDL.
             if (isReadOnly) await connection.query(`SET SESSION max_execution_time = ${timeoutMs}`);
-            if (isReadOnly) await connection.query(`SET SESSION sql_select_limit = ${MAX_SQL_ROWS + 1}`);
+            if (isReadOnly) await connection.query(`SET SESSION sql_select_limit = ${effectiveMaxRows + 1}`);
             if (context?.database) {
               const escapedDb = context.database.replace(/`/g, '``');
               await connection.query('USE `' + escapedDb + '`');
@@ -1073,7 +1085,7 @@ class SqlExecutor {
                   instanceId,
                   instanceName: conn.name,
                   dbType: 'mysql',
-                  sqlText: sql.substring(0, 500),
+                  sqlText: redactSensitiveText(sql).substring(0, 500),
                   durationMs: Date.now() - startTime,
                   status: 'error',
                   errorMessage: errorText(error),
@@ -1085,8 +1097,14 @@ class SqlExecutor {
             throw error;
           } finally {
             if (isReadOnly) {
-              await connection.query('SET SESSION max_execution_time = 0').catch(() => undefined);
-              await connection.query('SET SESSION sql_select_limit = DEFAULT').catch(() => undefined);
+              if (!discard) {
+                try {
+                  await connection.query('SET SESSION max_execution_time = 0');
+                  await connection.query('SET SESSION sql_select_limit = DEFAULT');
+                } catch {
+                  discardConnection();
+                }
+              }
             } else if (!discard) {
               try {
                 await connection.query('SET SESSION innodb_lock_wait_timeout = DEFAULT');
@@ -1152,7 +1170,7 @@ class SqlExecutor {
             began = true;
             await pgClient.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
             const boundedSql = isReadOnly
-              ? boundedPostgresReadOnlySql(sql, MAX_SQL_ROWS + 1)
+              ? boundedPostgresReadOnlySql(sql, effectiveMaxRows + 1)
               : sql.trim().replace(/;+\s*$/, '');
             userStatementSent = true;
             const pgResult = await pgClient.query(boundedSql);
@@ -1214,7 +1232,7 @@ class SqlExecutor {
             }
             statementSent = true;
             const oracleResult = await oracleConnection.execute(sql, [], {
-              maxRows: isReadOnly ? MAX_SQL_ROWS + 1 : 0,
+              maxRows: isReadOnly ? effectiveMaxRows + 1 : 0,
               autoCommit: false,
             });
             if (readOnlyTransaction) {
@@ -1307,7 +1325,7 @@ class SqlExecutor {
               readOnlyTransaction = true;
             }
             const dmResult = await dm.execute(sql, [], {
-              maxRows: isReadOnly ? MAX_SQL_ROWS + 1 : 0,
+              maxRows: isReadOnly ? effectiveMaxRows + 1 : 0,
               autoCommit: false,
             });
             if (readOnlyTransaction) {
@@ -1369,8 +1387,8 @@ class SqlExecutor {
       targetAcknowledged = true;
       const duration_ms = Date.now() - startTime;
       const allRows = Array.isArray(result.rows) ? result.rows : [];
-      const truncated = isReadOnly && allRows.length > MAX_SQL_ROWS;
-      const rows = truncated ? allRows.slice(0, MAX_SQL_ROWS) : allRows;
+      const truncated = isReadOnly && allRows.length > effectiveMaxRows;
+      const rows = truncated ? allRows.slice(0, effectiveMaxRows) : allRows;
       const columns = Array.isArray(result.fields)
         ? result.fields.map((f: any) => f.name)
         : Object.keys(rows[0] || {});
@@ -1390,7 +1408,7 @@ class SqlExecutor {
             instanceId,
             instanceName: conn.name,
             dbType: conn.db_type,
-            sqlText: sql.substring(0, 500),
+            sqlText: redactSensitiveText(sql).substring(0, 500),
             durationMs: duration_ms,
             status: 'success',
             rowCount,
@@ -1448,7 +1466,7 @@ class SqlExecutor {
           instanceId,
           instanceName: conn.name,
           dbType: conn.db_type,
-          sqlText: sql.substring(0, 500),
+          sqlText: redactSensitiveText(sql).substring(0, 500),
           durationMs: duration_ms,
           status: 'error',
           errorMessage: typeof error?.message === 'string' ? error.message : receipt,
@@ -1484,7 +1502,7 @@ class SqlExecutor {
             instanceId,
             instanceName: conn.name,
             dbType: conn.db_type,
-            sqlText: sql.substring(0, 500),
+            sqlText: redactSensitiveText(sql).substring(0, 500),
             durationMs: duration_ms,
             status: 'error',
             errorMessage: error.message,

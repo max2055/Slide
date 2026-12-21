@@ -35,6 +35,171 @@ function isSqlWhitespace(ch: string | undefined): boolean {
   return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f' || ch === '\v';
 }
 
+function isPgIdentStart(ch: string | undefined): boolean {
+  return Boolean(ch && /[A-Za-z_\u0080-\uFFFF]/.test(ch));
+}
+
+function isPgIdentCont(ch: string | undefined): boolean {
+  return Boolean(ch && /[A-Za-z0-9_\u0080-\uFFFF]/.test(ch));
+}
+
+function isPgEscapeStringPrefix(sql: string, quoteIndex: number): boolean {
+  const prev = quoteIndex - 1;
+  if (prev < 0) return false;
+  if (sql[prev] === 'E' || sql[prev] === 'e') {
+    const before = prev - 1;
+    return before < 0 || !isPgIdentCont(sql[before]);
+  }
+  return false;
+}
+
+/**
+ * Locate a trailing semicolon outside PostgreSQL strings (standard `'...'`,
+ * `E'...'`, `U&'...'`, `"..."`, `$tag$...$tag$`) and comments (`--` ending on CR
+ * or LF, nested `/* /* ... *\/ *\/`).
+ */
+export function postgresTrailingTerminator(sql: string): { cut: number | null; lineComment: boolean; multiple: boolean } {
+  let index = 0;
+  let mode: 'code' | 'line' | 'block' | 'quote' | 'ident' | 'dollar' = 'code';
+  let blockDepth = 0;
+  let quoteEscapes = false;
+  let dollarTag = '';
+  let cut: number | null = null;
+  let codeAfterCut = false;
+
+  while (index < sql.length) {
+    if (mode === 'line') {
+      if (sql[index] === '\n' || sql[index] === '\r') mode = 'code';
+      index += 1;
+      continue;
+    }
+    if (mode === 'block') {
+      if (sql.startsWith('/*', index)) {
+        blockDepth += 1;
+        index += 2;
+        continue;
+      }
+      if (sql.startsWith('*/', index)) {
+        blockDepth -= 1;
+        index += 2;
+        if (blockDepth === 0) mode = 'code';
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (mode === 'quote') {
+      if (quoteEscapes && sql[index] === '\\') {
+        index += index + 1 < sql.length ? 2 : 1;
+        continue;
+      }
+      if (sql[index] === '\'') {
+        if (sql[index + 1] === '\'') {
+          index += 2;
+          continue;
+        }
+        mode = 'code';
+        index += 1;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (mode === 'ident') {
+      if (sql[index] === '"') {
+        if (sql[index + 1] === '"') {
+          index += 2;
+          continue;
+        }
+        mode = 'code';
+        index += 1;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (mode === 'dollar') {
+      if (sql.startsWith(dollarTag, index)) {
+        index += dollarTag.length;
+        mode = 'code';
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+
+    if (sql[index] === '$') {
+      if (sql[index + 1] === '$') {
+        dollarTag = '$$';
+        mode = 'dollar';
+        index += 2;
+        continue;
+      }
+      if (isPgIdentStart(sql[index + 1])) {
+        let cursor = index + 2;
+        while (cursor < sql.length && isPgIdentCont(sql[cursor])) cursor += 1;
+        if (sql[cursor] === '$') {
+          dollarTag = sql.slice(index, cursor + 1);
+          mode = 'dollar';
+          index = cursor + 1;
+          continue;
+        }
+      }
+    }
+    if (sql.startsWith('--', index)) {
+      mode = 'line';
+      index += 2;
+      continue;
+    }
+    if (sql.startsWith('/*', index)) {
+      mode = 'block';
+      blockDepth = 1;
+      index += 2;
+      continue;
+    }
+    if (sql[index] === '\'') {
+      const prev = index - 1;
+      const uEscape = prev >= 1 && sql[prev] === '&' && (sql[prev - 1] === 'U' || sql[prev - 1] === 'u')
+        && (prev - 2 < 0 || !isPgIdentCont(sql[prev - 2]));
+      quoteEscapes = isPgEscapeStringPrefix(sql, index) || uEscape;
+      mode = 'quote';
+      index += 1;
+      continue;
+    }
+    if (sql[index] === '"') {
+      mode = 'ident';
+      index += 1;
+      continue;
+    }
+    if (sql[index] === ';') {
+      if (cut === null) cut = index;
+      index += 1;
+      continue;
+    }
+    if (!/\s/.test(sql[index]!)) {
+      if (cut !== null) codeAfterCut = true;
+    }
+    index += 1;
+  }
+
+  return {
+    cut: cut !== null && !codeAfterCut ? cut : null,
+    lineComment: mode === 'line',
+    multiple: codeAfterCut,
+  };
+}
+
+export function stripPostgresTrailingTerminator(sql: string): { sql: string; multiple: boolean } {
+  const body = sql.trim();
+  const terminator = postgresTrailingTerminator(body);
+  if (terminator.multiple) return { sql: body, multiple: true };
+  const kept = terminator.cut === null ? body : body.slice(0, terminator.cut);
+  const openLineComment = terminator.cut === null
+    ? terminator.lineComment
+    : postgresTrailingTerminator(kept).lineComment;
+  return { sql: openLineComment ? `${kept}\n` : kept, multiple: false };
+}
+
 interface ScannedSql {
   expanded: string;
   skeleton: string;
@@ -79,10 +244,16 @@ function scanSqlTokens(sql: string, dialect: string, backslashEscapes = true): S
     const next = sql[index + 1];
 
     if (current === '\'' || current === '"') {
+      const isPg = dialect === 'postgresql';
+      const isDoubleIdent = current === '"' && !mysql;
+      const pgEscapeString = current === '\'' && isPg && isPgEscapeStringPrefix(sql, index);
+      const escapeWithBackslash = isDoubleIdent
+        ? false
+        : (pgEscapeString || backslashEscapes);
       let cursor = index + 1;
       let closed = false;
       while (cursor < sql.length) {
-        if (backslashEscapes && sql[cursor] === '\\') {
+        if (escapeWithBackslash && sql[cursor] === '\\') {
           cursor += 2;
           continue;
         }
@@ -98,7 +269,12 @@ function scanSqlTokens(sql: string, dialect: string, backslashEscapes = true): S
         cursor += 1;
       }
       if (!closed) return null;
-      pushMasked(sql.slice(index, cursor), current === '\'' ? "''" : '""', "''");
+      const original = sql.slice(index, cursor);
+      if (pgEscapeString && canonical.length > 0 && (canonical[canonical.length - 1] === 'E' || canonical[canonical.length - 1] === 'e')) {
+        // Normalize PostgreSQL E'...' to plain '' in canonical parser input.
+        canonical.pop();
+      }
+      pushMasked(original, current === '\'' ? "''" : '""', isDoubleIdent ? original : "''");
       index = cursor;
       continue;
     }
@@ -151,8 +327,10 @@ function scanSqlTokens(sql: string, dialect: string, backslashEscapes = true): S
       || (mysql && current === '#');
     if (lineComment) {
       let cursor = index;
-      while (cursor < sql.length && sql[cursor] !== '\n') cursor += 1;
-      if (sql[cursor] === '\n') cursor += 1;
+      const stopOnCr = dialect === 'postgresql';
+      while (cursor < sql.length && sql[cursor] !== '\n' && (!stopOnCr || sql[cursor] !== '\r')) cursor += 1;
+      if (sql[cursor] === '\r' && sql[cursor + 1] === '\n') cursor += 2;
+      else if (sql[cursor] === '\n' || (stopOnCr && sql[cursor] === '\r')) cursor += 1;
       pushMasked(sql.slice(index, cursor), ' ', ' ');
       index = cursor;
       continue;
@@ -173,16 +351,22 @@ function scanSqlTokens(sql: string, dialect: string, backslashEscapes = true): S
         continue;
       }
       let cursor = index + 2;
-      let closed = false;
-      while (cursor < sql.length) {
-        if (sql[cursor] === '*' && sql[cursor + 1] === '/') {
+      let depth = 1;
+      const allowNested = dialect === 'postgresql';
+      while (cursor < sql.length && depth > 0) {
+        if (allowNested && sql[cursor] === '/' && sql[cursor + 1] === '*') {
+          depth += 1;
           cursor += 2;
-          closed = true;
-          break;
+          continue;
+        }
+        if (sql[cursor] === '*' && sql[cursor + 1] === '/') {
+          depth -= 1;
+          cursor += 2;
+          continue;
         }
         cursor += 1;
       }
-      if (!closed) return null;
+      if (depth !== 0) return null;
       pushMasked(sql.slice(index, cursor), ' ', ' ');
       index = cursor;
       continue;
@@ -236,9 +420,23 @@ function nestedChangingStatement(node: any, seen = new WeakSet<object>()): boole
   return Object.values(node).some((value) => nestedChangingStatement(value, seen));
 }
 
+function astHasSelectInto(node: any, seen = new WeakSet<object>()): boolean {
+  if (!node || typeof node !== 'object' || seen.has(node)) return false;
+  seen.add(node);
+  if (Array.isArray(node)) return node.some((item) => astHasSelectInto(item, seen));
+  if (node.into && (
+    typeof node.into === 'string'
+    || (typeof node.into === 'object' && (node.into.expr || node.into.position || node.into.table))
+  )) {
+    return true;
+  }
+  return Object.values(node).some((value) => astHasSelectInto(value, seen));
+}
+
 function hasDangerousSelectShape(node: any, skeleton: string): SqlReasonCode | null {
   const fromText = dangerousSelectText(skeleton);
   if (fromText) return fromText;
+  if (astHasSelectInto(node)) return 'SELECT_INTO';
   if (astHasLockingRead(node)) return 'LOCKING_READ';
   if (nestedChangingStatement(node)) return 'UNCLASSIFIED';
   return checkUnsafeFunctions(node) ? 'DANGEROUS_FUNCTION' : null;
@@ -263,11 +461,11 @@ function stricterClassification(primary: SqlClassification, alternate: SqlClassi
   return alternateDenies ? alternate : primary;
 }
 
-function classifyScanned(sql: string, dialect: string, scanned: ScannedSql): SqlClassification {
-  // MySQL parses the mode-specific canonical statement so default backslash
-  // rules cannot pull code back into a literal. Other dialects parse the
-  // original text; their scan only builds the skeleton.
-  const source = dialect === 'mysql' ? scanned.canonical : sql;
+function classifyScanned(_sql: string, dialect: string, scanned: ScannedSql): SqlClassification {
+  // Always parse `scanned.canonical` (masked string literals, stripped ordinary
+  // comments) so node-sql-parser's hardcoded backslash-escape rules can never
+  // diverge from real PostgreSQL, Oracle, Dameng, or NO_BACKSLASH_ESCAPES MySQL.
+  const source = scanned.canonical;
   const parser = new Parser();
   let ast: any;
   try {
@@ -328,11 +526,28 @@ function classifyScanned(sql: string, dialect: string, scanned: ScannedSql): Sql
 export function classifySql(sql: string, dialect: string = 'mysql'): SqlClassification {
   if (!DIALECTS.has(dialect) || !sql.trim()) return unclassified(dialect);
   if (Buffer.byteLength(sql, 'utf8') > 64 * 1024) return { commandType: 'unknown', reasonCode: 'SQL_TOO_LARGE', dialect };
-  const escaped = scanSqlTokens(sql, dialect, true);
-  if (dialect !== 'mysql') return escaped ? classifyScanned(sql, dialect, escaped) : unclassified(dialect);
-  // The session sql_mode is not known here. An unclosed literal cannot run.
+  if (dialect === 'oracle' || dialect === 'dameng') {
+    // Standard SQL single-quoted strings in Oracle and Dameng do not treat \ as a quote escape.
+    const standard = scanSqlTokens(sql, dialect, false);
+    return standard ? classifyScanned(sql, dialect, standard) : unclassified(dialect);
+  }
+  if (dialect === 'postgresql') {
+    // PostgreSQL defaults to standard_conforming_strings=on (only E'...' escapes with \),
+    // but legacy servers may toggle it off. Fail closed if standard tokenization is unclosed,
+    // and require any closed backslash-escape interpretation to also agree.
+    const standard = scanSqlTokens(sql, dialect, false);
+    if (!standard) return unclassified(dialect);
+    let result = classifyScanned(sql, dialect, standard);
+    const legacy = scanSqlTokens(sql, dialect, true);
+    if (legacy && legacy.canonical !== standard.canonical) {
+      result = stricterClassification(result, classifyScanned(sql, dialect, legacy));
+    }
+    return result;
+  }
+  // MySQL: the session sql_mode is not known here. An unclosed literal cannot run.
   // Every closed reading must parse to the same whitelist decision: the
   // alternate text skeleton is not a function allow-list.
+  const escaped = scanSqlTokens(sql, dialect, true);
   const literal = scanSqlTokens(sql, dialect, false);
   const closed = [escaped, literal].filter((scan): scan is ScannedSql => scan !== null);
   if (closed.length === 0) return unclassified(dialect);
@@ -354,15 +569,25 @@ export function isSingleReadOnlySql(sql: string, dialect?: string): SqlClassific
  */
 export function hasUnsafeWriteFeatures(astNode: unknown, sql: string, dialect: string = 'mysql'): SqlReasonCode | null {
   if (!DIALECTS.has(dialect) || !sql.trim()) return 'UNCLASSIFIED';
-  const escaped = scanSqlTokens(sql, dialect, true);
-  const scans = dialect === 'mysql'
-    ? [escaped, scanSqlTokens(sql, dialect, false)].filter((s): s is ScannedSql => s !== null)
-    : (escaped ? [escaped] : []);
+  const scans: ScannedSql[] = [];
+  if (dialect === 'mysql') {
+    for (const s of [scanSqlTokens(sql, dialect, true), scanSqlTokens(sql, dialect, false)]) {
+      if (s) scans.push(s);
+    }
+  } else if (dialect === 'postgresql') {
+    for (const s of [scanSqlTokens(sql, dialect, false), scanSqlTokens(sql, dialect, true)]) {
+      if (s) scans.push(s);
+    }
+  } else {
+    const s = scanSqlTokens(sql, dialect, false);
+    if (s) scans.push(s);
+  }
   if (scans.length === 0) return 'UNCLASSIFIED';
   for (const scan of scans) {
     const fromText = dangerousSelectText(scan.skeleton);
     if (fromText) return fromText;
   }
+  if (astHasSelectInto(astNode)) return 'SELECT_INTO';
   if (astHasLockingRead(astNode)) return 'LOCKING_READ';
   if (checkUnsafeFunctions(astNode)) return 'DANGEROUS_FUNCTION';
   return null;

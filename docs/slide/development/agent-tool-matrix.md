@@ -4,18 +4,18 @@
 
 ---
 
-## 1. 当前已注册工具总览（`#1186` PR 3 + `#1196` PR 2 后）
+## 1. 当前已注册工具总览（`#1186` PR 1–PR 5 + `#1196` PR 2 后）
 
 | 集合 | 数量 | 位置 | 说明 |
 |---|---:|---|---|
-| `TOOL_SECURITY_CATALOG` | **55** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
-| `toolCatalog`（`loadPlatformTools()` 后） | **52** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 50 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
-| Actor 可见 `ToolRegistry` | **50** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
+| `TOOL_SECURITY_CATALOG` | **61** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
+| `toolCatalog`（`loadPlatformTools()` 后） | **58** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 56 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
+| Actor 可见 `ToolRegistry` | **56** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
 | 后台调查专用工具（不在 `toolCatalog`） | **3** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity` |
 
-> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`（OR 权限 `metric:view`/`config:view`/`admin:*`，拒绝服务主体与 `resourceBoundary`）。
+> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1186` PR 4 抽离共享 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`），新增 6 个受控只读 SQL/数据库诊断/白名单 SSH 工具并启用摘要型直连审计；`#1186` PR 5 落地前端 Chat 内联审批与安全 `credential_ref` 签发弹框；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`（OR 权限 `metric:view`/`config:view`/`admin:*`，拒绝服务主体与 `resourceBoundary`）。
 
-### 1.1 Actor 可见平台工具（50 项）
+### 1.1 Actor 可见平台工具（56 项）
 
 | 工具名 | `effect` | `resource` | `permissions` / `instanceLevel` | `approval` | `network` / `credentials` | `concurrencySafe` |
 |---|---|---|---|---|---|---|
@@ -26,6 +26,10 @@
 | `slide_update_db_config` | `write` | `instance` | `instance:update` / `read-write` | `always` | `registered-database` / `use` | `false` |
 | `slide_delete_database` | `write` | `instance` | `instance:delete` / **`admin`** | **`mandatory`** | `internal` / `none` | `false` |
 | `slide_probe_database` | `execute` | `instance` | `instance:manage` / `read-write` | `never` | `registered-database` / `use` | `false` |
+| `execute_sql_readonly` | `execute` | `instance` | `instance:query` / `read-only` | `never` | `registered-database` / `use` | `false` |
+| `slide_explain_sql` | `execute` | `instance` | `instance:query` / `read-only` | `never` | `registered-database` / `use` | `false` |
+| `slide_get_schema_objects` | `execute` | `instance` | `instance:view` / `read-only` | `never` | `registered-database` / `use` | `false` |
+| `slide_get_db_snapshots` | `read` | `instance` | `instance:view` / `read-only` | `never` | `internal` / `none` | `true` |
 | `slide_oracle_ash_report` | `read` | `instance` | `instance:view` | `never` | `registered-database` / `use` | `true` |
 | `slide_oracle_awr_report` | `read` | `instance` | `instance:view` | `never` | `registered-database` / `use` | `true` |
 | `slide_oracle_tablespace_detail` | `read` | `instance` | `instance:view` | `never` | `registered-database` / `use` | `true` |
@@ -34,6 +38,8 @@
 | `get_server_alerts` | `read` | `server` | `servers:view` | `never` | `internal` / `none` | `true` |
 | `analyze_server_health` | `read` | `server` | `servers:view` | `never` | `internal` / `none` | `true` |
 | `get_server_diagnostics` | `read` | `server` | `servers:view` | `never` | `none` / `none` | `true` |
+| `collect_server_diagnostics` | `execute` | `server` | `servers:manage` | `never` | `registered-server` / `use` | `false` |
+| `execute_ssh_readonly` | `execute` | `server` | `servers:manage` | `never` | `registered-server` / `use` | `false` |
 | `slide_add_server` | `write` | `server` | `servers:manage` | `always` | `none` / `use` | `false` |
 | `slide_update_server` | `write` | `server` | `servers:manage` | `always` | `none` / `use` | `false` |
 | `slide_delete_server` | `write` | `server` | `servers:manage` | **`mandatory`** | `internal` / `none` | `false` |
@@ -97,11 +103,14 @@
 
 ---
 
-## 3. 演进契约（待后续 PR 实施）
+## 3. 演进契约与落地状态
 
-- **`#1186` 后续批次（详见 Issue `#1186` 定稿评论）**：
-  - **PR 4**：新增 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`）、受控单条 `SELECT` 只读 SQL、四引擎 `EXPLAIN`/Schema/快照诊断、固定服务器诊断与强类型白名单只读 SSH（均 `approval: 'never'`，零自由命令，摘要审计）。
-  - **PR 5**：前端 Chat 审批卡片内联操作与轻量 `credential_ref` 安全签发弹框。
-- **`#1196 PR 2`（已落地）**：
+- **`#1186` 路线图（PR 1–PR 5 已全部落地）**：
+  - PR 1（`#1223`）：移除 3 个僵尸工具、新增 `mandatory` 审批分级与 `requiredInstanceLevel`、全目录零明文凭据 CI 守卫。
+  - PR 2（`#1227`）：共享 `inventory-mutations.ts`、`credential-guard.ts` 及 8 个 Tier 1 CRUD/探活工具。
+  - PR 3（`#1229`）：8 个 HertzBeat 纳管生命周期与告警规则绑定工具（含 `#1194` 孤儿删除护栏）。
+  - PR 4（`#1232`）：共享 `tool-result-budget.ts`、6 个受控只读 SQL/数据库诊断/白名单 SSH 工具与摘要型直连审计。
+  - PR 5（`#1231`）：前端 Chat 审批卡片内联操作与轻量 `credential_ref` 安全签发弹框。
+- **`#1196 PR 2`（已落地，`#1230`）**：
   - 已注册 `query_tier2_monitor`（`effect: 'read'`, `resource: 'none'`, `permissions: []`, `anyPermissions: ['metric:view', 'config:view', 'admin:*']`, `approval: 'never'`, `network: 'internal'`, `credentials: 'none'`），拒绝 `service` 主体与 `resourceBoundary`，自动排除出 Cron 与 `BACKGROUND_SAFE`，严格排除 9 类 Tier 1 `app`。
   - 支持 `mode: 'summary' | 'list' | 'groups' | 'metrics'`（`realtime` / `history`），单次仅允许单个 `metricGroup`（`history` 限 1–4 数值字段并校验同 `app` `instance` 独占性），复用 `16 KiB` / `currentChatToolResultCharLimit()` 与 `representativePoints` 降采样护栏。

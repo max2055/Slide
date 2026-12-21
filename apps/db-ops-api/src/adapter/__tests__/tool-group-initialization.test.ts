@@ -66,9 +66,19 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
     'slide_get_hertzbeat_config',
     'slide_get_alert_rule_bindings',
     'slide_update_alert_rule_bindings',
+    'collect_server_diagnostics',
+    'execute_ssh_readonly',
   ]) {
     expect(exportedNames, `export:${requiredExport}`).toContain(requiredExport);
     expect(registry.toolNames, `registry:${requiredExport}`).toContain(requiredExport);
+  }
+  for (const opsDiagTool of [
+    'execute_sql_readonly',
+    'slide_explain_sql',
+    'slide_get_schema_objects',
+    'slide_get_db_snapshots',
+  ]) {
+    expect(registry.toolNames, `registry:${opsDiagTool}`).toContain(opsDiagTool);
   }
 
   // Only declaratively read-only non-ownerOnly tools may run concurrently.
@@ -89,6 +99,11 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
     'slide_sync_monitor',
     'slide_rebuild_monitor',
     'slide_update_alert_rule_bindings',
+    'execute_sql_readonly',
+    'slide_explain_sql',
+    'slide_get_schema_objects',
+    'collect_server_diagnostics',
+    'execute_ssh_readonly',
     'discover_database_endpoints',
     'get_instance_connection',
     'slide_record_feedback',
@@ -106,6 +121,7 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
     'slide_list_unclaimed_monitors',
     'slide_get_hertzbeat_config',
     'slide_get_alert_rule_bindings',
+    'slide_get_db_snapshots',
   ]) {
     expect(registry.get(concurrent)?.concurrencySafe, `registry:${concurrent}`).toBe(true);
     expect(adminRegistry.get(concurrent)?.concurrencySafe, `actor:${concurrent}`).toBe(true);
