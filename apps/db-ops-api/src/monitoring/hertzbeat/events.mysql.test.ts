@@ -890,4 +890,230 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     expect((await http(`/alert/${tamperedRows[1].id}`, db.tokens.viewer)).statusCode).toBe(404);
   });
 
+  it('resolves real-world Apache HertzBeat Tier 2 alerts without __monitor_id__/__app__ fail-closed via resolveTier2Target', async () => {
+    const started = since + 650_000;
+    const resolverCalls: Array<{ ruleId: number | null; instance: string | null; excludedHasPlatform: boolean }> = [];
+    let resolvedTarget: { monitorId: number; app: string } | null = { monitorId: 601, app: 'website' };
+    const resolveTier2Target: NonNullable<HertzBeatEventOptions['resolveTier2Target']> = async (alert, excludedMonitorIds) => {
+      resolverCalls.push({
+        ruleId: alert.ruleId,
+        instance: alert.instance,
+        excludedHasPlatform: excludedMonitorIds.has(platformRule.binding.monitorId),
+      });
+      if (alert.ruleId === 78001) return resolvedTarget;
+      if (alert.ruleId === 78002) return { monitorId: 602, app: 'mysql' }; // Tier 1 app must be rejected by sync defense-in-depth
+      if (alert.ruleId === 78003) return { monitorId: platformRule.binding.monitorId, app: 'website' }; // platform monitor must be rejected
+      return null;
+    };
+
+    const realHbAlerts: TestAlert[] = [
+      // Real Apache HertzBeat alert: no __monitor_id__, no __app__, only defineid + instance
+      {
+        id: 82001,
+        fingerprint: 'fp-real-hb-tier2-web-601',
+        status: 'firing',
+        startAt: started,
+        activeAt: started,
+        endAt: null,
+        labels: {
+          defineid: '78001',
+          instance: '127.0.0.1:59999',
+          severity: 'critical',
+          alertname: 'Real HB Website Down',
+          db_name: '',
+        },
+        content: 'untrusted',
+      },
+      // Defense-in-depth: resolver returns Tier 1 app -> must NOT store monitor_id/app
+      {
+        id: 82002,
+        fingerprint: 'fp-real-hb-tier1-app-reject',
+        status: 'firing',
+        startAt: started - 1_000,
+        activeAt: started - 1_000,
+        endAt: null,
+        labels: {
+          defineid: '78002',
+          instance: '10.9.1.2:3306',
+          severity: 'warning',
+          alertname: 'Should Reject Tier1 App',
+          db_name: '',
+        },
+        content: 'untrusted',
+      },
+      // Defense-in-depth: resolver returns platform probe monitorId -> must NOT store
+      {
+        id: 82003,
+        fingerprint: 'fp-real-hb-platform-monitor-reject',
+        status: 'firing',
+        startAt: started - 2_000,
+        activeAt: started - 2_000,
+        endAt: null,
+        labels: {
+          defineid: '78003',
+          instance: 'slide.fixture.invalid:443',
+          severity: 'critical',
+          alertname: 'Should Reject Platform Monitor',
+          db_name: '',
+        },
+        content: 'untrusted',
+      },
+      // Configured platform ruleId failing matchAlertRule must NEVER invoke resolveTier2Target
+      {
+        id: 82004,
+        fingerprint: 'fp-configured-platform-rule-skip',
+        status: 'firing',
+        startAt: started - 3_000,
+        activeAt: started - 3_000,
+        endAt: null,
+        labels: {
+          defineid: String(platformRule.ruleId),
+          instance: 'wrong.instance:443',
+          severity: 'critical',
+          alertname: 'Configured Platform Rule',
+          db_name: '',
+        },
+        content: 'untrusted',
+      },
+      // Tampered __monitor_id__ must NEVER fall back to resolveTier2Target and must quarantine
+      {
+        id: 82005,
+        fingerprint: 'fp-tampered-monitor-label-skip',
+        status: 'firing',
+        startAt: started - 4_000,
+        activeAt: started - 4_000,
+        endAt: null,
+        labels: {
+          defineid: '78001',
+          instance: '127.0.0.1:59999',
+          severity: 'critical',
+          alertname: 'Tampered Monitor Label',
+          db_name: '',
+          __monitor_id__: true,
+        },
+        content: 'untrusted',
+      },
+    ];
+
+    const syncWithTargetResolver = createHertzBeatEventSync({ ...options, resolveTier2Target });
+    upstream.set(realHbAlerts, []);
+    checkedAt += 1000;
+    await syncWithTargetResolver.run();
+
+    // Configured platform ruleId and tampered __monitor_id__ skipped resolver
+    expect(resolverCalls.map((c) => c.ruleId)).not.toContain(platformRule.ruleId);
+    expect(resolverCalls.every((c) => c.excludedHasPlatform)).toBe(true);
+
+    const rows = await db.rows(
+      'SELECT id, upstream_id, monitor_id, app, verification_pending FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id IN (82001,82002,82003,82004,82005) ORDER BY upstream_id',
+      [sourceId],
+    );
+    expect(rows).toMatchObject([
+      { upstream_id: 82001, monitor_id: 601, app: 'website', verification_pending: 0 },
+      { upstream_id: 82002, monitor_id: null, app: null, verification_pending: 0 },
+      { upstream_id: 82003, monitor_id: null, app: null, verification_pending: 0 },
+      { upstream_id: 82004, monitor_id: null, app: null, verification_pending: 0 },
+      { upstream_id: 82005, monitor_id: null, app: null, verification_pending: 2 },
+    ]);
+    const webEventId = Number(rows[0].id);
+
+    // Visible to viewer as Tier 2 read-only alert, refused formal investigation, excluded from unmapped
+    const detail = await http(`/alert/${webEventId}`, db.tokens.viewer);
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json()).toMatchObject({
+      id: webEventId,
+      title: 'Real HB Website Down',
+      investigationBlock: 'tier2',
+      resource: { type: 'tier2_monitor', id: 601, app: 'website' },
+    });
+    expect((await http(`/alert/${webEventId}/investigation`, db.tokens.viewer, 'POST')).statusCode).toBe(400);
+    const unmapped = await http('?kind=unmapped&limit=50', db.tokens.owner);
+    expect((unmapped.json().items as Array<{ id: number }>).map((i) => i.id)).not.toContain(webEventId);
+
+    // Rule lookup failure quarantines (fail-closed -> 404); reverifying same target recovers cleanly
+    resolvedTarget = null;
+    checkedAt += 1000;
+    upstream.set([realHbAlerts[0]], []);
+    await syncWithTargetResolver.run();
+    expect((await http(`/alert/${webEventId}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect(await db.rows('SELECT monitor_id, verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [webEventId]))
+      .toMatchObject([{ monitor_id: 601, verification_pending: 2 }]);
+
+    resolvedTarget = { monitorId: 601, app: 'website' };
+    checkedAt += 1000;
+    await syncWithTargetResolver.run();
+    expect((await http(`/alert/${webEventId}`, db.tokens.viewer)).statusCode).toBe(200);
+
+    // Conflicting resolved monitorId quarantines and retains original monitor_id=601
+    resolvedTarget = { monitorId: 699, app: 'website' };
+    checkedAt += 1000;
+    await syncWithTargetResolver.run();
+    expect((await http(`/alert/${webEventId}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect(await db.rows('SELECT monitor_id, verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [webEventId]))
+      .toMatchObject([{ monitor_id: 601, verification_pending: 2 }]);
+
+    // Quarantined row born with monitor_id=NULL (82005 from tampered __monitor_id__: true) MUST NEVER unlock
+    // even if a subsequent poll removes __monitor_id__ and resolves a valid Tier 2 target
+    resolvedTarget = { monitorId: 601, app: 'website' };
+    const { __monitor_id__: _removedTamper, ...cleanedLabels } = realHbAlerts[4].labels;
+    checkedAt += 1000;
+    upstream.set([{ ...realHbAlerts[4], labels: cleanedLabels }], []);
+    await syncWithTargetResolver.run();
+    const tamperedId = Number(rows[4].id);
+    expect((await http(`/alert/${tamperedId}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect(await db.rows('SELECT monitor_id, app, verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [tamperedId]))
+      .toMatchObject([{ monitor_id: null, app: null, verification_pending: 2 }]);
+
+    // Same-poll mixed __app__ on identical (ruleId, instance):
+    // Alert with conflicting __app__='nginx' must NOT poison Alert with __app__=null AND must NOT inherit website/601
+    checkedAt += 1000;
+    const conflictingAppFirst: TestAlert = {
+      id: 82006,
+      fingerprint: 'fp-mixed-app-conflict',
+      status: 'firing',
+      startAt: started + 10_000,
+      activeAt: started + 10_000,
+      endAt: null,
+      labels: {
+        defineid: '78001',
+        instance: '127.0.0.1:59999',
+        severity: 'critical',
+        alertname: 'Mixed App Conflict',
+        db_name: '',
+        __app__: 'nginx',
+      },
+      content: 'untrusted',
+    };
+    const cleanAlertSecond: TestAlert = {
+      id: 82007,
+      fingerprint: 'fp-mixed-app-clean',
+      status: 'firing',
+      startAt: started + 11_000,
+      activeAt: started + 11_000,
+      endAt: null,
+      labels: {
+        defineid: '78001',
+        instance: '127.0.0.1:59999',
+        severity: 'critical',
+        alertname: 'Mixed App Clean',
+        db_name: '',
+      },
+      content: 'untrusted',
+    };
+    upstream.set([conflictingAppFirst, cleanAlertSecond], []);
+    await syncWithTargetResolver.run();
+    const mixedRows = await db.rows(
+      'SELECT id, upstream_id, monitor_id, app, verification_pending FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id IN (82006,82007) ORDER BY upstream_id',
+      [sourceId],
+    );
+    expect(mixedRows).toMatchObject([
+      // 82006 had __app__='nginx' conflicting with resolved 'website' -> monitor_id stays NULL, never spoofed as 601/website
+      { upstream_id: 82006, monitor_id: null, app: 'nginx', verification_pending: 0 },
+      // 82007 was NOT poisoned by 82006 and resolved cleanly to 601/website
+      { upstream_id: 82007, monitor_id: 601, app: 'website', verification_pending: 0 },
+    ]);
+    expect((await http(`/alert/${Number(mixedRows[0].id)}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect((await http(`/alert/${Number(mixedRows[1].id)}`, db.tokens.viewer)).statusCode).toBe(200);
+  });
+
 });

@@ -27,6 +27,7 @@ import { registerArchivedEventCutoverRoutes, registerEventReadRoutes } from './s
 import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
 import { SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
 import { createDynamicHertzBeatEventSync, type HertzBeatEventOptions } from './src/monitoring/hertzbeat/events-sync.js';
+import { createTier2AlertTargetResolver } from './src/monitoring/hertzbeat/tier2-alert-resolver.js';
 import { getCachedMonitorDetail } from './src/monitoring/hertzbeat/direct-reader.js';
 import { eventPollIntervalMs } from './src/monitoring/hertzbeat/events-source.js';
 import { deliveryStore } from './src/workflows/delivery-store.js';
@@ -330,6 +331,13 @@ async function start() {
             : await client.getMonitor(monitorId, signal);
           return res.kind === 'found' && typeof res.data.monitor?.app === 'string' ? res.data.monitor.app : null;
         }
+        : undefined,
+      resolveTier2Target: runtime.client
+        ? createTier2AlertTargetResolver({
+          client: runtime.client,
+          readCache: runtime.readCache,
+          signal,
+        })
         : undefined,
     };
   };
