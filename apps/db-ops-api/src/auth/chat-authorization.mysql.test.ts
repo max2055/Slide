@@ -665,4 +665,47 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
     const legacy = (await runs.claim(68401, session, randomUUID(), randomUUID())).run;
     expect((await runs.complete(legacy, { type: 'complete', finalContent: 'UNBOUND_STAGED_PRIVATE', stopReason: 'completed' })).state).toBe('cancelled');
   }));
+  it('#1188 getSessions batches large-metadata sessions across pages with deterministic id DESC order and constant SQL count', () => caseDone('1188-batched-get-sessions', async () => {
+    const a = await actor(68401);
+    const b = await actor(68402);
+    // Future tied timestamp guarantees these 50 rows lead all prior test rows and force cross-batch pagination.
+    const tiedAt = '2099-01-01 00:00:00';
+    const bigPayload = 'x'.repeat(20_000);
+    // Seed 5 owned sessions for 68402 FIRST (lower ids), then 45 shared sessions from 68401 (higher ids -> precede owned in id DESC).
+    const expectedVisible: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const sid = randomUUID();
+      await pool.query(
+        'INSERT INTO chat_sessions (session_id, user_id, title, message_count, last_message_at, created_at, metadata) VALUES (?, 68402, ?, 0, ?, ?, ?)',
+        [sid, `own-${i}`, tiedAt, tiedAt, JSON.stringify({ pad: bigPayload, idx: i })],
+      );
+      expectedVisible.unshift(sid);
+    }
+    for (let i = 0; i < 45; i += 1) {
+      const sid = randomUUID();
+      await pool.query(
+        'INSERT INTO chat_sessions (session_id, user_id, title, message_count, last_message_at, created_at, metadata) VALUES (?, 68401, ?, 0, ?, ?, ?)',
+        [sid, `shared-${i}`, tiedAt, tiedAt, JSON.stringify({ pad: bigPayload, idx: i })],
+      );
+      await pool.query(
+        "INSERT INTO chat_session_shares (session_id, granted_by, recipient_user_id, permission) VALUES (?, 68401, 68402, 'read')",
+        [sid],
+      );
+    }
+    // Deactivate owner 68401 so all 45 newest shared rows are skipped across batch 1 -> batch 2.
+    await pool.query("UPDATE users SET status='inactive' WHERE id=68401");
+
+    const querySpy = vi.spyOn(pool, 'query');
+    try {
+      const listed = await chatDatabaseService.getSessions(b, 4);
+      expect(listed).toHaveLength(4);
+      expect(listed.map((r) => r.session_id)).toEqual(expectedVisible.slice(0, 4));
+      // Total queries across 50 candidate rows (2 batches + 1 cached ownerReadable + 2 require) stays small (<< 50).
+      expect(querySpy.mock.calls.length).toBeLessThanOrEqual(12);
+    } finally {
+      querySpy.mockRestore();
+      await pool.query("UPDATE users SET status='active' WHERE id=68401");
+      void a;
+    }
+  }));
 });

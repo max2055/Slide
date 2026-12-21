@@ -256,23 +256,103 @@ export class ChatDatabaseService {
   }
 
   async getSessions(actor: ActorContext, limit = 20): Promise<ChatSessionRecord[]> {
-    await this.chatAccess.require(actor, { execute: (sql, values) => this.getPool().query(sql, values) });
-    // Project only cs.session_id during ORDER BY so large JSON metadata columns
-    // never enter MySQL's sort buffer (ER_OUT_OF_SORTMEMORY when metadata > sort_buffer_size).
-    const [rows] = await this.authorityRead<RowDataPacket[]>(this.getPool(),
-      `SELECT cs.session_id FROM chat_sessions cs
-       WHERE ${this.accessPredicate('read')}
-       ORDER BY cs.last_message_at DESC, cs.created_at DESC`,
-      this.accessValues(actor, 'read'),
-    );
+    const normalizedLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 200) : 20;
+    const pool = this.getPool();
+    const executor: AuthorityExecutor = { execute: (sql, values) => pool.query(sql, values) };
+    await this.chatAccess.require(actor, executor);
+
+    const batchSize = Math.min(Math.max(normalizedLimit * 2, 40), 200);
     const visible: ChatSessionRecord[] = [];
-    for (const row of rows) {
-      let authorized: ChatSessionRecord;
-      try { authorized = await this.authorizeSession(actor, row.session_id, 'read'); }
-      catch (error) { if (error instanceof ChatSessionNotFoundError) continue; throw error; }
-      visible.push(authorized);
-      if (visible.length >= limit) break;
+    const ownerReadableCache = new Map<number, boolean>();
+    const seenSessionIds = new Set<string>();
+    let offset = 0;
+    let fetchedBatches = 0;
+
+    while (visible.length < normalizedLimit) {
+      // Project only cs.session_id during ORDER BY so large JSON metadata columns
+      // never enter MySQL's sort buffer (ER_OUT_OF_SORTMEMORY when metadata > sort_buffer_size).
+      // cs.id DESC guarantees deterministic cross-batch pagination on tied timestamps.
+      const [idRows] = await this.authorityRead<RowDataPacket[]>(
+        pool,
+        `SELECT cs.session_id FROM chat_sessions cs
+         WHERE ${this.accessPredicate('read')}
+         ORDER BY cs.last_message_at DESC, cs.created_at DESC, cs.id DESC
+         LIMIT ? OFFSET ?`,
+        [...this.accessValues(actor, 'read'), batchSize, offset],
+      );
+      fetchedBatches += 1;
+      if (idRows.length === 0) break;
+
+      const batchIds: string[] = [];
+      for (const row of idRows) {
+        const sid = String(row.session_id);
+        if (!seenSessionIds.has(sid)) {
+          seenSessionIds.add(sid);
+          batchIds.push(sid);
+        }
+      }
+
+      if (batchIds.length > 0) {
+        const placeholders = batchIds.map(() => '?').join(', ');
+        // Hydrate full rows + optional linked investigation id in one query (investigations.session_id is UNIQUE).
+        // Re-apply accessPredicate so shares/ownership revoked after the ID scan fail closed.
+        const [detailRows] = await this.authorityRead<RowDataPacket[]>(
+          pool,
+          `SELECT cs.*, i.id AS linked_investigation_id
+           FROM chat_sessions cs
+           LEFT JOIN investigations i ON i.session_id = cs.session_id
+           WHERE cs.session_id IN (${placeholders})
+             AND ${this.accessPredicate('read')}`,
+          [...batchIds, ...this.accessValues(actor, 'read')],
+        );
+        const bySessionId = new Map<string, RowDataPacket>();
+        for (const detail of detailRows) {
+          bySessionId.set(String(detail.session_id), detail);
+        }
+
+        for (const sessionId of batchIds) {
+          const detail = bySessionId.get(sessionId);
+          if (!detail) continue;
+
+          const ownerId = Number(detail.user_id);
+          if (ownerId !== actor.userId) {
+            let readable = ownerReadableCache.get(ownerId);
+            if (readable === undefined) {
+              try {
+                readable = await this.chatAccess.ownerReadable(ownerId, executor);
+              } catch (error) {
+                rethrowAuthorityReadError(error);
+              }
+              ownerReadableCache.set(ownerId, readable);
+            }
+            if (!readable) continue;
+          }
+
+          if (detail.linked_investigation_id !== null && detail.linked_investigation_id !== undefined) {
+            try {
+              const investigation = await this.investigations.load(executor, String(detail.linked_investigation_id));
+              await this.investigations.authorize(executor, actor, investigation, 'read');
+            } catch (error) {
+              if (error instanceof InvestigationStoreError && error.code === 'INVESTIGATION_NOT_FOUND') continue;
+              if (error instanceof ChatSessionNotFoundError) continue;
+              rethrowAuthorityReadError(error);
+            }
+          }
+
+          visible.push(this.mapSessionRow(detail));
+          if (visible.length >= normalizedLimit) break;
+        }
+      }
+
+      if (idRows.length < batchSize) break;
+      offset += idRows.length;
     }
+
+    // Final TOCTOU revalidation so concurrent actor/permission revocation fails closed before returning rows.
+    if (fetchedBatches > 0 && visible.length > 0) {
+      await this.chatAccess.require(actor, executor);
+    }
+
     return visible;
   }
 
