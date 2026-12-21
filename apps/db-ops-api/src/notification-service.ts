@@ -1,13 +1,9 @@
-import { dbConnection } from './db-connection.js';
 import { ALERT_LEVELS } from './alert-levels.js';
-import { enqueueNotificationTransition } from './notification-transition.js';
-import { maintenanceBlocksDelivery } from './maintenance-notification.js';
 /**
- * 通知推送服务
- * 每 10 秒轮询 alerts 表，发现未推送的告警，匹配通知渠道，格式化消息并发送
+ * 通知外发服务
+ * 负责定时报表、SQL 审批与通道测试通知的消息构建与外发传输（监控告警由 HertzBeat 投递）
  */
 import { setTimeout as delay } from 'node:timers/promises';
-import { CronJob } from 'cron';
 import * as crypto from 'crypto';
 import * as https from 'node:https';
 import nodemailer from 'nodemailer';
@@ -18,46 +14,10 @@ import { decryptData } from './db-connection';
 import { exchangeMicrosoftSmtpRefreshToken } from './smtp-oauth2.js';
 import { signFeishuWebhookPayload } from './feishu-webhook.js';
 import { createPinnedLookup, resolveOutboundTarget, OutboundPolicyError } from './security/outbound-policy.js';
-import { isAlertEligibleForChannel } from './workflows/notification-dispatch.js';
 
 export { createPinnedLookup } from './security/outbound-policy.js';
 
 export class NotificationService {
-  private pollingJob: CronJob | null = null;
-  private running = false;
-  private lastRun: Date | null = null;
-  // 内存中已处理的告警 key（实例+等级+指标），防止短时间内重复推送
-  private processedKeys = new Map<string, number>();
-  private readonly STORM_WINDOW_MS = 5 * 60 * 1000; // 5 分钟
-
-  /**
-   * 启动轮询
-   */
-  start(): void {
-    // Monitoring alert polling/delivery has been retired in favor of HertzBeat;
-    // business report notifications use send() via report.notify workflow jobs.
-    return;
-  }
-
-  /**
-   * 停止轮询
-   */
-  stop(): void {
-    if (this.pollingJob) {
-      this.pollingJob.stop();
-      this.pollingJob = null;
-      this.running = false;
-      console.log('🛑 通知推送任务已停止');
-    }
-  }
-
-  /**
-   * 轮询循环（已退役：监控告警由 HertzBeat 投递）
-   */
-  async pollLoop(): Promise<void> {
-    return;
-  }
-
   /** Sends one durable workflow delivery attempt. Failures intentionally
    * propagate to WorkerRuntime so its persistent retry/dead-letter policy owns recovery. */
   async deliverAlertToChannel(alert: PendingAlert, channel: NotificationChannel, signal?: AbortSignal): Promise<void> {
@@ -74,13 +34,6 @@ export class NotificationService {
       sent_at: new Date(),
     });
     if (!recorded.success) throw new Error(recorded.error || 'NOTIFICATION_AUDIT_WRITE_FAILED');
-  }
-
-  /**
-   * 生成告警风暴 key
-   */
-  private getStormKey(alert: PendingAlert): string {
-    return `${alert.instance_id ?? 'none'}:${alert.level}:${alert.metric_name ?? 'none'}`;
   }
 
   /**
@@ -498,20 +451,6 @@ export class NotificationService {
   }
 
   /**
-   * 发送升级通知到所有已启用的通知渠道
-   * 兼容入口：只写入现有持久工作流，不直接调用外部传输
-   */
-  async sendEscalationNotification(alertId: number, fromLevel: string, toLevel: string): Promise<void> {
-    const pool = dbConnection.getPool();
-    if (!pool) throw Error('DELIVERY_STORE_UNAVAILABLE');
-    const c = await pool.getConnection();
-    try { await c.beginTransaction();
-      await enqueueNotificationTransition(c,alertId,{id:`escalation-${toLevel}`,phase:'escalation',at:new Date().toISOString(),from_level:fromLevel,to_level:toLevel});
-      await c.commit();
-    } catch(e) { await c.rollback();throw e; } finally {c.release();}
-  }
-
-  /**
    * 构建审批通知消息
    */
   buildApprovalMessage(
@@ -616,16 +555,6 @@ export class NotificationService {
         };
       }
     }
-  }
-
-  /**
-   * 获取服务状态
-   */
-  getStatus(): { running: boolean; lastRun: Date | null } {
-    return {
-      running: this.running,
-      lastRun: this.lastRun,
-    };
   }
 }
 

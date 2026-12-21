@@ -54,13 +54,15 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
       'CREATE TABLE role_permissions (role_id INT, permission_id INT)',
       'CREATE TABLE instance_permissions (user_id INT, instance_id INT, access_level VARCHAR(20), grant_expiry DATETIME)',
       'CREATE TABLE reports (id INT PRIMARY KEY, instance_id INT)',
-      "INSERT INTO users VALUES (7,'recovery-admin','not-a-login-hash','active',1),(8,'recovery-viewer','not-a-login-hash','active',1)",
-      "INSERT INTO roles VALUES (1,'recovery-admin'),(2,'recovery-viewer')",
-      "INSERT INTO permissions VALUES (1,'*'),(2,'notification:view'),(3,'instance:view')",
-      'INSERT INTO user_roles VALUES (7,1,NULL),(8,2,NULL)',
-      'INSERT INTO role_permissions VALUES (1,1),(2,2),(2,3)',
-      "INSERT INTO instance_permissions VALUES (8,9,'read-only',NULL)",
+      'CREATE TABLE alerts (id INT PRIMARY KEY, instance_id INT)',
+      "INSERT INTO users VALUES (7,'recovery-admin','not-a-login-hash','active',1),(8,'recovery-viewer','not-a-login-hash','active',1),(9,'recovery-scoped-manager','not-a-login-hash','active',1)",
+      "INSERT INTO roles VALUES (1,'recovery-admin'),(2,'recovery-viewer'),(3,'recovery-scoped-manager')",
+      "INSERT INTO permissions VALUES (1,'*'),(2,'notification:view'),(3,'instance:view'),(4,'notification:manage'),(5,'instance:manage')",
+      'INSERT INTO user_roles VALUES (7,1,NULL),(8,2,NULL),(9,3,NULL)',
+      'INSERT INTO role_permissions VALUES (1,1),(2,2),(2,3),(3,2),(3,3),(3,4),(3,5)',
+      "INSERT INTO instance_permissions VALUES (8,9,'read-only',NULL),(9,9,'read-only',NULL)",
       'INSERT INTO reports VALUES (1,9)',
+      'INSERT INTO alerts VALUES (1,9)',
     ]) await pool.query(sql);
     for (const file of ['032_workflow_outbox_jobs.sql', '036_notification_delivery_audit.sql', '041_report_notification_delivery.sql', '093_delivery_recovery.sql', '093_delivery_recovery.sql']) {
       for (const sql of splitSqlStatements(readFileSync(new URL(`../../sql/migrations/${file}`, import.meta.url), 'utf8'))) await pool.query(sql);
@@ -69,6 +71,8 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
   beforeEach(async () => {
     await pool.query('DROP TRIGGER IF EXISTS fail_delivery_audit');
     for (const table of ['notification_delivery_replays', 'notification_delivery_attempts', 'report_notification_deliveries', 'notification_delivery_states', 'notification_records', 'workflow_jobs']) await pool.query(`DELETE FROM ${table}`);
+    await pool.query('DELETE FROM instance_permissions');
+    await pool.query("INSERT INTO instance_permissions VALUES (8,9,'read-only',NULL),(9,9,'read-only',NULL)");
     gate = new MysqlDeliveryStore(() => pool);
     workflows = new MysqlWorkflowStore(() => pool as any);
   });
@@ -122,7 +126,8 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
       expect(smtp.messages).toHaveLength(1);
       expect((await gate.inspect(id))?.delivery.state).toBe('unknown');
       await pool.execute("UPDATE workflow_jobs SET state = 'dead_letter', lease_expires_at = NULL WHERE id = ?", [id]);
-      expect(await workflows.replayDeadLetter(id)).toBe(false);
+      const adminActor = await actorContextService.revalidateActorOn(pool as any, { userId: 7, sessionVersion: 1 } as any, 'test-replay-unknown');
+      await expect(gate.replay(id, adminActor, 'attempted replay on unknown')).rejects.toMatchObject({ code: 'DELIVERY_RECOVERY_CONFLICT', status: 409 });
       // Independent job for the same business occurrence cannot bypass the gate either.
       const duplicate = await enqueue(type);
       const [retry, retryContext] = await claim('b');
@@ -331,6 +336,101 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
     } finally { await app.close(); }
   });
 
+  it('formal replay route enforces auth, resource scope, blocks non-replayable/retired dead-letters, and audits valid report replay', async () => {
+    const unknownReport = await enqueue('report.notify', 1);
+    const [unknownJob, unknownContext] = await claim('a');
+    const send = (await gate.acquire(unknownJob, unknownContext, frozen))!;
+    await gate.finish(unknownJob, unknownContext, send, 'unknown');
+    await pool.execute("UPDATE workflow_jobs SET state = 'dead_letter', lease_expires_at = NULL WHERE id = ?", [unknownReport]);
+
+    const retryableReport = await enqueue('report.notify', 2);
+    const [retryableJob, retryableContext] = await claim('a');
+    await gate.preflightFailed(retryableJob, retryableContext);
+    await pool.execute("UPDATE workflow_jobs SET state = 'dead_letter', lease_expires_at = NULL WHERE id = ?", [retryableReport]);
+
+    const blockedStates = ['sending', 'sent', 'skipped', 'failed'] as const;
+    const blockedJobs: Array<{ id: string; state: (typeof blockedStates)[number] }> = [];
+    for (const [index, blockedState] of blockedStates.entries()) {
+      const channelId = 10 + index;
+      const blockedId = await enqueue('report.notify', channelId);
+      await pool.execute("UPDATE workflow_jobs SET state = 'dead_letter', lease_expires_at = NULL WHERE id = ?", [blockedId]);
+      await pool.execute(
+        `INSERT INTO notification_delivery_states (business_key,kind,source_id,channel_id,state,workflow_job_id,fencing_token)
+         VALUES (?,'report',1,?,?,?,1)`,
+        [`report:1:${channelId}`, channelId, blockedState, blockedId],
+      );
+      blockedJobs.push({ id: blockedId, state: blockedState });
+    }
+
+    const deadAlert = await enqueue('notification.deliver', 3);
+    await pool.execute("UPDATE workflow_jobs SET state = 'dead_letter', lease_expires_at = NULL WHERE id = ?", [deadAlert]);
+
+    const app = Fastify();
+    registerDeliveryRoutes(app, {
+      verifyToken: async request => {
+        const role = request.headers['x-role'];
+        if (role !== 'anonymous') {
+          const userId = role === 'admin' ? 7 : role === 'scoped-manager' ? 9 : 8;
+          (request as any).user = await actorContextService.revalidateActorOn(
+            pool as any, { userId, sessionVersion: 1 } as any, request.id,
+          );
+        }
+      },
+      requirePermission,
+    }, gate);
+    try {
+      const replayUrl = (jobId: string) => `/api/notification/jobs/${jobId}/replay`;
+      const reason = { reason: 'destination recovered before send' };
+
+      expect((await app.inject({ method: 'POST', url: replayUrl(retryableReport), payload: reason, headers: { 'x-role': 'anonymous' } })).statusCode).toBe(401);
+      expect((await app.inject({ method: 'POST', url: replayUrl(retryableReport), payload: reason })).statusCode).toBe(403);
+      // Passes route middleware (notification:manage) but is blocked by resource write boundary (read-only on instance 9).
+      const scopedReadOnlyReply = await app.inject({ method: 'POST', url: replayUrl(retryableReport), payload: reason, headers: { 'x-role': 'scoped-manager' } });
+      expect(scopedReadOnlyReply.statusCode).toBe(403);
+      expect(scopedReadOnlyReply.json()).toEqual({ error: 'DELIVERY_FORBIDDEN' });
+
+      expect((await app.inject({ method: 'POST', url: replayUrl(retryableReport), payload: { reason: '   ' }, headers: { 'x-role': 'admin' } })).statusCode).toBe(400);
+      expect((await app.inject({ method: 'POST', url: replayUrl(retryableReport), payload: { ...reason, extra: true }, headers: { 'x-role': 'admin' } })).statusCode).toBe(400);
+
+      const unknownReply = await app.inject({ method: 'POST', url: replayUrl(unknownReport), payload: reason, headers: { 'x-role': 'admin' } });
+      expect(unknownReply.statusCode).toBe(409);
+      expect(unknownReply.json()).toEqual({ error: 'DELIVERY_RECOVERY_CONFLICT' });
+
+      for (const { id: blockedId } of blockedJobs) {
+        const reply = await app.inject({ method: 'POST', url: replayUrl(blockedId), payload: reason, headers: { 'x-role': 'admin' } });
+        expect(reply.statusCode).toBe(409);
+        expect(reply.json()).toEqual({ error: 'DELIVERY_RECOVERY_CONFLICT' });
+      }
+
+      const cutoverReply = await app.inject({ method: 'POST', url: replayUrl(deadAlert), payload: reason, headers: { 'x-role': 'admin' } });
+      expect(cutoverReply.statusCode).toBe(409);
+      expect(cutoverReply.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
+
+      // Upgrading resource grant to read-write permits replay and writes actor-attributed audit.
+      await pool.execute("UPDATE instance_permissions SET access_level = 'read-write' WHERE user_id = 9 AND instance_id = 9");
+      const okReply = await app.inject({ method: 'POST', url: replayUrl(retryableReport), payload: reason, headers: { 'x-role': 'scoped-manager' } });
+      expect(okReply.statusCode, okReply.body).toBe(200);
+      expect(okReply.json()).toEqual({ success: true, job_id: retryableReport, state: 'queued' });
+
+      const duplicateReply = await app.inject({ method: 'POST', url: replayUrl(retryableReport), payload: reason, headers: { 'x-role': 'scoped-manager' } });
+      expect(duplicateReply.statusCode).toBe(409);
+      expect(duplicateReply.json()).toEqual({ error: 'DELIVERY_RECOVERY_CONFLICT' });
+
+      const [jobRows] = await pool.execute<any[]>(
+        `SELECT id, state, attempts FROM workflow_jobs WHERE id IN (${[unknownReport, retryableReport, deadAlert, ...blockedJobs.map(b => b.id)].map(() => '?').join(', ')})`,
+        [unknownReport, retryableReport, deadAlert, ...blockedJobs.map(b => b.id)],
+      );
+      expect(jobRows).toEqual(expect.arrayContaining([
+        { id: unknownReport, state: 'dead_letter', attempts: 1 },
+        { id: retryableReport, state: 'queued', attempts: 0 },
+        { id: deadAlert, state: 'dead_letter', attempts: 0 },
+        ...blockedJobs.map(({ id }) => ({ id, state: 'dead_letter', attempts: 0 })),
+      ]));
+      const [auditRows] = await pool.execute<any[]>('SELECT workflow_job_id, actor_id, reason FROM notification_delivery_replays');
+      expect(auditRows).toEqual([{ workflow_job_id: retryableReport, actor_id: 9, reason: 'destination recovered before send' }]);
+    } finally { await app.close(); }
+  });
+
   it('freezes the legacy claim and replay paths while still claiming a business report', async () => {
     const alert = await enqueue('notification.deliver');
     const deadAlert = await enqueue('notification.deliver', 2);
@@ -339,7 +439,8 @@ describe.skipIf(!port)('delivery recovery with isolated MySQL and SMTP', () => {
     vi.stubEnv('SLIDE_HERTZBEAT_MONITORING_CUTOVER', 'true');
     try {
       expect((await workflows.claim('cutover-worker', 30))?.id).toBe(report);
-      expect(await workflows.replayDeadLetter(deadAlert)).toBe(false);
+      const adminActor = await actorContextService.revalidateActorOn(pool as any, { userId: 7, sessionVersion: 1 } as any, 'test-replay-cutover');
+      await expect(gate.replay(deadAlert, adminActor, 'attempted replay on retired alert')).rejects.toMatchObject({ code: 'SLIDE_MONITORING_CUTOVER', status: 409 });
       const [rows] = await pool.execute<any[]>('SELECT id,state,attempts FROM workflow_jobs WHERE id IN (?, ?)', [alert, deadAlert]);
       expect(rows).toEqual(expect.arrayContaining([
         { id: alert, state: 'queued', attempts: 0 }, { id: deadAlert, state: 'dead_letter', attempts: 0 },
