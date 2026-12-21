@@ -14,6 +14,7 @@ const errors: Record<string, string> = {
   SSH_CREDENTIAL_REQUIRED: '请先编辑网络设备并配置 SSH 用户名和密码或私钥',
   SSH_CREDENTIAL_READ_FAILED: '读取 SSH 凭据失败，请检查凭据配置',
   SSH_HOST_KEY_FINGERPRINT_REQUIRED: 'SSH 主机密钥指纹格式无效，请修正或留空',
+  SSH_HOST_KEY_MISMATCH: 'SSH 主机密钥指纹不匹配，请核实设备身份后更新指纹',
   SSH_TARGET_DENIED: 'SSH 目标不在允许的访问范围内', SSH_CONNECT_FAILED: 'SSH 连接失败，请检查地址和凭据',
   SSH_COMMAND_FAILED: 'SSH 备份命令执行失败', SSH_COMMAND_TIMEOUT: 'SSH 备份命令执行超时',
   CONFIG_BACKUP_VENDOR_UNSUPPORTED: '暂不支持此厂商的配置备份', CONFIG_OUTPUT_LIMIT: '配置内容超过大小限制', CONFIG_EMPTY: '设备返回的配置为空',

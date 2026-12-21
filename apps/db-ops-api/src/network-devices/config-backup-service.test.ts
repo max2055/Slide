@@ -13,6 +13,7 @@ vi.mock('../db-connection.js', () => cryptoMocks);
 import {
   CONFIG_BACKUP_COMMANDS,
   CONFIG_BACKUP_MAX_BYTES,
+  ConfigBackupError,
   ConfigBackupService,
   execOnClient,
   verifySshHostKey,
@@ -217,6 +218,27 @@ describe('ConfigBackupService', () => {
     const service = new ConfigBackupService(config);
     await expect(service.collect(7)).rejects.toMatchObject({ code: 'SSH_TARGET_DENIED' });
     expect(getCredentials).not.toHaveBeenCalled();
+  });
+
+  it('reports SSH_HOST_KEY_MISMATCH in error and audit when host key verification rejects (#1154)', async () => {
+    const audit = vi.fn();
+    const config = options({
+      audit,
+      transport: {
+        connect: vi.fn(async (input) => {
+          input.onHostKeyCheck?.(false);
+          throw new ConfigBackupError('SSH_CONNECT_FAILED');
+        }),
+      },
+    });
+    const service = new ConfigBackupService(config);
+    await expect(service.collect(7, 42)).rejects.toMatchObject({ code: 'SSH_HOST_KEY_MISMATCH' });
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'failed',
+      deviceId: 7,
+      reason: 'SSH_HOST_KEY_MISMATCH',
+      actorId: 42,
+    }));
   });
 
   it('returns encrypted raw content only when the caller explicitly asks for it', async () => {
