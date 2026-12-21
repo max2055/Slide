@@ -637,7 +637,22 @@ export class ConfigBackupService {
       try { createCredentialSshHostVerifier(credentials.credentialType, credentials.hostKeyFingerprint, credentials.sshTrustMode); fingerprint = normalizeOptionalSshHostKeyFingerprint(credentials.hostKeyFingerprint); }
       catch { throw new ConfigBackupError('SSH_HOST_KEY_FINGERPRINT_REQUIRED'); }
       failureStage = 'SSH_CONNECT_FAILED';
-      connection = await (this.transport as ConfigBackupSshTransport).connect({ target, username: credentials.username, credentialType: credentials.credentialType, credentialValue: credentials.credentialValue, sshTrustMode: credentials.sshTrustMode, hostKeyFingerprint: fingerprint, readyTimeoutMs: this.commandTimeoutMs });
+      let hostKeyVerified: boolean | undefined;
+      try {
+        connection = await (this.transport as ConfigBackupSshTransport).connect({
+          target,
+          username: credentials.username,
+          credentialType: credentials.credentialType,
+          credentialValue: credentials.credentialValue,
+          sshTrustMode: credentials.sshTrustMode,
+          hostKeyFingerprint: fingerprint,
+          onHostKeyCheck: (verified) => { hostKeyVerified = verified; },
+          readyTimeoutMs: this.commandTimeoutMs,
+        });
+      } catch (error) {
+        if (hostKeyVerified === false) throw new ConfigBackupError('SSH_HOST_KEY_MISMATCH', { cause: error });
+        throw error;
+      }
       failureStage = 'SSH_COMMAND_FAILED';
       const output = await this.runFixedCommands(connection, commands);
       const content = output;
