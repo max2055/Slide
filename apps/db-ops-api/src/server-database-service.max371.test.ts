@@ -14,6 +14,10 @@ import {
   SERVER_UPDATE_FAILED,
   serverDatabaseService as servers,
 } from './server-database-service.js';
+import {
+  createInventoryMutations,
+  shouldIncludeHertzBeatInHttpReply,
+} from './monitoring/hertzbeat/inventory-mutations.js';
 
 const policy = vi.hoisted(() => ({
   authorizeServerTarget: vi.fn(),
@@ -164,13 +168,24 @@ let currentUser: { permissions?: string[]; username?: string } | undefined;
 async function put(id: number, payload: Record<string, unknown>) {
   const app = Fastify();
   const verifyToken = async (request: { user?: unknown }) => { request.user = currentUser; };
+  const mutations = createInventoryMutations({
+    extractMonitorOverrides: (body: Record<string, unknown> | null | undefined) => ({
+      stripped: { ...(body ?? {}) },
+      overrides: { hasOverrideChange: false, hostOrPortChanged: false },
+    }),
+    managedInventoryService: {
+      assertMonitorHostAllowed: async () => {},
+      syncServerCreate: async () => ({ synced: false, syncStatus: 'none' }),
+      syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }),
+    },
+    serverDatabaseService: servers,
+    recordSshTrustRequest: async () => {},
+  });
   new Function(
-    'fastify', 'verifyToken', 'requirePermission', 'warnUnknown', 'serverDatabaseService', 'recordSshTrustRequest', 'extractMonitorOverrides', 'managedInventoryService',
+    'fastify', 'verifyToken', 'requirePermission', 'warnUnknown', 'inventoryMutations', 'shouldIncludeHertzBeatInHttpReply',
     routeJs,
   )(
-    app, verifyToken, requirePermission, () => {}, servers, async () => {},
-    (body: Record<string, unknown>) => ({ stripped: { ...body }, overrides: { hasOverrideChange: false, hostOrPortChanged: false } }),
-    { assertMonitorHostAllowed: async () => {}, syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }) },
+    app, verifyToken, requirePermission, () => {}, mutations, shouldIncludeHertzBeatInHttpReply,
   );
   try {
     const response = await app.inject({ method: 'PUT', url: `/api/servers/${id}`, payload });

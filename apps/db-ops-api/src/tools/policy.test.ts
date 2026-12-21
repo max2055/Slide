@@ -458,6 +458,48 @@ describe('actor tool policy', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it('rejects plaintext credential args and enforces server/network/service boundaries before approval submission', async () => {
+    const submit = vi.fn().mockResolvedValue({ id: 'should-not-exist', expiresAt: new Date(Date.now() + 60_000) });
+    const handler = vi.fn().mockResolvedValue({ success: true });
+    const auditRecord = vi.fn().mockResolvedValue(undefined);
+    const networkTool = tool({
+      name: 'slide_add_network_device',
+      requiresApproval: true,
+      handler,
+      parameters: { type: 'object', properties: { name: { type: 'string' }, host: { type: 'string' } } },
+    });
+
+    const credentialDenied = await executeToolWithPolicy(
+      actor(['admin']),
+      networkTool,
+      { name: 'sw-1', host: '10.0.0.9', snmp_community: 'fixture-community-value' },
+      undefined,
+      { consume: vi.fn().mockResolvedValue(false) },
+      { record: auditRecord },
+      undefined,
+      { approvalRequester: { submit } },
+    );
+    expect(credentialDenied.decision).toMatchObject({ allow: false, reasonCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
+    expect(credentialDenied.result).toMatchObject({ success: false, errorCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
+    expect(submit).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+
+    const serviceActor = { ...actor(['admin']), principalKind: 'service' as const };
+    expect(decideToolPolicy(serviceActor, tool({ name: 'slide_delete_server', requiresApproval: true }), { server_id: 12 }))
+      .toMatchObject({ allow: false, reasonCode: 'SERVICE_ACTOR_DENIED' });
+
+    const boundedActor = {
+      ...actor(['admin']),
+      resourceBoundary: { instanceIds: [1], serverIds: [10], networkDeviceIds: [20] },
+    };
+    expect(decideToolPolicy(boundedActor, tool({ name: 'slide_delete_server', requiresApproval: true }), { server_id: 99 }))
+      .toMatchObject({ allow: false, reasonCode: 'RESOURCE_SCOPE_DENIED' });
+    expect(decideToolPolicy(boundedActor, tool({ name: 'slide_delete_network_device', requiresApproval: true }), { network_device_id: 99 }))
+      .toMatchObject({ allow: false, reasonCode: 'RESOURCE_SCOPE_DENIED' });
+    expect(decideToolPolicy(boundedActor, tool({ name: 'slide_add_server', requiresApproval: true }), { host: '10.0.0.5', os_type: 'rhel' }))
+      .toMatchObject({ allow: false, reasonCode: 'RESOURCE_BOUNDARY_DENIED' });
+  });
+
   it('hides tools from the model when the actor cannot pass static policy', () => {
     expect(canActorDiscoverTool(actor(['viewer']), tool())).toBe(false);
     expect(canActorDiscoverTool(actor(['viewer'], ['instance:view']), tool())).toBe(true);

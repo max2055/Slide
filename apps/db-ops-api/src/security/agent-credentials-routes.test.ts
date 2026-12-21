@@ -48,7 +48,7 @@ describe('Credential creation input and failure boundary', () => {
     expect(response.body).not.toContain(secret);
   });
 
-  it.each(['slide_add_database', 'slide_add_database_batch', 'slide_test_connection'])('rejects credential issuance for removed retired tool %s', async (retiredTool) => {
+  it.each(['slide_add_database_batch', 'slide_test_connection'])('rejects credential issuance for removed retired tool %s', async (retiredTool) => {
     const pool = vi.spyOn(dbConnection, 'getPool').mockImplementation(() => { throw new Error('must not access storage'); });
     const response = await request('synthetic-secret', retiredTool);
     expect(response.statusCode).toBe(403);
@@ -57,14 +57,33 @@ describe('Credential creation input and failure boundary', () => {
   });
 
   it.each([
+    'slide_add_database',
+    'slide_add_server',
+    'slide_update_server',
+  ])('issues single-use credential_ref for Tier 1 write tool %s', async (writeTool) => {
+    const execute = vi.fn().mockResolvedValue([{ affectedRows: 1 }]);
+    vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as any);
+    const response = await request('synthetic-secret', writeTool);
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ credentialRef: expect.any(String), toolName: writeTool });
+    expect(response.body).not.toContain('synthetic-secret');
+  });
+
+  it.each([
     'list_server_instances',
     'get_server_metrics',
     'get_server_alerts',
     'analyze_server_health',
     'get_server_diagnostics',
-  ])('rejects credential issuance for read-only server tool %s that does not consume credentials', async (serverTool) => {
+    'slide_probe_database',
+    'slide_delete_database',
+    'slide_delete_server',
+    'slide_add_network_device',
+    'slide_update_network_device',
+    'slide_delete_network_device',
+  ])('rejects credential issuance for tool %s that does not consume credentials', async (nonCredTool) => {
     const pool = vi.spyOn(dbConnection, 'getPool').mockImplementation(() => { throw new Error('must not access storage'); });
-    const response = await request('synthetic-secret', serverTool);
+    const response = await request('synthetic-secret', nonCredTool);
     expect(response.statusCode).toBe(403);
     expect(response.json()).toEqual({ reasonCode: 'TOOL_NOT_AVAILABLE' });
     expect(pool).not.toHaveBeenCalled();

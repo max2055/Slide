@@ -56,6 +56,8 @@ export const SERVER_HISTORICAL_REPORT_DELETE_ERROR =
 export const SERVER_ADDRESS_ALREADY_MANAGED = '该主机地址和端口已被纳管，请勿重复添加';
 /** Client text for an unexpected update failure. Driver details stay in the server log. */
 export const SERVER_UPDATE_FAILED = '更新服务器失败';
+/** Client text for an unexpected delete failure. Driver details stay in the server log. */
+export const SERVER_DELETE_FAILED = '删除服务器失败';
 const SERVER_ENVIRONMENTS = ['development', 'testing', 'staging', 'production'] as const;
 type ServerEnvironment = typeof SERVER_ENVIRONMENTS[number];
 
@@ -179,6 +181,17 @@ function translateSshError(rawMessage: string, host: string, port: number): stri
   if (lower.includes('key exchange failed'))
     return `与 ${host}:${port} 的 SSH 密钥交换失败`;
   return `连接 ${host}:${port} 失败：${rawMessage}`;
+}
+
+export interface ServerSqlExecutor {
+  execute(statement: string, values?: any[]): Promise<any>;
+}
+
+export interface ServerSshSessionTarget {
+  host?: string | null;
+  port?: number | null;
+  credential_type?: string | null;
+  host_key_fingerprint?: string | null;
 }
 
 class ServerDatabaseService {
@@ -322,14 +335,23 @@ class ServerDatabaseService {
     label?: string;
     environment?: ServerEnvironment | null;
     os_type: string;
-    credential_type: 'password' | 'key';
-    credential_username: string;
-    credential_value: string;
+    credential_type?: 'password' | 'key';
+    credential_username?: string;
+    credential_value?: string;
     ssh_trust_mode?: string | null;
     host_key_fingerprint?: string | null;
     created_by?: number;
-  }): Promise<{ success: boolean; serverId?: number; error?: string }> {
-    const pool = this.getPool();
+  }, options?: {
+    allowPendingCredentials?: boolean;
+    executor?: ServerSqlExecutor;
+  }): Promise<{
+    success: boolean;
+    serverId?: number;
+    error?: string;
+    errorCode?: 'SERVER_EXISTS';
+    existingServerId?: number;
+  }> {
+    const pool = options?.executor ?? this.getPool();
     if (!pool) {
       return { success: false, error: '数据库未连接' };
     }
@@ -340,8 +362,25 @@ class ServerDatabaseService {
       if (data.environment != null && !SERVER_ENVIRONMENTS.includes(data.environment)) {
         return { success: false, error: 'SERVER_ENVIRONMENT_INVALID' };
       }
+      const allowPending = options?.allowPendingCredentials === true;
+      const credentialType = data.credential_type ?? (allowPending ? 'password' : undefined);
+      if (credentialType !== 'password' && credentialType !== 'key') {
+        return { success: false, error: 'SSH_CREDENTIAL_TYPE_INVALID' };
+      }
+      const hasCredentialValue = typeof data.credential_value === 'string' && data.credential_value.trim() !== '';
+      const hasCredentialUsername = typeof data.credential_username === 'string' && data.credential_username.trim() !== '';
       const target = await authorizeServerTarget({ host: data.host, port: data.port || 22 });
-      createCredentialSshHostVerifier(data.credential_type, data.host_key_fingerprint, data.ssh_trust_mode);
+      const pendingWithoutSecret = allowPending && !hasCredentialValue;
+      if (pendingWithoutSecret) {
+        if (hasCredentialUsername) {
+          return { success: false, error: '提供 SSH 用户名时必须同时提供密码或私钥，或留空以无凭据模式登记' };
+        }
+        if (credentialType === 'key' && (data.host_key_fingerprint != null || (data.ssh_trust_mode != null && data.ssh_trust_mode !== 'pending'))) {
+          createCredentialSshHostVerifier('key', data.host_key_fingerprint, data.ssh_trust_mode);
+        }
+      } else {
+        createCredentialSshHostVerifier(credentialType, data.host_key_fingerprint, data.ssh_trust_mode);
+      }
       const hostKeyFingerprint = normalizeOptionalSshHostKeyFingerprint(data.host_key_fingerprint) ?? null;
       // Check for duplicate host+port
       const [existing] = await pool.execute(
@@ -351,36 +390,50 @@ class ServerDatabaseService {
 
       if (existing && existing.length > 0) {
         const dup = existing[0];
-        return { success: false, error: `该地址已被服务器 "${dup.label || dup.host}" (ID: ${dup.id}) 纳管，请勿重复添加` };
+        return {
+          success: false,
+          error: `该地址已被服务器 "${dup.label || dup.host}" (ID: ${dup.id}) 纳管，请勿重复添加`,
+          errorCode: 'SERVER_EXISTS',
+          existingServerId: Number(dup.id),
+        };
       }
 
-      // Validate credential value is non-empty
-      if (!data.credential_value || data.credential_value.trim() === '') {
-        return { success: false, error: 'SSH密码或私钥不能为空' };
+      let encrypted = '';
+      if (!pendingWithoutSecret) {
+        if (!hasCredentialUsername) {
+          return { success: false, error: 'SSH 用户名不能为空' };
+        }
+        if (!hasCredentialValue) {
+          return { success: false, error: 'SSH密码或私钥不能为空' };
+        }
+        // Encrypt credentials
+        const credentialPayload: Record<string, string> = { username: data.credential_username!.trim() };
+        if (credentialType === 'password') {
+          credentialPayload.password = data.credential_value!;
+        } else {
+          credentialPayload.privateKey = data.credential_value!;
+        }
+        encrypted = encryptData(JSON.stringify(credentialPayload));
       }
 
-      // Encrypt credentials
-      const credentialPayload: Record<string, string> = { username: data.credential_username };
-      if (data.credential_type === 'password') {
-        credentialPayload.password = data.credential_value;
-      } else {
-        credentialPayload.privateKey = data.credential_value;
-      }
-      const encrypted = encryptData(JSON.stringify(credentialPayload));
+      const persistedTrustMode = credentialType === 'key'
+        ? (data.ssh_trust_mode ?? (pendingWithoutSecret && !hostKeyFingerprint ? 'pending' : null))
+        : null;
+      const collectionEnabledLiteral = pendingWithoutSecret ? 0 : 1;
 
       const [result] = await pool.execute(
         `INSERT INTO servers
          (host, port, label, os_type, credential_type, credential_encrypted, host_key_fingerprint, ssh_trust_mode, collection_enabled, environment)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${collectionEnabledLiteral}, ?)`,
         [
           target.hostname,
           target.port,
           data.label || null,
           canonicalOs,
-          data.credential_type,
+          credentialType,
           encrypted,
           hostKeyFingerprint,
-          data.credential_type === 'key' ? data.ssh_trust_mode ?? null : null,
+          persistedTrustMode,
           data.environment ?? null,
         ]
       ) as any;
@@ -389,7 +442,7 @@ class ServerDatabaseService {
     } catch (error: any) {
       // Handle duplicate entry from UNIQUE INDEX uk_server_physical_occupancy (TOCTOU race fallback)
       if (duplicateServerAddress(error)) {
-        return { success: false, error: SERVER_ADDRESS_ALREADY_MANAGED };
+        return { success: false, error: SERVER_ADDRESS_ALREADY_MANAGED, errorCode: 'SERVER_EXISTS' };
       }
       console.error('创建服务器失败:', error);
       return { success: false, error: error.message };
@@ -413,22 +466,20 @@ class ServerDatabaseService {
       collection_enabled?: number;
       ssh_trust_mode?: string | null;
       host_key_fingerprint?: string | null;
-    }
-  ): Promise<{ success: boolean; error?: string }> {
-    const pool = this.getPool();
-    if (!pool) {
+    },
+    options?: {
+      executor?: ServerSqlExecutor;
+    },
+  ): Promise<{ success: boolean; error?: string; sshTargetToRevoke?: ServerSshSessionTarget }> {
+    const pool = options?.executor ? null : this.getPool();
+    if (!options?.executor && !pool) {
       return { success: false, error: '数据库未连接' };
     }
     if (data.environment != null && !SERVER_ENVIRONMENTS.includes(data.environment)) {
       return { success: false, error: 'SERVER_ENVIRONMENT_INVALID' };
     }
 
-    let sshTargetToRevoke: {
-      host?: string | null;
-      port?: number | null;
-      credential_type?: string | null;
-      host_key_fingerprint?: string | null;
-    } | null = null;
+    let sshTargetToRevoke: ServerSshSessionTarget | null = null;
 
     const apply = async (sql: { execute(statement: string, values?: any[]): Promise<any> }) => {
       const [rows] = await sql.execute(
@@ -577,8 +628,19 @@ class ServerDatabaseService {
       return { success: true };
     };
 
+    if (options?.executor) {
+      try {
+        const result = await apply(options.executor);
+        return result.success && sshTargetToRevoke
+          ? { ...result, sshTargetToRevoke }
+          : result;
+      } catch (error) {
+        return { success: false, error: updateClientError(error) };
+      }
+    }
+
     try {
-      const connection = await pool.getConnection();
+      const connection = await pool!.getConnection();
       let reusable = false;
       // One rollback attempt. mysql2 release() does not roll back, and the next
       // BEGIN implicitly commits a session that still has an open transaction.
@@ -704,7 +766,7 @@ class ServerDatabaseService {
         return { success: false, error: SERVER_HAS_HISTORICAL_REPORTS };
       }
       console.error('删除服务器失败:', error);
-      return { success: false, error: error.message };
+      return { success: false, error: SERVER_DELETE_FAILED };
     } finally {
       connection.release();
     }

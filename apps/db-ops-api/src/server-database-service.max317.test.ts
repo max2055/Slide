@@ -11,6 +11,10 @@ import { recordSshTrustRequest } from './security/ssh-trust-audit.js';
 import { MigrationRunner } from './migrations/runner.js';
 import type { MigrationPool } from './migrations/types.js';
 import { serverDatabaseService as servers } from './server-database-service.js';
+import {
+  createInventoryMutations,
+  shouldIncludeHertzBeatInHttpReply,
+} from './monitoring/hertzbeat/inventory-mutations.js';
 
 // #588 / MAX-317: execute the production PUT handler, real crypto and service.
 // Auth hooks are stubbed; this suite does not claim JWT/permission E2E coverage.
@@ -25,10 +29,21 @@ const route = ts.transpileModule(source.slice(start, end), {
 async function put(id: number, payload: Record<string, unknown>) {
   const logs: string[] = [];
   const app = Fastify({ logger: { stream: { write: (line: string) => { logs.push(line); } } } });
-  new Function('fastify', 'verifyToken', 'requirePermission', 'warnUnknown', 'serverDatabaseService', 'recordSshTrustRequest', 'extractMonitorOverrides', 'managedInventoryService', route)(
-    app, async () => {}, () => async () => {}, () => {}, servers, recordSshTrustRequest,
-    (body: Record<string, unknown>) => ({ stripped: { ...body }, overrides: { hasOverrideChange: false, hostOrPortChanged: false } }),
-    { assertMonitorHostAllowed: async () => {}, syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }) },
+  const mutations = createInventoryMutations({
+    extractMonitorOverrides: (body: Record<string, unknown> | null | undefined) => ({
+      stripped: { ...(body ?? {}) },
+      overrides: { hasOverrideChange: false, hostOrPortChanged: false },
+    }),
+    managedInventoryService: {
+      assertMonitorHostAllowed: async () => {},
+      syncServerCreate: async () => ({ synced: false, syncStatus: 'none' }),
+      syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }),
+    },
+    serverDatabaseService: servers,
+    recordSshTrustRequest,
+  });
+  new Function('fastify', 'verifyToken', 'requirePermission', 'warnUnknown', 'inventoryMutations', 'shouldIncludeHertzBeatInHttpReply', route)(
+    app, async () => {}, () => async () => {}, () => {}, mutations, shouldIncludeHertzBeatInHttpReply,
   );
   try {
     const response = await app.inject({ method: 'PUT', url: `/api/servers/${id}`, payload });

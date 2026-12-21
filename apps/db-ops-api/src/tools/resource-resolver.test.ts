@@ -74,6 +74,27 @@ describe('Agent tool resource resolver', () => {
     expect(resolveToolResourceFromArgs('diagnose_resource', { resourceType: 'server', resourceId: 0 }))
       .toMatchObject({ type: 'none', error: 'RESOURCE_INVALID' });
   });
+
+  it('resolves Tier 1 CRUD and probe tool resource targets', () => {
+    expect(resolveToolResourceFromArgs('slide_add_database', { host: '10.0.0.8', port: 3306 }))
+      .toEqual({ type: 'database-target', databaseTarget: { host: '10.0.0.8', port: 3306 } });
+    expect(resolveToolResourceFromArgs('slide_add_database', { host: '10.0.0.8' }))
+      .toMatchObject({ type: 'database-target', error: 'RESOURCE_INVALID' });
+    expect(resolveToolResourceFromArgs('slide_delete_database', { instance_id: 14 }))
+      .toEqual({ type: 'instance', instanceId: 14 });
+    expect(resolveToolResourceFromArgs('slide_probe_database', { instance_id: 14 }))
+      .toEqual({ type: 'instance', instanceId: 14 });
+    expect(resolveToolResourceFromArgs('slide_add_server', { host: '10.0.0.9', os_type: 'rhel' }))
+      .toEqual({ type: 'server' });
+    expect(resolveToolResourceFromArgs('slide_update_server', { server_id: 22 }))
+      .toEqual({ type: 'server', serverId: 22 });
+    expect(resolveToolResourceFromArgs('slide_delete_server', { server_id: 22 }))
+      .toEqual({ type: 'server', serverId: 22 });
+    expect(resolveToolResourceFromArgs('slide_update_network_device', { network_device_id: 31 }))
+      .toEqual({ type: 'network_device', networkDeviceId: 31 });
+    expect(resolveToolResourceFromArgs('slide_delete_network_device', { network_device_id: 31 }))
+      .toEqual({ type: 'network_device', networkDeviceId: 31 });
+  });
 });
 
 // GitHub #623 / OCR-1364 / #1186: all evidence tools must carry a concrete policy subject.

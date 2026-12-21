@@ -4,6 +4,11 @@ import { normalizeToolResult, type AnyAgentTool, type PolicyDecision, type ToolE
 import { getToolSecurityDefinition, type ToolInstanceAccessLevel } from './security-catalog.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { resolveToolResource, resolveToolResourceFromArgs } from './resource-resolver.js';
+import {
+  findPlaintextCredentialArgViolations,
+  rejectPlaintextCredentialArgs,
+  toolAcceptsCredentialRef,
+} from './credential-guard.js';
 import type { ToolPolicyResource } from './types.js';
 import { getAgentToolApprovalService } from '../security/agent-tool-approval-service.js';
 import type { ApprovalConsumeOptions, ApprovalConsumeResult, ApprovalRequestOptions } from '../security/agent-tool-approval-service.js';
@@ -83,6 +88,19 @@ export function canActorDiscoverTool(actor: ActorContext, tool: AnyAgentTool): b
   return [...permissions].every((permission) => actorHasPermission(actor, permission));
 }
 
+const INVENTORY_CREATE_TOOLS = new Set([
+  'slide_add_database',
+  'slide_add_server',
+  'slide_add_network_device',
+]);
+
+const INVENTORY_DIRECT_MUTATION_RESOURCES = new Set([
+  'database-target',
+  'instance',
+  'server',
+  'network_device',
+]);
+
 /**
  * Deterministic, fail-closed policy check for an LLM tool call. The caller must
  * invoke this immediately before the handler; it is deliberately independent
@@ -101,6 +119,14 @@ export function decideToolPolicy(
   if (!actor) return deny('MISSING_ACTOR', actor, tool, args, resolvedResource);
   if (security.audience !== 'actor') return deny('INTERNAL_TOOL_DENIED', actor, tool, args, resolvedResource);
   if (tool.ownerOnly && !actor.roles.includes('admin')) return deny('OWNER_REQUIRED', actor, tool, args, resolvedResource);
+  // Reject plaintext credential arguments BEFORE approval submission or handler entry
+  // so no forbidden credential payload ever enters the approval queue.
+  const credentialViolations = findPlaintextCredentialArgViolations(args, {
+    allowCredentialRef: toolAcceptsCredentialRef(tool),
+  });
+  if (credentialViolations.length > 0) {
+    return deny('PLAINTEXT_CREDENTIAL_DENIED', actor, tool, args, resolvedResource);
+  }
   const requiredPermissions = new Set([
     ...security.permissions,
     ...(tool.requiredPermissions ?? []),
@@ -108,8 +134,31 @@ export function decideToolPolicy(
   if ([...requiredPermissions].some((permission) => !actorHasPermission(actor, permission))) {
     return deny('MISSING_PERMISSION', actor, tool, args, resolvedResource);
   }
+  const isInventoryWriteOrProbe = (
+    security.effect === 'write' && INVENTORY_DIRECT_MUTATION_RESOURCES.has(security.resource)
+  ) || tool.name === 'slide_probe_database';
+  if (isInventoryWriteOrProbe && actor.principalKind === 'service') {
+    return deny('SERVICE_ACTOR_DENIED', actor, tool, args, resolvedResource);
+  }
+  if (INVENTORY_CREATE_TOOLS.has(tool.name) && actor.resourceBoundary) {
+    return deny('RESOURCE_BOUNDARY_DENIED', actor, tool, args, resolvedResource);
+  }
   if (resolvedResource.error) {
     return deny(resolvedResource.error, actor, tool, args, resolvedResource);
+  }
+  if (
+    resolvedResource.serverId !== undefined
+    && actor.resourceBoundary
+    && !actor.resourceBoundary.serverIds.includes(resolvedResource.serverId)
+  ) {
+    return deny('RESOURCE_SCOPE_DENIED', actor, tool, args, resolvedResource);
+  }
+  if (
+    resolvedResource.networkDeviceId !== undefined
+    && actor.resourceBoundary
+    && !actor.resourceBoundary.networkDeviceIds.includes(resolvedResource.networkDeviceId)
+  ) {
+    return deny('RESOURCE_SCOPE_DENIED', actor, tool, args, resolvedResource);
   }
   const instanceId = resolvedResource.instanceId;
   if (instanceId !== undefined && !hasRequiredInstanceLevel(actor, instanceId, 'read-only')) {
@@ -364,6 +413,17 @@ export async function executeToolWithPolicy(
       });
   }
   if (!decision.allow || !actor) {
+    if (decision.reasonCode === 'PLAINTEXT_CREDENTIAL_DENIED') {
+      const deniedResult = rejectPlaintextCredentialArgs(args, {
+        allowCredentialRef: toolAcceptsCredentialRef(tool),
+      });
+      return policyResult(decision, deniedResult ?? {
+        success: false,
+        status: 'error',
+        errorCode: 'PLAINTEXT_CREDENTIAL_DENIED',
+        error: '禁止向 Agent Tool 传递明文凭据',
+      });
+    }
     if (decision.reasonCode === 'AMBIGUOUS_INSTANCE_NAME') {
       return policyResult(decision, {
         success: false,

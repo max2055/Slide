@@ -3,6 +3,10 @@ import Fastify from 'fastify';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rejectUnknown, strictBody, warnUnknown } from './strict-body.js';
+import {
+  createInventoryMutations,
+  shouldIncludeHertzBeatInHttpReply,
+} from '../monitoring/hertzbeat/inventory-mutations.js';
 
 const invalid = [null, undefined, [], ['username'], '', 'text', 0, 42, true, false];
 afterEach(() => vi.restoreAllMocks());
@@ -82,23 +86,35 @@ async function fixture(method: string, path: string) {
     updateServer: vi.fn(async () => ({ success: true })),
     rotateKey: vi.fn(async () => ({ success: true })),
   };
+  const managedInventoryService = {
+    assertMonitorHostAllowed: async () => {},
+    syncInstanceCreate: async () => ({ synced: false, syncStatus: 'none' as const }),
+    syncInstanceUpdate: async () => ({ synced: false, syncStatus: 'none' as const }),
+    syncServerCreate: async () => ({ synced: false, syncStatus: 'none' as const }),
+    syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' as const }),
+  };
+  const extractMonitorOverrides = (body: Record<string, unknown> | null | undefined) => ({
+    stripped: { ...(body ?? {}) },
+    overrides: { hasOverrideChange: false, hostOrPortChanged: false },
+  });
   const dependencies = {
     fastify: app, strictBody, warnUnknown,
     verifyToken: async () => {}, requirePermission: () => async () => {}, requireInstanceAccess: () => async () => {},
     createLoginIpRateLimit: () => async () => {}, loginRateLimitConfig: {},
     authDatabaseService: service, instanceDatabaseService: service, serverDatabaseService: service, llmDatabaseService: service,
     auditLogManager: { logLogin: async () => {} }, PlatformUnavailableError: class extends Error {},
-    extractMonitorOverrides: (body: Record<string, unknown> | null | undefined) => ({
-      stripped: { ...(body ?? {}) },
-      overrides: { hasOverrideChange: false, hostOrPortChanged: false },
+    extractMonitorOverrides,
+    managedInventoryService,
+    shouldIncludeHertzBeatInHttpReply,
+    inventoryMutations: createInventoryMutations({
+      extractMonitorOverrides,
+      managedInventoryService,
+      instanceDatabaseService: service as any,
+      serverDatabaseService: service as any,
+      databaseService: { removeConnection: async () => {} },
+      databaseMonitoringOnly: async () => false,
+      recordSshTrustRequest: async () => {},
     }),
-    managedInventoryService: {
-      assertMonitorHostAllowed: async () => {},
-      syncInstanceCreate: async () => ({ synced: false, syncStatus: 'none' }),
-      syncInstanceUpdate: async () => ({ synced: false, syncStatus: 'none' }),
-      syncServerCreate: async () => ({ synced: false, syncStatus: 'none' }),
-      syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }),
-    },
   };
   new Function(...Object.keys(dependencies), ts.transpileModule(registration, {}).outputText)(...Object.values(dependencies));
   return { app, service };

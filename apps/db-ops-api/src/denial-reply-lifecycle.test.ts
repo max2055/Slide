@@ -28,6 +28,10 @@ import { schemaService } from './schema-service.js';
 import { registerHttpSecurity, sensitiveOperationRateLimitConfig } from './security/http-security.js';
 import * as publicDto from './security/public-dto.js';
 import { serverDatabaseService, type ServerRow } from './server-database-service.js';
+import {
+  createInventoryMutations,
+  shouldIncludeHertzBeatInHttpReply,
+} from './monitoring/hertzbeat/inventory-mutations.js';
 import { strictBody, warnUnknown } from './utils/strict-body.js';
 
 const source = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
@@ -44,22 +48,36 @@ function registerInline(deps: Record<string, unknown>, ...starts: string[]) {
   const { outputText } = ts.transpileModule(statements.join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   });
-  const bindings = {
+  const defaultExtractOverrides = (body: Record<string, unknown> | null | undefined) => ({
+    stripped: { ...(body ?? {}) },
+    overrides: { hasOverrideChange: false, hostOrPortChanged: false },
+  });
+  const defaultManagedInventory = {
+    assertMonitorHostAllowed: async () => {},
+    syncInstanceCreate: async () => ({ synced: false, syncStatus: 'none' as const }),
+    syncInstanceUpdate: async () => ({ synced: false, syncStatus: 'none' as const }),
+    syncServerCreate: async () => ({ synced: false, syncStatus: 'none' as const }),
+    syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' as const }),
+  };
+  const bindings: Record<string, unknown> = {
     hertzBeatMonitoringCutover: false,
     hertzBeatRuntime: { resolve: async () => null },
-    extractMonitorOverrides: (body: Record<string, unknown> | null | undefined) => ({
-      stripped: { ...(body ?? {}) },
-      overrides: { hasOverrideChange: false, hostOrPortChanged: false },
-    }),
-    managedInventoryService: {
-      assertMonitorHostAllowed: async () => {},
-      syncInstanceCreate: async () => ({ synced: false, syncStatus: 'none' }),
-      syncInstanceUpdate: async () => ({ synced: false, syncStatus: 'none' }),
-      syncServerCreate: async () => ({ synced: false, syncStatus: 'none' }),
-      syncServerUpdate: async () => ({ synced: false, syncStatus: 'none' }),
-    },
+    extractMonitorOverrides: defaultExtractOverrides,
+    managedInventoryService: defaultManagedInventory,
+    shouldIncludeHertzBeatInHttpReply,
     ...deps,
   };
+  if (!('inventoryMutations' in deps)) {
+    bindings.inventoryMutations = createInventoryMutations({
+      extractMonitorOverrides: bindings.extractMonitorOverrides as typeof defaultExtractOverrides,
+      managedInventoryService: bindings.managedInventoryService as typeof defaultManagedInventory,
+      instanceDatabaseService: (bindings.instanceDatabaseService ?? instanceDatabaseService) as any,
+      serverDatabaseService: (bindings.serverDatabaseService ?? serverDatabaseService) as any,
+      databaseService: { removeConnection: async () => {} },
+      databaseMonitoringOnly: async () => false,
+      recordSshTrustRequest: (bindings.recordSshTrustRequest ?? (async () => {})) as any,
+    });
+  }
   new Function(...Object.keys(bindings), outputText)(...Object.values(bindings));
 }
 
