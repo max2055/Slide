@@ -3,7 +3,6 @@ import { LitElement, html, css } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { customElement, property, state } from "lit/decorators.js";
 import { nothing } from "lit-html";
-import "./ai-analysis-result.js";
 import { authFetch } from '../../../api/index.js';
 import { investigationEntryHref } from '../controllers/investigation-entry.js';
 

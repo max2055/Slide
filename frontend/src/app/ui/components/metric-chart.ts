@@ -120,7 +120,7 @@ export class MetricChart extends LitElement {
     this._themeObserver = new MutationObserver(() => this._updateChart());
     this._themeObserver.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-theme-mode", "style"],
+      attributeFilter: ["style"],
     });
     // Re-initialize when component is re-inserted into DOM (e.g. tab switch)
     // Only if _chartContainer exists (set in firstUpdated)

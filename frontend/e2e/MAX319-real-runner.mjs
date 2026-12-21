@@ -41,7 +41,7 @@ try {
  await ready(env.MAX319_BASE_URL);
  writeFileSync(`${logDir}/ownership.json`,JSON.stringify({task:'MAX-319',container:name,port,apiPid:server.pid,frontendPid:children.at(-1).pid,cwd:process.cwd(),branch:'agent/15coder1/max-319',logs:logDir},null,2));
  console.log('MAX319 resources', JSON.stringify({container:name,port,apiPid:server.pid,frontendPid:children.at(-1).pid}));
- await run('pnpm',['--filter','slide-frontend','exec','playwright','test','--config','playwright.MAX319.config.ts'],env,`${logDir}/playwright.log`);
+ await run('pnpm',['--filter','slide-frontend','exec','playwright','test','--config','playwright.config.ts','e2e/MAX319-list-connection.real.spec.ts','--workers=1','--timeout=90000','--output=./test-results-MAX319','--trace=off'],{...env,PLAYWRIGHT_BASE_URL:env.MAX319_BASE_URL},`${logDir}/playwright.log`);
  console.log('MAX319 real business acceptance PASS; model calls 0');
 } catch(error){console.error(error.message);process.exitCode=1;}
 finally {

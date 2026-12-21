@@ -22,7 +22,6 @@ import "../components/app-empty-state.js";
 import "../components/instance-diagnosis-modal.js";
 import { showToast } from "../components/app-toast-container.js";
 import { InvestigationApiError, investigationErrorText } from "../controllers/investigation-api.ts";
-import "./ai-analysis-result.js";
 import "./schema-management.ts";
 import "./index-management.ts";
 import "./database-log-tab.js";

@@ -22,4 +22,5 @@ export QUALIFICATION_API_PORT=3104 QUALIFICATION_WS_PORT=29004 QUALIFICATION_FRO
 # Local startup provider fixture; no test sends an inference request.
 export QUALIFICATION_CANCELLATION_E2E=1 QUALIFICATION_CANCELLABLE_LLM_PORT=29005
 export QUALIFICATION_ADMIN_PASSWORD="$(node --input-type=module -e 'import {randomBytes} from "node:crypto";process.stdout.write(randomBytes(24).toString("hex"))')"
-pnpm --filter slide-frontend exec playwright test --config playwright.keyboard-real.config.ts
+export PLAYWRIGHT_MANAGED_ENV=1
+pnpm --filter slide-frontend exec playwright test --config playwright.config.ts e2e/keyboard-controls.real.spec.ts --workers=1 --timeout=30000 --output=./test-results-keyboard-real
