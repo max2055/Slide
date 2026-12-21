@@ -65,18 +65,47 @@ export function resolveToolResourceFromArgs(
   const definition = getToolSecurityDefinition(toolName);
   const type = definition?.resource ?? 'none';
 
-  // Cross-resource read tools carry an explicit, typed reference rather than
+  if (toolName === 'slide_adopt_monitor') {
+    const mode = args.mode;
+    const resourceKind = args.resourceKind;
+    if ((mode !== 'create' && mode !== 'link')
+      || typeof resourceKind !== 'string'
+      || !['instance', 'server', 'network-device'].includes(resourceKind)) {
+      return { type: 'none', error: 'RESOURCE_INVALID' };
+    }
+    const mappedType: 'instance' | 'server' | 'network_device' = resourceKind === 'network-device'
+      ? 'network_device'
+      : resourceKind === 'server'
+        ? 'server'
+        : 'instance';
+    if (mode === 'create') {
+      return { type: mappedType };
+    }
+    const resourceId = positiveInteger(args.resourceId);
+    if (resourceId === undefined) {
+      return { type: 'none', error: 'RESOURCE_INVALID' };
+    }
+    return mappedType === 'instance'
+      ? { type: 'instance', instanceId: resourceId }
+      : mappedType === 'server'
+        ? { type: 'server', serverId: resourceId }
+        : { type: 'network_device', networkDeviceId: resourceId };
+  }
+
+  // Cross-resource tools carry an explicit, typed reference rather than
   // pretending every target is a database instance. Resolve it before the
   // handler so Agent policy/audit records retain the concrete subject.
-  const evidenceTool = [
+  const strictCrossResourceTool = [
     'get_evidence_bundle',
     'get_evidence_item',
     'evaluate_evidence',
     'record_evidence_decision',
     'verify_operation_recovery',
+    'slide_sync_monitor',
+    'slide_rebuild_monitor',
   ].includes(toolName);
-  if ((evidenceTool || ['list_resources', 'get_resource_observations', 'get_resource_relations', 'diagnose_resource', 'query_metrics'].includes(toolName))
-    && (evidenceTool || hasOwn(args, 'resourceType'))) {
+  if ((strictCrossResourceTool || ['list_resources', 'get_resource_observations', 'get_resource_relations', 'diagnose_resource', 'query_metrics'].includes(toolName))
+    && (strictCrossResourceTool || hasOwn(args, 'resourceType'))) {
     const resourceType = args.resourceType;
     const resourceId = positiveInteger(args.resourceId);
     if (typeof resourceType !== 'string' || !['instance', 'server', 'network_device'].includes(resourceType) || resourceId === undefined) {

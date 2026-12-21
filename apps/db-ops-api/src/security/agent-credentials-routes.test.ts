@@ -81,6 +81,14 @@ describe('Credential creation input and failure boundary', () => {
     'slide_add_network_device',
     'slide_update_network_device',
     'slide_delete_network_device',
+    'slide_list_unclaimed_monitors',
+    'slide_adopt_monitor',
+    'slide_delete_unclaimed_monitor',
+    'slide_sync_monitor',
+    'slide_rebuild_monitor',
+    'slide_get_hertzbeat_config',
+    'slide_get_alert_rule_bindings',
+    'slide_update_alert_rule_bindings',
   ])('rejects credential issuance for tool %s that does not consume credentials', async (nonCredTool) => {
     const pool = vi.spyOn(dbConnection, 'getPool').mockImplementation(() => { throw new Error('must not access storage'); });
     const response = await request('synthetic-secret', nonCredTool);

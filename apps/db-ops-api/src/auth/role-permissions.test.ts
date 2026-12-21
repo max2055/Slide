@@ -93,6 +93,11 @@ describe('DANGER_OPERATIONS', () => {
     expect(DANGER_OPERATIONS['slide_add_network_device']).toBe(3);
     expect(DANGER_OPERATIONS['slide_update_network_device']).toBe(3);
     expect(DANGER_OPERATIONS['slide_delete_network_device']).toBe(4);
+    expect(DANGER_OPERATIONS['slide_adopt_monitor']).toBe(3);
+    expect(DANGER_OPERATIONS['slide_delete_unclaimed_monitor']).toBe(4);
+    expect(DANGER_OPERATIONS['slide_sync_monitor']).toBe(3);
+    expect(DANGER_OPERATIONS['slide_rebuild_monitor']).toBe(3);
+    expect(DANGER_OPERATIONS['slide_update_alert_rule_bindings']).toBe(3);
     expect(DANGER_OPERATIONS['get_instance_connection']).toBe(4);
     expect(DANGER_OPERATIONS['slide_check_status']).toBe(2);
     expect(DANGER_OPERATIONS['slide_add_database_batch']).toBeUndefined();

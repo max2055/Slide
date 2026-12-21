@@ -16,6 +16,8 @@ export interface ToolSecurityDefinition {
    * legacy argument default; neither field grants access to an actual target. */
   resourceTypes?: readonly ('instance' | 'server' | 'network_device')[];
   permissions: readonly string[];
+  /** Optional OR-permission requirement: actor must hold at least one listed permission. */
+  anyPermissions?: readonly string[];
   /** Explicit minimum instance scope level; defaults to 'read-write' for write tools and 'read-only' otherwise. */
   requiredInstanceLevel?: ToolInstanceAccessLevel;
   approval: ToolApproval;
@@ -45,6 +47,35 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   slide_add_network_device: definition('actor', 'write', 'network_device', ['network_devices:manage'], 'always', 'none', 'none'),
   slide_update_network_device: definition('actor', 'write', 'network_device', ['network_devices:manage'], 'always', 'none', 'none'),
   slide_delete_network_device: definition('actor', 'write', 'network_device', ['network_devices:manage'], 'mandatory', 'internal', 'none'),
+  slide_list_unclaimed_monitors: Object.freeze({
+    ...definition('actor', 'read', 'none', [], 'never', 'internal', 'none'),
+    anyPermissions: Object.freeze(['instance:manage', 'servers:manage', 'network_devices:manage'] as const),
+  }),
+  slide_adopt_monitor: Object.freeze({
+    ...definition('actor', 'write', 'none', [], 'always', 'internal', 'none'),
+    resourceTypes: Object.freeze(['instance', 'server', 'network_device'] as const),
+    anyPermissions: Object.freeze(['instance:manage', 'servers:manage', 'network_devices:manage'] as const),
+    requiredInstanceLevel: 'read-write' as const,
+  }),
+  slide_delete_unclaimed_monitor: Object.freeze({
+    ...definition('actor', 'write', 'none', [], 'mandatory', 'internal', 'none'),
+    anyPermissions: Object.freeze(['instance:manage', 'servers:manage', 'network_devices:manage'] as const),
+  }),
+  slide_sync_monitor: Object.freeze({
+    ...definition('actor', 'execute', 'none', [], 'always', 'internal', 'none'),
+    resourceTypes: Object.freeze(['instance', 'server', 'network_device'] as const),
+    anyPermissions: Object.freeze(['instance:update', 'servers:manage', 'network_devices:manage'] as const),
+    requiredInstanceLevel: 'read-write' as const,
+  }),
+  slide_rebuild_monitor: Object.freeze({
+    ...definition('actor', 'write', 'none', [], 'always', 'internal', 'none'),
+    resourceTypes: Object.freeze(['instance', 'server', 'network_device'] as const),
+    anyPermissions: Object.freeze(['instance:update', 'servers:manage', 'network_devices:manage'] as const),
+    requiredInstanceLevel: 'read-write' as const,
+  }),
+  slide_get_hertzbeat_config: definition('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),
+  slide_get_alert_rule_bindings: definition('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),
+  slide_update_alert_rule_bindings: definition('actor', 'write', 'none', ['config:manage'], 'always', 'internal', 'none'),
   slide_record_feedback: definition('actor', 'write', 'none', [], 'never', 'none', 'none'),
   slide_complete_analysis: definition('internal', 'write', 'analysis', [], 'never', 'none', 'none'),
   list_database_instances: definition('actor', 'read', 'instance', ['instance:view'], 'never', 'none', 'none'),
