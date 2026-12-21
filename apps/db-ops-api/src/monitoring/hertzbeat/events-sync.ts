@@ -1,9 +1,11 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { alertRuleBindingsService } from './alert-rule-bindings-service.js';
+import { ALLOWED_HERTZBEAT_APP_SET } from './app-profiles.js';
 import type { HertzBeatBinding } from './bindings.js';
 import { isSafeHertzBeatAppName } from './client.js';
 import type { HertzBeatConfigExecutor } from './config-service.js';
 import { createHertzBeatMetricReader } from './metrics.js';
+import type { Tier2AlertTarget, Tier2AlertTargetInput } from './tier2-alert-resolver.js';
 import type { HertzBeatReader } from './transport.js';
 import {
   alertAssociationBlocked, alertDimensionKey, assertAlertRule, digest, eventPageSize, eventPollIntervalMs, matchAlertRule, maxEventPage, parseEventPage, resolveAlertRuleBindings,
@@ -24,6 +26,10 @@ export interface HertzBeatEventOptions {
   tailProgressPage?: Map<EventKind, number>;
   sourceKey?: string;
   resolveMonitorApp?: (monitorId: number) => Promise<string | null>;
+  resolveTier2Target?: (
+    alert: Tier2AlertTargetInput,
+    excludedMonitorIds: ReadonlySet<number>,
+  ) => Promise<Tier2AlertTarget | null>;
 }
 export interface HertzBeatEventSyncStatus {
   upstreamStatus: 'fresh' | 'stale' | 'unavailable';
@@ -87,9 +93,11 @@ export async function readHertzBeatSyncObservation(pool: Pool, sourceId: string,
 }
 
 const MAX_TIER2_APP_BACKFILL_PER_POLL = 20;
+const MAX_TIER2_TARGET_CACHE_ENTRIES = 200;
 
 async function upsertAlert(connection: PoolConnection, sourceId: string, generation: number,
-  time: number, alert: SourceAlert, rule: AlertRuleBinding | undefined, resolvedApp: string | null) {
+  time: number, alert: SourceAlert, rule: AlertRuleBinding | undefined,
+  resolvedMonitorId: number | null, resolvedApp: string | null) {
   const invalidMetadata = (alert.monitorLabel !== null && alert.monitorId === null)
     || (alert.appLabel !== null && alert.app === null) ? 1 : 0;
   await connection.execute(`UPDATE hertzbeat_alert_occurrences SET verification_pending = TRUE
@@ -115,7 +123,10 @@ async function upsertAlert(connection: PoolConnection, sourceId: string, generat
             AND hertzbeat_alert_occurrences.app <> incoming.app)
           OR (hertzbeat_alert_occurrences.verification_pending = ${alertAssociationBlocked}
             AND hertzbeat_alert_occurrences.binding_key IS NULL
-            AND (incoming.monitor_id IS NULL OR incoming.app IS NULL))
+            AND (hertzbeat_alert_occurrences.monitor_id IS NULL
+              OR hertzbeat_alert_occurrences.app IS NULL
+              OR incoming.monitor_id IS NULL
+              OR incoming.app IS NULL))
           OR (hertzbeat_alert_occurrences.binding_key IS NOT NULL
             AND (NOT (hertzbeat_alert_occurrences.binding_key <=> incoming.binding_key)
               OR NOT (hertzbeat_alert_occurrences.dimension_key <=> incoming.dimension_key)))
@@ -143,7 +154,7 @@ async function upsertAlert(connection: PoolConnection, sourceId: string, generat
       checked_ms = GREATEST(hertzbeat_alert_occurrences.checked_ms, incoming.checked_ms),
       seen_generation = GREATEST(hertzbeat_alert_occurrences.seen_generation, incoming.seen_generation)`,
   [sourceId, alert.upstreamId, alert.startedAt, digest(alert.fingerprint), alert.activeAt, alert.endedAt,
-    alert.sourceStatus, alert.severity, alert.ruleId, alert.monitorId, resolvedApp, alert.alertName,
+    alert.sourceStatus, alert.severity, alert.ruleId, resolvedMonitorId, resolvedApp, alert.alertName,
     rule?.key ?? null, alertDimensionKey(alert, rule), time, generation, invalidMetadata ? alertAssociationBlocked : 0,
     invalidMetadata]);
 }
@@ -181,6 +192,7 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
     const monitors = new Map<number, Promise<boolean>>();
     const nativeRules = new Map<string, Promise<boolean>>();
     const monitorApps = new Map<number, Promise<string | null>>();
+    const tier2Targets = new Map<string, Promise<Tier2AlertTarget | null>>();
     const knownBindingApps = new Map<number, string>();
     for (const binding of options.bindings) {
       knownBindingApps.set(binding.monitorId, binding.app);
@@ -188,6 +200,9 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
     for (const rule of rules) {
       knownBindingApps.set(rule.binding.monitorId, rule.binding.app);
     }
+    const excludedMonitorIds = new Set<number>(knownBindingApps.keys());
+    const configuredRuleIds = new Set<number>(rules.map((r) => r.ruleId));
+
     async function resolveAlertApp(alert: SourceAlert, rule: AlertRuleBinding | undefined): Promise<string | null> {
       if (alert.app) return alert.app;
       // Do not silently backfill over an explicitly present but malformed __app__ label.
@@ -209,6 +224,68 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
         monitorApps.set(alert.monitorId, lookup);
       }
       return lookup;
+    }
+
+    async function resolveAlertMetadata(
+      alert: SourceAlert,
+      rule: AlertRuleBinding | undefined,
+    ): Promise<{ monitorId: number | null; app: string | null }> {
+      // If __monitor_id__ is explicitly present (valid or malformed), or a configured rule matched,
+      // never override with rule-based Tier 2 target resolution.
+      if (alert.monitorLabel !== null || rule) {
+        const app = await resolveAlertApp(alert, rule);
+        return { monitorId: alert.monitorId, app };
+      }
+      // Do not resolve over an explicitly present but malformed __app__ label.
+      if (alert.appLabel !== null && alert.app === null) {
+        return { monitorId: null, app: null };
+      }
+      const normalizedInstance = typeof alert.instance === 'string' ? alert.instance.trim().toLowerCase() : '';
+      if (
+        alert.ruleId !== null
+        && normalizedInstance
+        && !(alert.app !== null && ALLOWED_HERTZBEAT_APP_SET.has(alert.app))
+        && !configuredRuleIds.has(alert.ruleId)
+        && options.resolveTier2Target
+      ) {
+        // Key strictly by (ruleId, normalizedInstance) and pass app: null so one alert's
+        // conflicting __app__ can neither poison the cache nor bypass per-alert app checks.
+        const key = `${alert.ruleId}|${normalizedInstance}`;
+        let lookup = tier2Targets.get(key);
+        if (!lookup && tier2Targets.size < MAX_TIER2_TARGET_CACHE_ENTRIES) {
+          lookup = options.resolveTier2Target(
+            { ruleId: alert.ruleId, instance: alert.instance, app: null },
+            excludedMonitorIds,
+          )
+            .then((resolved) => {
+              if (!resolved) return null;
+              const { monitorId } = resolved;
+              const normalizedApp = typeof resolved.app === 'string' ? resolved.app.trim().toLowerCase() : '';
+              if (
+                typeof monitorId !== 'number'
+                || !Number.isSafeInteger(monitorId)
+                || monitorId <= 0
+                || !normalizedApp
+                || !isSafeHertzBeatAppName(normalizedApp)
+                || ALLOWED_HERTZBEAT_APP_SET.has(normalizedApp)
+                || knownBindingApps.has(monitorId)
+              ) {
+                return null;
+              }
+              return { monitorId, app: normalizedApp };
+            })
+            .catch(() => null);
+          tier2Targets.set(key, lookup);
+        }
+        if (lookup) {
+          const resolved = await lookup;
+          if (resolved && (alert.app === null || alert.app === resolved.app)) {
+            return resolved;
+          }
+        }
+      }
+      const app = await resolveAlertApp(alert, undefined);
+      return { monitorId: null, app };
     }
     async function verifiedRule(alert: SourceAlert) {
       signal?.throwIfAborted();
@@ -265,10 +342,12 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
       tailProgressPage.set(lane, nextTail);
       if (!pageData.items.length) return;
       const receipts = await Promise.all(pageData.items.map(async item => {
-        if (!('sourceStatus' in item)) return { item, rule: undefined, app: null as string | null };
+        if (!('sourceStatus' in item)) {
+          return { item, rule: undefined, monitorId: null as number | null, app: null as string | null };
+        }
         const rule = await verifiedRule(item);
-        const app = await resolveAlertApp(item, rule);
-        return { item, rule, app };
+        const { monitorId, app } = await resolveAlertMetadata(item, rule);
+        return { item, rule, monitorId, app };
       }));
       signal?.throwIfAborted();
       const connection = await pool.getConnection();
@@ -284,9 +363,9 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
         }
         const checkedAt = now();
         const gen = Number(locked.generation);
-        for (const { item, rule, app } of receipts) {
+        for (const { item, rule, monitorId, app } of receipts) {
           signal?.throwIfAborted();
-          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, gen, checkedAt, item, rule, app);
+          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, gen, checkedAt, item, rule, monitorId, app);
           else await upsertGroup(connection, sourceId, gen, checkedAt, item);
         }
         await connection.commit();
@@ -302,10 +381,12 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
       completion: 'complete' | 'restart' | 'keep' = 'keep'): Promise<Cursor | null> {
       signal?.throwIfAborted();
       const receipts = await Promise.all(page.items.map(async item => {
-        if (!('sourceStatus' in item)) return { item, rule: undefined, app: null as string | null };
+        if (!('sourceStatus' in item)) {
+          return { item, rule: undefined, monitorId: null as number | null, app: null as string | null };
+        }
         const rule = await verifiedRule(item);
-        const app = await resolveAlertApp(item, rule);
-        return { item, rule, app };
+        const { monitorId, app } = await resolveAlertMetadata(item, rule);
+        return { item, rule, monitorId, app };
       }));
       signal?.throwIfAborted();
       const connection = await pool.getConnection();
@@ -319,9 +400,9 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
         }
         const checkedAt = now();
         const observedGeneration = completion === 'restart' ? next.generation : current.generation;
-        for (const { item, rule, app } of receipts) {
+        for (const { item, rule, monitorId, app } of receipts) {
           signal?.throwIfAborted();
-          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, observedGeneration, checkedAt, item, rule, app);
+          if ('sourceStatus' in item) await upsertAlert(connection, sourceId, observedGeneration, checkedAt, item, rule, monitorId, app);
           else await upsertGroup(connection, sourceId, observedGeneration, checkedAt, item);
         }
         if (completion === 'complete') {
