@@ -19,8 +19,13 @@ class FakePool {
     if (sql.includes('RELEASE_LOCK')) return [[{ released: 1 }]];
     if (sql.startsWith('CREATE TABLE')) return [[{}]];
     if (sql.includes('COUNT(*) AS count') || sql.includes('information_schema.TABLES')) return [[]];
-    if (sql.includes("TABLE_NAME = 'alerts'")) {
-      return [[{ column_type: "enum('info','warning','error','critical','p0')" }]];
+    if (sql.includes('COLUMN_TYPE') && sql.includes('TABLE_NAME, COLUMN_NAME')) {
+      return [[
+        { table_name: 'alerts', column_name: 'level', column_type: "enum('info','warning','error','critical','p0')" },
+        { table_name: 'alert_rules', column_name: 'threshold_type', column_type: "enum('static','dynamic')" },
+        { table_name: 'alert_events', column_name: 'status', column_type: "enum('open','investigating','handled','resolved','closed','reviewed')" },
+        { table_name: 'alert_event_logs', column_name: 'action', column_type: "enum('escalated','assigned','unassigned','acknowledged','note_added','status_changed','resolved','closed','silenced')" },
+      ]];
     }
     if (sql.includes("config_key = 'agent_sandbox_enabled'")) {
       return [[{ config_value: 'false', value_type: 'boolean' }]];
@@ -42,6 +47,15 @@ class FakePool {
       ...['agent_id', 'tool_allowlist', 'skill_allowlist', 'allowed_effects', 'resource_scope', 'version', 'updated_by'].map((column_name) => ({ table_name: 'agent_security_policies', column_name })),
       ...['id', 'agent_id', 'version', 'policy_json', 'change_note', 'changed_by'].map((column_name) => ({ table_name: 'agent_security_policy_history', column_name })),
       ...['id', 'owner_user_id', 'resource_type', 'resource_id', 'correlation_id', 'evidence_json', 'observed_at', 'valid_until'].map((column_name) => ({ table_name: 'agent_evidence', column_name })),
+      ...['id', 'name'].map((column_name) => ({ table_name: 'metric_definitions', column_name })),
+      ...['id', 'threshold_type', 'dynamic_config'].map((column_name) => ({ table_name: 'alert_rules', column_name })),
+      ...['id', 'status'].map((column_name) => ({ table_name: 'alert_events', column_name })),
+      ...['id', 'event_id', 'alert_id'].map((column_name) => ({ table_name: 'alert_event_members', column_name })),
+      ...['id', 'from_level', 'to_level'].map((column_name) => ({ table_name: 'escalation_rules', column_name })),
+      ...['id', 'name', 'day_of_week', 'start_time', 'end_time'].map((column_name) => ({ table_name: 'maintenance_windows', column_name })),
+      ...['id', 'instance_id', 'metric_name', 'silenced_until'].map((column_name) => ({ table_name: 'silence_periods', column_name })),
+      ...['id', 'action'].map((column_name) => ({ table_name: 'alert_event_logs', column_name })),
+      ...['id', 'instance_id', 'metric_name'].map((column_name) => ({ table_name: 'metric_baselines', column_name })),
     ]];
     if (sql.includes('information_schema.STATISTICS')) return [[
       { table_name: 'refresh_tokens', index_name: 'idx_rt_user_session' },
@@ -55,6 +69,7 @@ class FakePool {
       { table_name: 'agent_security_policy_history', index_name: 'uq_agent_security_policy_history_version' },
       { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_resource_time' },
       { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_correlation' },
+      { table_name: 'metric_baselines', index_name: 'uk_instance_metric' },
     ]];
     if (sql.includes('information_schema.REFERENTIAL_CONSTRAINTS')) return [[
       { table_name: 'sql_execution_history', constraint_name: 'fk_sql_history_approval' },

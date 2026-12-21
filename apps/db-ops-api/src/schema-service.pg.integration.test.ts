@@ -7,6 +7,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { dbConnection, encryptData } from './db-connection.js';
 import { databaseService } from './database-service.js';
 import { instanceDatabaseService } from './instance-database-service.js';
+import { MigrationRunner } from './migrations/runner.js';
+import type { MigrationPool } from './migrations/types.js';
 import { schemaDatabaseService } from './schema-database-service.js';
 import { schemaService } from './schema-service.js';
 
@@ -53,12 +55,7 @@ describe.skipIf(process.env.MAX541_REAL !== '1')('MAX-541 real PG to MySQL snaps
     root = mysql.createPool({ host: m.host, port: m.port, user: m.user, password: m.password });
     await root.query(`CREATE DATABASE ${tag}`);
     storage = mysql.createPool({ host: m.host, port: m.port, user: m.user, password: m.password, database: tag });
-    const ddl = await readFile(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-    for (const table of ['database_instances', 'schema_snapshots']) {
-      const statement = ddl.match(new RegExp('CREATE TABLE IF NOT EXISTS `' + table + '` \\([\\s\\S]*?;'))?.[0];
-      if (!statement) throw new Error('Missing DDL: ' + table);
-      await storage.query(statement);
-    }
+    await new MigrationRunner(storage as unknown as MigrationPool).run();
     await storage.query("INSERT INTO database_instances (id,name,host,port,username,password_encrypted) VALUES (1,'max541','127.0.0.1',1,'fixture','fixture')");
     vi.stubEnv('ENCRYPTION_KEY', randomBytes(32).toString('hex'));
     vi.spyOn(dbConnection, 'getPool').mockReturnValue(storage);
@@ -67,7 +64,7 @@ describe.skipIf(process.env.MAX541_REAL !== '1')('MAX-541 real PG to MySQL snaps
       host: p.host, port: p.port, username: tag, database_name: names[0], password_encrypted: encryptData(secret),
     } as any);
     console.log('PG version', (await admin.query('SHOW server_version')).rows);
-  }, 30000);
+  }, 60_000);
   afterAll(async () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();

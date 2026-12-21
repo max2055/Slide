@@ -13,7 +13,7 @@ Slide is an AI-Powered Database Operations Platform built on top of OpenClaw's C
 │       ├── server.ts        # Entry point
 │       ├── init-db.ts       # Database initialization
 │       ├── sql/
-│       │   └── schema.sql   # Database schema
+│       │   └── migrations/  # Ordered database migrations (MigrationRunner)
 │       └── src/
 │           ├── db-connection.ts           # System DB connection
 │           ├── auth-database-service.ts   # Authentication

@@ -16,6 +16,15 @@ const requiredColumns: Record<string, string[]> = {
   agent_security_policies: ['agent_id', 'tool_allowlist', 'skill_allowlist', 'allowed_effects', 'resource_scope', 'version', 'updated_by'],
   agent_security_policy_history: ['id', 'agent_id', 'version', 'policy_json', 'change_note', 'changed_by'],
   agent_evidence: ['id', 'owner_user_id', 'resource_type', 'resource_id', 'correlation_id', 'evidence_json', 'observed_at', 'valid_until'],
+  metric_definitions: ['id', 'name'],
+  alert_rules: ['id', 'threshold_type', 'dynamic_config'],
+  alert_events: ['id', 'status'],
+  alert_event_members: ['id', 'event_id', 'alert_id'],
+  escalation_rules: ['id', 'from_level', 'to_level'],
+  maintenance_windows: ['id', 'name', 'day_of_week', 'start_time', 'end_time'],
+  silence_periods: ['id', 'instance_id', 'metric_name', 'silenced_until'],
+  alert_event_logs: ['id', 'action'],
+  metric_baselines: ['id', 'instance_id', 'metric_name'],
 };
 
 const requiredIndexes: Array<[string, string]> = [
@@ -30,6 +39,7 @@ const requiredIndexes: Array<[string, string]> = [
   ['agent_security_policy_history', 'uq_agent_security_policy_history_version'],
   ['agent_evidence', 'idx_agent_evidence_resource_time'],
   ['agent_evidence', 'idx_agent_evidence_correlation'],
+  ['metric_baselines', 'uk_instance_metric'],
 ];
 
 const requiredForeignKeys: Array<[string, string]> = [
@@ -159,14 +169,33 @@ export async function assertSchemaInvariants(pool: MigrationQuery): Promise<void
   const missingForeignKeys = requiredForeignKeys
     .filter(([table, key]) => !presentForeignKeys.has(`${table}.${key}`))
     .map(([table, key]) => `${table}.${key}`);
-  const [alertLevelColumns] = await pool.query<Array<{ column_type: string }>>(
-    `SELECT COLUMN_TYPE AS column_type
+  const coreEnumTargets: Array<[string, string]> = [
+    ['alerts', 'level'],
+    ['alert_rules', 'threshold_type'],
+    ['alert_events', 'status'],
+    ['alert_event_logs', 'action'],
+  ];
+  const coreEnumPlaceholders = coreEnumTargets.map(() => '(?, ?)').join(', ');
+  const [coreEnumRows] = await pool.query<Array<{ table_name: string; column_name: string; column_type: string }>>(
+    `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name, COLUMN_TYPE AS column_type
      FROM information_schema.COLUMNS
-     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'alerts' AND COLUMN_NAME = 'level'`,
+     WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME, COLUMN_NAME) IN (${coreEnumPlaceholders})`,
+    coreEnumTargets.flat(),
   );
-  const missingEnumValues = alertLevelColumns[0]?.column_type.includes("'p0'")
-    ? []
-    : ['alerts.level missing enum value p0'];
+  const coreEnumMap = new Map(coreEnumRows.map((row) => [`${row.table_name}.${row.column_name}`, row.column_type]));
+  const requiredCoreEnumValues: Record<string, string[]> = {
+    'alerts.level': ['p0'],
+    'alert_rules.threshold_type': ['static', 'dynamic'],
+    'alert_events.status': ['open', 'investigating', 'handled', 'resolved', 'closed'],
+    'alert_event_logs.action': ['escalated', 'assigned', 'unassigned', 'acknowledged', 'note_added', 'status_changed', 'resolved', 'closed', 'silenced'],
+  };
+  const missingEnumValues: string[] = [];
+  for (const [key, values] of Object.entries(requiredCoreEnumValues)) {
+    const type = coreEnumMap.get(key) ?? '';
+    for (const value of values) {
+      if (!type.includes(`'${value}'`)) missingEnumValues.push(`${key} missing enum value ${value}`);
+    }
+  }
   const [commentGaps] = await pool.query<Array<{ table_name: string; column_name: string | null }>>(
     `SELECT TABLE_NAME AS table_name, NULL AS column_name
      FROM information_schema.TABLES

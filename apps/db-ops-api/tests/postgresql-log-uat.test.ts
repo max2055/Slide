@@ -11,6 +11,8 @@ vi.mock('../src/instance-database-service.js', () => ({ instanceDatabaseService:
 vi.mock('../src/llm-service.js', () => ({ llmService: {} }));
 vi.mock('../src/ai-analysis-database-service.js', () => ({ aiAnalysisDatabaseService: {} }));
 import { databaseLogService } from '../src/database-log-service.js';
+import { MigrationRunner } from '../src/migrations/runner.js';
+import type { MigrationPool } from '../src/migrations/types.js';
 
 // Explicit opt-in; normal test discovery never reads local credentials or uses shared databases.
 describe.skipIf(!process.env.PG_LOG_UAT_PROFILES)('MAX-392 real PostgreSQL → MySQL log persistence', () => {
@@ -40,7 +42,7 @@ describe.skipIf(!process.env.PG_LOG_UAT_PROFILES)('MAX-392 real PostgreSQL → M
     vi.restoreAllMocks();
     if (failures.length) throw new AggregateError(failures, 'UAT cleanup failed');
     console.log('MAX-392 cleanup: task-owned PostgreSQL/MySQL databases dropped; clients closed');
-  }, 15000);
+  }, 30_000);
 
   it('baselines quiet statistics, preserves the baseline on a real SQL write failure, then persists a real rollback signal', async () => {
     const profiles = JSON.parse(await readFile(process.env.PG_LOG_UAT_PROFILES!, 'utf8'));
@@ -55,10 +57,7 @@ describe.skipIf(!process.env.PG_LOG_UAT_PROFILES)('MAX-392 real PostgreSQL → M
     await mysqlAdmin.query(`CREATE DATABASE ${name}`);
     mysqlCreated = true;
     sink = mysql.createPool({ ...mysqlConfig, database: name, connectionLimit: 2 });
-    const schema = await readFile(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-    const logTable = schema.match(/CREATE TABLE IF NOT EXISTS `database_logs`[\s\S]*?;/)?.[0];
-    if (!logTable) throw new Error('database_logs production schema missing');
-    await sink.query(logTable);
+    await new MigrationRunner(sink as unknown as MigrationPool).run();
     collector = new Client({ ...pgConfig, database: name });
     await collector.connect();
     wiring.getPool.mockReturnValue(sink);
@@ -110,5 +109,5 @@ describe.skipIf(!process.env.PG_LOG_UAT_PROFILES)('MAX-392 real PostgreSQL → M
       queryTransport: 'real pg.Client', persistence: 'real mysql2 pool; production database_logs schema',
       checks: ['quiet baseline', 'real write failure preserves both baselines', 'real rollback persisted', 'no duplicate on quiet round'],
       modelCalls: 0 }));
-  }, 20000);
+  }, 60_000);
 });

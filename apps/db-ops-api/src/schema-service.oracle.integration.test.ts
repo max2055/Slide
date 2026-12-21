@@ -8,6 +8,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { dbConnection } from './db-connection.js';
 import { databaseService } from './database-service.js';
 import { instanceDatabaseService } from './instance-database-service.js';
+import { MigrationRunner } from './migrations/runner.js';
+import type { MigrationPool } from './migrations/types.js';
 import { schemaDatabaseService } from './schema-database-service.js';
 import { schemaService } from './schema-service.js';
 
@@ -30,18 +32,12 @@ describe.skipIf(!enabled)('MAX-543 #557/#558 real Oracle + Dameng to MySQL snaps
     root = mysql.createPool({ host: p.host, port: p.port, user: p.user, password: p.password, connectionLimit: 2 });
     await root.query(`CREATE DATABASE ${schema}`);
     storage = mysql.createPool({ host: p.host, port: p.port, user: p.user, password: p.password, database: schema, connectionLimit: 2 });
-    // Use production table definitions; no migrations or writes in shared schemas.
-    const ddl = await readFile(new URL('../sql/schema.sql', import.meta.url), 'utf8');
-    for (const table of ['database_instances', 'schema_snapshots']) {
-      const statement = ddl.match(new RegExp('CREATE TABLE IF NOT EXISTS `' + table + '` \\([\\s\\S]*?;'))?.[0];
-      if (!statement) throw new Error(`Missing production DDL for ${table}`);
-      await storage.query(statement);
-    }
+    await new MigrationRunner(storage as unknown as MigrationPool).run();
     await storage.query("INSERT INTO database_instances (id,name,host,port,username,password_encrypted) VALUES (1,'max543','127.0.0.1',1,'fixture','fixture')");
     vi.spyOn(dbConnection, 'getPool').mockReturnValue(storage);
     vi.spyOn(instanceDatabaseService, 'getInstanceById').mockResolvedValue({ username: owner } as any);
     console.log('MySQL version:', (await storage.query<any[]>('SELECT VERSION() AS version'))[0][0].version);
-  }, 30000);
+  }, 60_000);
   afterAll(async () => {
     vi.restoreAllMocks();
     const cleanupErrors: unknown[] = [];

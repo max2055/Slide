@@ -19,7 +19,38 @@ const columns = {
   agent_credential_references: ['ref_id', 'owner_id', 'tool_name', 'secret_encrypted', 'status', 'expires_at'],
   agent_security_policies: ['agent_id', 'tool_allowlist', 'skill_allowlist', 'allowed_effects', 'resource_scope', 'version', 'updated_by'],
   agent_security_policy_history: ['id', 'agent_id', 'version', 'policy_json', 'change_note', 'changed_by'],
+  metric_definitions: ['id', 'name'],
+  alert_rules: ['id', 'threshold_type', 'dynamic_config'],
+  alert_events: ['id', 'status'],
+  alert_event_members: ['id', 'event_id', 'alert_id'],
+  escalation_rules: ['id', 'from_level', 'to_level'],
+  maintenance_windows: ['id', 'name', 'day_of_week', 'start_time', 'end_time'],
+  silence_periods: ['id', 'instance_id', 'metric_name', 'silenced_until'],
+  alert_event_logs: ['id', 'action'],
+  metric_baselines: ['id', 'instance_id', 'metric_name'],
 };
+
+const baseCoreEnumTypes: Record<string, string> = {
+  'alerts.level': "enum('info','warning','error','critical','p0')",
+  'alert_rules.threshold_type': "enum('static','dynamic')",
+  'alert_events.status': "enum('open','investigating','handled','resolved','closed','reviewed')",
+  'alert_event_logs.action': "enum('escalated','assigned','unassigned','acknowledged','note_added','status_changed','resolved','closed','silenced')",
+};
+
+const baseIndexes = [
+  { table_name: 'refresh_tokens', index_name: 'idx_rt_user_session' },
+  { table_name: 'operations', index_name: 'uq_operations_actor_idempotency' },
+  { table_name: 'operation_events', index_name: 'idx_operation_events_operation_created' },
+  { table_name: 'agent_tool_approvals', index_name: 'idx_agent_tool_approval_pending' },
+  { table_name: 'agent_tool_approvals', index_name: 'idx_agent_tool_approval_scope' },
+  { table_name: 'agent_tool_audit', index_name: 'idx_agent_tool_audit_request' },
+  { table_name: 'agent_tool_audit', index_name: 'idx_agent_tool_audit_agent_created' },
+  { table_name: 'agent_credential_references', index_name: 'idx_agent_credential_active' },
+  { table_name: 'agent_security_policy_history', index_name: 'uq_agent_security_policy_history_version' },
+  { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_resource_time' },
+  { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_correlation' },
+  { table_name: 'metric_baselines', index_name: 'uk_instance_metric' },
+];
 
 describe('assertSchemaInvariants', () => {
   it('seeds the explicit Agent code execution permission in the sandbox migration', async () => {
@@ -34,8 +65,14 @@ describe('assertSchemaInvariants', () => {
         if (sql.includes("config_key = 'agent_sandbox_enabled'")) {
           return [[{ config_value: 'false', value_type: 'boolean' }]];
         }
-        if (sql.includes("TABLE_NAME = 'alerts'")) {
-          return [[{ column_type: "enum('info','warning','error','critical')" }]];
+        if (sql.includes('COLUMN_TYPE') && sql.includes('TABLE_NAME, COLUMN_NAME')) {
+          return [Object.entries({
+            ...baseCoreEnumTypes,
+            'alerts.level': "enum('info','warning','error','critical')",
+          }).map(([key, column_type]) => {
+            const [table_name, column_name] = key.split('.');
+            return { table_name, column_name, column_type };
+          })];
         }
         if (sql.includes('COLUMN_COMMENT')) {
           return [[]];
@@ -46,19 +83,7 @@ describe('assertSchemaInvariants', () => {
           )];
         }
         if (sql.includes('information_schema.STATISTICS')) {
-          return [[
-            { table_name: 'refresh_tokens', index_name: 'idx_rt_user_session' },
-            { table_name: 'operations', index_name: 'uq_operations_actor_idempotency' },
-            { table_name: 'operation_events', index_name: 'idx_operation_events_operation_created' },
-            { table_name: 'agent_tool_approvals', index_name: 'idx_agent_tool_approval_pending' },
-            { table_name: 'agent_tool_approvals', index_name: 'idx_agent_tool_approval_scope' },
-            { table_name: 'agent_tool_audit', index_name: 'idx_agent_tool_audit_request' },
-            { table_name: 'agent_tool_audit', index_name: 'idx_agent_tool_audit_agent_created' },
-            { table_name: 'agent_credential_references', index_name: 'idx_agent_credential_active' },
-            { table_name: 'agent_security_policy_history', index_name: 'uq_agent_security_policy_history_version' },
-            { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_resource_time' },
-            { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_correlation' },
-          ]];
+          return [baseIndexes];
         }
         if (sql.includes('information_schema.REFERENTIAL_CONSTRAINTS')) {
           return [[
@@ -88,26 +113,19 @@ describe('assertSchemaInvariants', () => {
     const pool: MigrationPool = {
       query: (async (sql: string) => {
         if (sql.includes("config_key = 'agent_sandbox_enabled'")) return [[]];
-        if (sql.includes("TABLE_NAME = 'alerts'")) return [[{ column_type: "enum('info','warning','error','critical','p0')" }]];
+        if (sql.includes('COLUMN_TYPE') && sql.includes('TABLE_NAME, COLUMN_NAME')) {
+          return [Object.entries(baseCoreEnumTypes).map(([key, column_type]) => {
+            const [table_name, column_name] = key.split('.');
+            return { table_name, column_name, column_type };
+          })];
+        }
         if (sql.includes('COLUMN_COMMENT')) return [[]];
         if (sql.includes('information_schema.COLUMNS')) {
           return [Object.entries(columns).flatMap(([table_name, names]) =>
             names.map((column_name) => ({ table_name, column_name })),
           )];
         }
-        if (sql.includes('information_schema.STATISTICS')) return [[
-          { table_name: 'refresh_tokens', index_name: 'idx_rt_user_session' },
-          { table_name: 'operations', index_name: 'uq_operations_actor_idempotency' },
-          { table_name: 'operation_events', index_name: 'idx_operation_events_operation_created' },
-          { table_name: 'agent_tool_approvals', index_name: 'idx_agent_tool_approval_pending' },
-          { table_name: 'agent_tool_approvals', index_name: 'idx_agent_tool_approval_scope' },
-          { table_name: 'agent_tool_audit', index_name: 'idx_agent_tool_audit_request' },
-          { table_name: 'agent_tool_audit', index_name: 'idx_agent_tool_audit_agent_created' },
-          { table_name: 'agent_credential_references', index_name: 'idx_agent_credential_active' },
-          { table_name: 'agent_security_policy_history', index_name: 'uq_agent_security_policy_history_version' },
-          { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_resource_time' },
-          { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_correlation' },
-        ]];
+        if (sql.includes('information_schema.STATISTICS')) return [baseIndexes];
         if (sql.includes('information_schema.REFERENTIAL_CONSTRAINTS')) return [[
           { table_name: 'sql_execution_history', constraint_name: 'fk_sql_history_approval' },
           { table_name: 'approval_requests', constraint_name: 'fk_approval_operation' },
@@ -153,17 +171,7 @@ describe('assertSchemaInvariants', () => {
       names.map((column_name) => ({ table_name, column_name })),
     );
     const indexes = [
-      { table_name: 'refresh_tokens', index_name: 'idx_rt_user_session' },
-      { table_name: 'operations', index_name: 'uq_operations_actor_idempotency' },
-      { table_name: 'operation_events', index_name: 'idx_operation_events_operation_created' },
-      { table_name: 'agent_tool_approvals', index_name: 'idx_agent_tool_approval_pending' },
-      { table_name: 'agent_tool_approvals', index_name: 'idx_agent_tool_approval_scope' },
-      { table_name: 'agent_tool_audit', index_name: 'idx_agent_tool_audit_request' },
-      { table_name: 'agent_tool_audit', index_name: 'idx_agent_tool_audit_agent_created' },
-      { table_name: 'agent_credential_references', index_name: 'idx_agent_credential_active' },
-      { table_name: 'agent_security_policy_history', index_name: 'uq_agent_security_policy_history_version' },
-      { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_resource_time' },
-      { table_name: 'agent_evidence', index_name: 'idx_agent_evidence_correlation' },
+      ...baseIndexes,
       { table_name: 'network_devices', index_name: 'uq_network_device_host_snmp' },
       { table_name: 'network_device_credentials', index_name: 'uq_network_device_credential_protocol' },
       { table_name: 'network_device_interfaces', index_name: 'uq_network_device_interface' },
@@ -194,6 +202,7 @@ describe('assertSchemaInvariants', () => {
       ['reports', 'fk_report_network_device'], ['report_configs', 'fk_report_config_network_device'],
     ].map(([table_name, constraint_name]) => ({ table_name, constraint_name }));
     const enumTypes: Record<string, string> = {
+      ...baseCoreEnumTypes,
       'resource_relations.source_type': "enum('instance','server','network_device')",
       'resource_relations.target_type': "enum('instance','server','network_device')",
       'resource_relations.relation_type': "enum('runs_on','hosts','replicates_to','depends_on','connected_to','serves')",
@@ -208,7 +217,6 @@ describe('assertSchemaInvariants', () => {
     const pool: MigrationPool = {
       query: (async (sql: string) => {
         if (sql.includes("config_key = 'agent_sandbox_enabled'")) return [[{ config_value: 'false', value_type: 'boolean' }]];
-        if (sql.includes("TABLE_NAME = 'alerts'")) return [[{ column_type: "enum('info','warning','error','critical','p0')" }]];
         if (sql.includes('COLUMN_TYPE') && sql.includes('TABLE_NAME, COLUMN_NAME')) {
           return [Object.entries(enumTypes).map(([key, column_type]) => {
             const [table_name, column_name] = key.split('.');
@@ -239,5 +247,18 @@ describe('assertSchemaInvariants', () => {
     await expect(assertSchemaInvariants(pool)).rejects.toThrow('missing servers.uk_server_physical_occupancy');
     indexes.push({ table_name: 'servers', index_name: 'uk_server_physical_occupancy' });
     await expect(assertSchemaInvariants(pool)).resolves.toBeUndefined();
+
+    // #1188 PR-4b: Phase 06 schema extension invariants (previously checked against frozen sql/schema.sql).
+    enumTypes['alert_event_logs.action'] = "enum('escalated','assigned')";
+    await expect(assertSchemaInvariants(pool)).rejects.toThrow('alert_event_logs.action missing enum value silenced');
+    enumTypes['alert_event_logs.action'] = baseCoreEnumTypes['alert_event_logs.action'];
+
+    enumTypes['alert_rules.threshold_type'] = "enum('static')";
+    await expect(assertSchemaInvariants(pool)).rejects.toThrow('alert_rules.threshold_type missing enum value dynamic');
+    enumTypes['alert_rules.threshold_type'] = baseCoreEnumTypes['alert_rules.threshold_type'];
+
+    const baselineIdx = indexes.findIndex((entry) => entry.index_name === 'uk_instance_metric');
+    indexes.splice(baselineIdx, 1);
+    await expect(assertSchemaInvariants(pool)).rejects.toThrow('missing metric_baselines.uk_instance_metric');
   });
 });
