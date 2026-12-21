@@ -68,12 +68,18 @@ export function resolveToolResourceFromArgs(
   // Cross-resource read tools carry an explicit, typed reference rather than
   // pretending every target is a database instance. Resolve it before the
   // handler so Agent policy/audit records retain the concrete subject.
-  const evidenceTool = ['get_evidence_bundle', 'get_evidence_item'].includes(toolName);
+  const evidenceTool = [
+    'get_evidence_bundle',
+    'get_evidence_item',
+    'evaluate_evidence',
+    'record_evidence_decision',
+    'verify_operation_recovery',
+  ].includes(toolName);
   if ((evidenceTool || ['list_resources', 'get_resource_observations', 'get_resource_relations', 'diagnose_resource', 'query_metrics'].includes(toolName))
     && (evidenceTool || hasOwn(args, 'resourceType'))) {
     const resourceType = args.resourceType;
     const resourceId = positiveInteger(args.resourceId);
-    if (!['instance', 'server', 'network_device'].includes(String(resourceType)) || resourceId === undefined) {
+    if (typeof resourceType !== 'string' || !['instance', 'server', 'network_device'].includes(resourceType) || resourceId === undefined) {
       return { type: 'none', error: 'RESOURCE_INVALID' };
     }
     return resourceType === 'instance'
@@ -116,7 +122,12 @@ export async function resolveToolResource(
   const resource = resolveToolResourceFromArgs(toolName, args);
   if (resource.error || resource.instanceId !== undefined) return resource;
 
-  if (hasOwn(args, 'instance_name')) {
+  if (
+    hasOwn(args, 'instance_name')
+    && resource.serverId === undefined
+    && resource.networkDeviceId === undefined
+    && (resource.type === 'instance' || resource.type === 'database-target')
+  ) {
     if (typeof args.instance_name !== 'string' || !args.instance_name.trim()) {
       return { ...resource, error: 'RESOURCE_INVALID' };
     }

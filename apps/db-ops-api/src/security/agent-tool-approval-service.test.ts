@@ -322,4 +322,75 @@ describe('persistent Agent tool approvals', () => {
       .resolves.toEqual(['41', '42']);
     expect(reviewedIds).toEqual(['41', '42']);
   });
+
+  it('clamps mandatory tool submissions to high/once/1 regardless of caller options', async () => {
+    const inserted: unknown[][] = [];
+    const executor = {
+      execute: async (sql: string, values?: unknown[]) => {
+        if (sql.includes('GET_LOCK')) return [[{ acquired: 1 }]] as [unknown];
+        if (sql.includes('RELEASE_LOCK')) return [[{ released: 1 }]] as [unknown];
+        if (sql.includes('INSERT INTO agent_tool_approvals')) {
+          inserted.push(values ?? []);
+          return [{ insertId: 91 }] as [unknown];
+        }
+        return [[]] as [unknown];
+      },
+    };
+    Object.assign(executor, { getConnection: async () => ({ ...executor, release() {}, destroy() {} }) });
+    const service = new AgentToolApprovalService(() => executor as any, 'test-hmac-key');
+    const bindingSpy = vi.spyOn(service, 'binding').mockReturnValue({
+      bindingHash: 'e'.repeat(64),
+      redactedArgs: { instance_id: 12 },
+      policySnapshot: {
+        actorId: 7,
+        sessionVersion: 3,
+        roles: ['admin'],
+        permissions: ['instance:delete'],
+        toolName: 'slide_delete_database_fixture',
+        ownerOnly: false,
+        requiredPermissions: ['instance:delete'],
+        security: {
+          audience: 'actor',
+          effect: 'write',
+          resource: 'instance',
+          permissions: ['instance:delete'],
+          requiredInstanceLevel: 'admin',
+          approval: 'mandatory',
+          network: 'internal',
+          credentials: 'none',
+        },
+      },
+    });
+    try {
+      const created = await service.submit(
+        actor,
+        { ...tool, name: 'slide_delete_database_fixture' },
+        { instance_id: 12 },
+        resource,
+        { riskLevel: 'medium', scope: 'session', sessionKey: 'session-1', maxUses: 100 },
+      );
+      expect(created.id).toBe('91');
+      expect(inserted).toHaveLength(1);
+      // VALUES (tool_name, requester_id, binding_hash, args_redacted, resource_json, policy_snapshot,
+      //         'pending', scope, session_key, risk_level, max_uses, 0, expires_at)
+      expect(inserted[0][6]).toBe('once');
+      expect(inserted[0][8]).toBe('high');
+      expect(inserted[0][9]).toBe(1);
+    } finally {
+      bindingSpy.mockRestore();
+    }
+  });
+
+  it('rejects non-once rows or unknown risk_level for high-risk approval consumption', async () => {
+    const bindingHash = 'd'.repeat(64);
+    for (const row of [
+      { binding_hash: bindingHash, status: 'approved', scope: 'session', session_key: 's1', risk_level: 'high', used_count: 0, max_uses: 10, expires_at: new Date(Date.now() + 60_000), tool_name: 'execute_code' },
+      { binding_hash: bindingHash, status: 'approved', scope: 'once', session_key: null, risk_level: 'unexpected', used_count: 0, max_uses: 1, expires_at: new Date(Date.now() + 60_000), tool_name: 'execute_code' },
+    ]) {
+      const executor = { execute: async () => [[row]] as [unknown] };
+      const service = new AgentToolApprovalService(() => executor as any, 'test-hmac-key');
+      await expect(service.consumeApprovedDetailed('45', bindingHash, 7, { sessionKey: 's1', riskLevel: 'high' }))
+        .resolves.toEqual({ approved: false, failure: 'INVALID_APPROVAL' });
+    }
+  });
 });

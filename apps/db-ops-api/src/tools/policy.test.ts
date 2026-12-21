@@ -1,6 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from '../auth/actor-context.js';
 import type { AnyAgentTool } from './types.js';
+import type { ToolSecurityDefinition } from './security-catalog.js';
+import { agentSecurityPolicyService } from '../security/agent-security-policy-service.js';
+
+const securityCatalogOverride = vi.hoisted(() => ({
+  current: undefined as ((name: string) => ToolSecurityDefinition | undefined) | undefined,
+}));
+
+vi.mock('./security-catalog.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./security-catalog.js')>();
+  return {
+    ...actual,
+    getToolSecurityDefinition: (name: string) =>
+      securityCatalogOverride.current ? securityCatalogOverride.current(name) : actual.getToolSecurityDefinition(name),
+  };
+});
+
 import { canActorDiscoverTool, decideToolPolicy, executeToolWithPolicy } from './policy.js';
 import { projectContextBlocks } from '@slide/agent-core';
 import { agentExecutionConfigService } from '../security/agent-execution-config-service.js';
@@ -26,7 +42,10 @@ const tool = (overrides: Partial<AnyAgentTool> = {}): AnyAgentTool => ({
 });
 
 describe('actor tool policy', () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    securityCatalogOverride.current = undefined;
+    vi.restoreAllMocks();
+  });
 
   // GitHub #624: use the default resolver and actual service, faulting only the pool.
   it.each([
@@ -296,6 +315,147 @@ describe('actor tool policy', () => {
 
     expect(result.decision).toMatchObject({ allow: true, reasonCode: 'ALLOW' });
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('never bypasses mandatory approval when the global approval switch is off and locks scope to once/high', async () => {
+    securityCatalogOverride.current = (name) => name === 'slide_delete_database_fixture'
+      ? Object.freeze({
+        audience: 'actor',
+        effect: 'write',
+        resource: 'instance',
+        permissions: ['instance:delete'],
+        requiredInstanceLevel: 'admin',
+        approval: 'mandatory',
+        network: 'internal',
+        credentials: 'none',
+      })
+      : undefined;
+    vi.spyOn(agentExecutionConfigService, 'get').mockResolvedValue({
+      approvalEnabled: false,
+      restrictedNetworkEnabled: false,
+      reasonCode: 'EXECUTION_CONFIG_READY',
+    });
+    const handler = vi.fn().mockResolvedValue({ success: true });
+    const requester = {
+      submit: vi.fn().mockResolvedValue({ id: '99', expiresAt: new Date('2026-12-21T08:00:00Z') }),
+    };
+    const deleteTool = tool({ name: 'slide_delete_database_fixture', requiresApproval: true, handler });
+    const adminActor = actor(['admin'], ['instance:delete'], { 12: 'admin' });
+
+    const blocked = await executeToolWithPolicy(
+      adminActor,
+      deleteTool,
+      { instance_id: 12 },
+      undefined,
+      { consume: vi.fn(async () => false) },
+      { record: vi.fn().mockResolvedValue(undefined) },
+      undefined,
+      { sessionKey: 'session-mandatory', approvalRequester: requester },
+    );
+
+    expect(blocked.decision).toMatchObject({
+      allow: false,
+      reasonCode: 'APPROVAL_REQUIRED',
+      approvalId: '99',
+      riskLevel: 'high',
+      approvalScope: 'once',
+    });
+    expect(blocked.result).toMatchObject({
+      success: false,
+      errorCode: 'APPROVAL_REQUIRED',
+      data: { approvalId: '99', riskLevel: 'high', approvalScope: 'once' },
+    });
+    expect(requester.submit).toHaveBeenCalledWith(
+      adminActor,
+      deleteTool,
+      { instance_id: 12 },
+      { type: 'instance', instanceId: 12 },
+      { scope: 'once', sessionKey: 'session-mandatory', riskLevel: 'high' },
+    );
+    expect(handler).not.toHaveBeenCalled();
+
+    const consume = vi.fn(async (_actor, _tool, _args, _resource, options) => {
+      expect(options).toEqual({ sessionKey: 'session-mandatory', riskLevel: 'high' });
+      return true;
+    });
+    const allowed = await executeToolWithPolicy(
+      adminActor,
+      deleteTool,
+      { instance_id: 12, approvalId: '99' },
+      undefined,
+      { consume },
+      { record: vi.fn().mockResolvedValue(undefined) },
+      undefined,
+      { sessionKey: 'session-mandatory' },
+    );
+    expect(allowed.decision).toMatchObject({ allow: true, reasonCode: 'ALLOW', riskLevel: 'high', approvalScope: 'once' });
+    expect(consume).toHaveBeenCalledOnce();
+    expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it('enforces explicit admin requiredInstanceLevel and allows read-only record_evidence_decision', async () => {
+    securityCatalogOverride.current = (name) => name === 'slide_delete_database_fixture'
+      ? Object.freeze({
+        audience: 'actor',
+        effect: 'write',
+        resource: 'instance',
+        permissions: ['instance:delete'],
+        requiredInstanceLevel: 'admin',
+        approval: 'never',
+        network: 'internal',
+        credentials: 'none',
+      })
+      : undefined;
+    const adminTool = tool({ name: 'slide_delete_database_fixture' });
+
+    expect(decideToolPolicy(actor(['dba'], ['instance:delete'], { 12: 'read-only' }), adminTool, { instance_id: 12 }))
+      .toMatchObject({ allow: false, reasonCode: 'INSTANCE_SCOPE_LEVEL_DENIED' });
+    expect(decideToolPolicy(actor(['dba'], ['instance:delete'], { 12: 'read-write' }), adminTool, { instance_id: 12 }))
+      .toMatchObject({ allow: false, reasonCode: 'INSTANCE_SCOPE_LEVEL_DENIED' });
+    expect(decideToolPolicy(actor(['dba'], ['instance:delete'], { 12: 'admin' }), adminTool, { instance_id: 12 }))
+      .toMatchObject({ allow: true, reasonCode: 'ALLOW' });
+    expect(decideToolPolicy(actor(['dba'], ['instance:delete', 'instance:*'], {}), adminTool, { instance_id: 12 }))
+      .toMatchObject({ allow: true, reasonCode: 'ALLOW' });
+
+    securityCatalogOverride.current = undefined;
+    const readOnlyActor = actor(['viewer'], [], { 12: 'read-only' });
+    expect(decideToolPolicy(readOnlyActor, tool({ name: 'record_evidence_decision' }), { resourceType: 'instance', resourceId: 12 }))
+      .toMatchObject({ allow: true, reasonCode: 'ALLOW', resource: { type: 'instance', instanceId: 12 } });
+    expect(decideToolPolicy(readOnlyActor, tool({ name: 'record_evidence_decision' }), { resourceType: 'instance', resourceId: 13 }))
+      .toMatchObject({ allow: false, reasonCode: 'INSTANCE_SCOPE_DENIED', resource: { type: 'instance', instanceId: 13 } });
+    expect(decideToolPolicy(readOnlyActor, tool({ name: 'evaluate_evidence' }), { resourceType: 'instance', resourceId: 13 }))
+      .toMatchObject({ allow: false, reasonCode: 'INSTANCE_SCOPE_DENIED', resource: { type: 'instance', instanceId: 13 } });
+    expect(decideToolPolicy(readOnlyActor, tool({ name: 'verify_operation_recovery' }), { resourceType: 'instance', resourceId: 13 }))
+      .toMatchObject({ allow: false, reasonCode: 'INSTANCE_SCOPE_DENIED', resource: { type: 'instance', instanceId: 13 } });
+    expect(decideToolPolicy(readOnlyActor, tool({ name: 'evaluate_evidence' }), { resourceType: ['instance'], resourceId: 13 }))
+      .toMatchObject({ allow: false, reasonCode: 'RESOURCE_INVALID' });
+
+    vi.spyOn(agentSecurityPolicyService, 'get').mockReturnValue({
+      agentId: 'slide-db-ops',
+      toolAllowlist: null,
+      skillAllowlist: null,
+      allowedEffects: ['read', 'write'],
+      resourceScope: { instanceIds: [12], serverIds: [5], networkDeviceIds: [9] },
+      version: 1,
+      updatedBy: 1,
+      updatedAt: null,
+    });
+    const handler = vi.fn().mockResolvedValue({ success: true });
+    const scopedOut = await executeToolWithPolicy(
+      actor(['admin']),
+      tool({ name: 'evaluate_evidence', handler }),
+      { resourceType: 'server', resourceId: 6 },
+      undefined,
+      undefined,
+      { record: vi.fn().mockResolvedValue(undefined) },
+      'slide-db-ops',
+    );
+    expect(scopedOut.decision).toMatchObject({
+      allow: false,
+      reasonCode: 'AGENT_RESOURCE_DENIED',
+      resource: { type: 'server', serverId: 6 },
+    });
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it('hides tools from the model when the actor cannot pass static policy', () => {

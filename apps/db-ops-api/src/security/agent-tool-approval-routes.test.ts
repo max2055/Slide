@@ -1,9 +1,16 @@
 import Fastify from 'fastify';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ToolSecurityDefinition } from '../tools/security-catalog.js';
+import { agentExecutionConfigService } from './agent-execution-config-service.js';
 
-const { approvalService } = vi.hoisted(() => ({
+const { approvalService, getPlatformToolMock, securityCatalogOverride } = vi.hoisted(() => ({
   approvalService: {
     reviewPendingByTool: vi.fn(),
+    submit: vi.fn(),
+  },
+  getPlatformToolMock: vi.fn(),
+  securityCatalogOverride: {
+    current: undefined as ((name: string) => ToolSecurityDefinition | undefined) | undefined,
   },
 }));
 
@@ -11,13 +18,106 @@ vi.mock('./agent-tool-approval-service.js', () => ({
   getAgentToolApprovalService: () => approvalService,
 }));
 
+vi.mock('../adapter/get-agent-engine.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../adapter/get-agent-engine.js')>();
+  return {
+    ...actual,
+    getPlatformTool: (name: string) =>
+      getPlatformToolMock.getMockImplementation() ? getPlatformToolMock(name) : actual.getPlatformTool(name),
+  };
+});
+
+vi.mock('../tools/security-catalog.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../tools/security-catalog.js')>();
+  return {
+    ...actual,
+    getToolSecurityDefinition: (name: string) =>
+      securityCatalogOverride.current ? securityCatalogOverride.current(name) : actual.getToolSecurityDefinition(name),
+  };
+});
+
 import { registerAgentToolApprovalRoutes } from './agent-tool-approval-routes.js';
 
 beforeEach(() => {
   approvalService.reviewPendingByTool.mockReset();
+  approvalService.submit.mockReset();
+  getPlatformToolMock.mockReset();
+  securityCatalogOverride.current = undefined;
+});
+
+afterEach(() => {
+  securityCatalogOverride.current = undefined;
+  vi.restoreAllMocks();
 });
 
 describe('Agent tool approval routes', () => {
+  it('submits a high/once approval for a mandatory tool even when global approvals are disabled', async () => {
+    const expiresAt = new Date('2026-12-21T08:00:00.000Z');
+    approvalService.submit.mockResolvedValue({ id: '77', expiresAt });
+    getPlatformToolMock.mockResolvedValue({
+      name: 'slide_delete_database_fixture',
+      description: 'fixture',
+      parameters: { type: 'object', properties: {} },
+      requiresApproval: true,
+      handler: async () => ({ success: true }),
+    });
+    securityCatalogOverride.current = (name) => name === 'slide_delete_database_fixture'
+      ? Object.freeze({
+        audience: 'actor',
+        effect: 'write',
+        resource: 'instance',
+        permissions: ['instance:delete'],
+        requiredInstanceLevel: 'admin',
+        approval: 'mandatory',
+        network: 'internal',
+        credentials: 'none',
+      })
+      : undefined;
+    vi.spyOn(agentExecutionConfigService, 'get').mockResolvedValue({
+      approvalEnabled: false,
+      restrictedNetworkEnabled: false,
+      reasonCode: 'EXECUTION_CONFIG_READY',
+    });
+
+    const app = Fastify();
+    await registerAgentToolApprovalRoutes(app, async (request) => {
+      (request as any).user = {
+        userId: 9,
+        username: 'admin',
+        roles: ['admin'],
+        permissions: ['*'],
+        sessionVersion: 1,
+        instanceScopes: { 12: 'admin' },
+        requestId: 'mandatory-route-test',
+      };
+    });
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/api/agent/approvals',
+        payload: { toolName: 'slide_delete_database_fixture', args: { instance_id: 12 } },
+      });
+      expect(response.statusCode).toBe(201);
+      expect(response.json()).toEqual({
+        approvalId: '77',
+        toolName: 'slide_delete_database_fixture',
+        resource: { type: 'instance', instanceId: 12 },
+        riskLevel: 'high',
+        approvalScope: 'once',
+        expiresAt: expiresAt.toISOString(),
+      });
+      expect(approvalService.submit).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 9 }),
+        expect.objectContaining({ name: 'slide_delete_database_fixture' }),
+        { instance_id: 12 },
+        { type: 'instance', instanceId: 12 },
+        { expiresInMs: undefined, scope: 'once', riskLevel: 'high' },
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
   it('exposes an uncertain commit distinctly without leaking the storage error', async () => {
     approvalService.reviewPendingByTool.mockRejectedValue(new Error('AGENT_APPROVAL_BATCH_REVIEW_OUTCOME_UNKNOWN'));
     const app = Fastify();

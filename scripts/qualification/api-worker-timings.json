@@ -169,7 +169,6 @@
     "src/session-retention.mysql.test.ts": 3.9,
     "src/sql-executor.dameng-ownership.integration.test.ts": 3.0,
     "src/sql-executor.mysql-timeout.test.ts": 19.7,
-    "src/tools/generated/slide-self-mgmt/add_database.test.ts": 6.2,
     "src/tools/generated/slide-self-mgmt/check_status.listen.test.ts": 3.1,
     "src/tools/generated/slide-self-mgmt/update_db_config.test.ts": 3.8,
     "src/utils/strict-body.test.ts": 4.7,

@@ -4,8 +4,6 @@
  * Verifies:
  * - instance-database-service.ts: testConnection dameng branch uses dmdb dynamic import
  * - database-service.ts: getSchemaObjects dameng branch queries ALL_TAB_COLUMNS
- * - add_database.ts: 'dameng' in union type, enum, description, defaultPort
- * - test_connection.ts: 'dameng' in enum + dmConnection fast-path
  */
 import { describe, it, expect } from 'vitest';
 import fs from 'fs';
@@ -13,11 +11,6 @@ import path from 'path';
 
 const DB_SERVICE_PATH = path.resolve(__dirname, '../database-service.ts');
 const INSTANCE_DB_SERVICE_PATH = path.resolve(__dirname, '../instance-database-service.ts');
-const TOOLS_DIR = path.resolve(__dirname, '../tools/generated/slide-self-mgmt');
-
-function readSource(relativePath: string): string {
-  return fs.readFileSync(path.resolve(TOOLS_DIR, relativePath), 'utf-8');
-}
 
 const dbServiceSource = fs.readFileSync(DB_SERVICE_PATH, 'utf-8');
 const instanceDbServiceSource = fs.readFileSync(INSTANCE_DB_SERVICE_PATH, 'utf-8');
@@ -52,49 +45,5 @@ describe('database-service.ts: getSchemaObjects dameng branch', () => {
     const methodSection = dbServiceSource.match(/getSchemaObjects[\s\S]*?\n  \}\n\n/s);
     const damengSection = methodSection![0].match(/conn\.db_type\s*===\s*'dameng'[\s\S]*?ALL_TAB_COLUMNS[\s\S]*?return \[\.\.\.schemaMap\]/);
     expect(damengSection).not.toBeNull();
-  });
-});
-
-describe('add_database.ts: dameng support', () => {
-  const addDatabase = readSource('add_database.ts');
-
-  it('AddDatabaseArgs.db_type 联合类型应包含 dameng', () => {
-    expect(addDatabase).toMatch(/db_type.*:.*'mysql'.*'dameng'/);
-  });
-
-  it('parameters.properties.db_type.enum 应包含 dameng', () => {
-    const enumMatch = addDatabase.match(/enum:\s*\[([^\]]+)\]/);
-    expect(enumMatch).not.toBeNull();
-    expect(enumMatch![1]).toContain("'dameng'");
-  });
-
-  it('tool description 应提及 达梦', () => {
-    expect(addDatabase).toContain('达梦');
-  });
-
-  it('db_type description 应包含 dameng', () => {
-    expect(addDatabase).toContain('dameng');
-  });
-
-  it('defaultPorts 应包含 dameng: [5236]', () => {
-    expect(addDatabase).toContain('dameng: [5236]');
-  });
-});
-
-describe('test_connection.ts: dameng support', () => {
-  const testConnection = readSource('test_connection.ts');
-
-  it('参数 enum 应包含 dameng', () => {
-    const enumMatch = testConnection.match(/enum:\s*\[([^\]]+)\]/);
-    expect(enumMatch).not.toBeNull();
-    expect(enumMatch![1]).toContain("'dameng'");
-  });
-
-  it('db_type description 应提及 dameng', () => {
-    expect(testConnection).toContain('dameng');
-  });
-
-  it('returns DATABASE_INVESTIGATION_ONLY instead of direct connections', () => {
-    expect(testConnection).toContain('DATABASE_INVESTIGATION_ONLY');
   });
 });

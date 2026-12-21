@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ActorContext } from '../auth/actor-context.js';
 import { normalizeToolResult, type AnyAgentTool, type PolicyDecision, type ToolExecutionContext, type ToolPolicy, type ToolPolicyReasonCode, type ToolResult } from './types.js';
-import { getToolSecurityDefinition } from './security-catalog.js';
+import { getToolSecurityDefinition, type ToolInstanceAccessLevel } from './security-catalog.js';
 import { hasPermission } from '../auth/require-permission.js';
 import { resolveToolResource, resolveToolResourceFromArgs } from './resource-resolver.js';
 import type { ToolPolicyResource } from './types.js';
@@ -57,16 +57,22 @@ function hasGlobalInstanceAccess(actor: ActorContext): boolean {
   return actorHasPermission(actor, 'instance:*');
 }
 
+const INSTANCE_LEVEL_RANK: Record<ToolInstanceAccessLevel, number> = {
+  'read-only': 1,
+  'read-write': 2,
+  admin: 3,
+};
+
 function hasRequiredInstanceLevel(
   actor: ActorContext,
   instanceId: number,
-  writeRequired: boolean,
+  requiredLevel: ToolInstanceAccessLevel,
 ): boolean {
   if (actor.resourceBoundary && !actor.resourceBoundary.instanceIds.includes(instanceId)) return false;
   if (hasGlobalInstanceAccess(actor)) return true;
   const level = actor.instanceScopes[instanceId];
   if (!level) return false;
-  return !writeRequired || level === 'read-write' || level === 'admin';
+  return INSTANCE_LEVEL_RANK[level] >= INSTANCE_LEVEL_RANK[requiredLevel];
 }
 
 export function canActorDiscoverTool(actor: ActorContext, tool: AnyAgentTool): boolean {
@@ -106,10 +112,16 @@ export function decideToolPolicy(
     return deny(resolvedResource.error, actor, tool, args, resolvedResource);
   }
   const instanceId = resolvedResource.instanceId;
-  if (instanceId !== undefined && !hasRequiredInstanceLevel(actor, instanceId, false)) {
+  if (instanceId !== undefined && !hasRequiredInstanceLevel(actor, instanceId, 'read-only')) {
     return deny('INSTANCE_SCOPE_DENIED', actor, tool, args, resolvedResource);
   }
-  if (instanceId !== undefined && security.effect === 'write' && !hasRequiredInstanceLevel(actor, instanceId, true)) {
+  const requiredInstanceLevel: ToolInstanceAccessLevel =
+    security.requiredInstanceLevel ?? (security.effect === 'write' ? 'read-write' : 'read-only');
+  if (
+    instanceId !== undefined
+    && requiredInstanceLevel !== 'read-only'
+    && !hasRequiredInstanceLevel(actor, instanceId, requiredInstanceLevel)
+  ) {
     return deny('INSTANCE_SCOPE_LEVEL_DENIED', actor, tool, args, resolvedResource);
   }
   if (approvalRequiredOverride ?? (tool.requiresApproval || security.approval !== 'never')) {
@@ -220,14 +232,17 @@ export async function executeToolWithPolicy(
       files: Array.isArray(args.files) ? args.files : undefined,
     })
     : undefined;
-  // The execution control is global: when disabled, no actor tool should
-  // create or require an approval, regardless of its catalog metadata.
+  // Mandatory approvals (e.g. irreversible deletes) are never bypassed by the
+  // global execution switch; all other actor tools honor approvalConfigEnabled.
+  const mandatoryApproval = security?.approval === 'mandatory';
   const approvalConfigEnabled = (await agentExecutionConfigService.get()).approvalEnabled;
   const approvalBaseRequired = risk?.requiresApproval ?? Boolean(tool.requiresApproval || (security && security.approval !== 'never'));
-  const approvalRequired = Boolean(approvalConfigEnabled && approvalBaseRequired);
-  const approvalOptions: ApprovalConsumeOptions | undefined = risk?.requiresApproval
-    ? { sessionKey: executionOptions?.sessionKey, riskLevel: risk.level }
-    : undefined;
+  const approvalRequired = mandatoryApproval || Boolean(approvalConfigEnabled && approvalBaseRequired);
+  const approvalOptions: ApprovalConsumeOptions | undefined = mandatoryApproval
+    ? { sessionKey: executionOptions?.sessionKey, riskLevel: 'high' }
+    : risk?.requiresApproval
+      ? { sessionKey: executionOptions?.sessionKey, riskLevel: risk.level }
+      : undefined;
   const agentPolicy = agentId ? agentSecurityPolicyService.get(agentId) : undefined;
   const agentDecision = agentId && security
     ? agentSecurityPolicyService.evaluateTool(agentId, tool.name, security.effect, resource)
@@ -235,7 +250,9 @@ export async function executeToolWithPolicy(
   let decision = agentDecision.allowed
     ? decideToolPolicy(actor, tool, args, resource, true, approvalRequired)
     : deny(agentDecision.reasonCode!, actor, tool, args, resource);
-  if (risk) {
+  if (mandatoryApproval) {
+    decision = { ...decision, riskLevel: 'high', approvalScope: 'once' };
+  } else if (risk) {
     decision = { ...decision, riskLevel: risk.level, approvalScope: risk.scope };
   }
   let execution: ApprovalExecution | undefined;
@@ -286,13 +303,19 @@ export async function executeToolWithPolicy(
   // it before returning the policy denial so the operator can review it.
   if (actor && decision.reasonCode === 'APPROVAL_REQUIRED') {
     try {
-      const requestOptions: ApprovalRequestOptions | undefined = risk?.requiresApproval
+      const requestOptions: ApprovalRequestOptions | undefined = mandatoryApproval
         ? {
-          scope: risk.scope,
+          scope: 'once',
           sessionKey: executionOptions?.sessionKey,
-          riskLevel: risk.level,
+          riskLevel: 'high',
         }
-        : undefined;
+        : risk?.requiresApproval
+          ? {
+            scope: risk.scope,
+            sessionKey: executionOptions?.sessionKey,
+            riskLevel: risk.level,
+          }
+          : undefined;
       const approval = await (executionOptions?.approvalRequester ?? getAgentToolApprovalService()).submit(
         actor,
         tool,
@@ -308,7 +331,9 @@ export async function executeToolWithPolicy(
           data: {
             approvalId: approval.id,
             expiresAt: approval.expiresAt.toISOString(),
-            ...(risk ? { riskLevel: risk.level, approvalScope: risk.scope } : {}),
+            ...(mandatoryApproval
+              ? { riskLevel: 'high', approvalScope: 'once' }
+              : risk ? { riskLevel: risk.level, approvalScope: risk.scope } : {}),
           },
         });
     } catch (error) {

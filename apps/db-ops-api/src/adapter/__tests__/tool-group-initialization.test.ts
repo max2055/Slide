@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { createActorBoundToolRegistry, loadPlatformTools } from '../get-agent-engine.js';
 import { registerPredefinedToolGroups, toolCatalog } from '../../tools/catalog.js';
+import { slideSelfMgmtTools } from '../../tools/generated/slide-self-mgmt/index.js';
 import { decideToolPolicy } from '../../tools/policy.js';
 import type { ActorContext } from '../../auth/actor-context.js';
 
@@ -28,18 +29,44 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
   expect(protectedTool).toBeDefined();
   expect(toolCatalog.expandGroup(protectedTool.group!)).toContain(protectedTool.name);
   expect(createActorBoundToolRegistry(viewer).toolNames).not.toContain(protectedTool.name);
-  expect(createActorBoundToolRegistry(admin).toolNames).toContain(protectedTool.name);
+  const adminRegistry = createActorBoundToolRegistry(admin);
+  const adminTools = adminRegistry.toolNames;
+  expect(adminTools).toContain(protectedTool.name);
   expect(decideToolPolicy(viewer, protectedTool, {}).reasonCode).toBe('MISSING_PERMISSION');
   expect(decideToolPolicy(undefined, protectedTool, {}).reasonCode).toBe('MISSING_ACTOR');
   await expect(registry.get(protectedTool.name)!.execute({})).rejects.toThrow('ACTOR_CONTEXT_REQUIRED');
   expect(registry.toolNames).not.toContain('slide_complete_analysis');
 
-  const adminTools = createActorBoundToolRegistry(admin).toolNames;
+  // Retired zombie tools must not exist in either catalog or runtime registries.
   for (const retiredName of ['slide_add_database', 'slide_add_database_batch', 'slide_test_connection']) {
     expect(registry.toolNames).not.toContain(retiredName);
     expect(adminTools).not.toContain(retiredName);
-    const retiredTool = toolCatalog.get(retiredName)!;
-    expect(retiredTool).toBeDefined();
-    expect(decideToolPolicy(admin, retiredTool, {}).reasonCode).toBe('INTERNAL_TOOL_DENIED');
+    expect(toolCatalog.get(retiredName)).toBeUndefined();
+  }
+
+  // Oracle diagnostic tools are explicitly exported for bundled builds.
+  const exportedNames = slideSelfMgmtTools.map((tool) => tool.name);
+  for (const oracleTool of ['slide_oracle_ash_report', 'slide_oracle_awr_report', 'slide_oracle_tablespace_detail']) {
+    expect(exportedNames).toContain(oracleTool);
+    expect(registry.toolNames).toContain(oracleTool);
+  }
+
+  // Only declaratively read-only non-ownerOnly tools may run concurrently.
+  for (const nonConcurrent of [
+    'execute_code',
+    'slide_update_db_config',
+    'slide_add_network_device',
+    'discover_database_endpoints',
+    'get_instance_connection',
+    'slide_record_feedback',
+    'record_evidence_decision',
+    'slide_check_status',
+  ]) {
+    expect(registry.get(nonConcurrent)?.concurrencySafe, `registry:${nonConcurrent}`).toBe(false);
+    expect(adminRegistry.get(nonConcurrent)?.concurrencySafe, `actor:${nonConcurrent}`).toBe(false);
+  }
+  for (const concurrent of ['list_database_instances', 'query_metrics', 'evaluate_evidence']) {
+    expect(registry.get(concurrent)?.concurrencySafe, `registry:${concurrent}`).toBe(true);
+    expect(adminRegistry.get(concurrent)?.concurrencySafe, `actor:${concurrent}`).toBe(true);
   }
 });

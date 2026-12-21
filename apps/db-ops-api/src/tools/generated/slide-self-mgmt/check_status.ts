@@ -62,6 +62,10 @@ export const checkStatusTool: AnyAgentTool = {
         description: '是否测试 LLM 连接',
         default: false,
       },
+      approvalId: {
+        type: 'string',
+        description: '可选：经审批通过后服务端签发的审批 ID',
+      },
     },
   },
   group: 'slide_self_mgmt',

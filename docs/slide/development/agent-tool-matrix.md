@@ -1,0 +1,92 @@
+# Slide AI Agent 工具矩阵与放权护栏规范
+
+本文档以 [security-catalog.ts](../../../apps/db-ops-api/src/tools/security-catalog.ts)、[policy.ts](../../../apps/db-ops-api/src/tools/policy.ts) 与 [get-agent-engine.ts](../../../apps/db-ops-api/src/adapter/get-agent-engine.ts) 为单一真源，记录当前已落地的平台工具集合、安全护栏及 `#1186` / `#1196` 演进契约。**尚未实施的工具不按已有能力描述。**
+
+---
+
+## 1. 当前已注册工具总览（PR 1 完成后）
+
+| 集合 | 数量 | 位置 | 说明 |
+|---|---:|---|---|
+| `TOOL_SECURITY_CATALOG` | **38** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
+| `toolCatalog`（`loadPlatformTools()` 后） | **35** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 33 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
+| Actor 可见 `ToolRegistry` | **33** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
+| 后台调查专用工具（不在 `toolCatalog`） | **3** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity` |
+
+> 已退役的 3 个僵尸工具（`slide_add_database`、`slide_add_database_batch`、`slide_test_connection`）已在 `#1186` PR 1 彻底移除；PR 2 将基于共享写入入口重新引入受控的新增与探活工具。
+
+### 1.1 Actor 可见平台工具（33 项）
+
+| 工具名 | `effect` | `resource` | `permissions` / `instanceLevel` | `approval` | `network` / `credentials` | `concurrencySafe` |
+|---|---|---|---|---|---|---|
+| `list_database_instances` | `read` | `instance` | `instance:view` | `never` | `none` / `none` | `true` |
+| `get_instance_summary` | `read` | `instance` | `instance:view` | `never` | `none` / `none` | `true` |
+| `get_instance_connection` | `secret` | `instance` | `instance:view` (`ownerOnly`) | `always` | `none` / `use` | `false` |
+| `slide_update_db_config` | `write` | `instance` | `instance:update` / `read-write` | `always` | `registered-database` / `use` | `false` |
+| `slide_oracle_ash_report` | `read` | `instance` | `instance:view` | `never` | `registered-database` / `use` | `true` |
+| `slide_oracle_awr_report` | `read` | `instance` | `instance:view` | `never` | `registered-database` / `use` | `true` |
+| `slide_oracle_tablespace_detail` | `read` | `instance` | `instance:view` | `never` | `registered-database` / `use` | `true` |
+| `list_server_instances` | `read` | `server` | `servers:view` | `never` | `none` / `none` | `true` |
+| `get_server_metrics` | `read` | `server` | `servers:view` | `never` | `internal` / `none` | `true` |
+| `get_server_alerts` | `read` | `server` | `servers:view` | `never` | `internal` / `none` | `true` |
+| `analyze_server_health` | `read` | `server` | `servers:view` | `never` | `internal` / `none` | `true` |
+| `get_server_diagnostics` | `read` | `server` | `servers:view` | `never` | `none` / `none` | `true` |
+| `slide_add_network_device` | `write` | `network_device` | `network_devices:manage` | `always` | `none` / `none` | `false` |
+| `list_resources` | `read` | `none` | `[]` | `never` | `none` / `none` | `true` |
+| `get_resource_observations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
+| `get_resource_relations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
+| `diagnose_resource` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
+| `get_evidence_bundle` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
+| `get_evidence_item` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
+| `evaluate_evidence` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
+| `record_evidence_decision` | `write` | `none` *(跨资源)* | `[]` / `read-only` | `never` | `none` / `none` | `false` |
+| `verify_operation_recovery` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
+| `query_metrics` | `read` | `instance` *(跨资源)* | `metric:view` | `never` | `none` / `none` | `true` |
+| `list_active_alerts` | `read` | `instance` | `alert:view` | `never` | `none` / `none` | `true` |
+| `get_deployment_manifest` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
+| `search_source` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
+| `read_source_region` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
+| `get_symbol_definition` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
+| `get_platform_observations` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
+| `slide_check_status` | `execute` | `none` | `config:view` | `on-risk` | `configured-provider` / `use` | `false` |
+| `slide_record_feedback` | `write` | `none` | `[]` | `never` | `none` / `none` | `false` |
+| `execute_code` | `execute` | `none` | `ai:execute` | `always` | `none` / `none` | `false` |
+| `discover_database_endpoints` | `execute` | `network-scan` | `network:discover` | `always` | `restricted` / `none` | `false` |
+
+### 1.2 内部完成与调查专用工具（5 项）
+
+- **活跃内部完成工具（2 项，不在 Actor `ToolRegistry`）**：`slide_complete_analysis`、`slide_complete_cron`。
+- **后台调查动态注册工具（3 项，不在 `toolCatalog`）**：`search_case_references`、`read_mysql_activity`、`read_postgres_activity`。
+
+---
+
+## 2. 放权与护栏规则
+
+1. **零明文凭据边界**：
+   - 所有平台工具的 `parameters`（含嵌套字段）禁止暴露明文凭据参数名（由 [credential-bound-tools.test.ts](../../../apps/db-ops-api/src/tools/credential-bound-tools.test.ts) 在 `pnpm security:agent` / `pnpm security:test` 中全目录静态守卫）。
+   - 单密文写入统一通过 `POST /api/agent/credentials` 签发短期单次 `credential_ref`，并在 `credentialReferenceService.consumeInTransaction` 中与业务写库同事务原子提交；响应与审计严禁回显密文或原始驱动异常。
+2. **审批四级分层（`ToolApproval`）**：
+   - `never`：只读查询、无破坏性探活与受强白名单/只读事务保护的只读诊断工具。
+   - `on-risk`：沿用既有参数解耦审批语义（当前仅 `slide_check_status`）。
+   - `always`：资源增改与 HertzBeat 写操作，受全局开关 `agent_tool_approval_enabled` 控制。
+   - `mandatory`：不可逆删除类操作，**不可被 `agent_tool_approval_enabled = false` 绕过**，且固定锁定为高风险单次审批（`riskLevel: 'high', scope: 'once', max_uses: 1`）。
+   - 所有 `approval !== 'never'` 的 Actor 工具必须在 `parameters.properties` 中声明可选 `approvalId`，且 `always` / `mandatory` 工具必须声明 `requiresApproval: true`。
+3. **实例访问级别与跨资源解析**：
+   - `ToolSecurityDefinition.requiredInstanceLevel` 支持 `'read-only' | 'read-write' | 'admin'`（缺省：`effect === 'write'` 为 `'read-write'`，其余为 `'read-only'`）。
+   - 所有携带 `resourceType` / `resourceId` 的跨资源工具必须在 [resource-resolver.ts](../../../apps/db-ops-api/src/tools/resource-resolver.ts) 中解析出具体主体，确保 `policy.ts`、`agentSecurityPolicyService.resourceScope` 与 `agent_tool_audit` 均能精确生效。
+4. **并发与后台执行隔离**：
+   - `concurrencySafe` 严格限制为 `isDeclarativelyReadOnlyTool(name) && !ownerOnly`，禁止写/执行/特权工具并行批量调度。
+   - 直接连接目标数据库或服务器的新增工具统一使用 `effect: 'execute'`，自动排除出 `createCronToolRegistry` 与调查 `BACKGROUND_SAFE`。
+
+---
+
+## 3. 演进契约（待后续 PR 实施）
+
+- **`#1186` 后续批次（详见 Issue `#1186` 定稿评论）**：
+  - **PR 2**：抽取共享 `inventory-mutations.ts` 与 `credential-guard.ts`，补齐 Tier 1 数据库/服务器/网络设备 CRUD 与单实例探活（删除类使用 `mandatory`，`slide_delete_database` 设 `requiredInstanceLevel: 'admin'`）。
+  - **PR 3**：新增 HertzBeat 未认领列表、认领、孤儿删除（`mandatory`）、同步、重建、只读配置与告警规则绑定读写工具。
+  - **PR 4**：新增 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`）、受控单条 `SELECT` 只读 SQL、四引擎 `EXPLAIN`/Schema/快照诊断、固定服务器诊断与强类型白名单只读 SSH（均 `approval: 'never'`，零自由命令，摘要审计）。
+  - **PR 5**：前端 Chat 审批卡片内联操作与轻量 `credential_ref` 安全签发弹框。
+- **`#1196 PR 2`（Tier 2 通用监控只读工具冻结契约）**：
+  - 独立只读工具 `query_tier2_monitor`（`effect: 'read'`, `resource: 'none'`, `permissions: ['metric:view']`, `approval: 'never'`, `network: 'internal'`, `credentials: 'none'`），拒绝 `service` 与 `resourceBoundary`，严格排除 9 类 Tier 1 `app`。
+  - 分层按需 `mode: 'summary' | 'list' | 'groups' | 'metrics'`，单次仅允许查单个 `metricGroup`；强白名单投影零 `params` 泄露；Chat 返回复用 `16 KiB` / `currentChatToolResultCharLimit()` 预算；HertzBeat 不可用时显式报错不伪装空列表。

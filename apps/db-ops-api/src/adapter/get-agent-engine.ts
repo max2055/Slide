@@ -129,7 +129,7 @@ export async function loadPlatformTools(): Promise<ToolRegistry> {
         description: anyTool.description,
         parameters: anyTool.parameters as Tool['parameters'],
         readOnly: isDeclarativelyReadOnlyTool(anyTool.name),
-        concurrencySafe: !anyTool.ownerOnly,
+        concurrencySafe: isDeclarativelyReadOnlyTool(anyTool.name) && !anyTool.ownerOnly,
         exclusive: false,
         scope: anyTool.scope,
         ownerOnly: anyTool.ownerOnly,
@@ -186,7 +186,7 @@ export async function createCronToolRegistry(authority: CronToolAuthority): Prom
     registry.register({
       name: anyTool.name, description: anyTool.description,
       parameters: anyTool.parameters as Tool['parameters'], readOnly: !isCompletion,
-      concurrencySafe: !anyTool.ownerOnly, exclusive: false, scope: anyTool.scope,
+      concurrencySafe: !isCompletion && isDeclarativelyReadOnlyTool(anyTool.name) && !anyTool.ownerOnly, exclusive: false, scope: anyTool.scope,
       ownerOnly: anyTool.ownerOnly, group: anyTool.group, pluginId: anyTool.pluginId,
       requiresApproval: anyTool.requiresApproval, dangerLevel: anyTool.dangerLevel,
       execute: async (params: Record<string, unknown>, context?: CoreToolExecutionContext) => {
@@ -255,7 +255,7 @@ export function createActorBoundToolRegistry(actor: ActorContext, agentId = DEFA
       description: anyTool.description,
       parameters: anyTool.parameters as Tool['parameters'],
       readOnly: isDeclarativelyReadOnlyTool(anyTool.name),
-      concurrencySafe: !anyTool.ownerOnly,
+      concurrencySafe: isDeclarativelyReadOnlyTool(anyTool.name) && !anyTool.ownerOnly,
       exclusive: false,
       scope: anyTool.scope,
       ownerOnly: anyTool.ownerOnly,

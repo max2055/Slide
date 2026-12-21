@@ -20,6 +20,10 @@ export const getInstanceConnectionTool: AnyAgentTool = {
         maximum: Number.MAX_SAFE_INTEGER,
         description: '数据库实例 ID（正安全整数）',
       },
+      approvalId: {
+        type: 'string',
+        description: '可选：经审批通过后服务端签发的审批 ID',
+      },
     },
     required: ['instance_id'],
   },
