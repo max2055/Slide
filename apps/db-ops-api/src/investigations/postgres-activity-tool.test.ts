@@ -773,26 +773,28 @@ describe('createReadPostgresActivityTool execution, compatibility, and security 
     expect(await tool.handler({ instance_id: 101 }, makeContext({ actor })))
       .toMatchObject({ success: false, errorCode: 'POSTGRES_INVESTIGATION_FORBIDDEN' });
 
-    // Driver failure returns sanitized error code without leaking connection string/password
+    // Driver auth failure returns sanitized DB auth error code without leaking connection string/password
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const rawConnErr = ['authentication failed for postgres', '://slide_ro:', synthPass, '@10.10.0.5:5432/orders'].join('');
     connectSpy.mockRejectedValueOnce(new Error(rawConnErr));
     const failed = await tool.handler({ instance_id: 101 }, makeContext());
-    expect(failed).toEqual({
+    expect(failed).toMatchObject({
       success: false,
-      errorCode: 'POSTGRES_INVESTIGATION_UNAVAILABLE',
-      error: '现场会话读取失败或调查权限已变化',
+      errorCode: 'INVESTIGATION_DB_AUTH_FAILED',
+      details: { category: 'db_auth_failed', dbType: 'postgresql' },
     });
     expect(JSON.stringify(failed)).not.toContain(synthPass);
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(synthPass);
 
     // Pre-aborted signal fails closed without connecting
     const preAborted = new AbortController();
     preAborted.abort(new Error('INVESTIGATION_CANCELLED'));
     connectSpy.mockClear();
     expect(await tool.handler({ instance_id: 101 }, makeContext({ signal: preAborted.signal })))
-      .toMatchObject({ success: false, errorCode: 'POSTGRES_INVESTIGATION_UNAVAILABLE' });
+      .toMatchObject({ success: false, errorCode: 'INVESTIGATION_ABORTED', details: { category: 'aborted', dbType: 'postgresql' } });
     expect(connectSpy).not.toHaveBeenCalled();
 
-    // Abort triggered during optional session_states query escalates to POSTGRES_INVESTIGATION_UNAVAILABLE (never partial success)
+    // Abort triggered during optional session_states query escalates to INVESTIGATION_ABORTED (never partial success)
     const midAbort = new AbortController();
     querySpy.mockImplementationOnce(async () => ({ rows: [] }) as never) // BEGIN READ ONLY
       .mockImplementationOnce(async () => ({ rows: [] }) as never) // active rows
@@ -803,7 +805,124 @@ describe('createReadPostgresActivityTool execution, compatibility, and security 
       }) as never);
     endSpy.mockClear();
     expect(await tool.handler({ instance_id: 101 }, makeContext({ signal: midAbort.signal })))
-      .toMatchObject({ success: false, errorCode: 'POSTGRES_INVESTIGATION_UNAVAILABLE' });
+      .toMatchObject({ success: false, errorCode: 'INVESTIGATION_ABORTED', details: { category: 'aborted', dbType: 'postgresql' } });
     expect(endSpy).toHaveBeenCalled();
+  });
+
+  it('aligns non-prod loopback policy, stays fail-closed in prod/metadata, and classifies PG failure categories with zero secret leakage', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const secretSql = `SELECT ssn FROM pg_secret_${randomBytes(4).toString('hex')}`;
+    const secretDsn = ['postgres', '://slide_ro:', synthPass, '@priv-pg.corp:5432/orders'].join('');
+    // Restore real authorizeDatabaseTarget so dev/prod loopback & metadata rules run end-to-end
+    vi.mocked(targetPolicy.authorizeDatabaseTarget).mockRestore();
+    const tool = createReadPostgresActivityTool({ profileVersion: 5 });
+
+    try {
+      // Non-production allows localhost and 127.0.0.1
+      process.env.NODE_ENV = 'test';
+      for (const host of ['localhost', '127.0.0.1']) {
+        vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue({
+          id: 101, db_type: 'postgresql', host, port: 5432, database_name: 'orders', username: 'slide_ro',
+        } as never);
+        const res = await tool.handler({ instance_id: 101 }, makeContext());
+        expect(res.success, `non-prod ${host}`).toBe(true);
+      }
+
+      // Production strictly denies localhost & 127.0.0.1; metadata 169.254.169.254 denied in both envs
+      for (const [env, host, expectedCode] of [
+        ['production', 'localhost', 'DB_TARGET_INVALID_HOST'],
+        ['production', '127.0.0.1', 'DB_TARGET_ADDRESS_DENIED'],
+        ['test', '169.254.169.254', 'DB_TARGET_ADDRESS_DENIED'],
+        ['production', '169.254.169.254', 'DB_TARGET_ADDRESS_DENIED'],
+      ] as const) {
+        process.env.NODE_ENV = env;
+        connectSpy.mockClear();
+        vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue({
+          id: 101, db_type: 'postgresql', host, port: 5432, database_name: 'orders', username: 'slide_ro',
+        } as never);
+        const deniedRes = await tool.handler({ instance_id: 101 }, makeContext());
+        expect(deniedRes, `${env}:${host}`).toMatchObject({
+          success: false,
+          errorCode: expectedCode,
+          details: { category: 'target_policy_denied', dbType: 'postgresql', reasonCode: expectedCode },
+        });
+        expect(connectSpy).not.toHaveBeenCalled();
+      }
+
+      // Failure categories on routable target with injected secrets in error messages
+      process.env.NODE_ENV = 'test';
+      vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue({
+        id: 101, db_type: 'postgresql', host: '10.10.0.5', port: 5432, database_name: 'orders', username: 'slide_ro',
+      } as never);
+
+      const cases: Array<{
+        phase: 'connect' | 'query';
+        err: Error;
+        code: string;
+        category: string;
+        reason?: string;
+      }> = [
+        {
+          phase: 'query',
+          err: Object.assign(new Error(`permission denied for view pg_stat_activity (${secretSql})`), { code: '42501' }),
+          code: 'INVESTIGATION_VIEW_OR_PRIVILEGE_UNAVAILABLE',
+          category: 'view_or_privilege_unavailable',
+          reason: '42501',
+        },
+        {
+          phase: 'query',
+          err: new Error(`Query read timeout (${secretDsn})`),
+          code: 'INVESTIGATION_TIMEOUT',
+          category: 'timeout',
+        },
+        {
+          phase: 'connect',
+          err: Object.assign(new Error(`connect ECONNREFUSED 10.10.0.5:5432 ${secretDsn}`), { code: 'ECONNREFUSED' }),
+          code: 'INVESTIGATION_NETWORK_UNREACHABLE',
+          category: 'network_unreachable',
+          reason: 'ECONNREFUSED',
+        },
+        {
+          phase: 'connect',
+          err: Object.assign(new Error(`password authentication failed for ${secretDsn}`), { code: '28P01' }),
+          code: 'INVESTIGATION_DB_AUTH_FAILED',
+          category: 'db_auth_failed',
+          reason: '28P01',
+        },
+        {
+          phase: 'query',
+          err: new Error(`unexpected internal error ${secretDsn} ${secretSql}`),
+          code: 'POSTGRES_INVESTIGATION_UNAVAILABLE',
+          category: 'unknown',
+        },
+      ];
+
+      for (const tc of cases) {
+        warnSpy.mockClear();
+        if (tc.phase === 'connect') {
+          connectSpy.mockRejectedValueOnce(tc.err);
+        } else {
+          querySpy.mockImplementationOnce(async () => ({ rows: [] }) as never).mockRejectedValueOnce(tc.err);
+        }
+        const res = await tool.handler({ instance_id: 101 }, makeContext());
+        expect(res).toMatchObject({
+          success: false,
+          errorCode: tc.code,
+          details: {
+            category: tc.category,
+            dbType: 'postgresql',
+            ...(tc.reason ? { reasonCode: tc.reason } : {}),
+          },
+        });
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        const combined = JSON.stringify({ res, logs: warnSpy.mock.calls });
+        expect(combined).not.toContain(synthPass);
+        expect(combined).not.toContain(secretDsn);
+        expect(combined).not.toContain(secretSql);
+      }
+    } finally {
+      process.env.NODE_ENV = originalNodeEnv;
+    }
   });
 });

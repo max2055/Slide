@@ -12,6 +12,10 @@ import { authorizeDatabaseTarget } from '../security/database-target-policy.js';
 import { rejectPlaintextCredentialArgs } from '../tools/credential-guard.js';
 import type { AnyAgentTool } from '../tools/types.js';
 import { sanitizeDiagnosticText } from './activity-redaction.js';
+import {
+  handleActivityToolFailure,
+  MANAGED_ACTIVITY_TARGET_POLICY_OPTIONS,
+} from './activity-tool-support.js';
 
 const denied = {
   success: false,
@@ -552,11 +556,14 @@ export function createReadDamengActivityTool(deps: DamengActivityToolDependencie
             };
           }
 
-          const target = await authorizeDatabaseTarget({
-            host: instance.host,
-            port: instance.port,
-            dbType: instance.db_type,
-          });
+          const target = await authorizeDatabaseTarget(
+            {
+              host: instance.host,
+              port: instance.port,
+              dbType: instance.db_type,
+            },
+            MANAGED_ACTIVITY_TARGET_POLICY_OPTIONS,
+          );
           await instanceAccessLifecycle.assertAvailable(id);
 
           const current = await instanceDatabaseService.getPublicConnectionMetadata(id);
@@ -943,12 +950,14 @@ export function createReadDamengActivityTool(deps: DamengActivityToolDependencie
             }
           }
         });
-      } catch {
-        return {
-          success: false,
-          errorCode: 'DAMENG_INVESTIGATION_UNAVAILABLE',
-          error: '达梦现场会话读取失败或调查权限已变化',
-        };
+      } catch (err) {
+        return handleActivityToolFailure(err, {
+          toolName: 'read_dameng_activity',
+          dbType: 'dameng',
+          instanceId: id,
+          investigationId: context.investigationId,
+          signal: context.signal,
+        });
       }
     },
   };

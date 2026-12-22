@@ -68,6 +68,30 @@ describe('database target policy', () => {
       { host: '127.0.0.1', port: 3306, dbType: 'mysql' },
       { allowedCidrs: '127.0.0.0/8', allowedPorts: [3306], allowManagedLoopback: true, production: true },
     )).rejects.toMatchObject({ reasonCode: 'DB_TARGET_ADDRESS_DENIED' });
+
+    const prodLookup = vi.fn(async () => [{ address: '127.0.0.1' }]);
+    await expect(authorizeDatabaseTarget(
+      { host: 'localhost', port: 3306, dbType: 'mysql' },
+      { allowManagedLoopback: true, production: true, lookup: prodLookup },
+    )).rejects.toMatchObject({ reasonCode: 'DB_TARGET_INVALID_HOST' });
+    expect(prodLookup).not.toHaveBeenCalled();
+
+    await expect(authorizeDatabaseTarget(
+      { host: '::1', port: 5432, dbType: 'postgresql' },
+      { allowManagedLoopback: true, production: false },
+    )).resolves.toMatchObject({ address: '::1', port: 5432 });
+
+    await expect(authorizeDatabaseTarget(
+      { host: '::1', port: 5432, dbType: 'postgresql' },
+      { allowManagedLoopback: true, production: true },
+    )).rejects.toMatchObject({ reasonCode: 'DB_TARGET_ADDRESS_DENIED' });
+
+    for (const production of [false, true]) {
+      await expect(authorizeDatabaseTarget(
+        { host: '169.254.169.254', port: 3306, dbType: 'mysql' },
+        { allowManagedLoopback: true, production },
+      )).rejects.toMatchObject({ reasonCode: 'DB_TARGET_ADDRESS_DENIED' });
+    }
   });
 
   it('allows a persisted non-standard port in an allowed network', async () => {
