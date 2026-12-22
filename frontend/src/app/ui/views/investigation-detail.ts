@@ -398,7 +398,11 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const reconciliation = detail.lastRequestReconciliation;
   const canViewGovernanceUsage = hasSlidePermission(options.permissions ?? null, 'ai:view')
     && hasSlidePermission(options.permissions ?? null, 'config:manage');
-  const unknownBlocker = execution === 'unknown' || reconciliation?.resolution === 'outcome_unknown';
+  const activeExecution = active && (execution === 'running' || execution === 'queued' || !execution);
+  const unknownBlocker = execution === 'unknown'
+    || (!activeExecution && reconciliation?.resolution === 'outcome_unknown');
+  const showReconciliationBanner = unknownBlocker
+    || (!activeExecution && Boolean(reconciliation && reconciliation.usageStatus !== 'available'));
 
   const displayExecution = isHistorical && result?.result.execution ? result.result.execution.state : execution;
   const displayClarification = clarificationOnly && displayExecution === 'completed';
@@ -440,7 +444,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           ${controller.results.nextBefore ? html`<button class="btn btn-sm" type="button" @click=${() => void controller.loadResults()}>更早版本</button>` : nothing}
           <button aria-busy=${String(controller.busy)} class="btn btn-refresh" ?disabled=${controller.busy} @click=${() => void controller.select(detail.id, requestedResultVersion)}>刷新</button>
           ${!active && !result && !detail.legacyAnalysis && !lifecycleEnded ? html`<button class="btn-primary btn-sm"
-            ?disabled=${controller.busy || controller.operationForbidden || controller.acceptanceUnknown || controller.continuationUnavailable || !controller.online}
+            ?disabled=${unknownBlocker || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || controller.continuationUnavailable || !controller.online}
             @click=${() => void controller.continue(detail.goal)}>开始分析</button>` : nothing}
           ${active ? html`<button class="btn btn-sm" ?disabled=${controller.busy || controller.operationForbidden || controller.cancelRequested || !controller.online}
             @click=${() => void controller.cancel()}>${controller.cancelRequested ? '取消中…' : '取消分析'}</button>` : nothing}
@@ -472,7 +476,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
         </div>
       ` : nothing}
 
-      ${unknownBlocker || (reconciliation && reconciliation.usageStatus !== 'available') ? html`
+      ${showReconciliationBanner ? html`
         <div class="inv-banner inv-banner--warn" role="status">
           <span>
             ${unknownBlocker
@@ -768,7 +772,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                     .resultVersion=${result.version}
                     .gaps=${result.result.unresolvedQuestions}
                     .selectedGapIndex=${options.selectedGapIndex}
-                    .disabled=${active || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || detail.lifecycle === 'archived' || detail.lifecycle === 'closed'}
+                    .disabled=${active || unknownBlocker || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || detail.lifecycle === 'archived' || detail.lifecycle === 'closed'}
                     .submit=${(message: string, supplement: NonNullable<import('../../../api/generated/public-api.ts').InvestigationRequest['supplement']>) => controller.continue(message, supplement)}
                   ></investigation-supplement>
                 ` : html`
@@ -778,7 +782,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                         @input=${(e: Event) => options.onDraft((e.target as HTMLTextAreaElement).value)}></textarea>
                     </app-form-field>
                     <div class="inv-continue-actions">
-                      <button class="btn-primary btn-sm" ?disabled=${active || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || !options.draft.trim() || detail.lifecycle === 'archived' || detail.lifecycle === 'closed'}
+                      <button class="btn-primary btn-sm" ?disabled=${active || unknownBlocker || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || !options.draft.trim() || detail.lifecycle === 'archived' || detail.lifecycle === 'closed'}
                         @click=${options.onContinue}>${execution === 'partial' ? '从部分结果继续' : '提交新一轮分析'}</button>
                       ${unknownBlocker ? html`<span class="muted" role="status">存在未决模型请求回执${reconciliation?.requestId ? ` (${reconciliation.requestId})` : ''}，需先核对账本后才可继续。</span>` : nothing}
                     </div>

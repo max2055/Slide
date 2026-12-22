@@ -794,4 +794,207 @@ describe('investigation-detail audit fixes', () => {
     dismissBtn.click();
     expect(onDismiss).toHaveBeenCalledOnce();
   });
+
+  it('hides outcome_unknown and usage-reconciliation warning banners during active running/queued execution (#1257)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+
+    // 1. Active running request with in-flight provider operation and non-available usageStatus
+    const runningController = makeController({
+      snapshot: {
+        investigationId: 'inv-1',
+        watermark: 2,
+        documents: [],
+        metadata: { version: 3, lifecycle: 'open', problemStatus: 'unconfirmed' },
+        runs: [{ requestId: 'req-running-1', runId: 'run-running-1', state: 'running', resolution: 'known' }],
+        projection: { runs: {}, documents: [] },
+        evidenceIds: [],
+        truncated: false,
+        nextBefore: null,
+      },
+    });
+    runningController.detail.activeRequestId = 'req-running-1';
+    runningController.detail.derivedRunState = 'running';
+    runningController.detail.lastRequestReconciliation = {
+      requestId: 'req-running-1',
+      runId: 'run-running-1',
+      state: 'running',
+      resolution: null,
+      pendingOperationId: 'prov-in-flight-1',
+      usageStatus: 'unavailable',
+      knownUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      reasonCode: null,
+    };
+
+    render(renderInvestigationDetail(runningController, {
+      permissions: new Set(['*']),
+      draft: '补充线索',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      detailTab: 'notes',
+    }), container);
+
+    expect(container.querySelector('[aria-label="运行中进度"]')).not.toBeNull();
+    expect(container.textContent).not.toContain('上一次模型请求回执状态未知');
+    expect(container.textContent).not.toContain('最近一次请求的用量回执处于部分/未完全确认状态');
+    expect(container.textContent).not.toContain('存在未决模型请求回执');
+
+    // 2. Active running/queued state even if a stale/in-flight reconciliation payload still carries outcome_unknown
+    for (const activeState of ['running', 'queued'] as const) {
+      runningController.detail.derivedRunState = activeState;
+      runningController.snapshot.runs = activeState === 'running'
+        ? [{ requestId: 'req-running-1', runId: 'run-running-1', state: 'running', resolution: 'known' }]
+        : [];
+      runningController.detail.lastRequestReconciliation = {
+        requestId: 'req-running-1',
+        runId: 'run-running-1',
+        state: activeState,
+        resolution: 'outcome_unknown',
+        pendingOperationId: 'prov-stale-1',
+        usageStatus: 'partial',
+        knownUsage: { inputTokens: 300, cachedInputTokens: 0, outputTokens: 50 },
+        reasonCode: null,
+      };
+
+      render(renderInvestigationDetail(runningController, {
+        permissions: new Set(['*']),
+        draft: '补充线索',
+        onDraft: () => {},
+        onContinue: () => {},
+        onEvidence: () => {},
+        detailTab: 'notes',
+      }), container);
+
+      expect(container.querySelector('[aria-label="运行中进度"]')).not.toBeNull();
+      expect(container.textContent).not.toContain('上一次模型请求回执状态未知');
+      expect(container.textContent).not.toContain('最近一次请求的用量回执处于部分/未完全确认状态');
+      expect(container.textContent).not.toContain('存在未决模型请求回执');
+    }
+  });
+
+  it('keeps fail-closed outcome_unknown warning banner, submit lock, and ledger link for settled/interrupted requests (#1257)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+
+    // 1. Settled failed/interrupted request with reconciliation.resolution === 'outcome_unknown'
+    const failedUnknownController = makeController();
+    failedUnknownController.detail.activeRequestId = null;
+    failedUnknownController.detail.derivedRunState = 'failed';
+    failedUnknownController.detail.lastRequestReconciliation = {
+      requestId: '99999999-9999-4999-8999-999999999999',
+      runId: 'run-interrupted-1',
+      state: 'failed',
+      resolution: 'outcome_unknown',
+      pendingOperationId: 'prov-op-interrupted',
+      usageStatus: 'partial',
+      knownUsage: { inputTokens: 640, cachedInputTokens: 0, outputTokens: 120 },
+      reasonCode: 'INVESTIGATION_PROVIDER_UNKNOWN',
+    };
+
+    render(renderInvestigationDetail(failedUnknownController, {
+      permissions: new Set(['*']),
+      draft: '尝试继续提交',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      detailTab: 'notes',
+    }), container);
+
+    expect(container.querySelector('[aria-label="运行中进度"]')).toBeNull();
+    expect(container.textContent).toContain('上一次模型请求回执状态未知，系统已锁定继续提交（不会自动重放以免重复扣费）。');
+    expect(container.textContent).toContain('99999999-9999-4999-8999-999999999999');
+    expect(container.textContent).toContain('prov-op-interrupted');
+    expect(container.textContent).toContain('存在未决模型请求回执');
+    const usageLink = container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/usage?requestId="]');
+    expect(usageLink?.getAttribute('href')).toContain('99999999-9999-4999-8999-999999999999');
+    const submitBtn = [...container.querySelectorAll<HTMLButtonElement>('.inv-continue-actions button')]
+      .find(btn => btn.textContent?.includes('提交新一轮分析'))!;
+    expect(submitBtn).toBeTruthy();
+    expect(submitBtn.disabled).toBe(true);
+
+    // 2. Settled completed request with partial/unconfirmed usage (not outcome_unknown) still shows usage notice without locking submit
+    const partialUsageController = makeController();
+    partialUsageController.detail.activeRequestId = null;
+    partialUsageController.detail.derivedRunState = 'completed';
+    partialUsageController.detail.lastRequestReconciliation = {
+      requestId: '88888888-8888-4888-8888-888888888888',
+      runId: 'run-completed-1',
+      state: 'completed',
+      resolution: 'completed',
+      pendingOperationId: null,
+      usageStatus: 'unavailable',
+      knownUsage: null,
+      reasonCode: 'RUNTIME_RESPONSE_READY',
+    };
+
+    render(renderInvestigationDetail(partialUsageController, {
+      permissions: new Set(['*']),
+      draft: '继续补充调查',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      detailTab: 'notes',
+    }), container);
+
+    expect(container.textContent).toContain('最近一次请求的用量回执处于部分/未完全确认状态。');
+    expect(container.textContent).not.toContain('上一次模型请求回执状态未知');
+    const unlockedBtn = [...container.querySelectorAll<HTMLButtonElement>('.inv-continue-actions button')]
+      .find(btn => btn.textContent?.includes('提交新一轮分析'))!;
+    expect(unlockedBtn.disabled).toBe(false);
+  });
+
+  it('preserves fail-closed warning banner, ledger link, and submit lock for cancelled-retry orphan running state when activeRequestId is null (#1257)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const orphanController = makeController({
+      snapshot: {
+        investigationId: 'inv-1',
+        watermark: 2,
+        documents: [],
+        metadata: { version: 3, lifecycle: 'open', problemStatus: 'unconfirmed' },
+        runs: [{ requestId: '66666666-6666-4666-8666-666666666666', runId: 'run-orphan-1', state: 'running', resolution: 'known' }],
+        projection: { runs: {}, documents: [] },
+        evidenceIds: [],
+        truncated: false,
+        nextBefore: null,
+      },
+    });
+    orphanController.detail.activeRequestId = null;
+    orphanController.detail.derivedRunState = 'running';
+    orphanController.detail.lastRequestReconciliation = {
+      requestId: '66666666-6666-4666-8666-666666666666',
+      runId: 'run-orphan-1',
+      state: 'running',
+      resolution: 'outcome_unknown',
+      pendingOperationId: 'prov-orphan-1',
+      usageStatus: 'unavailable',
+      knownUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      reasonCode: null,
+    };
+
+    render(renderInvestigationDetail(orphanController, {
+      permissions: new Set(['*']),
+      draft: '尝试在取消重试孤儿态继续提交',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      detailTab: 'notes',
+    }), container);
+
+    expect(container.querySelector('[aria-label="运行中进度"]')).toBeNull();
+    expect(container.textContent).toContain('上一次模型请求回执状态未知，系统已锁定继续提交（不会自动重放以免重复扣费）。');
+    expect(container.textContent).toContain('66666666-6666-4666-8666-666666666666');
+    expect(container.textContent).toContain('prov-orphan-1');
+    expect(container.textContent).toContain('存在未决模型请求回执');
+    const usageLink = container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/usage?requestId="]');
+    expect(usageLink?.getAttribute('href')).toContain('66666666-6666-4666-8666-666666666666');
+
+    const startBtn = [...container.querySelectorAll<HTMLButtonElement>('.inv-hero-actions button')]
+      .find(btn => btn.textContent?.trim() === '开始分析')!;
+    expect(startBtn).toBeTruthy();
+    expect(startBtn.disabled).toBe(true);
+
+    const submitBtn = [...container.querySelectorAll<HTMLButtonElement>('.inv-continue-actions button')]
+      .find(btn => btn.textContent?.includes('提交新一轮分析'))!;
+    expect(submitBtn).toBeTruthy();
+    expect(submitBtn.disabled).toBe(true);
+  });
 });
