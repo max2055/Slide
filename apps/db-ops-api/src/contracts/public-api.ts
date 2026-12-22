@@ -403,6 +403,7 @@ export const DatabaseInstanceSchema = Type.Object({
   environment: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   description: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   hasCredential: Type.Boolean(),
+  credentialUsable: Type.Optional(Type.Boolean()),
   credentialVersion: Type.Number(),
   lifecycle_state: Type.Optional(Type.Union([Type.Literal('available'), Type.Literal('deleting'), Type.Literal('deleted')])),
   removal_requested_at: Type.Optional(Type.Union([Type.String(), Type.Null()])),

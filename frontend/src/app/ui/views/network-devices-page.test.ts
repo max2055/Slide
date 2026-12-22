@@ -353,4 +353,59 @@ describe('network device port editing', () => {
     expect(body).not.toHaveProperty('vendor');
     expect(body).not.toHaveProperty('snmpPort');
   });
+
+  it('distinguishes saved vs unsaved SNMP and SSH credential placeholders in edit mode (#1256)', async () => {
+    authFetch.mockResolvedValue(response([]));
+    const element = document.createElement('network-devices-page') as any;
+    document.body.append(element);
+    await settle(element);
+
+    // Unsaved SNMP + unsaved SSH (e.g. adopted network device)
+    element.openEdit({
+      id: 10,
+      name: 'adopted-sw',
+      host: '192.0.2.91',
+      snmp_port: 161,
+      ssh_port: 22,
+      vendor: 'huawei',
+      snmpVersion: 2,
+      collection_enabled: true,
+      hasSnmpCredential: false,
+      hasSshCredential: false,
+    });
+    await settle(element);
+    expect(element.textContent).toContain('尚未保存 SNMP 凭据，请补录');
+    expect(element.textContent).toContain('尚未保存 SSH 凭据');
+    const unsavedCommunity = element.querySelector('app-form-field[label="Community"] input') as HTMLInputElement;
+    const unsavedSsh = element.querySelector('app-form-field[label="SSH 密码"] input') as HTMLInputElement;
+    expect(unsavedCommunity.placeholder).toBe('尚未保存凭据，请补录');
+    expect(unsavedSsh.placeholder).toBe('尚未保存凭据，如需配置备份请补录');
+
+    // Saved SNMPv3 + saved SSH password (and switching SSH auth mode to key)
+    element.openEdit({
+      id: 11,
+      name: 'managed-sw',
+      host: '192.0.2.92',
+      snmp_port: 161,
+      ssh_port: 22,
+      vendor: 'huawei',
+      snmpVersion: 3,
+      collection_enabled: true,
+      hasSnmpCredential: true,
+      hasSshCredential: true,
+      sshCredentialType: 'password',
+    });
+    await settle(element);
+    expect(element.textContent).toContain('已保存 SNMP 凭据，全部留空沿用');
+    expect(element.textContent).toContain('已保存 SSH 凭据，全部留空沿用');
+    const authSecret = element.querySelector('app-form-field[label="认证密钥"] input') as HTMLInputElement;
+    const savedSsh = element.querySelector('app-form-field[label="SSH 密码"] input') as HTMLInputElement;
+    expect(authSecret.placeholder).toBe('已保存凭据，留空沿用');
+    expect(savedSsh.placeholder).toBe('已保存凭据，留空沿用');
+
+    element.querySelector('app-ssh-auth-selector').dispatchEvent(new CustomEvent('ssh-auth-change', { detail: { value: 'key' } }));
+    await settle(element);
+    const switchedKey = element.querySelector('app-form-field[label="SSH 私钥"] textarea') as HTMLTextAreaElement;
+    expect(switchedKey.placeholder).toBe('已切换认证方式，请输入新的 SSH 私钥');
+  });
 });

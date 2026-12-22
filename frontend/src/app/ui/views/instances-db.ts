@@ -59,6 +59,16 @@ interface InstanceFormData {
   description: string;
 }
 
+type EditCredentialState = 'saved' | 'unusable' | 'unsaved';
+
+function resolveEditCredentialState(
+  instance: Pick<DatabaseInstance, 'hasCredential' | 'credentialUsable'> | null | undefined,
+): EditCredentialState {
+  if (instance?.hasCredential === false) return 'unsaved';
+  if (instance?.hasCredential === true && instance?.credentialUsable === false) return 'unusable';
+  return 'saved';
+}
+
 export function buildTestConnectionPayload(formData: InstanceFormData) {
   return {
     host: formData.host,
@@ -1312,6 +1322,26 @@ export class InstancesPage extends LitElement {
       || this.monitorPort.trim() !== this.initialMonitorOverrides.port.trim()
     );
     const versionNote = isEdit ? mysqlVersionNotice(this.editingInstance?.db_type, this.editingInstance?.db_version) : '';
+    const credentialState = isEdit ? resolveEditCredentialState(this.editingInstance) : null;
+    const passwordLabel = !isEdit
+      ? "密码"
+      : credentialState === 'unusable'
+        ? "密码（已存凭据不可用）"
+        : credentialState === 'unsaved'
+          ? "密码（尚未保存）"
+          : "密码（已保存，留空沿用）";
+    const passwordPlaceholder = !isEdit
+      ? "不超过 90 UTF-8 字节"
+      : credentialState === 'unusable'
+        ? "已存凭据不可解密/待轮换，请重新输入并保存"
+        : credentialState === 'unsaved'
+          ? "尚未保存凭据，请补录"
+          : "已保存凭据，留空沿用";
+    const passwordHint = !isEdit
+      ? "单套凭据供监控与按需操作复用；UTF-8 编码不超过 90 字节"
+      : credentialState === 'saved'
+        ? "当前已保存凭据，留空将沿用原密码；输入新值将覆盖保存。单套凭据供监控与按需操作复用，UTF-8 编码不超过 90 字节"
+        : "单套凭据供监控与按需操作复用；UTF-8 编码不超过 90 字节";
     const canViewHostRelations = this.canViewHostRelations;
     const canManageHostRelations = this.canManageHostRelations;
     const relationUnavailable = canManageHostRelations
@@ -1380,8 +1410,13 @@ export class InstancesPage extends LitElement {
           <app-form-field .error=${this.formErrors.username ?? ""} label="用户名" required .inline=${true}>
             <input name="username" aria-label="用户名" class="form-input" type="text" autocomplete="off" .value=${this.formData.username} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("username", e.target.value)} />
           </app-form-field>
-          <app-form-field .error=${this.formErrors.password ?? ""} label="密码${isEdit ? ' (留空不修改)' : ''}" hint="单套凭据供监控与按需操作复用；UTF-8 编码不超过 90 字节" .inline=${true}>
-            <input name="password" aria-label="密码" class="form-input" type="password" autocomplete="new-password" .value=${this.formData.password} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("password", e.target.value)} placeholder=${isEdit ? "留空表示不修改" : "不超过 90 UTF-8 字节"} />
+          <app-form-field .error=${this.formErrors.password ?? ""} label=${passwordLabel} hint=${passwordHint} .inline=${true}>
+            <input name="password" aria-label="密码" class="form-input" type="password" autocomplete="new-password" .value=${this.formData.password} .disabled=${baseFieldsLocked} @input=${(e: any) => this._updateForm("password", e.target.value)} placeholder=${passwordPlaceholder} />
+            ${credentialState === 'unusable'
+              ? html`<p class="monitor-note monitor-note--warn" role="note" data-credential-state="unusable">已存凭据不可解密/待轮换，请重新输入并保存；留空将保持不可用状态。</p>`
+              : credentialState === 'unsaved'
+                ? html`<p class="monitor-note monitor-note--warn" role="note" data-credential-state="unsaved">尚未保存凭据，请补录（留空将保持为空，不影响已保存的本地配置但无法直连/同步）。</p>`
+                : nothing}
           </app-form-field>
         </div>
 

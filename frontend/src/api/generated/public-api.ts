@@ -236,6 +236,7 @@ export interface DatabaseInstance {
   environment?: string | null;
   description?: string | null;
   hasCredential: boolean;
+  credentialUsable?: boolean;
   credentialVersion: number;
   lifecycle_state?: 'available' | 'deleting' | 'deleted';
   removal_requested_at?: string | null;

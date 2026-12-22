@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { LOST_KEY_ROTATION_SENTINEL } from '../credential-rotation.js';
 import { encryptData } from '../db-connection.js';
 import { publicInstanceDto, publicNetworkDeviceDto, publicNotificationDto, publicServerDto } from './public-dto.js';
 
@@ -18,9 +19,56 @@ afterEach(() => {
 describe('public response DTOs', () => {
   it('removes encrypted instance credentials and connection strings', () => {
     const dto = publicInstanceDto({ id: 1, host: 'db.example.com', password_encrypted: 'ciphertext', connection_string: 'mysql://root:secret@db' });
-    expect(dto).toMatchObject({ id: 1, hasCredential: true, credentialVersion: 1 });
+    expect(dto).toMatchObject({ id: 1, hasCredential: true, credentialUsable: false, credentialVersion: 1 });
     expect(dto).not.toHaveProperty('password_encrypted');
     expect(dto).not.toHaveProperty('connection_string');
+  });
+
+  it('distinguishes usable, unsaved, undecryptable, and rotation-required instance credentials without leaking secrets', () => {
+    vi.stubEnv('ENCRYPTION_KEY', encryptionKey);
+    const otherKey = 'fedcba9876543210'.repeat(4);
+    const usable = publicInstanceDto({
+      id: 13,
+      username: 'app',
+      password_encrypted: encryptData('valid-secret', encryptionKey),
+      health_status: 'healthy',
+      health_score: 95,
+      status: 'active',
+    });
+    expect(usable).toMatchObject({ hasCredential: true, credentialUsable: true, credentialVersion: 1, health_status: 'healthy', health_score: 95 });
+    expect(JSON.stringify(usable)).not.toContain('valid-secret');
+
+    const unsaved = publicInstanceDto({
+      id: 14,
+      username: '',
+      password_encrypted: '',
+      health_status: 'healthy',
+      health_score: 95,
+      status: 'active',
+    });
+    expect(unsaved).toMatchObject({ hasCredential: false, credentialUsable: false, credentialVersion: 0, health_status: 'unknown', health_score: 0 });
+
+    const undecryptable = publicInstanceDto({
+      id: 15,
+      username: 'app',
+      password_encrypted: encryptData('wrong-key-secret', otherKey),
+      health_status: 'healthy',
+      health_score: 95,
+      status: 'active',
+    });
+    expect(undecryptable).toMatchObject({ hasCredential: true, credentialUsable: false, credentialVersion: 1, health_status: 'unknown', health_score: 0 });
+    expect(JSON.stringify(undecryptable)).not.toContain('wrong-key-secret');
+
+    const rotationRequired = publicInstanceDto({
+      id: 16,
+      username: 'app',
+      password_encrypted: encryptData(LOST_KEY_ROTATION_SENTINEL, encryptionKey),
+      health_status: 'healthy',
+      health_score: 95,
+      status: 'active',
+    });
+    expect(rotationRequired).toMatchObject({ hasCredential: true, credentialUsable: false, credentialVersion: 1, health_status: 'unknown', health_score: 0 });
+    expect(JSON.stringify(rotationRequired)).not.toContain(LOST_KEY_ROTATION_SENTINEL);
   });
 
   it('does not expose a stale healthy score for an instance without credentials', () => {
@@ -128,10 +176,70 @@ describe('public response DTOs', () => {
     expect(dto).toMatchObject({ hasCredential: true, health_status: 'unknown', health_score: 0 });
   });
 
-  it('removes encrypted SSH credentials', () => {
-    const dto = publicServerDto({ id: 2, host: 'ssh.example.com', credential_encrypted: 'ciphertext' });
-    expect(dto).toMatchObject({ id: 2, hasCredential: true, credentialVersion: 1 });
-    expect(dto).not.toHaveProperty('credential_encrypted');
+  it('removes encrypted SSH credentials and distinguishes usable, unsaved, undecryptable, and rotation-required states', () => {
+    vi.stubEnv('ENCRYPTION_KEY', encryptionKey);
+    const otherKey = 'fedcba9876543210'.repeat(4);
+
+    const opaque = publicServerDto({ id: 2, host: 'ssh.example.com', credential_encrypted: 'ciphertext', credential_value: 'must-not-leak' });
+    expect(opaque).toMatchObject({ id: 2, hasCredential: true, credentialUsable: false, credentialVersion: 1 });
+    expect(opaque).not.toHaveProperty('credential_encrypted');
+    expect(opaque).not.toHaveProperty('credential_value');
+    expect(JSON.stringify(opaque)).not.toContain('must-not-leak');
+
+    const syntheticPass = ['synthetic', 'ssh', 'val'].join('-');
+    const usablePassword = publicServerDto({
+      id: 21,
+      host: 'ssh-pwd.example.com',
+      credential_type: 'password',
+      credential_encrypted: encryptData(JSON.stringify({ username: 'ops', password: syntheticPass }), encryptionKey),
+    });
+    expect(usablePassword).toMatchObject({ id: 21, hasCredential: true, credentialUsable: true, credentialVersion: 1 });
+    expect(JSON.stringify(usablePassword)).not.toContain(syntheticPass);
+
+    const syntheticKey = ['synthetic', 'pem', 'material'].join('-');
+    const usableKey = publicServerDto({
+      id: 22,
+      host: 'ssh-key.example.com',
+      credential_type: 'key',
+      credential_encrypted: encryptData(JSON.stringify({ username: 'ops', privateKey: syntheticKey }), encryptionKey),
+    });
+    expect(usableKey).toMatchObject({ id: 22, hasCredential: true, credentialUsable: true, credentialVersion: 1 });
+    expect(JSON.stringify(usableKey)).not.toContain(syntheticKey);
+
+    const unsaved = publicServerDto({ id: 23, host: 'ssh-empty.example.com', credential_type: 'password', credential_encrypted: '' });
+    expect(unsaved).toMatchObject({ id: 23, hasCredential: false, credentialUsable: false, credentialVersion: 0 });
+
+    const undecryptable = publicServerDto({
+      id: 24,
+      host: 'ssh-corrupt.example.com',
+      credential_type: 'password',
+      credential_encrypted: encryptData(JSON.stringify({ username: 'ops', password: syntheticPass }), otherKey),
+    });
+    expect(undecryptable).toMatchObject({ id: 24, hasCredential: true, credentialUsable: false, credentialVersion: 1 });
+
+    const rotationTop = publicServerDto({
+      id: 25,
+      host: 'ssh-rot-1.example.com',
+      credential_type: 'password',
+      credential_encrypted: encryptData(LOST_KEY_ROTATION_SENTINEL, encryptionKey),
+    });
+    expect(rotationTop).toMatchObject({ id: 25, hasCredential: true, credentialUsable: false, credentialVersion: 1 });
+
+    const rotationField = publicServerDto({
+      id: 26,
+      host: 'ssh-rot-2.example.com',
+      credential_type: 'key',
+      credential_encrypted: encryptData(JSON.stringify({ username: 'ops', privateKey: LOST_KEY_ROTATION_SENTINEL }), encryptionKey),
+    });
+    expect(rotationField).toMatchObject({ id: 26, hasCredential: true, credentialUsable: false, credentialVersion: 1 });
+
+    const typeMismatch = publicServerDto({
+      id: 27,
+      host: 'ssh-mismatch.example.com',
+      credential_type: 'key',
+      credential_encrypted: encryptData(JSON.stringify({ username: 'ops', password: syntheticPass }), encryptionKey),
+    });
+    expect(typeMismatch).toMatchObject({ id: 27, hasCredential: true, credentialUsable: false, credentialVersion: 1 });
   });
 
   it('removes network device credential material while preserving presence flags', () => {

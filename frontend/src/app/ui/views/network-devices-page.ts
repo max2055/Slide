@@ -615,7 +615,52 @@ export class NetworkDevicesPage extends LitElement {
 
   private renderDialog() {
     if (!this.showDialog) return nothing;
-    const bound = this.editingId !== null && isHertzBeatBound(this.editingDevice?.hertzbeat);
+    const isEdit = this.editingId !== null;
+    const hasSnmpCredential = this.editingDevice?.hasSnmpCredential;
+    const hasSshCredential = this.editingDevice?.hasSshCredential;
+    const snmpVersionChanged = isEdit && this.savedSnmpVersion !== null && this.form.snmpVersion !== this.savedSnmpVersion;
+    const sshTypeSwitched = isEdit
+      && hasSshCredential === true
+      && Boolean(this.editingDevice?.sshCredentialType)
+      && this.form.sshCredentialType !== this.editingDevice?.sshCredentialType;
+    const snmpHeadingHint = !isEdit
+      ? "协议版本与厂商无关，用于只读指标采集"
+      : hasSnmpCredential === false
+        ? "尚未保存 SNMP 凭据，请补录（留空将保持为空，不影响本地配置但无法直连/同步）"
+        : "已保存 SNMP 凭据，全部留空沿用；修改凭据或切换版本需完整填写";
+    const snmpCommunityPlaceholder = !isEdit
+      ? ""
+      : hasSnmpCredential === false
+        ? "尚未保存凭据，请补录"
+        : snmpVersionChanged
+          ? "已切换 SNMP 版本，请输入 Community"
+          : "已保存凭据，留空沿用";
+    const snmpV3SecretPlaceholder = !isEdit
+      ? ""
+      : hasSnmpCredential === false
+        ? "尚未保存凭据，请补录（8–512 位）"
+        : snmpVersionChanged
+          ? "已切换 SNMP 版本，请填写密钥（8–512 位）"
+          : "已保存凭据，留空沿用";
+    const sshHeadingHint = !isEdit
+      ? "监控可选；加密配置备份需要填写"
+      : hasSshCredential === true
+        ? (sshTypeSwitched
+          ? "已切换 SSH 认证方式，修改时需完整填写用户名和新凭据"
+          : "已保存 SSH 凭据，全部留空沿用；修改凭据需完整填写用户名和凭据")
+        : hasSshCredential === false
+          ? "尚未保存 SSH 凭据（监控可选；如需配置备份请补录，留空将保持为空）"
+          : "监控可选；加密配置备份需要填写";
+    const sshSecretPlaceholder = !isEdit
+      ? ""
+      : hasSshCredential === true
+        ? (sshTypeSwitched
+          ? (this.form.sshCredentialType === "key" ? "已切换认证方式，请输入新的 SSH 私钥" : "已切换认证方式，请输入新的 SSH 密码")
+          : (this.form.sshCredentialType === "key" ? "已保存私钥，留空沿用" : "已保存凭据，留空沿用"))
+        : hasSshCredential === false
+          ? (this.form.sshCredentialType === "key" ? "尚未保存私钥，如需配置备份请补录" : "尚未保存凭据，如需配置备份请补录")
+          : "";
+    const bound = isEdit && isHertzBeatBound(this.editingDevice?.hertzbeat);
     const identityLocked = this.saving || bound;
     const monitorTargetChanged = bound && (
       this.monitorHost.trim() !== this.initialMonitorOverrides.host.trim()
@@ -645,15 +690,15 @@ export class NetworkDevicesPage extends LitElement {
         <section class="device-form-section">
           <div class="section-heading">
             <h3>SNMP 监控</h3>
-            <span>${this.editingId ? "凭据全部留空保留现有配置；修改凭据或切换版本需完整填写" : "协议版本与厂商无关，用于只读指标采集"}</span>
+            <span>${snmpHeadingHint}</span>
           </div>
           <div class="device-form-row"><app-form-field label="SNMP 版本" .inline=${true}><select class="field" .value=${String(this.form.snmpVersion)} @change=${(e: Event) => this.updateForm("snmpVersion", Number((e.target as HTMLSelectElement).value) as 2 | 3)}><option value="2">SNMPv2c</option><option value="3">SNMPv3</option></select></app-form-field>
-          ${this.form.snmpVersion === 2 ? html`<app-form-field label="Community" required .inline=${true}><input class="field" autocomplete="off" type="password" .value=${this.form.community} @input=${(e: Event) => this.updateForm("community", (e.target as HTMLInputElement).value)}></app-form-field>` : html`<app-form-field label="SNMPv3 用户名" required .inline=${true}><input class="field" autocomplete="off" .value=${this.form.username} @input=${(e: Event) => this.updateForm("username", (e.target as HTMLInputElement).value)}></app-form-field>`}</div>
+          ${this.form.snmpVersion === 2 ? html`<app-form-field label="Community" required .inline=${true}><input class="field" autocomplete="off" type="password" placeholder=${snmpCommunityPlaceholder} .value=${this.form.community} @input=${(e: Event) => this.updateForm("community", (e.target as HTMLInputElement).value)}></app-form-field>` : html`<app-form-field label="SNMPv3 用户名" required .inline=${true}><input class="field" autocomplete="off" placeholder=${isEdit && hasSnmpCredential === false ? "尚未保存，请补录" : isEdit ? "留空沿用" : ""} .value=${this.form.username} @input=${(e: Event) => this.updateForm("username", (e.target as HTMLInputElement).value)}></app-form-field>`}</div>
           ${this.form.snmpVersion === 3 ? html`<div class="device-form-row"><app-form-field label="安全级别" .inline=${true}><select class="field" .value=${this.form.securityLevel} @change=${(e: Event) => this.updateForm("securityLevel", (e.target as HTMLSelectElement).value as DeviceForm["securityLevel"])}><option value="authPriv">authPriv</option><option value="authNoPriv">authNoPriv</option><option value="noAuthNoPriv">noAuthNoPriv</option></select></app-form-field>
           <app-form-field label="认证协议" .inline=${true}><select class="field" .value=${this.form.authProtocol} @change=${(e: Event) => this.updateForm("authProtocol", (e.target as HTMLSelectElement).value as DeviceForm["authProtocol"])}><option value="SHA">SHA</option><option value="MD5">MD5</option></select></app-form-field></div>
           <div class="device-form-row"><app-form-field label="隐私协议" .inline=${true}><select class="field" aria-label="隐私协议" .value=${this.form.privacyProtocol} @change=${(e: Event) => this.updateForm("privacyProtocol", (e.target as HTMLSelectElement).value as DeviceForm["privacyProtocol"])}><option value="AES">AES</option><option value="DES">DES</option></select></app-form-field>
-          <app-form-field label="认证密钥" .inline=${true}><input class="field" type="password" autocomplete="new-password" .value=${this.form.authSecret} @input=${(e: Event) => this.updateForm("authSecret", (e.target as HTMLInputElement).value)}></app-form-field></div>
-          <div class="device-form-row"><app-form-field label="隐私密钥" .inline=${true}><input class="field" type="password" autocomplete="new-password" .value=${this.form.privacySecret} @input=${(e: Event) => this.updateForm("privacySecret", (e.target as HTMLInputElement).value)}></app-form-field></div>` : nothing}
+          <app-form-field label="认证密钥" .inline=${true}><input class="field" type="password" autocomplete="new-password" placeholder=${snmpV3SecretPlaceholder} .value=${this.form.authSecret} @input=${(e: Event) => this.updateForm("authSecret", (e.target as HTMLInputElement).value)}></app-form-field></div>
+          <div class="device-form-row"><app-form-field label="隐私密钥" .inline=${true}><input class="field" type="password" autocomplete="new-password" placeholder=${snmpV3SecretPlaceholder} .value=${this.form.privacySecret} @input=${(e: Event) => this.updateForm("privacySecret", (e.target as HTMLInputElement).value)}></app-form-field></div>` : nothing}
           ${ciscoUnsupportedSnmp ? html`<p class="hb-note hb-note--warn">提示：当前 HertzBeat <code>snmp_if_mib</code> 模板仅支持 Cisco SNMPv3 <code>authPriv</code>（SHA/AES），其他组合将仅在 Slide 本地保存，不会自动创建监控任务。</p>` : nothing}
         </section>
         ${bound ? html`<p class="hb-note">该设备已关联 HertzBeat 监控任务${this.editingDevice?.hertzbeat?.monitorId ? `（#${this.editingDevice.hertzbeat.monitorId}）` : ''}，主机、厂商与 SNMP 端口已锁定；如需变更目标请删除后重建。</p>` : nothing}
@@ -669,7 +714,7 @@ export class NetworkDevicesPage extends LitElement {
         <section class="device-form-section device-form-section--ssh credential-section">
           <div class="section-heading">
             <h3 tabindex="-1">SSH 凭据</h3>
-            <span>监控可选；加密配置备份需要填写</span>
+            <span>${sshHeadingHint}</span>
           </div>
           ${this.form.sshCredentialType === "key" ? html`
             <app-form-field label="SSH 主机身份策略"><select class="field" aria-label="SSH 主机身份策略" .value=${this.form.sshTrustMode || "pending"} @change=${(e: Event) => this.updateForm("sshTrustMode", (e.target as HTMLSelectElement).value)}>
@@ -684,11 +729,12 @@ export class NetworkDevicesPage extends LitElement {
             <textarea id="network-device-ssh-private-key" class="field ssh-private-key" rows="5" wrap="off"
               style=${this.showSshPrivateKey ? "-webkit-text-security:none" : "-webkit-text-security:disc"}
               autocomplete="off" autocapitalize="off" spellcheck="false"
+              placeholder=${sshSecretPlaceholder}
               .value=${this.form.sshCredentialValue}
               @input=${(e: Event) => this.updateForm("sshCredentialValue", (e.target as HTMLTextAreaElement).value)}></textarea>
             <button class="btn btn-ghost" type="button" aria-controls="network-device-ssh-private-key" aria-pressed=${String(this.showSshPrivateKey)}
               @click=${() => { this.showSshPrivateKey = !this.showSshPrivateKey; }}>${this.showSshPrivateKey ? "隐藏私钥" : "显示私钥"}</button>
-          ` : html`<input class="field" type="password" autocomplete="new-password" .value=${this.form.sshCredentialValue} @input=${(e: Event) => this.updateForm("sshCredentialValue", (e.target as HTMLInputElement).value)}>`}</app-form-field></div>
+          ` : html`<input class="field" type="password" autocomplete="new-password" placeholder=${sshSecretPlaceholder} .value=${this.form.sshCredentialValue} @input=${(e: Event) => this.updateForm("sshCredentialValue", (e.target as HTMLInputElement).value)}>`}</app-form-field></div>
         </section>
         ${this.formError ? html`<div class="form-error" role="alert">${this.formError}</div>` : nothing}
       </div>

@@ -57,7 +57,19 @@ interface ServerRow {
   ssh_trust_mode?: string | null;
   environment?: string | null;
   related_instance_count?: number;
+  hasCredential?: boolean;
+  credentialUsable?: boolean;
   hertzbeat?: HertzBeatResourceSummary;
+}
+
+type EditCredentialState = "saved" | "unusable" | "unsaved";
+
+function resolveEditCredentialState(
+  server: Pick<ServerRow, "hasCredential" | "credentialUsable"> | null | undefined,
+): EditCredentialState {
+  if (server?.hasCredential === false) return "unsaved";
+  if (server?.hasCredential === true && server?.credentialUsable === false) return "unusable";
+  return "saved";
 }
 
 interface ServerFormData {
@@ -484,14 +496,23 @@ export class ServersPage extends LitElement {
     this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     // Fetch detail to get credential_username (stripped from list response)
     let credentialUsername = "";
+    let hasCredential = server.hasCredential;
+    let credentialUsable = server.credentialUsable;
     try {
       const res = await authFetch(`/api/servers/${server.id}`);
       if (res.ok) {
         const detail = await res.json();
         credentialUsername = detail.credential_username || "";
+        if (typeof detail.hasCredential === "boolean") hasCredential = detail.hasCredential;
+        if (typeof detail.credentialUsable === "boolean") credentialUsable = detail.credentialUsable;
       }
     } catch { /* fall back to empty */ }
     if (request !== this.editorRequest || this._editingId !== server.id) return;
+    this._editingServer = {
+      ...server,
+      ...(hasCredential !== undefined ? { hasCredential } : {}),
+      ...(credentialUsable !== undefined ? { credentialUsable } : {}),
+    };
 
     const originalOsType = server.os_type ?? "";
     const recognized = canonicalOsKey(originalOsType);
@@ -1000,8 +1021,58 @@ export class ServersPage extends LitElement {
     if (!this._showDialog) return nothing;
 
     const title = this._editingId ? "编辑服务器" : "添加服务器";
+    const isEdit = this._editingId !== null;
+    const isPassword = this._form.credential_type === "password";
+    const baseCredentialLabel = isPassword ? "SSH 密码" : "SSH 私钥";
+    const rawCredentialState = isEdit ? resolveEditCredentialState(this._editingServer) : null;
+    const credentialTypeSwitched = isEdit
+      && this._editingServer !== null
+      && this._form.credential_type !== this._editingServer.credential_type;
+    const credentialLabel = !isEdit
+      ? baseCredentialLabel
+      : credentialTypeSwitched
+        ? `${baseCredentialLabel}（需重新录入）`
+        : rawCredentialState === "unusable"
+          ? `${baseCredentialLabel}（已存凭据不可用）`
+          : rawCredentialState === "unsaved"
+            ? `${baseCredentialLabel}（尚未保存）`
+            : `${baseCredentialLabel}（已保存，留空沿用）`;
+    const credentialPlaceholder = !isEdit
+      ? (isPassword ? "请输入 SSH 密码" : "请输入 SSH 私钥")
+      : credentialTypeSwitched
+        ? (isPassword ? "已切换为密码认证，请输入新的 SSH 密码" : "已切换为私钥认证，请输入新的 SSH 私钥")
+        : rawCredentialState === "unusable"
+          ? "已存凭据不可解密/待轮换，请重新输入并保存"
+          : rawCredentialState === "unsaved"
+            ? (isPassword ? "尚未保存凭据，请补录" : "尚未保存私钥，请补录")
+            : (isPassword ? "已保存凭据，留空沿用" : "已保存私钥，留空沿用");
+    const credentialHint = !isEdit
+      ? "凭据将加密存储"
+      : !credentialTypeSwitched && rawCredentialState === "saved"
+        ? `当前已保存${baseCredentialLabel}，留空将沿用原凭据；输入新值将覆盖保存（加密存储）`
+        : "凭据将加密存储";
+    const credentialWarningNote = !isEdit
+      ? ""
+      : credentialTypeSwitched
+        ? (rawCredentialState === "saved"
+          ? `已切换 SSH 认证方式，不能沿用原凭据，请输入新的${baseCredentialLabel}并保存。`
+          : rawCredentialState === "unusable"
+            ? `原凭据不可用且已切换 SSH 认证方式，请输入新的${baseCredentialLabel}并保存。`
+            : `尚未保存凭据且已切换 SSH 认证方式，请补录新的${baseCredentialLabel}并保存。`)
+        : rawCredentialState === "unusable"
+          ? "已存凭据不可解密/待轮换，请重新输入并保存；留空将保持不可用状态。"
+          : rawCredentialState === "unsaved"
+            ? "尚未保存凭据，请补录（留空将保持为空，不影响已保存的本地配置但无法直连/同步）。"
+            : "";
+    const credentialWarningState = !isEdit
+      ? ""
+      : credentialTypeSwitched
+        ? "switched"
+        : rawCredentialState === "unusable" || rawCredentialState === "unsaved"
+          ? rawCredentialState
+          : "";
     const originalOs = this._editOriginalOs;
-    const bound = this._editingId !== null && isHertzBeatBound(this._editingServer?.hertzbeat);
+    const bound = isEdit && isHertzBeatBound(this._editingServer?.hertzbeat);
     const identityLocked = this._isSubmitting || bound;
     const monitorTargetChanged = bound && (
       this.monitorHost.trim() !== this.initialMonitorOverrides.host.trim()
@@ -1081,19 +1152,22 @@ export class ServersPage extends LitElement {
           </app-form-field>
 
           <app-form-field
-            label=${this._form.credential_type === "password" ? "SSH 密码" : "SSH 私钥"}
-            hint="凭据将使用 AES-256-CBC 加密存储"
-            .required=${!this._editingId}
+            label=${credentialLabel}
+            hint=${credentialHint}
+            .required=${!isEdit || credentialTypeSwitched}
             .inline=${true}>
-            ${this._form.credential_type === "password"
-              ? html`<input class="form-input" type="password" autocomplete="new-password"
+            ${isPassword
+              ? html`<input name="credential_value" class="form-input" type="password" autocomplete="new-password"
                   .value=${this._form.credential_value}
                   @input=${(e: any) => this._updateForm("credential_value", e.target.value)}
-                  placeholder=${this._editingId ? "留空表示不修改" : ""} />`
-              : html`<textarea class="form-textarea" .value=${this._form.credential_value}
+                  placeholder=${credentialPlaceholder} />`
+              : html`<textarea name="credential_value" class="form-textarea" .value=${this._form.credential_value}
                   @input=${(e: any) => this._updateForm("credential_value", e.target.value)}
-                  placeholder=${this._editingId ? "留空表示不修改" : ""} rows="4"></textarea>`
+                  placeholder=${credentialPlaceholder} rows="4"></textarea>`
             }
+            ${credentialWarningNote
+              ? html`<p class="monitor-note monitor-note--warn" role="note" data-credential-state=${credentialWarningState}>${credentialWarningNote}</p>`
+              : nothing}
           </app-form-field>
 
           ${this._form.credential_type === "key" ? html`<p class="monitor-note monitor-note--warn">提示：HertzBeat 暂不支持自动推送 SSH 私钥认证，该服务器将仅在 Slide 本地保存用于按需诊断。</p>` : nothing}

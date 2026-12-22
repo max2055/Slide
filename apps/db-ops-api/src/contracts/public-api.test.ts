@@ -76,12 +76,15 @@ describe('generated public API contract', () => {
       database_name: 'slide', health_status: 'healthy', health_score: 100, status: 'active',
       created_at: '2026-07-23T00:00:00.000Z', password_encrypted: 'ciphertext',
     });
+    expect(dto).toMatchObject({ hasCredential: true, credentialUsable: false });
     expect(Value.Check(DatabaseInstanceSchema, dto)).toBe(true);
+    expect(Value.Check(DatabaseInstanceSchema, { ...dto, credentialUsable: true })).toBe(true);
+    expect(Value.Check(DatabaseInstanceSchema, { ...dto, credentialUsable: 'yes' })).toBe(false);
     expect(Value.Check(DatabaseInstanceSchema, { ...dto, hasCredential: undefined })).toBe(false);
     expect(dto).not.toHaveProperty('password_encrypted');
   });
 
-  it('accepts persisted error health status in the Fastify instance response contract', async () => {
+  it('accepts persisted error health status and serializes credentialUsable in the Fastify instance response contract', async () => {
     const dto = publicInstanceDto({
       id: 2, name: 'broken', db_type: 'mysql', host: '127.0.0.1', port: 3306,
       database_name: 'slide', health_status: 'error', health_score: 0, status: 'error',
@@ -94,6 +97,7 @@ describe('generated public API contract', () => {
     const response = await app.inject({ method: 'GET', url: '/' });
     await app.close();
     expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ hasCredential: true, credentialUsable: false });
   });
 
   it('generates deterministic documented operations and frontend types', () => {
@@ -250,6 +254,7 @@ describe('generated public API contract', () => {
     expect(document.paths['/api/health/ready'].get.responses['503']).toBeDefined();
     expect(buildClientTypes()).toContain('export interface InfrastructureReadiness { ready: boolean; }');
     expect(buildClientTypes()).toContain('export interface DatabaseInstance');
+    expect(buildClientTypes()).toContain('credentialUsable?: boolean;');
     expect(buildClientTypes()).toContain("health_status: 'healthy' | 'warning' | 'critical' | 'unknown' | 'error';");
     expect(buildClientTypes()).toContain("lifecycle_state: 'available' | 'deleting' | 'deleted';");
     expect(document.paths['/api/database/instances/{id}'].delete.responses['503'].content['application/json'].schema.$ref).toBe('#/components/schemas/ErrorResponse');
