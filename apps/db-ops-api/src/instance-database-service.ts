@@ -1,6 +1,19 @@
 import { databaseService } from './database-service.js';
 import { isManagedMysqlEndpoint } from './monitoring/hertzbeat/database-snapshots.js';
 import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from './monitoring/hertzbeat/app-profiles.js';
+import {
+  isDatabaseIdentityChanged,
+  normalizeNullableDatabaseName,
+} from './monitoring/hertzbeat/database-identity.js';
+export {
+  isDatabaseIdentityChanged,
+  normalizeDatabaseHostIdentity,
+  normalizeDatabaseNameIdentity,
+  normalizeDatabasePortIdentity,
+  normalizeDatabaseTypeIdentity,
+  normalizeNullableDatabaseName,
+  type DatabaseIdentityFields,
+} from './monitoring/hertzbeat/database-identity.js';
 import { instanceRemovalService } from './resources/instance-removal-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 /**
@@ -581,7 +594,7 @@ class InstanceDatabaseService {
     port: number;
     username: string;
     password?: string | null;
-    database_name?: string;
+    database_name?: string | null;
     max_connections?: number;
     connection_timeout_ms?: number;
     description?: string;
@@ -599,7 +612,7 @@ class InstanceDatabaseService {
         return { success: false, error: 'MANAGED_MONITOR_TARGET_CONFLICT' };
       }
       assertCreatableDatabaseType(data.db_type);
-      const databaseName = data.database_name || null;
+      const databaseName = normalizeNullableDatabaseName(data.database_name);
       if (await this.findNameEnvironmentConflict(pool, data.name, data.environment)) {
         return { success: false, error: NAME_ENVIRONMENT_CONFLICT };
       }
@@ -657,7 +670,7 @@ class InstanceDatabaseService {
         environment: data.environment,
         host: data.host,
         port: Number(data.port),
-        databaseName: data.database_name || null,
+        databaseName: normalizeNullableDatabaseName(data.database_name),
         includeInstanceId: true,
       });
       if (conflict) return conflict;
@@ -677,7 +690,7 @@ class InstanceDatabaseService {
       port?: number;
       username?: string;
       password?: string | null;
-      database_name?: string;
+      database_name?: string | null;
       max_connections?: number;
       connection_timeout_ms?: number;
       description?: string;
@@ -712,18 +725,24 @@ class InstanceDatabaseService {
         current = await this.getInstanceById(id);
       }
       if (!current) return { success: false, error: '实例不存在' };
-      const nextHost = data.host ?? current.host;
-      const nextPort = Number(data.port ?? current.port);
-      const nextDatabaseName = data.database_name !== undefined ? (data.database_name || null) : current.database_name;
-      const identityChanged = nextHost !== current.host || nextPort !== current.port
-        || nextDatabaseName !== current.database_name
-        || (data.db_type !== undefined && data.db_type !== current.db_type);
+      const identityChanged = isDatabaseIdentityChanged(current, data);
       if (identityChanged && (
         (current.hertzbeat_sync_status !== undefined && current.hertzbeat_sync_status !== 'none')
-        || (!executor && current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, current.port))
+        || (!executor && current.db_type === 'mysql' && await isManagedMysqlEndpoint(current.host, Number(current.port)))
       )) {
         return { success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
       }
+      const currentDatabaseName = normalizeNullableDatabaseName(current.database_name);
+      const hostChanged = data.host !== undefined && isDatabaseIdentityChanged(current, { host: data.host });
+      const portChanged = data.port !== undefined && isDatabaseIdentityChanged(current, { port: data.port });
+      const dbTypeChanged = data.db_type !== undefined && isDatabaseIdentityChanged(current, { db_type: data.db_type });
+      const dbNameChanged = data.database_name !== undefined && isDatabaseIdentityChanged(current, { database_name: data.database_name });
+      const nextHost = hostChanged ? (data.host ?? current.host) : current.host;
+      const nextPort = portChanged ? Number(data.port ?? current.port) : Number(current.port);
+      const nextDbType = dbTypeChanged ? (data.db_type ?? current.db_type) : current.db_type;
+      const nextDatabaseName = data.database_name !== undefined
+        ? (dbNameChanged ? normalizeNullableDatabaseName(data.database_name) : currentDatabaseName)
+        : currentDatabaseName;
       identity = {
         name: data.name ?? current.name,
         environment: data.environment ?? current.environment,
@@ -734,9 +753,9 @@ class InstanceDatabaseService {
       await authorizeDatabaseTarget({
         host: nextHost,
         port: nextPort,
-        dbType: data.db_type ?? current.db_type,
+        dbType: nextDbType,
       });
-      if (data.db_type !== undefined) assertCreatableDatabaseType(data.db_type);
+      if (data.db_type !== undefined) assertCreatableDatabaseType(nextDbType);
       if (data.name !== undefined || data.environment !== undefined) {
         const nameTaken = await this.findNameEnvironmentConflict(pool, identity.name, identity.environment, id);
         if (nameTaken) return { success: false, error: NAME_ENVIRONMENT_CONFLICT };
@@ -754,11 +773,11 @@ class InstanceDatabaseService {
       }
       if (data.host !== undefined) {
         updates.push('host = ?');
-        values.push(data.host);
+        values.push(nextHost);
       }
       if (data.port !== undefined) {
         updates.push('port = ?');
-        values.push(data.port);
+        values.push(nextPort);
       }
       if (data.username !== undefined) {
         updates.push('username = ?');
@@ -774,7 +793,7 @@ class InstanceDatabaseService {
       }
       if (data.database_name !== undefined) {
         updates.push('database_name = ?');
-        values.push(data.database_name);
+        values.push(nextDatabaseName);
       }
       if (data.max_connections !== undefined) {
         updates.push('max_connections = ?');
@@ -798,7 +817,7 @@ class InstanceDatabaseService {
       }
       if (data.db_type !== undefined) {
         updates.push('db_type = ?');
-        values.push(data.db_type);
+        values.push(nextDbType);
       }
 
       if (updates.length === 0) {

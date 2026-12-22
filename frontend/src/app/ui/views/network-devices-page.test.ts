@@ -314,4 +314,43 @@ describe('network device port editing', () => {
     const write = authFetch.mock.calls.find(([, init]) => init?.method === 'PUT');
     expect(JSON.parse(write?.[1].body)).toMatchObject({ snmpPort: Number(value), sshPort: Number(value) });
   });
+
+  it('omits locked host, vendor, and snmpPort when editing a HertzBeat-bound network device (#1254)', async () => {
+    authFetch.mockImplementation(async (_url: string, init?: RequestInit) => response(init?.method === 'PUT' ? { id: 9 } : []));
+    const element = document.createElement('network-devices-page') as any;
+    document.body.append(element);
+    await settle(element);
+    element.openEdit({
+      id: 9,
+      name: 'core-sw',
+      host: '192.0.2.90',
+      snmp_port: 161,
+      ssh_port: 22,
+      vendor: 'huawei',
+      snmpVersion: 2,
+      collection_enabled: true,
+      hertzbeat: {
+        monitorId: 305,
+        app: 'huawei_switch',
+        syncStatus: 'synced',
+        ownership: 'managed',
+        collectionInterval: 60,
+        monitorHost: null,
+        monitorPort: null,
+        lastError: null,
+      },
+    });
+    await settle(element);
+    element.updateForm('name', 'core-sw-renamed');
+    element.monitorInterval = '120';
+    await element.saveDevice();
+
+    const write = authFetch.mock.calls.find(([url, init]) => url === '/api/network-devices/9' && init?.method === 'PUT');
+    expect(write).toBeTruthy();
+    const body = JSON.parse(write?.[1].body);
+    expect(body).toMatchObject({ name: 'core-sw-renamed', sshPort: 22, hertzbeat_collection_interval: 120 });
+    expect(body).not.toHaveProperty('host');
+    expect(body).not.toHaveProperty('vendor');
+    expect(body).not.toHaveProperty('snmpPort');
+  });
 });

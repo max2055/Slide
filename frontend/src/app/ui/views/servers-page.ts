@@ -605,6 +605,7 @@ export class ServersPage extends LitElement {
     this._isSubmitting = true;
     try {
       const isEdit = this._editingId !== null;
+      const bound = isEdit && isHertzBeatBound(this._editingServer?.hertzbeat);
       const url = isEdit ? `/api/servers/${this._editingId}` : "/api/servers";
       const body: Record<string, unknown> = {
         ...this._form,
@@ -612,6 +613,10 @@ export class ServersPage extends LitElement {
       };
       if (this._form.credential_type === "password") delete body.ssh_trust_mode;
       if (isEdit) {
+        if (bound) {
+          delete body.host;
+          delete body.port;
+        }
         if (!body.credential_value) delete body.credential_value;
         if (!body.credential_username || (!body.credential_value
           && body.credential_username === this._editOriginalCredentialUsername)) {

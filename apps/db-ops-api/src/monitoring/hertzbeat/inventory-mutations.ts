@@ -22,6 +22,7 @@ import {
   type ServerSshSessionTarget,
 } from '../../server-database-service.js';
 import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from './app-profiles.js';
+import { isDatabaseIdentityChanged } from './database-identity.js';
 import { databaseMonitoringOnly, isManagedMysqlEndpoint } from './database-snapshots.js';
 import {
   extractMonitorOverrides,
@@ -491,12 +492,10 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
         const current = typeof instances.getPublicConnectionMetadata === 'function'
           ? await instances.getPublicConnectionMetadata(input.id)
           : before;
-        if (!current || identityFields.some((key) =>
-          stripped[key] !== undefined && String(stripped[key] ?? '') !== String((current as any)[key] ?? ''))) {
+        if (!current || isDatabaseIdentityChanged(current, stripped)) {
           return { success: false, statusCode: 409, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
         }
-      } else if (before && !priorSyncNone && identityFields.some((key) =>
-        stripped[key] !== undefined && String(stripped[key] ?? '') !== String((before as any)[key] ?? ''))) {
+      } else if (before && !priorSyncNone && isDatabaseIdentityChanged(before, stripped)) {
         return { success: false, statusCode: 409, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
       }
     }
@@ -521,22 +520,19 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     }
 
     const hasDataFields = Object.keys(stripped).length > 0;
-    const connectionFieldChanged = Boolean(input.credentialRef)
-      || ['host', 'port', 'username', 'password', 'database_name', 'db_type'].some((key) =>
-        Object.prototype.hasOwnProperty.call(stripped, key),
-      );
+    const identityActuallyChanged = before ? isDatabaseIdentityChanged(before, stripped) : identityRequested;
+    const usernameActuallyChanged = stripped.username !== undefined
+      && (!before || String(stripped.username) !== String(before.username ?? ''));
     const credentialsChanged = Boolean(input.credentialRef)
       || (typeof stripped.password === 'string' && stripped.password.trim().length > 0);
+    const connectionFieldChanged = credentialsChanged || identityActuallyChanged || usernameActuallyChanged;
 
     if (input.credentialRef) {
       // If identity fields changed on a MySQL instance, verify managed-MySQL
       // lock outside the transaction (updateInstance skips isManagedMysqlEndpoint
       // when invoked with an external transaction executor).
       if (identityRequested && before?.db_type === 'mysql') {
-        const identityChanged = identityFields.some((key) =>
-          stripped[key] !== undefined && String(stripped[key] ?? '') !== String((before as any)[key] ?? ''),
-        );
-        if (identityChanged && await getManagedMysqlCheck()(before.host, Number(before.port))) {
+        if (identityActuallyChanged && await getManagedMysqlCheck()(before.host, Number(before.port))) {
           return { success: false, statusCode: 409, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };
         }
       }
@@ -625,9 +621,8 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
 
     const monitorRelevantChanged = credentialsChanged
       || overrides.hasOverrideChange
-      || ['host', 'port', 'username', 'database_name', 'db_type'].some((key) =>
-        Object.prototype.hasOwnProperty.call(stripped, key),
-      );
+      || identityActuallyChanged
+      || usernameActuallyChanged;
 
     const inventory = getInventory();
     const sync = priorSyncNone && credentialsChanged && typeof inventory.syncInstanceCreate === 'function'

@@ -101,7 +101,12 @@ vi.mock('./monitoring/hertzbeat/database-snapshots.js', async importOriginal => 
 }));
 
 import { isManagedMysqlEndpoint } from './monitoring/hertzbeat/database-snapshots.js';
-import { instanceDatabaseService } from './instance-database-service.js';
+import {
+  instanceDatabaseService,
+  isDatabaseIdentityChanged,
+  normalizeDatabaseNameIdentity,
+  normalizeNullableDatabaseName,
+} from './instance-database-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 
 const validConfig = {
@@ -945,5 +950,297 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
 
     expect(result).toEqual({ success: false, message: '连接失败：用户名或密码错误' });
     expect(closePool).toHaveBeenCalledWith(0);
+  });
+});
+
+describe('managed monitor identity lock and database_name normalization (#1254)', () => {
+  function createStatefulInstancePool(initialRow?: Record<string, unknown>) {
+    const rows = new Map<number, Record<string, unknown>>();
+    let nextId = 100;
+    if (initialRow) {
+      rows.set(Number(initialRow.id), { ...initialRow });
+    }
+    const updateCalls: Array<{ sql: string; values: unknown[] }> = [];
+
+    const execute = vi.fn(async (sql: string, params: unknown[] = []) => {
+      const compact = sql.replace(/\s+/g, ' ').trim();
+      if (compact.startsWith('SELECT id FROM database_instances WHERE name = ?')) {
+        return [[], undefined];
+      }
+      if (compact.includes("lifecycle_state <> 'deleted'") && compact.startsWith('SELECT id, name, lifecycle_state')) {
+        return [[], undefined];
+      }
+      if (compact.startsWith('INSERT INTO database_instances')) {
+        const id = nextId++;
+        rows.set(id, {
+          id,
+          name: params[0],
+          environment: params[1],
+          db_type: params[2],
+          host: params[3],
+          port: params[4],
+          username: params[5],
+          password_encrypted: params[6],
+          health_score: params[7],
+          health_status: params[8],
+          database_name: params[9],
+          max_connections: params[10],
+          connection_timeout_ms: params[11],
+          tags: params[12],
+          description: params[13],
+          created_by: params[14],
+          status: 'active',
+          lifecycle_state: 'available',
+          hertzbeat_sync_status: 'none',
+          hertzbeat_monitor_id: null,
+        });
+        return [{ insertId: id, affectedRows: 1 }, undefined];
+      }
+      if (compact.startsWith('SELECT') && compact.includes('FROM database_instances') && compact.includes('WHERE id = ?')) {
+        const row = rows.get(Number(params[0]));
+        return [row ? [{ ...row }] : [], undefined];
+      }
+      if (compact.startsWith('UPDATE database_instances SET ')) {
+        updateCalls.push({ sql: compact, values: [...params] });
+        const id = Number(params[params.length - 1]);
+        const row = rows.get(id);
+        if (!row) return [{ affectedRows: 0 }, undefined];
+        const setClause = compact.slice('UPDATE database_instances SET '.length, compact.indexOf(' WHERE '));
+        const columns = setClause.split(',').map((part) => part.trim().split('=')[0].trim());
+        columns.forEach((col, index) => {
+          row[col] = params[index];
+        });
+        return [{ affectedRows: 1 }, undefined];
+      }
+      throw new Error(`unexpected SQL in stateful test pool: ${compact}`);
+    });
+
+    return { pool: { execute }, rows, updateCalls };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('Scenario 1: empty database_name create without credential -> first UPDATE adds credential & binds -> second edit of name/description never triggers MANAGED_MONITOR_IDENTITY_LOCKED', async () => {
+    const { pool, rows } = createStatefulInstancePool();
+    mocks.getPool.mockReturnValue(pool);
+
+    // 1. Create with empty password and empty database_name -> stored as NULL
+    const created = await instanceDatabaseService.createInstance({
+      name: 'test-db-sync',
+      environment: 'development',
+      db_type: 'mysql',
+      host: '192.0.2.200',
+      port: 3306,
+      username: 'ops',
+      password: '',
+      database_name: '',
+    });
+    expect(created).toEqual({ success: true, instanceId: 100 });
+    expect(rows.get(100)?.database_name).toBeNull();
+
+    const fixturePass = ['fixture', 'pass', 'value'].join('-');
+    // 2. First edit supplies credential while form still passes database_name: "" -> must persist NULL (never "")
+    const firstUpdate = await instanceDatabaseService.updateInstance(100, {
+      name: 'test-db-sync',
+      environment: 'development',
+      db_type: 'mysql',
+      host: '192.0.2.200',
+      port: 3306,
+      username: 'ops',
+      password: fixturePass,
+      database_name: '',
+      description: '',
+    });
+    expect(firstUpdate).toEqual({ success: true });
+    expect(rows.get(100)?.database_name).toBeNull();
+
+    // Simulate HertzBeat binding completing after first credential update
+    rows.get(100)!.hertzbeat_sync_status = 'synced';
+    rows.get(100)!.hertzbeat_monitor_id = 701;
+
+    // 3. Second edit changes only name (even if legacy client still sends database_name: "")
+    const secondUpdate = await instanceDatabaseService.updateInstance(100, {
+      name: 'test-db-sync-renamed',
+      db_type: 'mysql',
+      host: '192.0.2.200',
+      port: 3306,
+      database_name: '',
+    });
+    expect(secondUpdate).toEqual({ success: true });
+    expect(rows.get(100)?.name).toBe('test-db-sync-renamed');
+    expect(rows.get(100)?.database_name).toBeNull();
+
+    // 4. Third edit omits locked identity fields altogether (new frontend behavior)
+    const thirdUpdate = await instanceDatabaseService.updateInstance(100, {
+      name: 'test-db-sync-v3',
+      description: 'updated description',
+    });
+    expect(thirdUpdate).toEqual({ success: true });
+    expect(rows.get(100)?.name).toBe('test-db-sync-v3');
+    expect(rows.get(100)?.description).toBe('updated description');
+  });
+
+  it('handles pre-existing legacy rows with database_name = "" smoothly and self-heals to NULL on write', async () => {
+    const { pool, rows } = createStatefulInstancePool({
+      id: 101,
+      name: 'legacy-empty-db',
+      environment: 'production',
+      db_type: 'mysql',
+      host: '192.0.2.201',
+      port: 3306,
+      username: 'ops',
+      password_encrypted: 'encrypted:secret',
+      database_name: '',
+      status: 'active',
+      lifecycle_state: 'available',
+      hertzbeat_sync_status: 'synced',
+      hertzbeat_monitor_id: 702,
+    });
+    mocks.getPool.mockReturnValue(pool);
+
+    // Omitting database_name on legacy '' row succeeds
+    await expect(instanceDatabaseService.updateInstance(101, { name: 'legacy-renamed' }))
+      .resolves.toEqual({ success: true });
+
+    // Passing database_name: '' or null or whitespace-only also succeeds and heals '' -> null
+    for (const emptyDb of ['', null, '   ']) {
+      rows.get(101)!.database_name = '';
+      const res = await instanceDatabaseService.updateInstance(101, {
+        name: 'legacy-healed',
+        host: '192.0.2.201',
+        port: 3306,
+        db_type: 'mysql',
+        database_name: emptyDb,
+      });
+      expect(res).toEqual({ success: true });
+      expect(rows.get(101)?.database_name).toBeNull();
+    }
+  });
+
+  it('Scenario 2: create WITH credential & immediate bind -> consecutive edits of non-identity fields succeed without corrupting NULL', async () => {
+    const { pool, rows } = createStatefulInstancePool();
+    mocks.getPool.mockReturnValue(pool);
+
+    const fixturePass = ['fixture', 'pass', 'value'].join('-');
+    const created = await instanceDatabaseService.createInstance({
+      name: 'immediate-bind-db',
+      environment: 'production',
+      db_type: 'mysql',
+      host: '192.0.2.202',
+      port: 3306,
+      username: 'ops',
+      password: fixturePass,
+      database_name: '',
+    });
+    expect(created).toEqual({ success: true, instanceId: 100 });
+    rows.get(100)!.hertzbeat_sync_status = 'synced';
+    rows.get(100)!.hertzbeat_monitor_id = 703;
+
+    // Edit 1 (even with database_name: "" from an older client) must not corrupt NULL to ""
+    await expect(instanceDatabaseService.updateInstance(100, {
+      name: 'immediate-bind-db-1',
+      description: 'first edit',
+      database_name: '',
+    })).resolves.toEqual({ success: true });
+    expect(rows.get(100)?.database_name).toBeNull();
+
+    // Edit 2 must also succeed
+    await expect(instanceDatabaseService.updateInstance(100, {
+      name: 'immediate-bind-db-2',
+      description: 'second edit',
+      database_name: '',
+    })).resolves.toEqual({ success: true });
+    expect(rows.get(100)?.name).toBe('immediate-bind-db-2');
+    expect(rows.get(100)?.database_name).toBeNull();
+  });
+
+  it('Scenario 3: supports non-empty database_name, trimmed whitespace, host/db_type casing, and string vs number port without mutating stored identity', async () => {
+    const { pool, rows } = createStatefulInstancePool({
+      id: 102,
+      name: 'app-pg',
+      environment: 'production',
+      db_type: 'postgresql',
+      host: '2001:db8::204',
+      port: '5432',
+      username: 'pgmon',
+      password_encrypted: 'encrypted:secret',
+      database_name: 'appdb',
+      status: 'active',
+      lifecycle_state: 'available',
+      hertzbeat_sync_status: 'synced',
+      hertzbeat_monitor_id: 704,
+    });
+    mocks.getPool.mockReturnValue(pool);
+
+    const res = await instanceDatabaseService.updateInstance(102, {
+      name: 'app-pg-renamed',
+      host: ' 2001:DB8::204 ',
+      port: ' 5432 ' as unknown as number,
+      db_type: ' PostgreSQL ',
+      database_name: ' appdb ',
+    });
+    expect(res).toEqual({ success: true });
+    expect(rows.get(102)).toMatchObject({
+      name: 'app-pg-renamed',
+      host: '2001:db8::204',
+      port: 5432,
+      db_type: 'postgresql',
+      database_name: 'appdb',
+    });
+  });
+
+  it.each([
+    { label: 'host change', currentDb: 'appdb', patch: { host: '192.0.2.250' } },
+    { label: 'empty host', currentDb: 'appdb', patch: { host: '' } },
+    { label: 'port change', currentDb: 'appdb', patch: { port: 3307 } },
+    { label: 'invalid empty port', currentDb: 'appdb', patch: { port: '' as unknown as number } },
+    { label: 'db_type change', currentDb: 'appdb', patch: { db_type: 'postgresql' } },
+    { label: 'database_name null -> appdb', currentDb: null, patch: { database_name: 'appdb' } },
+    { label: 'database_name legacy "" -> appdb', currentDb: '', patch: { database_name: 'appdb' } },
+    { label: 'database_name appdb -> other', currentDb: 'appdb', patch: { database_name: 'other' } },
+    { label: 'database_name appdb -> null', currentDb: 'appdb', patch: { database_name: null } },
+    { label: 'database_name appdb -> ""', currentDb: 'appdb', patch: { database_name: '' } },
+    { label: 'database_name appdb -> whitespace', currentDb: 'appdb', patch: { database_name: '   ' } },
+    { label: 'database_name case change appdb -> APPDB', currentDb: 'appdb', patch: { database_name: 'APPDB' } },
+  ])('strictly rejects real locked identity mutation ($label) on bound instance with MANAGED_MONITOR_IDENTITY_LOCKED', async ({ currentDb, patch }) => {
+    const { pool, updateCalls } = createStatefulInstancePool({
+      id: 103,
+      name: 'bound-db',
+      environment: 'production',
+      db_type: 'mysql',
+      host: '192.0.2.203',
+      port: 3306,
+      username: 'ops',
+      password_encrypted: 'encrypted:secret',
+      database_name: currentDb,
+      status: 'active',
+      lifecycle_state: 'available',
+      hertzbeat_sync_status: 'synced',
+      hertzbeat_monitor_id: 705,
+    });
+    mocks.getPool.mockReturnValue(pool);
+
+    const res = await instanceDatabaseService.updateInstance(103, patch);
+    expect(res).toEqual({ success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' });
+    expect(updateCalls).toHaveLength(0);
+  });
+
+  it('exposes consistent normalization helpers', () => {
+    expect(normalizeNullableDatabaseName('')).toBeNull();
+    expect(normalizeNullableDatabaseName('   ')).toBeNull();
+    expect(normalizeNullableDatabaseName(null)).toBeNull();
+    expect(normalizeNullableDatabaseName('sales ')).toBe('sales ');
+    expect(normalizeDatabaseNameIdentity('  appdb  ')).toBe('appdb');
+    expect(normalizeDatabaseNameIdentity('   ')).toBeNull();
+    expect(isDatabaseIdentityChanged(
+      { host: 'db.internal.example', port: 3306, db_type: 'mysql', database_name: '' },
+      { host: ' DB.INTERNAL.EXAMPLE ', port: '3306', db_type: ' MYSQL ', database_name: null },
+    )).toBe(false);
+    expect(isDatabaseIdentityChanged(
+      { host: '192.0.2.10', port: 3306, db_type: 'mysql', database_name: 'appdb' },
+      { database_name: 123 },
+    )).toBe(true);
   });
 });
