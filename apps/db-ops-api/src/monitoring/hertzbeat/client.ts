@@ -1,3 +1,9 @@
+import {
+  createHertzBeatPinnedFetch,
+  findHertzBeatOriginPolicyError,
+  type CreateHertzBeatPinnedFetchOptions,
+  type HertzBeatPinnedFetchHandle,
+} from './pinned-fetch.js';
 import { maxHertzBeatResponseBytes, object } from './transport.js';
 
 export type HertzBeatClientAuth =
@@ -8,6 +14,7 @@ export interface HertzBeatClientOptions {
   origin: string;
   auth: HertzBeatClientAuth;
   request?: typeof fetch;
+  pinnedFetchOptions?: Omit<CreateHertzBeatPinnedFetchOptions, 'origin'>;
   now?: () => number;
   timeoutMs?: number;
 }
@@ -175,7 +182,9 @@ export function isSafeHertzBeatAppName(app: unknown): app is string {
 export class HertzBeatClient {
   readonly origin: string;
   private readonly auth: HertzBeatClientAuth;
-  private readonly request: typeof fetch;
+  private readonly customRequest?: typeof fetch;
+  private readonly pinnedFetchOptions?: Omit<CreateHertzBeatPinnedFetchOptions, 'origin'>;
+  private ownedPinnedFetch: HertzBeatPinnedFetchHandle | null = null;
   private readonly now: () => number;
   private readonly timeoutMs: number;
   private readonly writeTimeoutMs: number;
@@ -187,10 +196,22 @@ export class HertzBeatClient {
   constructor(options: HertzBeatClientOptions) {
     this.origin = options.origin;
     this.auth = options.auth;
-    this.request = options.request ?? fetch;
+    this.customRequest = options.request;
+    this.pinnedFetchOptions = options.pinnedFetchOptions;
     this.now = options.now ?? Date.now;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.writeTimeoutMs = options.timeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS;
+  }
+
+  private getRequest(): typeof fetch {
+    if (this.customRequest) return this.customRequest;
+    if (!this.ownedPinnedFetch) {
+      this.ownedPinnedFetch = createHertzBeatPinnedFetch({
+        origin: this.origin,
+        ...this.pinnedFetchOptions,
+      });
+    }
+    return this.ownedPinnedFetch.fetch;
   }
 
   get authMode(): 'password' | 'token' {
@@ -202,6 +223,15 @@ export class HertzBeatClient {
     this.cachedExpiresAt = 0;
   }
 
+  async close(): Promise<void> {
+    this.clearToken();
+    const owned = this.ownedPinnedFetch;
+    this.ownedPinnedFetch = null;
+    if (owned) {
+      await owned.close().catch(() => undefined);
+    }
+  }
+
   /**
    * Check whether deploy/hertzbeat/slide-sso.html is mounted on this HertzBeat origin.
    * Only positive detections are cached so dropping the file into dist/ works immediately.
@@ -209,7 +239,7 @@ export class HertzBeatClient {
   async hasSsoBridge(signal?: AbortSignal): Promise<boolean> {
     if (this.ssoBridgeVerifiedUntil > this.now()) return true;
     try {
-      const response = await this.request(new URL('/slide-sso.html', this.origin), {
+      const response = await this.getRequest()(new URL('/slide-sso.html', this.origin), {
         method: 'GET',
         redirect: 'error',
         signal: combinedSignal(this.timeoutMs, signal),
@@ -238,7 +268,7 @@ export class HertzBeatClient {
   async createSsoSession(signal?: AbortSignal): Promise<HertzBeatResult<HertzBeatSsoSession>> {
     if (this.auth.mode !== 'password') return { kind: 'not_found' };
     try {
-      const response = await this.request(new URL('/api/account/auth/form', this.origin), {
+      const response = await this.getRequest()(new URL('/api/account/auth/form', this.origin), {
         method: 'POST',
         redirect: 'error',
         signal: combinedSignal(this.timeoutMs, signal),
@@ -278,8 +308,9 @@ export class HertzBeatClient {
           },
         },
       };
-    } catch {
-      return { kind: 'upstream_unavailable', reason: 'LOGIN_REQUEST_FAILED' };
+    } catch (error) {
+      const policyError = findHertzBeatOriginPolicyError(error);
+      return { kind: 'upstream_unavailable', reason: policyError?.code ?? 'LOGIN_REQUEST_FAILED' };
     }
   }
 
@@ -361,7 +392,7 @@ export class HertzBeatClient {
           headers['content-type'] = 'application/json';
           init.body = JSON.stringify(options.body);
         }
-        const response = await this.request(url, init);
+        const response = await this.getRequest()(url, init);
         if (response.status === 401) {
           await cancelBody(response);
           if (attempt === 0 && this.auth.mode === 'password') {
@@ -394,8 +425,9 @@ export class HertzBeatClient {
           return { kind: 'upstream_unavailable', reason: `UPSTREAM_CODE_${codeText}` };
         }
         return { kind: 'found', data: parsed.data as T };
-      } catch {
-        return { kind: 'upstream_unavailable', reason: 'REQUEST_FAILED' };
+      } catch (error) {
+        const policyError = findHertzBeatOriginPolicyError(error);
+        return { kind: 'upstream_unavailable', reason: policyError?.code ?? 'REQUEST_FAILED' };
       }
     }
     return { kind: 'auth_failed' };

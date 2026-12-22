@@ -1,3 +1,5 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from '../../auth/actor-context.js';
@@ -380,6 +382,103 @@ describe('HertzBeatConfigService', () => {
     }
     expect(fakeFetch).not.toHaveBeenCalled();
   });
+
+  it('pins testConnection through undici and blocks DNS rebinding without leaking credentials (#1237)', async () => {
+    let hits = 0;
+    let forceClose = false;
+    const server = http.createServer((req, res) => {
+      hits += 1;
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      if (forceClose) headers.connection = 'close';
+      if (req.url === '/api/account/auth/form') {
+        res.writeHead(200, headers);
+        res.end(JSON.stringify({ code: 0, data: { token: 'hb-jwt-1' } }));
+        return;
+      }
+      if (req.url === '/api/summary') {
+        res.writeHead(200, headers);
+        res.end(JSON.stringify({ code: 0, data: { apps: [{ app: 'mysql', size: 4 }] } }));
+        return;
+      }
+      if (req.url === '/api/warehouse/storage/status') {
+        res.writeHead(200, headers);
+        res.end(JSON.stringify({ code: 0, data: { available: true } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      // 1. Happy path through real pinned undici fetch against loopback server
+      const { executor } = createMemoryExecutor();
+      const happySvc = new HertzBeatConfigService(() => executor, () => ({}), Date.now, {
+        selfPorts: [3000, 28888],
+        lookup: async () => [{ address: '127.0.0.1' }],
+      });
+      const fixtureCred = 'fixture-val-happy';
+      const ok = await happySvc.testConnection({
+        apiOrigin: `http://hb.internal:${port}`,
+        authMode: 'password',
+        username: 'admin',
+        password: fixtureCred,
+      });
+      expect(ok).toMatchObject({ ok: true, totalMonitors: 4, appsCount: 1, warehouseAvailable: true });
+      expect(hits).toBe(3);
+
+      // 2. DNS rebinding between authorizeHertzBeatOrigin (1st lookup) and login connect (2nd lookup)
+      hits = 0;
+      let rebindCalls = 0;
+      const rebindCred = 'fixture-val-rebind-1237';
+      const rebindSvc = new HertzBeatConfigService(() => executor, () => ({}), Date.now, {
+        selfPorts: [3000, 28888],
+        lookup: async () => {
+          rebindCalls += 1;
+          return rebindCalls === 1 ? [{ address: '127.0.0.1' }] : [{ address: '169.254.169.254' }];
+        },
+      });
+      let caught: unknown;
+      try {
+        await rebindSvc.testConnection({
+          apiOrigin: `http://rebind.internal:${port}`,
+          authMode: 'password',
+          username: 'admin',
+          password: rebindCred,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(HertzBeatConfigError);
+      expect((caught as HertzBeatConfigError).code).toBe('HERTZBEAT_ORIGIN_DENIED');
+      expect(String(caught)).not.toContain(rebindCred);
+      expect(hits).toBe(0);
+      expect(rebindCalls).toBe(2);
+
+      // 3. DNS rebinding between /api/summary and /api/warehouse/storage/status must NOT degrade to ok: true
+      hits = 0;
+      forceClose = true;
+      let midRebindCalls = 0;
+      const midRebindTok = 'fixture-tok-mid-1237';
+      const midRebindSvc = new HertzBeatConfigService(() => executor, () => ({}), Date.now, {
+        selfPorts: [3000, 28888],
+        lookup: async () => {
+          midRebindCalls += 1;
+          // 1: authorizeHertzBeatOrigin, 2: /api/summary, 3: /api/warehouse/storage/status -> metadata IP
+          return midRebindCalls <= 2 ? [{ address: '127.0.0.1' }] : [{ address: '169.254.169.254' }];
+        },
+      });
+      await expect(midRebindSvc.testConnection({
+        apiOrigin: `http://midrebind.internal:${port}`,
+        authMode: 'token',
+        token: midRebindTok,
+      })).rejects.toThrow('HERTZBEAT_ORIGIN_DENIED');
+      expect(hits).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe('registerHertzBeatConfigRoutes', () => {
@@ -625,5 +724,19 @@ describe('registerHertzBeatConfigRoutes', () => {
       auditSpy.mockRestore();
       await app.close();
     }
+  });
+
+  it('closes runtime dispatchers on Fastify app shutdown (#1237)', async () => {
+    const closeSpy = vi.fn(async () => undefined);
+    const app = Fastify();
+    registerHertzBeatConfigRoutes(
+      app,
+      async () => {},
+      undefined,
+      undefined,
+      { resolve: async () => null, close: closeSpy },
+    );
+    await app.close();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });

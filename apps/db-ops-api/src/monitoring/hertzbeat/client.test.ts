@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -486,5 +488,60 @@ describe('HertzBeatClient', () => {
         last: true,
       },
     });
+  });
+
+  it('defaults to undici pinned fetch when no custom request is injected, blocks rebinding, and closes cleanly (#1237)', async () => {
+    let hits = 0;
+    const server = http.createServer((req, res) => {
+      hits += 1;
+      if (req.url === '/slide-sso.html') {
+        res.writeHead(200, { 'content-type': 'text/html', connection: 'close' });
+        res.end('<!doctype html><!-- slide-hb-sso -->');
+        return;
+      }
+      if (req.url === '/api/account/auth/form') {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify({ code: 0, data: { token: 'jwt-live', role: '["admin"]' } }));
+        return;
+      }
+      if (req.url === '/api/summary') {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify({ code: 0, data: { apps: [{ app: 'mysql', size: 1 }] } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+
+    let allowConnect = true;
+    const secretPw = 'client-secret-pw-1237';
+    const client = new HertzBeatClient({
+      origin: `http://hb.internal:${port}`,
+      auth: { mode: 'password', username: 'admin', password: secretPw },
+      pinnedFetchOptions: {
+        selfPorts: [3000, 28888],
+        lookup: async () => (allowConnect ? [{ address: '127.0.0.1' }] : [{ address: '169.254.169.254' }]),
+      },
+    });
+
+    try {
+      expect(await client.hasSsoBridge()).toBe(true);
+      expect(await client.summary()).toEqual({ kind: 'found', data: { apps: [{ app: 'mysql', size: 1 }] } });
+      expect(hits).toBe(3);
+
+      // Simulate DNS rebinding to cloud metadata IP on subsequent connections.
+      allowConnect = false;
+      const blockedSummary = await client.summary();
+      expect(blockedSummary).toEqual({ kind: 'upstream_unavailable', reason: 'HERTZBEAT_ORIGIN_DENIED' });
+      const blockedSso = await client.createSsoSession();
+      expect(blockedSso).toEqual({ kind: 'upstream_unavailable', reason: 'HERTZBEAT_ORIGIN_DENIED' });
+      expect(JSON.stringify({ blockedSummary, blockedSso })).not.toContain(secretPw);
+      expect(hits).toBe(3);
+    } finally {
+      await client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

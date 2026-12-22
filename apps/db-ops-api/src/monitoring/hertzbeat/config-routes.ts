@@ -49,8 +49,11 @@ export function registerHertzBeatConfigRoutes(
   verifyToken: preHandlerHookHandler,
   service: Pick<HertzBeatConfigService, 'getPublic' | 'save' | 'testConnection'> = hertzBeatConfigService,
   alertRuleBindings: Pick<AlertRuleBindingsService, 'getPublic' | 'save' | 'reset'> = alertRuleBindingsService,
-  runtime: Pick<HertzBeatRuntimeManager, 'resolve'> & Partial<Pick<HertzBeatRuntimeManager, 'inspectConfigState'>> = hertzBeatRuntime,
+  runtime: Pick<HertzBeatRuntimeManager, 'resolve'> & Partial<Pick<HertzBeatRuntimeManager, 'inspectConfigState' | 'close'>> = hertzBeatRuntime,
 ): void {
+  app.addHook('onClose', async () => {
+    await runtime.close?.();
+  });
   app.get(CONFIG_PATH, {
     onRequest: noStore,
     preHandler: [verifyToken, rejectServiceActor, requirePermission('config:view', 'admin:*')],
