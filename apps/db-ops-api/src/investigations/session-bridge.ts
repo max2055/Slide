@@ -74,7 +74,7 @@ export class InvestigationSessionBridge {
   /** Default ops profile version for new manual/draft investigations when caller
    * omits profileVersion. Explicit versions always win; frozen v1..v4 remain unchanged. */
   async defaultOpsProfileVersion(resources: ReadonlyArray<{ type: string; id: number }>): Promise<number> {
-    if (resources.some(ref => ref.type === 'server' && Number.isSafeInteger(ref.id) && ref.id > 0)) {
+    if (resources.some(ref => (ref.type === 'server' || ref.type === 'network_device') && Number.isSafeInteger(ref.id) && ref.id > 0)) {
       return 6;
     }
     const instanceIds = [...new Set(resources

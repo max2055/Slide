@@ -65,8 +65,10 @@ describe('HuaweiAdapter', () => {
   });
 
   it('maps interface statuses and computes 64-bit counter rates with 32-bit fallback', async () => {
+    const hcIn = fixture.interfaces.ifHCInOctets.oid;
+    const hcOut = fixture.interfaces.ifHCOutOctets.oid;
     const rows = [
-      { index: '1', values: { '2': 'GigabitEthernet0/0/1', '5': 1_000_000_000, '7': 1, '8': 1, '6': 100, '10': 200, '14': 2, '20': 3, '13': 4, '19': 5 } },
+      { index: '1', values: { '2': 'GigabitEthernet0/0/1', '5': 1_000_000_000, '7': 1, '8': 1, [hcIn]: 100, [hcOut]: 200, '14': 2, '20': 3, '13': 4, '19': 5 } as Record<string, unknown> },
     ];
     let calls = 0;
     const client = { get: async () => [], table: async () => { calls++; return rows; } };
@@ -75,8 +77,8 @@ describe('HuaweiAdapter', () => {
     expect(first.interfaces[0]).toMatchObject({ ifIndex: 1, name: 'GigabitEthernet0/0/1', adminStatus: 'up', operStatus: 'up' });
     expect(first.observations.find((metric) => metric.metricId === 'interface_in_bps')?.quality).toBe('unknown');
 
-    rows[0].values['6'] = 1_100;
-    rows[0].values['10'] = 350;
+    rows[0].values[hcIn] = 1_100;
+    rows[0].values[hcOut] = 350;
     rows[0].values['14'] = 5;
     rows[0].values['20'] = 9;
     rows[0].values['13'] = 7;
@@ -89,6 +91,34 @@ describe('HuaweiAdapter', () => {
     expect(second.observations.find((metric) => metric.metricId === 'interface_drop_rate' && metric.dimensions?.direction === 'in')).toMatchObject({ value: 3, quality: 'good', dimensions: { direction: 'in' } });
     expect(second.observations.find((metric) => metric.metricId === 'interface_drop_rate' && metric.dimensions?.direction === 'out')).toMatchObject({ value: 6, quality: 'good', dimensions: { direction: 'out' } });
     expect(calls).toBe(2);
+  });
+
+  it('does not collide RFC 1213 ifTable columns (6=ifPhysAddress, 10=ifInOctets, 18=ifOutNUcastPkts) with ifXTable OIDs (review #1249)', async () => {
+    const rows = [
+      {
+        index: '2',
+        values: {
+          '1': 2,
+          '2': 'GE1/0/2',
+          '5': 10_000_000_000,
+          '6': Buffer.from('012345'), // ifPhysAddress MAC bytes that happen to be ASCII digits
+          '7': 1,
+          '8': 1,
+          '10': 100, // ifInOctets
+          '16': 200, // ifOutOctets
+          '18': 999, // ifOutNUcastPkts (NOT ifAlias!)
+          '14': 12,
+          '20': 4,
+          '13': 3,
+          '19': 1,
+        },
+      },
+    ];
+    const adapter = new HuaweiAdapter({ get: async () => [], table: async () => rows }, fixture);
+    const res = await adapter.collectInterfaces(config);
+    expect(res.interfaces[0]).toMatchObject({ ifIndex: 2, name: 'GE1/0/2', alias: undefined });
+    expect(res.observations.find(o => o.metricId === 'interface_in_bps' && o.dimensions?.direction === 'in')?.rawValue).toBe(100);
+    expect(res.observations.find(o => o.metricId === 'interface_out_bps' && o.dimensions?.direction === 'out')?.rawValue).toBe(200);
   });
 
   it('marks a counter reset/reboot as unknown rather than a huge positive rate', async () => {

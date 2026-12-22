@@ -51,7 +51,11 @@ export function investigationToolContract(tool: ToolSchema,
     } })) });
     required.add('resourceType'); required.add('resourceId');
   } else if (tool.name !== 'list_active_alerts') {
-    const key = security?.resource === 'server' ? 'serverId' : 'instance_id';
+    const key = security?.resource === 'server'
+      ? 'serverId'
+      : security?.resource === 'network_device'
+        ? 'networkDeviceId'
+        : 'instance_id';
     p[key] = { ...p[key], type: 'number', enum: candidates.map(r => r.id) };
     required.add(key);
   }

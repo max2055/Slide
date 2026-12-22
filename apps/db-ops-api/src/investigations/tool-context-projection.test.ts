@@ -397,3 +397,41 @@ it('preserves bounded read_linux_diagnostics v6 ssh_direct snapshots inline and 
   assert.equal(omitted.data.evidenceOmitted, true);
   assert.equal(omitted.data.contextReference.toolCallId, 'linux-call-big');
 });
+
+it('preserves bounded read_network_device_status v6 snmp_direct snapshots inline and omits oversized payloads cleanly (#1249)', async () => {
+  const { investigationToolContextResult } = await import('./executor.js');
+  const receipt = {
+    success: true,
+    data: {
+      networkDeviceId: 501,
+      vendor: 'huawei',
+      source: 'snmp_direct',
+      observedAt: '2026-12-22T04:05:00.000Z',
+      probe: { reachable: true, sys_name: 'core-sw-01', uptime_seconds: 3600, quality: 'good' },
+      interface_summary: { total: 48, oper_up: 47, oper_down: 1, admin_down: 0, counter_semantics: 'cumulative_snapshot_not_rate' },
+      interfaces: [{ if_index: 2, name: 'GE1/0/2', admin_status: 'up', oper_status: 'down', in_errors: 12 }],
+      truncated: false,
+    },
+  };
+  const inline = JSON.parse(String(investigationToolContextResult(receipt, 'net-call-1', 'ops', 'read_network_device_status')));
+  assert.equal(inline.data.evidenceOmitted, undefined);
+  assert.equal(inline.data.contextReference.toolCallId, 'net-call-1');
+  assert.equal(inline.data.interfaces[0].name, 'GE1/0/2');
+
+  const oversized = {
+    ...receipt,
+    data: {
+      ...receipt.data,
+      interfaces: Array.from({ length: 120 }, (_, i) => ({
+        if_index: i + 1,
+        name: `GE1/0/${i + 1}`,
+        alias: 'x'.repeat(160),
+        admin_status: 'up',
+        oper_status: 'down',
+      })),
+    },
+  };
+  const omitted = JSON.parse(String(investigationToolContextResult(oversized, 'net-call-big', 'ops', 'read_network_device_status')));
+  assert.equal(omitted.data.evidenceOmitted, true);
+  assert.equal(omitted.data.contextReference.toolCallId, 'net-call-big');
+});

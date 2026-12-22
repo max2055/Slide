@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  createNetSnmpSessionFactory,
   SnmpClient,
   SnmpClientError,
   type SnmpSession,
@@ -115,5 +116,33 @@ describe('SnmpClient', () => {
     const error = new SnmpClientError('SNMP_TARGET_DENIED', 'target policy denied');
     expect(error.code).toBe('SNMP_TARGET_DENIED');
     expect(error.name).toBe('SnmpClientError');
+  });
+
+  it('closes active session immediately on AbortSignal and validates timeoutMs/retries for SNMPv2c (review #1249)', async () => {
+    const active = session({
+      table: vi.fn(() => new Promise(() => { /* hangs until aborted */ })),
+    });
+    const client = new SnmpClient(async () => active);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error('cancelled')), 20);
+    await expect(client.table({ ...baseConfig, signal: controller.signal }, '1.3.6.1.2.1.2.2'))
+      .rejects.toMatchObject({ code: 'SNMP_TIMEOUT' });
+    expect(active.close).toHaveBeenCalledTimes(1);
+
+    await expect(client.get(
+      { version: 2, host: baseConfig.host, port: 161, community: 'readonly', timeoutMs: 50 },
+      ['1.3.6.1.2.1.1.3.0'],
+    )).rejects.toMatchObject({ code: 'SNMP_UNSUPPORTED_SECURITY' });
+  });
+
+  it('creates net-snmp sessions with udp6 for IPv6 hosts and idempotent close without crashing (review #1249)', async () => {
+    const factory = createNetSnmpSessionFactory();
+    const v2 = await factory({ version: 2, host: '2001:db8::10', port: 161, community: 'readonly', timeoutMs: 500, retries: 0 });
+    expect(() => v2.close()).not.toThrow();
+    expect(() => v2.close()).not.toThrow();
+
+    const v3 = await factory({ ...baseConfig, host: '2001:db8::11', timeoutMs: 500, retries: 0 });
+    expect(() => v3.close()).not.toThrow();
+    expect(() => v3.close()).not.toThrow();
   });
 });

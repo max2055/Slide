@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import * as netSnmp from 'net-snmp';
 
 import {
@@ -120,6 +121,15 @@ function validateConfig(config: SnmpConfig, options: Required<Pick<SnmpClientOpt
   if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65_535) {
     throw new SnmpClientError('SNMP_TARGET_DENIED', 'SNMP target port is invalid');
   }
+  if (config.timeoutMs !== undefined && (!Number.isInteger(config.timeoutMs) || config.timeoutMs < 250 || config.timeoutMs > 30_000)) {
+    throw new SnmpClientError('SNMP_UNSUPPORTED_SECURITY', 'SNMP timeout is outside the permitted range');
+  }
+  if (config.retries !== undefined && (!Number.isInteger(config.retries) || config.retries < 0 || config.retries > 3)) {
+    throw new SnmpClientError('SNMP_UNSUPPORTED_SECURITY', 'SNMP retries are outside the permitted range');
+  }
+  if (config.maxRepetitions !== undefined && (!Number.isInteger(config.maxRepetitions) || config.maxRepetitions < 1 || config.maxRepetitions > 50)) {
+    throw new SnmpClientError('SNMP_UNSUPPORTED_SECURITY', 'SNMP max repetitions are outside the permitted range');
+  }
   if ((config as any).version === 2) {
     const community = (config as SnmpV2Config).community;
     if (typeof community !== 'string' || community.length === 0 || community.length > 512 || /[\u0000-\u001f\u007f]/.test(community)) {
@@ -155,15 +165,6 @@ function validateConfig(config: SnmpConfig, options: Required<Pick<SnmpClientOpt
     if (!options.allowLegacyAlgorithms && v3.privacyProtocol !== 'AES') {
       throw new SnmpClientError('SNMP_UNSUPPORTED_SECURITY', 'Legacy SNMP privacy is disabled');
     }
-  }
-  if (config.timeoutMs !== undefined && (!Number.isInteger(config.timeoutMs) || config.timeoutMs < 250 || config.timeoutMs > 30_000)) {
-    throw new SnmpClientError('SNMP_UNSUPPORTED_SECURITY', 'SNMP timeout is outside the permitted range');
-  }
-  if (config.retries !== undefined && (!Number.isInteger(config.retries) || config.retries < 0 || config.retries > 3)) {
-    throw new SnmpClientError('SNMP_UNSUPPORTED_SECURITY', 'SNMP retries are outside the permitted range');
-  }
-  if (config.maxRepetitions !== undefined && (!Number.isInteger(config.maxRepetitions) || config.maxRepetitions < 1 || config.maxRepetitions > 50)) {
-    throw new SnmpClientError('SNMP_UNSUPPORTED_SECURITY', 'SNMP max repetitions are outside the permitted range');
   }
 }
 
@@ -231,39 +232,87 @@ export class SnmpClient {
   }
 
   private async withSession<T>(config: SnmpConfig, operation: (session: SnmpSession) => Promise<T>): Promise<T> {
+    const signal = config.signal;
+    if (signal?.aborted) {
+      throw new SnmpClientError('SNMP_TIMEOUT', 'SNMP request aborted');
+    }
     let active: SnmpSession | null = null;
+    let closed = false;
+    const closeActive = async () => {
+      if (!active || closed) return;
+      closed = true;
+      try { await active.close(); } catch { /* close is best effort after request completion */ }
+    };
+    let onAbort: (() => void) | undefined;
     try {
       active = await this.factory(config);
       if (!active || typeof active.get !== 'function' || typeof active.table !== 'function' || typeof active.close !== 'function') {
         throw new SnmpClientError('SNMP_UNAVAILABLE', 'SNMP session factory returned an invalid session');
       }
-      return await operation(active);
+      if (signal?.aborted) {
+        await closeActive();
+        throw new SnmpClientError('SNMP_TIMEOUT', 'SNMP request aborted');
+      }
+      const opPromise = operation(active);
+      if (!signal) return await opPromise;
+      opPromise.catch(() => undefined);
+      return await Promise.race([
+        opPromise,
+        new Promise<never>((_resolve, reject) => {
+          onAbort = () => {
+            void closeActive();
+            reject(new SnmpClientError('SNMP_TIMEOUT', 'SNMP request aborted'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
     } catch (error) {
       throw normalizeError(error);
     } finally {
-      if (active) {
-        try { await active.close(); } catch { /* close is best effort after request completion */ }
-      }
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      await closeActive();
     }
   }
+}
+
+function wrapNetSnmpSession(raw: netSnmp.Session): SnmpSession {
+  // Attach error listener so malformed ASN.1 UDP packets never crash the process via unhandled EventEmitter 'error'.
+  raw.on('error', (error: Error) => {
+    const cancelable = raw as unknown as { cancelRequests?: (err: Error) => void };
+    if (typeof cancelable.cancelRequests === 'function') {
+      try { cancelable.cancelRequests(error); } catch { /* ignore */ }
+    }
+  });
+  let closed = false;
+  return {
+    get: (oids: string[]) => new Promise((resolve, reject) => {
+      raw.get(oids, (error, varbinds) => error ? reject(error) : resolve(varbinds));
+    }),
+    table: (rootOid: string, maxRepetitions: number) => new Promise((resolve, reject) => {
+      raw.table(rootOid, maxRepetitions, (error, table) => error ? reject(error) : resolve(table));
+    }),
+    close: () => {
+      if (closed) return;
+      closed = true;
+      raw.close();
+    },
+  };
 }
 
 /** Build the production session seam around net-snmp's callback API. */
 export function createNetSnmpSessionFactory(): SnmpSessionFactory {
   return (config) => {
     try {
+      const transport = isIP(config.host) === 6 ? 'udp6' : 'udp4';
       if (config.version === 2) {
         const raw = netSnmp.createSession(config.host, config.community, {
           version: netSnmp.Version2c,
           port: config.port,
           timeout: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
           retries: config.retries ?? DEFAULT_RETRIES,
+          transport,
         });
-        return {
-          get: (oids: string[]) => new Promise((resolve, reject) => { raw.get(oids, (error, varbinds) => error ? reject(error) : resolve(varbinds)); }),
-          table: (rootOid: string, maxRepetitions: number) => new Promise((resolve, reject) => { raw.table(rootOid, maxRepetitions, (error, table) => error ? reject(error) : resolve(table)); }),
-          close: () => { raw.close(); },
-        } satisfies SnmpSession;
+        return wrapNetSnmpSession(raw);
       }
       const user: netSnmp.User = {
         name: config.username,
@@ -278,16 +327,9 @@ export function createNetSnmpSessionFactory(): SnmpSessionFactory {
         port: config.port,
         timeout: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         retries: config.retries ?? DEFAULT_RETRIES,
+        transport,
       });
-      return {
-        get: (oids: string[]) => new Promise((resolve, reject) => {
-          raw.get(oids, (error, varbinds) => error ? reject(error) : resolve(varbinds));
-        }),
-        table: (rootOid: string, maxRepetitions: number) => new Promise((resolve, reject) => {
-          raw.table(rootOid, maxRepetitions, (error, table) => error ? reject(error) : resolve(table));
-        }),
-        close: () => { raw.close(); },
-      } satisfies SnmpSession;
+      return wrapNetSnmpSession(raw);
     } catch (error) {
       throw new SnmpClientError('SNMP_UNAVAILABLE', 'Unable to create SNMP session', { cause: error });
     }

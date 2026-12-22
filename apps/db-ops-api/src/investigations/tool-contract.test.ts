@@ -4,6 +4,8 @@ import { investigationToolContract } from './tool-contract.js';
 import { getServerMetricsTool } from '../tools/generated/slide-self-mgmt/server_tools.js';
 import { queryMetricsTool } from '../tools/ops/query_metrics.js';
 import { listActiveAlertsTool } from '../tools/ops/list_active_alerts.js';
+import { readNetworkDeviceStatusTool } from './network-device-status-tool.js';
+import { readLinuxDiagnosticsTool } from './linux-diagnostics-tool.js';
 const resources = [{ type: 'server' as const, id: 3 }];
 const budget = { maxWindowMs: 3600000, maxRows: 200 };
 describe('model-visible investigation contract', () => {
@@ -17,6 +19,16 @@ describe('model-visible investigation contract', () => {
     expect(contract.parameters.properties.serverId).toMatchObject({ enum: [3] });
     expect(contract.parameters.properties.maxRows).toMatchObject({ maximum: 100 });
     expect(getServerMetricsTool.parameters.properties.range.enum).toContain('24h');
+  });
+  it('scopes network_device single-resource tools to networkDeviceId enum and omits them when out of scope (#1249)', () => {
+    expect(investigationToolContract(readNetworkDeviceStatusTool, resources, budget)).toBeNull();
+    const netContract = investigationToolContract(readNetworkDeviceStatusTool, [{ type: 'network_device', id: 501 }], budget)!;
+    expect(netContract.parameters.properties.networkDeviceId).toMatchObject({ type: 'number', enum: [501] });
+    expect(netContract.parameters.required).toContain('networkDeviceId');
+    expect(netContract.parameters.properties.instance_id).toBeUndefined();
+    const linuxContract = investigationToolContract(readLinuxDiagnosticsTool, resources, budget)!;
+    expect(linuxContract.parameters.properties.serverId).toMatchObject({ type: 'number', enum: [3] });
+    expect(investigationToolContract(readLinuxDiagnosticsTool, [{ type: 'network_device', id: 501 }], budget)).toBeNull();
   });
 });
 

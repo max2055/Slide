@@ -162,6 +162,11 @@ describe('agent tool security catalog', () => {
       permissions: ['servers:manage'],
       approval: 'never', network: 'registered-server', credentials: 'use',
     });
+    expect(getToolSecurityDefinition('read_network_device_status')).toEqual({
+      audience: 'actor', effect: 'read', resource: 'network_device',
+      permissions: ['network_devices:manage'],
+      approval: 'never', network: 'registered-network-device', credentials: 'use',
+    });
     expect(getToolSecurityDefinition('collect_server_diagnostics')).toEqual({
       audience: 'actor', effect: 'execute', resource: 'server',
       permissions: ['servers:manage'],
