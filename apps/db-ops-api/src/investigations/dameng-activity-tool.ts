@@ -108,6 +108,7 @@ export interface DamengConnectionLike {
     options?: Record<string, unknown>,
   ): Promise<{ rows?: unknown[]; metaData?: Array<{ name?: string }> }>;
   close(): Promise<void>;
+  socket?: { destroy?: () => void };
 }
 
 export interface DamengDriverLike {
@@ -117,6 +118,7 @@ export interface DamengDriverLike {
     password: string;
     connectString: string;
     schema?: string;
+    autoCommit?: boolean;
     connectTimeout?: number;
     sessionTimeout?: number;
     socketTimeout?: number;
@@ -154,24 +156,64 @@ function toNullableBool(value: unknown): boolean | null {
   return null;
 }
 
+const DM_ISOLATION_NAMES: Readonly<Record<number, string>> = {
+  0: 'READ UNCOMMITTED',
+  1: 'READ COMMITTED',
+  2: 'REPEATABLE READ',
+  3: 'SERIALIZABLE',
+};
+
+export function mapDamengIsolationLevel(raw: unknown): string | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const numeric = toFiniteNumber(raw);
+  if (numeric !== null && Number.isInteger(numeric) && Object.prototype.hasOwnProperty.call(DM_ISOLATION_NAMES, numeric)) {
+    return DM_ISOLATION_NAMES[numeric]!;
+  }
+  if (numeric !== null) return String(numeric);
+  return sanitizeDamengMetadata(raw, 32);
+}
+
+export function isDamengTrxWaiting(rawWaiting: unknown, rawStatus: string | null): boolean {
+  if (rawStatus && /LOCK[\s_]?WAIT/i.test(rawStatus)) return true;
+  if (typeof rawWaiting === 'boolean') return rawWaiting;
+  const num = toFiniteNumber(rawWaiting);
+  if (num !== null) return num !== 0;
+  if (typeof rawWaiting === 'string') {
+    const trimmed = rawWaiting.trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (lower === 'true' || lower === 'y' || lower === 'yes') return true;
+    if (lower === 'false' || lower === 'n' || lower === 'no') return false;
+    // DM8 V$TRX.WAITING can be a non-zero hex lock pointer address (with or without 0x prefix).
+    if (/^(?:0x)?[0-9a-f]{1,32}$/i.test(trimmed)) {
+      return /[1-9a-f]/i.test(trimmed.replace(/^0x/i, ''));
+    }
+  }
+  return false;
+}
+
 export function sanitizeDamengMetadata(raw: unknown, maxLen = 64): string | null {
   return sanitizeDiagnosticText(raw, maxLen);
 }
 
+const VALID_HOSTNAME_RE = /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+
 /**
  * Validates pinned host and port strictly before building a dmdb connectString.
+ * dmdb@1.0.x parses connectString via lastIndexOf(':') and passes the host directly
+ * to net.createConnection without stripping IPv6 brackets, so IPv6 hosts MUST NOT be wrapped in [...].
  */
 export function buildDamengInvestigationConnectString(host: string, port: number): string {
   const cleanHost = typeof host === 'string' ? host.trim() : '';
   const ipVersion = isIP(cleanHost);
-  const validHost = Boolean(cleanHost) && (ipVersion !== 0 || /^[A-Za-z0-9.-]{1,253}$/.test(cleanHost));
+  const validHost = Boolean(cleanHost) && (ipVersion !== 0 || VALID_HOSTNAME_RE.test(cleanHost));
   if (!validHost) {
     throw Object.assign(new Error('DAMENG_TARGET_INVALID'), { code: 'DAMENG_TARGET_INVALID' });
   }
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
     throw Object.assign(new Error('DAMENG_TARGET_INVALID'), { code: 'DAMENG_TARGET_INVALID' });
   }
-  return ipVersion === 6 ? `[${cleanHost}]:${port}` : `${cleanHost}:${port}`;
+  return `${cleanHost}:${port}`;
 }
 
 function sanitizeDamengErrorReason(err: unknown): string {
@@ -411,7 +453,8 @@ export function summarizeDamengLockWaitChains(
         const wTrx = queue.shift()!;
         if (visitedWaiters.has(wTrx) || wTrx === trxId) continue;
         visitedWaiters.add(wTrx);
-        blockedSessions.add(waiterSessionByTrx.get(wTrx) ?? wTrx);
+        const sid = waiterSessionByTrx.get(wTrx);
+        blockedSessions.add(sid ? `sess:${sid}` : `trx:${wTrx}`);
         for (const upstream of waitersByBlocker.get(wTrx) ?? []) {
           if (!visitedWaiters.has(upstream)) queue.push(upstream);
         }
@@ -459,6 +502,7 @@ export function createReadDamengActivityTool(deps: DamengActivityToolDependencie
     },
     readOnly: true,
     async handler(args, context) {
+      if (!args || typeof args !== 'object' || Array.isArray(args)) return denied;
       const credentialViolation = rejectPlaintextCredentialArgs(args, {
         allowCredentialRef: false,
         message: '禁止向达梦现场调查工具传递凭据或敏感参数',
@@ -538,20 +582,25 @@ export function createReadDamengActivityTool(deps: DamengActivityToolDependencie
           }
 
           context.signal?.throwIfAborted();
+          const serverSessionTimeoutSec = Math.max(1, Math.ceil(queryTimeoutMs / 1000));
           const connection = await withTimeout(
             driver.getConnection({
               user: instance.username,
               password,
               connectString,
+              autoCommit: false,
               connectTimeout: 3_000,
-              sessionTimeout: 10,
+              sessionTimeout: serverSessionTimeoutSec,
               socketTimeout: 4_000,
               loginEncrypt: false,
             }),
             CONNECT_TIMEOUT_MS,
             'DAMENG_CONNECT_TIMEOUT',
             (lateConn) => {
-              const cleanup = instanceAccessLifecycle.ownTemporary(id, () => lateConn.close().catch(() => undefined));
+              const cleanup = instanceAccessLifecycle.ownTemporary(id, async () => {
+                lateConn.socket?.destroy?.();
+                await lateConn.close().catch(() => undefined);
+              });
               void instanceAccessLifecycle.track(id, cleanup).catch(() => undefined);
             },
           );
@@ -562,11 +611,21 @@ export function createReadDamengActivityTool(deps: DamengActivityToolDependencie
           let connectionClosed = false;
 
           const releaseTemp = instanceAccessLifecycle.ownTemporary(id, async () => {
-            if (!activeExecuteSettled) {
-              await cleanupDeadline(activeExecuteFinished, Math.min(cleanupGraceMs, 250)).catch(() => undefined);
+            if (!activeExecuteSettled && !connectionTimedOut) {
+              await cleanupDeadline(activeExecuteFinished, Math.min(Math.floor(cleanupGraceMs / 4), 100)).catch(() => undefined);
             }
             if (!connectionClosed) {
               connectionClosed = true;
+              // dmdb's do_close() queues an implicit rollback() behind any in-flight execute() in its
+              // Access FIFO queue; if the query is still hung or aborted, destroy the socket first so
+              // close() unwinds immediately instead of deadlocking teardown.
+              if (!activeExecuteSettled || connectionTimedOut) {
+                try {
+                  connection.socket?.destroy?.();
+                } catch {
+                  // Ignore socket destroy errors; close() runs best-effort below.
+                }
+              }
               await connection.close().catch(() => undefined);
             }
           });
@@ -586,19 +645,39 @@ export function createReadDamengActivityTool(deps: DamengActivityToolDependencie
             if (connectionTimedOut) {
               throw Object.assign(new Error(timeoutMessage), { code: 'QUERY_TIMEOUT' });
             }
-            const queryPromise = options ? connection.execute(sql, [], options) : connection.execute(sql);
+            const execOptions: Record<string, unknown> = { ...(options ?? {}), autoCommit: false };
+            const queryPromise = connection.execute(sql, [], execOptions);
             activeExecuteSettled = false;
             activeExecuteFinished = queryPromise.then(
               () => { activeExecuteSettled = true; },
               () => { activeExecuteSettled = true; },
             );
+            const signal = context.signal;
+            let onAbort: (() => void) | undefined;
+            const raced = signal
+              ? Promise.race([
+                  queryPromise,
+                  new Promise<never>((_, reject) => {
+                    onAbort = () => reject(signal.reason ?? new Error('ABORTED'));
+                    if (signal.aborted) {
+                      onAbort();
+                      return;
+                    }
+                    signal.addEventListener('abort', onAbort, { once: true });
+                  }),
+                ])
+              : queryPromise;
             try {
-              return await withTimeout(queryPromise, queryTimeoutMs, timeoutMessage);
+              return await withTimeout(raced, queryTimeoutMs, timeoutMessage);
             } catch (err) {
-              if (!activeExecuteSettled || (err instanceof Error && err.message === timeoutMessage)) {
+              if (!activeExecuteSettled || (err instanceof Error && err.message === timeoutMessage) || signal?.aborted) {
                 connectionTimedOut = true;
               }
               throw err;
+            } finally {
+              if (signal && onAbort) {
+                signal.removeEventListener('abort', onAbort);
+              }
             }
           };
 
@@ -691,28 +770,33 @@ export function createReadDamengActivityTool(deps: DamengActivityToolDependencie
                         LOWER(COALESCE(s.STATE, 'unknown')) AS "session_status",
                         s.CURR_SCH AS "schema_name",
                         s.APPNAME AS "app_name",
-                        CASE WHEN COALESCE(s.LAST_RECV_TIME, s.CREATE_TIME) IS NOT NULL AND DATEDIFF(SECOND, COALESCE(s.LAST_RECV_TIME, s.CREATE_TIME), COALESCE(cur.now_ts, SYSDATE)) > 0
+                        CASE WHEN COALESCE(s.LAST_RECV_TIME, s.CREATE_TIME) IS NULL THEN NULL
+                             WHEN DATEDIFF(SECOND, COALESCE(s.LAST_RECV_TIME, s.CREATE_TIME), COALESCE(cur.now_ts, SYSDATE)) > 0
                              THEN DATEDIFF(SECOND, COALESCE(s.LAST_RECV_TIME, s.CREATE_TIME), COALESCE(cur.now_ts, SYSDATE))
-                             ELSE NULL END AS "session_age_seconds"
+                             ELSE 0 END AS "session_age_seconds"
                    FROM V$TRX t
                    LEFT JOIN V$SESSIONS s ON s.SESS_ID = t.SESS_ID
                    LEFT JOIN (SELECT LAST_RECV_TIME AS now_ts FROM V$SESSIONS WHERE SESS_ID = SESSID()) cur ON 1 = 1
-                  WHERE t.STATUS = 'ACTIVE'
+                  WHERE UPPER(COALESCE(t.STATUS, '')) IN ('ACTIVE', 'LOCK WAIT', 'LOCK_WAIT', 'ROLLING', 'ROLLING_SUSPEND')
                     AND (t.SESS_ID IS NULL OR t.SESS_ID <> SESSID())
-                  ORDER BY t.WAITING DESC, "session_age_seconds" DESC NULLS LAST, t.ID ASC
+                  ORDER BY CASE WHEN UPPER(COALESCE(t.STATUS, '')) LIKE 'LOCK%WAIT%'
+                                  OR (t.WAITING IS NOT NULL AND CAST(t.WAITING AS VARCHAR(32)) NOT IN ('0', '0x0', '0x00000000', ''))
+                                THEN 1 ELSE 0 END DESC,
+                           "session_age_seconds" DESC NULLS LAST,
+                           t.ID ASC
                   LIMIT ${TRX_LIMIT + 1}`,
                 TRX_LIMIT + 1,
               );
               const rawTrx = normalizeRows(trxResult);
               trxTruncated = rawTrx.length > TRX_LIMIT;
               activeTransactions = (trxTruncated ? rawTrx.slice(0, TRX_LIMIT) : rawTrx).map(r => {
-                const waiting = toNullableBool(r.waiting) === true;
                 const rawState = sanitizeDamengMetadata(r.trx_state, 32);
+                const waiting = isDamengTrxWaiting(r.waiting, rawState);
                 return {
                   trx_id: toIdString(r.trx_id) ?? 'unknown',
                   session_id: toIdString(r.session_id),
                   trx_state: waiting ? 'LOCK WAIT' : rawState,
-                  isolation_level: sanitizeDamengMetadata(r.isolation_level, 32),
+                  isolation_level: mapDamengIsolationLevel(r.isolation_level),
                   read_only: toNullableBool(r.read_only),
                   waiting,
                   insert_count: toFiniteNumber(r.insert_count),
@@ -747,9 +831,10 @@ export function createReadDamengActivityTool(deps: DamengActivityToolDependencie
                           bs.CURR_SCH AS "blocking_schema",
                           bs.APPNAME AS "blocking_app_name",
                           bt.STATUS AS "blocking_trx_status",
-                          CASE WHEN COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME) IS NOT NULL AND DATEDIFF(SECOND, COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME), COALESCE(cur.now_ts, SYSDATE)) > 0
+                          CASE WHEN COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME) IS NULL THEN NULL
+                               WHEN DATEDIFF(SECOND, COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME), COALESCE(cur.now_ts, SYSDATE)) > 0
                                THEN DATEDIFF(SECOND, COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME), COALESCE(cur.now_ts, SYSDATE))
-                               ELSE NULL END AS "blocking_session_age_seconds",
+                               ELSE 0 END AS "blocking_session_age_seconds",
                           wl.LOCK_TYPE AS "lock_type",
                           wl.LOCK_MODE AS "lock_mode"
                      FROM V$TRXWAIT w
@@ -785,9 +870,10 @@ export function createReadDamengActivityTool(deps: DamengActivityToolDependencie
                           bs.CURR_SCH AS "blocking_schema",
                           bs.APPNAME AS "blocking_app_name",
                           bt.STATUS AS "blocking_trx_status",
-                          CASE WHEN COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME) IS NOT NULL AND DATEDIFF(SECOND, COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME), COALESCE(cur.now_ts, SYSDATE)) > 0
+                          CASE WHEN COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME) IS NULL THEN NULL
+                               WHEN DATEDIFF(SECOND, COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME), COALESCE(cur.now_ts, SYSDATE)) > 0
                                THEN DATEDIFF(SECOND, COALESCE(bs.LAST_RECV_TIME, bs.CREATE_TIME), COALESCE(cur.now_ts, SYSDATE))
-                               ELSE NULL END AS "blocking_session_age_seconds"
+                               ELSE 0 END AS "blocking_session_age_seconds"
                      FROM V$TRXWAIT w
                      LEFT JOIN V$SESSIONS ws ON ws.TRX_ID = w.ID
                      LEFT JOIN V$SESSIONS bs ON bs.TRX_ID = w.WAIT_FOR_ID

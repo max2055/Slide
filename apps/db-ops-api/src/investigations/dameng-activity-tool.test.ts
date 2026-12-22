@@ -12,6 +12,8 @@ import type { ToolExecutionContext } from '../tools/types.js';
 import {
   buildDamengInvestigationConnectString,
   createReadDamengActivityTool,
+  isDamengTrxWaiting,
+  mapDamengIsolationLevel,
   sanitizeDamengMetadata,
   summarizeDamengLockWaitChains,
   type DamengConnectionLike,
@@ -74,14 +76,16 @@ function makeContext(overrides: Partial<ToolExecutionContext> = {}): ToolExecuti
 }
 
 describe('buildDamengInvestigationConnectString', () => {
-  it('builds IPv4, IPv6, and hostname connectStrings safely', () => {
+  it('builds IPv4, unbracketed IPv6 (dmdb lastIndexOf semantics), and hostname connectStrings safely', () => {
     expect(buildDamengInvestigationConnectString('10.30.0.12', 5236)).toBe('10.30.0.12:5236');
-    expect(buildDamengInvestigationConnectString('fd00::52', 5236)).toBe('[fd00::52]:5236');
+    expect(buildDamengInvestigationConnectString('fd00::52', 5236)).toBe('fd00::52:5236');
     expect(buildDamengInvestigationConnectString('dm-primary.internal', 5236)).toBe('dm-primary.internal:5236');
   });
 
   it.each([
     ['', 5236],
+    ['..', 5236],
+    ['-bad.host', 5236],
     ['10.0.0.1:5236?loginEncrypt=false', 5236],
     ['10.0.0.1;evil', 5236],
     ['10.0.0.1/extra', 5236],
@@ -89,6 +93,25 @@ describe('buildDamengInvestigationConnectString', () => {
     ['10.0.0.1', 70_000],
   ] as const)('rejects malformed host %s or port %d', (host, port) => {
     expect(() => buildDamengInvestigationConnectString(host, port)).toThrow('DAMENG_TARGET_INVALID');
+  });
+});
+
+describe('mapDamengIsolationLevel & isDamengTrxWaiting', () => {
+  it('maps DM8 integer ISOLATION codes and recognizes LOCK WAIT statuses and hex WAITING pointers (review #1247)', () => {
+    expect(mapDamengIsolationLevel(0)).toBe('READ UNCOMMITTED');
+    expect(mapDamengIsolationLevel(1)).toBe('READ COMMITTED');
+    expect(mapDamengIsolationLevel('2')).toBe('REPEATABLE READ');
+    expect(mapDamengIsolationLevel(3)).toBe('SERIALIZABLE');
+    expect(mapDamengIsolationLevel('READ COMMITTED')).toBe('READ COMMITTED');
+    expect(mapDamengIsolationLevel(null)).toBeNull();
+
+    expect(isDamengTrxWaiting(null, 'LOCK WAIT')).toBe(true);
+    expect(isDamengTrxWaiting(null, 'LOCK_WAIT')).toBe(true);
+    expect(isDamengTrxWaiting('0x7f1a2c3d', 'ACTIVE')).toBe(true);
+    expect(isDamengTrxWaiting('7F1A2C3D', 'ACTIVE')).toBe(true);
+    expect(isDamengTrxWaiting('0x00000000', 'ACTIVE')).toBe(false);
+    expect(isDamengTrxWaiting('0', 'ACTIVE')).toBe(false);
+    expect(isDamengTrxWaiting(null, 'ACTIVE')).toBe(false);
   });
 });
 
@@ -229,10 +252,10 @@ describe('read_dameng_activity tool handler', () => {
     vi.restoreAllMocks();
   });
 
-  it('collects DM8 read-only activity with SET TRANSACTION READ ONLY, zero SQL_TEXT, and redacted APPNAME/CLNT_HOST', async () => {
-    const executedSql: string[] = [];
-    const { driver, conn } = mockDriver(async (sql) => {
-      executedSql.push(sql);
+  it('collects DM8 read-only activity with autoCommit: false, SET TRANSACTION READ ONLY, zero SQL_TEXT, integer ISOLATION, and LOCK WAIT status', async () => {
+    const executedCalls: Array<{ sql: string; options?: Record<string, unknown> }> = [];
+    const { driver, conn } = mockDriver(async (sql, _binds, options) => {
+      executedCalls.push({ sql, options });
       if (sql === 'SET TRANSACTION READ ONLY') return {};
       if (sql.includes("WHERE s.STATE = 'ACTIVE'")) {
         return {
@@ -261,10 +284,10 @@ describe('read_dameng_activity tool handler', () => {
             {
               trx_id: '9002',
               session_id: '14001',
-              trx_state: 'ACTIVE',
-              isolation_level: 'READ COMMITTED',
+              trx_state: 'LOCK WAIT',
+              isolation_level: 1,
               read_only: 0,
-              waiting: 1,
+              waiting: '0x7f1a2c3d',
               insert_count: 0,
               update_count: 1,
               delete_count: 0,
@@ -277,9 +300,9 @@ describe('read_dameng_activity tool handler', () => {
               trx_id: '9001',
               session_id: '14000',
               trx_state: 'ACTIVE',
-              isolation_level: 'READ COMMITTED',
+              isolation_level: 3,
               read_only: 0,
-              waiting: 0,
+              waiting: null,
               insert_count: 10,
               update_count: 4,
               delete_count: 0,
@@ -320,12 +343,23 @@ describe('read_dameng_activity tool handler', () => {
     expect(result.success).toBe(true);
     expect(conn.close).toHaveBeenCalledTimes(1);
 
-    expect(executedSql[0]).toBe('SET TRANSACTION READ ONLY');
-    for (const sql of executedSql.slice(1)) {
-      expect(sql.toUpperCase()).not.toContain('SQL_TEXT');
-      expect(sql.toUpperCase()).not.toContain('TOP_SQL_TEXT');
-      expect(sql.toUpperCase()).not.toContain('CROSS JOIN');
+    // Blocking #1: autoCommit: false must be forced on getConnection, SET TRANSACTION READ ONLY, and every query
+    expect(driver.getConnection).toHaveBeenCalledWith(expect.objectContaining({
+      autoCommit: false,
+      sessionTimeout: 3,
+    }));
+    expect(executedCalls[0]?.sql).toBe('SET TRANSACTION READ ONLY');
+    for (const call of executedCalls) {
+      expect(call.options?.autoCommit).toBe(false);
     }
+    for (const call of executedCalls.slice(1)) {
+      expect(call.sql.toUpperCase()).not.toContain('SQL_TEXT');
+      expect(call.sql.toUpperCase()).not.toContain('TOP_SQL_TEXT');
+      expect(call.sql.toUpperCase()).not.toContain('CROSS JOIN');
+    }
+    const trxSql = executedCalls.find(c => c.sql.includes('FROM V$TRX t'))!.sql;
+    expect(trxSql).toContain("'LOCK WAIT'");
+    expect(trxSql).toContain("'LOCK_WAIT'");
 
     const serialized = JSON.stringify(result);
     expect(serialized).not.toContain(secretPw);
@@ -341,8 +375,8 @@ describe('read_dameng_activity tool handler', () => {
         { state: 'active', session_count: 2 },
       ],
       active_transactions: [
-        { trx_id: '9002', trx_state: 'LOCK WAIT', waiting: true },
-        { trx_id: '9001', trx_state: 'ACTIVE', waiting: false, session_status: 'idle' },
+        { trx_id: '9002', trx_state: 'LOCK WAIT', isolation_level: 'READ COMMITTED', waiting: true },
+        { trx_id: '9001', trx_state: 'ACTIVE', isolation_level: 'SERIALIZABLE', waiting: false, session_status: 'idle' },
       ],
       lock_wait_chains: {
         has_cycle: false,
@@ -421,34 +455,48 @@ describe('read_dameng_activity tool handler', () => {
     });
   });
 
-  it('short-circuits subsequent queries on timeout and avoids teardown deadlock', async () => {
-    let releaseHung!: () => void;
-    const hung = new Promise<{ rows: unknown[] }>((resolve) => {
-      releaseHung = () => resolve({ rows: [] });
-    });
-    const executedSql: string[] = [];
-    const close = vi.fn(async () => undefined);
-    const conn: DamengConnectionLike = {
-      execute: vi.fn(async (sql: string) => {
-        executedSql.push(sql);
-        if (sql === 'SET TRANSACTION READ ONLY') return {};
-        if (sql.includes("WHERE s.STATE = 'ACTIVE'")) return { rows: [] };
-        return hung;
-      }),
-      close,
-    };
-    const driver: DamengDriverLike = {
-      OUT_FORMAT_OBJECT: 4002,
-      getConnection: vi.fn(async () => conn),
+  it('destroys dmdb socket on hung-query timeout and preempts immediately on abort without FIFO rollback deadlock (review #1247)', async () => {
+    const createFifoConn = () => {
+      let rejectHung!: (err: Error) => void;
+      const hung = new Promise<{ rows: unknown[] }>((_resolve, reject) => {
+        rejectHung = reject;
+      });
+      const executedSql: string[] = [];
+      const socketDestroy = vi.fn(() => {
+        rejectHung(new Error('SOCKET_DESTROYED'));
+      });
+      // Mirrors dmdb Access FIFO queue: close() awaits in-flight execute() unless socket.destroy() breaks it.
+      const close = vi.fn(async () => {
+        await hung.catch(() => undefined);
+      });
+      const conn: DamengConnectionLike = {
+        execute: vi.fn(async (sql: string) => {
+          executedSql.push(sql);
+          if (sql === 'SET TRANSACTION READ ONLY') return {};
+          if (sql.includes("WHERE s.STATE = 'ACTIVE'")) return { rows: [] };
+          return hung;
+        }),
+        close,
+        socket: { destroy: socketDestroy },
+      };
+      return { conn, executedSql, socketDestroy, close };
     };
 
-    const tool = createReadDamengActivityTool({ driver, queryTimeoutMs: 30, cleanupGraceMs: 40 });
+    // 1. Hung query timeout path
+    const timeoutCase = createFifoConn();
+    const timeoutDriver: DamengDriverLike = {
+      OUT_FORMAT_OBJECT: 4002,
+      getConnection: vi.fn(async () => timeoutCase.conn),
+    };
+    const timeoutTool = createReadDamengActivityTool({ driver: timeoutDriver, queryTimeoutMs: 30, cleanupGraceMs: 40 });
     const started = Date.now();
-    const res = await tool.handler({ instance_id: 301 }, makeContext());
+    const res = await timeoutTool.handler({ instance_id: 301 }, makeContext());
     expect(res.success).toBe(true);
     expect(Date.now() - started).toBeLessThan(500);
     // Must NOT queue V$TRX or V$TRXWAIT behind the timed-out session_states query
-    expect(executedSql).toHaveLength(3);
+    expect(timeoutCase.executedSql).toHaveLength(3);
+    expect(timeoutCase.socketDestroy).toHaveBeenCalledTimes(1);
+    expect(timeoutCase.close).toHaveBeenCalledTimes(1);
     expect(res.data).toMatchObject({
       lock_wait_chains: null,
       degraded_sections: [
@@ -457,9 +505,22 @@ describe('read_dameng_activity tool handler', () => {
         { section: 'lock_wait_chains', reason: 'QUERY_TIMEOUT' },
       ],
     });
-    releaseHung();
-    await new Promise(r => setTimeout(r, 20));
-    expect(close).toHaveBeenCalledTimes(1);
+
+    // 2. Abort path must preempt in-flight execute immediately instead of waiting for queryTimeoutMs (3000ms)
+    const abortCase = createFifoConn();
+    const abortDriver: DamengDriverLike = {
+      OUT_FORMAT_OBJECT: 4002,
+      getConnection: vi.fn(async () => abortCase.conn),
+    };
+    const abortTool = createReadDamengActivityTool({ driver: abortDriver, queryTimeoutMs: 3_000, cleanupGraceMs: 40 });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error('INVESTIGATION_CANCELLED')), 25);
+    const abortStart = Date.now();
+    const abortRes = await abortTool.handler({ instance_id: 301 }, makeContext({ signal: controller.signal }));
+    expect(abortRes).toMatchObject({ success: false, errorCode: 'DAMENG_INVESTIGATION_UNAVAILABLE' });
+    expect(Date.now() - abortStart).toBeLessThan(500);
+    expect(abortCase.socketDestroy).toHaveBeenCalled();
+    expect(abortCase.close).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed on service actor, missing permission, out-of-scope ID, wrong db_type, extra args, plaintext secret, TOCTOU drift, SSRF, and post-query revocation', async () => {
