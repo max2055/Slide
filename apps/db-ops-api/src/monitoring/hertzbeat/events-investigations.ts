@@ -1,4 +1,4 @@
-import { isServerApp } from './app-profiles.js';
+import { isNetworkApp, isServerApp } from './app-profiles.js';
 import { databaseMonitoringApp } from './database-snapshots.js';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { actorContextService, type ActorContext } from '../../auth/actor-context.js';
@@ -123,7 +123,11 @@ export function selectHertzBeatInvestigationProfileVersion(input: {
   hasManagedPgRule?: boolean;
 }): number {
   const { memberApps, primaryApp, hasManagedPgRule = false } = input;
-  if (memberApps.has('oracle') || memberApps.has('dm') || [...memberApps].some(isServerApp)) return 6;
+  if (
+    memberApps.has('oracle')
+    || memberApps.has('dm')
+    || [...memberApps].some(app => isServerApp(app) || isNetworkApp(app))
+  ) return 6;
   const hasMysqlMember = memberApps.has('mysql');
   const hasPgMember = memberApps.has('postgresql') && (primaryApp === 'postgresql' || hasManagedPgRule);
   if (hasMysqlMember || hasPgMember) return 5;

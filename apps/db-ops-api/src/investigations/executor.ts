@@ -46,6 +46,7 @@ import { createReadMysqlActivityTool, readMysqlActivityTool } from './mysql-acti
 import { createReadOracleActivityTool } from './oracle-activity-tool.js';
 import { createReadDamengActivityTool } from './dameng-activity-tool.js';
 import { createReadLinuxDiagnosticsTool } from './linux-diagnostics-tool.js';
+import { createReadNetworkDeviceStatusTool } from './network-device-status-tool.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import { resolveToolResourceFromArgs } from '../tools/resource-resolver.js';
@@ -433,6 +434,9 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
   if (toolName === 'read_linux_diagnostics' && data?.source === 'ssh_direct' && Buffer.byteLength(compact) <= 16384) {
     return JSON.stringify({ ...observation, data: { ...data, contextReference: reference } });
   }
+  if (toolName === 'read_network_device_status' && data?.source === 'snmp_direct' && Buffer.byteLength(compact) <= 16384) {
+    return JSON.stringify({ ...observation, data: { ...data, contextReference: reference } });
+  }
   if ((boundedObservations || boundedServerMetrics) && Buffer.byteLength(compact) <= 16384) {
     return JSON.stringify({ ...observation, data: { ...data,
       contextProjection: boundedObservations ? 'bounded_observations_v1' : 'bounded_server_metrics_v1',
@@ -504,6 +508,7 @@ const BACKGROUND_SAFE = new Set([
   'read_oracle_activity',
   'read_dameng_activity',
   'read_linux_diagnostics',
+  'read_network_device_status',
   'list_active_alerts',
   'get_server_metrics',
   'get_server_alerts',
@@ -1341,13 +1346,14 @@ export class InvestigationExecutor {
             registerDirectActivity(createReadPostgresActivityTool({ profileVersion: 5 }));
             registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 5 }));
           }
-          // v6 extends live direct activity diagnostics to additional engines (Oracle 11g+, Dameng DM8) and Linux hosts.
+          // v6 extends live direct diagnostics to Oracle 11g+, Dameng DM8, Linux hosts, and SNMP network devices.
           if (profile.version >= 6 && (hbDbEnabled || databaseService.isOnDemandMode())) {
             registerDirectActivity(createReadOracleActivityTool());
             registerDirectActivity(createReadDamengActivityTool());
           }
           if (profile.version >= 6) {
             registerDirectActivity(createReadLinuxDiagnosticsTool());
+            registerDirectActivity(createReadNetworkDeviceStatusTool());
           }
         }
         return registry;
