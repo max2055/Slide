@@ -217,3 +217,51 @@ it('preserves Stage-1 projectionSummary verbatim alongside previewPointCount and
     assert.ok(target?.points?.some((p: any) => p.value === 16 && p.time === start + ptIdx * 10_000), `Lost peak at (${dbIdx},${ptIdx})`);
   }
 });
+
+it('preserves bounded read_postgres_activity v5 lock_wait_chains inline and omits oversized payloads cleanly (#1236)', async () => {
+  const { investigationToolContextResult } = await import('./executor.js');
+  const receipt = {
+    success: true,
+    data: {
+      instanceId: 101,
+      source: 'database_direct',
+      observedAt: '2026-12-22T00:05:00.000Z',
+      rows: [{ pid: 201, database_name: 'orders', state: 'active', wait_event_type: 'Lock', wait_event: 'relation', duration_seconds: 24 }],
+      session_states: [
+        { state: 'active', wait_event_type: 'Lock', session_count: 2, max_state_age_seconds: 25, max_xact_age_seconds: 25 },
+        { state: 'idle in transaction', wait_event_type: 'Client', session_count: 1, max_state_age_seconds: 96, max_xact_age_seconds: 98 },
+      ],
+      lock_wait_chains: {
+        edges: [{ waiting_pid: 201, blocking_pid: 101, blocking_state: 'idle in transaction' }],
+        root_blockers: [{ pid: 101, state: 'idle in transaction', blocked_session_count: 1 }],
+        has_cycle: false,
+        truncated: false,
+        graph_complete: true,
+      },
+      truncated: false,
+    },
+  };
+  const inline = JSON.parse(String(investigationToolContextResult(receipt, 'pg-call-1', 'ops', 'read_postgres_activity')));
+  assert.equal(inline.data.evidenceOmitted, undefined);
+  assert.equal(inline.data.contextReference.toolCallId, 'pg-call-1');
+  assert.equal(inline.data.lock_wait_chains.root_blockers[0].pid, 101);
+  assert.equal(inline.data.session_states[1].state, 'idle in transaction');
+
+  const oversized = {
+    ...receipt,
+    data: {
+      ...receipt.data,
+      lock_wait_chains: {
+        ...receipt.data.lock_wait_chains,
+        edges: Array.from({ length: 64 }, (_, i) => ({
+          waiting_pid: 1000 + i,
+          blocking_pid: 101,
+          waiting_application_name: 'x'.repeat(250),
+        })),
+      },
+    },
+  };
+  const omitted = JSON.parse(String(investigationToolContextResult(oversized, 'pg-call-big', 'ops', 'read_postgres_activity')));
+  assert.equal(omitted.data.evidenceOmitted, true);
+  assert.equal(omitted.data.contextReference.toolCallId, 'pg-call-big');
+});

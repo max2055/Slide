@@ -347,8 +347,8 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
         const cnt = extractNumericValue(so.session_count ?? so.count) ?? 0;
         const cmd = String(so.command ?? so.state ?? '').trim().toLowerCase();
         total += cnt;
-        if (cmd === 'sleep') sleep += cnt;
-        else if (cmd === 'query') query += cnt;
+        if (cmd === 'sleep' || cmd === 'idle') sleep += cnt;
+        else if (cmd === 'query' || cmd === 'active') query += cnt;
       }
       sessionsTotal = total; sleepCount = sleep; queryCount = query;
     }
@@ -366,7 +366,7 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
         const waiters = new Set<string>();
         for (const e of lwc.edges) {
           if (!e || typeof e !== 'object') continue;
-          const wid = (e as Record<string, unknown>).waiting_trx_id ?? (e as Record<string, unknown>).waiting_session_id ?? (e as Record<string, unknown>).waiter;
+          const wid = (e as Record<string, unknown>).waiting_trx_id ?? (e as Record<string, unknown>).waiting_session_id ?? (e as Record<string, unknown>).waiting_pid ?? (e as Record<string, unknown>).waiter;
           if (wid !== undefined && wid !== null) waiters.add(String(wid));
         }
         waitersCount = waiters.size;

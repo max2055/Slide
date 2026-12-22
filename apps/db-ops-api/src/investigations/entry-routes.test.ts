@@ -122,7 +122,7 @@ it('31-day resource entry without metric passes a bounded bucket_ms to injected 
   } finally { await app.close(); }
 });
 
-it('selects profileVersion 5 for new single-MySQL drafts while leaving non-MySQL drafts on default profile (P1 #07)', async () => {
+it('selects profileVersion 5 for new MySQL and PostgreSQL drafts while leaving non-DB drafts on default profile (P1 #07 / #1236)', async () => {
   vi.spyOn(snapshots, 'databaseMonitoringApp').mockResolvedValueOnce('mysql');
   const f = await setup();
   try {
@@ -146,10 +146,10 @@ it('selects profileVersion 5 for new single-MySQL drafts while leaving non-MySQL
       method: 'POST',
       url: '/api/investigations/drafts',
       payload: context,
-      headers: { 'idempotency-key': 'single-pg-default' },
+      headers: { 'idempotency-key': 'single-pg-v5' },
     });
     expect(r.statusCode).toBe(200);
-    expect(pg.create.mock.calls[0][3].profileVersion).toBe(3);
+    expect(pg.create.mock.calls[0][3].profileVersion).toBe(5);
   } finally { await pg.app.close(); }
 
   // Mixed on-demand MySQL (monitoring app undefined) + managed PG must resolve to ops v5, never downgrade to v3 (#1165)

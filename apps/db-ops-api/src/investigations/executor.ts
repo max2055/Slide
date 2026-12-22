@@ -41,7 +41,7 @@ import {
   type BudgetReservation,
 } from './budget-ledger.js';
 import { executeToolWithPolicy } from '../tools/policy.js';
-import { readPostgresActivityTool } from './postgres-activity-tool.js';
+import { createReadPostgresActivityTool, readPostgresActivityTool } from './postgres-activity-tool.js';
 import { createReadMysqlActivityTool, readMysqlActivityTool } from './mysql-activity-tool.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
@@ -1318,11 +1318,12 @@ export class InvestigationExecutor {
           });
         };
         if (profile.id === 'ops') {
-          if ((profile.version === 3 || profile.version === 5) && hbDbEnabled) {
-            registerDirectActivity(readPostgresActivityTool);
+          if (profile.version === 3 && hbDbEnabled) {
+            registerDirectActivity(createReadPostgresActivityTool({ profileVersion: 3 }));
           }
-          // v5 unlocks extended lock-wait chain diagnostics and on-demand DB reads.
+          // v5 unlocks extended lock-wait chain diagnostics and on-demand DB reads for MySQL and PostgreSQL.
           if (profile.version === 5 && (hbDbEnabled || databaseService.isOnDemandMode())) {
+            registerDirectActivity(createReadPostgresActivityTool({ profileVersion: 5 }));
             registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 5 }));
           }
         }

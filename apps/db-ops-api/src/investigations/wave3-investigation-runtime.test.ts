@@ -9,12 +9,17 @@ import {
   resolveInvestigationProfile,
 } from './profiles.js';
 import { summarizeMysqlLockWaitChains, type MysqlLockWaitEdge } from './mysql-activity-tool.js';
+import { summarizePostgresLockWaitChains, type PostgresLockWaitEdge } from './postgres-activity-tool.js';
 import { WorkerStartup, type StartupLease } from '../lifecycle/worker-startup.js';
 
 describe('Wave 3 (3C + 4B): v5 composite profile, MySQL lock wait chains, and E4 real lease expiry', () => {
   it('preserves frozen v1-v4 profile hashes verbatim while exposing v5 composite profile', () => {
     expect(investigationProfileHash(INVESTIGATION_PROFILES.ops)).toBe('d96e02206b6fc4bc65198fec701fd64a220fcf796edfa3fc1aba6ba45956b2af');
     expect(investigationProfileHash(INVESTIGATION_PROFILES.system)).toBe('54659cfa87ca4ff207844711d4ea6809a5685a22d0f69e271247aea416e65da4');
+    expect(investigationProfileHash(OPS_CASE_PROFILE)).toBe('2e3801c7dd70c478027b370212a613e1bcc8142e777ff0e06b6fe8d812a9c3c5');
+    expect(investigationProfileHash(POSTGRES_INVESTIGATION_PROFILE)).toBe('74b6bb6523dfc1c9f4d674acd9dd3fc2b930184c96264d119946d3989d2ea6a5');
+    expect(investigationProfileHash(MYSQL_INVESTIGATION_PROFILE)).toBe('8556c7aaa6d6e46cedee1e0640b7108478f0a8a0ba7455f934d17b1b718acb78');
+    expect(investigationProfileHash(COMPOSITE_INVESTIGATION_PROFILE)).toBe('a6d6d5d7273c8616d6b40e9d9cbd8c77bc4860597bb209b6a06f41425629e27a');
     expect(resolveInvestigationProfile('ops', 2)).toBe(OPS_CASE_PROFILE);
     expect(resolveInvestigationProfile('ops', 3)).toBe(POSTGRES_INVESTIGATION_PROFILE);
     expect(resolveInvestigationProfile('ops', 4)).toBe(MYSQL_INVESTIGATION_PROFILE);
@@ -87,6 +92,60 @@ describe('Wave 3 (3C + 4B): v5 composite profile, MySQL lock wait chains, and E4
     expect(cyclic.has_cycle).toBe(true);
     expect(cyclic.truncated).toBe(true);
     expect(cyclic.root_blockers).toHaveLength(0);
+  });
+
+  it('traces PostgreSQL idle in transaction root blockers across pg_blocking_pids chains with parity to MySQL', () => {
+    const pgEdges: PostgresLockWaitEdge[] = [
+      {
+        waiting_pid: 202,
+        waiting_state: 'active',
+        waiting_wait_event_type: 'Lock',
+        waiting_wait_event: 'transactionid',
+        waiting_xact_age_seconds: 12,
+        waiting_query_age_seconds: 12,
+        waiting_application_name: 'orders-api',
+        blocking_pid: 201,
+        blocking_state: 'active',
+        blocking_wait_event_type: 'Lock',
+        blocking_wait_event: 'relation',
+        blocking_xact_started: '2026-12-22T00:01:00.000Z',
+        blocking_xact_age_seconds: 25,
+        blocking_query_age_seconds: 24,
+        blocking_application_name: 'orders-api',
+        lock_type: 'transactionid',
+        lock_mode: 'ShareLock',
+      },
+      {
+        waiting_pid: 201,
+        waiting_state: 'active',
+        waiting_wait_event_type: 'Lock',
+        waiting_wait_event: 'relation',
+        waiting_xact_age_seconds: 25,
+        waiting_query_age_seconds: 24,
+        waiting_application_name: 'orders-api',
+        blocking_pid: 101,
+        blocking_state: 'idle in transaction',
+        blocking_wait_event_type: 'Client',
+        blocking_wait_event: 'ClientRead',
+        blocking_xact_started: '2026-12-22T00:00:00.000Z',
+        blocking_xact_age_seconds: 95,
+        blocking_query_age_seconds: 90,
+        blocking_application_name: 'migration-job',
+        lock_type: 'relation',
+        lock_mode: 'AccessExclusiveLock',
+      },
+    ];
+    const summary = summarizePostgresLockWaitChains(pgEdges, false);
+    expect(summary.has_cycle).toBe(false);
+    expect(summary.graph_complete).toBe(true);
+    expect(summary.root_blockers).toHaveLength(1);
+    expect(summary.root_blockers[0]).toMatchObject({
+      pid: 101,
+      state: 'idle in transaction',
+      blocked_session_count: 2,
+      lock_types: ['relation'],
+      lock_modes: ['AccessExclusiveLock'],
+    });
   });
 
   it('E4: caches read-only lease checks inside safety grace window, fences writes immediately, and proves real TTL expiration handover', async () => {

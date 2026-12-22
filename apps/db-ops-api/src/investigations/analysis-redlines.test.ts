@@ -64,4 +64,64 @@ describe('analysis-redlines unit tests', () => {
     expect(violatesHardRedlines('实例 101 指标 status=available，实时指标正常。', [snap])).toBe(true);
     expect(violatesHardRedlines('实例 101 mysql.threads.connected 最后成功值 4（采集于 04:00Z，已过期/stale）。', [snap])).toBe(false);
   });
+
+  it('extracts PostgreSQL activity waiting_pid lock edges and idle/active session counts for anti-masking (#1236)', () => {
+    const pgSnap = extractReceiptSnapshot('c_pg_lock', {
+      raw_json: {
+        success: true,
+        data: {
+          instanceId: 101,
+          source: 'database_direct',
+          session_states: [
+            { state: 'active', wait_event_type: 'Lock', session_count: 2 },
+            { state: 'idle in transaction', wait_event_type: 'Client', session_count: 1 },
+            { state: 'idle', wait_event_type: 'Client', session_count: 8 },
+          ],
+          lock_wait_chains: {
+            edges: [
+              { waiting_pid: 201, blocking_pid: 101, blocking_state: 'idle in transaction' },
+              { waiting_pid: 202, blocking_pid: 201, blocking_state: 'active' },
+            ],
+            root_blockers: [{ pid: 101, state: 'idle in transaction', blocked_session_count: 2 }],
+            has_cycle: false,
+            truncated: false,
+            graph_complete: true,
+          },
+        },
+      },
+    });
+    expect(pgSnap.mysqlActivity).toMatchObject({
+      resourceKey: 'instance:101',
+      sessionsTotal: 11,
+      sleepCount: 8,
+      queryCount: 2,
+      waitersCount: 2,
+      waitEdgesCount: 2,
+      hasActiveLockWait: true,
+      lockGraphDegraded: false,
+    });
+    expect(violatesHardRedlines('实例 101 当前无锁等待，等待会话数为 0。', [pgSnap])).toBe(true);
+    expect(violatesHardRedlines('实例 101 当前 0 个空闲会话。', [pgSnap])).toBe(true);
+    expect(violatesHardRedlines('实例 101 当前 0 个活跃会话。', [pgSnap])).toBe(true);
+    expect(violatesHardRedlines('实例 101 存在 2 个被阻塞会话，根阻塞者 PID 101 状态为 idle in transaction。', [pgSnap])).toBe(false);
+
+    const pgTruncated = extractReceiptSnapshot('c_pg_trunc', {
+      raw_json: {
+        success: true,
+        data: {
+          instanceId: 101,
+          source: 'database_direct',
+          truncated: true,
+          lock_wait_chains: {
+            edges: [],
+            root_blockers: [],
+            has_cycle: false,
+            truncated: true,
+            graph_complete: false,
+          },
+        },
+      },
+    });
+    expect(violatesHardRedlines('实例 101 锁等待图为空，无锁等待。', [pgTruncated])).toBe(true);
+  });
 });

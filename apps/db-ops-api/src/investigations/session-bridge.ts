@@ -92,9 +92,11 @@ export class InvestigationSessionBridge {
       || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null)
     ));
     if (hasMysql) return 5;
-    const hasPg = rows.some(row => row.db_type === 'postgresql'
-      && row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null);
-    if (hasPg) return 3;
+    const hasPg = rows.some(row => row.db_type === 'postgresql' && (
+      databaseService.isOnDemandMode()
+      || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null)
+    ));
+    if (hasPg) return 5;
     return 1;
   }
   observationServices() {
