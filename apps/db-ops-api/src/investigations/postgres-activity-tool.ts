@@ -10,6 +10,10 @@ import { instanceAccessLifecycle } from '../resources/instance-access-lifecycle.
 import { authorizeDatabaseTarget } from '../security/database-target-policy.js';
 import type { AnyAgentTool } from '../tools/types.js';
 import { sanitizeDiagnosticText } from './activity-redaction.js';
+import {
+  handleActivityToolFailure,
+  MANAGED_ACTIVITY_TARGET_POLICY_OPTIONS,
+} from './activity-tool-support.js';
 
 const denied = { success: false, errorCode: 'POSTGRES_INVESTIGATION_FORBIDDEN', error: '当前调查无权直连此实例' };
 
@@ -388,7 +392,10 @@ export function createReadPostgresActivityTool(options: { profileVersion?: 3 | 5
           if (!instance || instance.db_type !== 'postgresql') return denied;
           const password = await instanceDatabaseService.getInstancePassword(id);
           if (!password) return { success: false, errorCode: 'INVESTIGATION_CREDENTIAL_UNAVAILABLE', error: '尚未配置独立调查凭据' };
-          const target = await authorizeDatabaseTarget({ host: instance.host, port: instance.port, dbType: instance.db_type });
+          const target = await authorizeDatabaseTarget(
+            { host: instance.host, port: instance.port, dbType: instance.db_type },
+            MANAGED_ACTIVITY_TARGET_POLICY_OPTIONS,
+          );
           await instanceAccessLifecycle.assertAvailable(id);
           const current = await instanceDatabaseService.getPublicConnectionMetadata(id);
           if (!current || current.db_type !== 'postgresql' || current.host !== instance.host || current.port !== instance.port
@@ -583,8 +590,14 @@ export function createReadPostgresActivityTool(options: { profileVersion?: 3 | 5
             await client.end().catch(() => undefined);
           }
         });
-      } catch {
-        return { success: false, errorCode: 'POSTGRES_INVESTIGATION_UNAVAILABLE', error: '现场会话读取失败或调查权限已变化' };
+      } catch (err) {
+        return handleActivityToolFailure(err, {
+          toolName: 'read_postgres_activity',
+          dbType: 'postgresql',
+          instanceId: id,
+          investigationId: context.investigationId,
+          signal: context.signal,
+        });
       }
     },
   };

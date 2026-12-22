@@ -64,15 +64,16 @@ export async function authorizeDatabaseTarget(
     lookup?: DatabaseDnsLookup;
   } = {},
 ): Promise<AuthorizedDatabaseTarget> {
+  const production = options.production ?? process.env.NODE_ENV === 'production';
+  const allowManagedLoopback = Boolean(options.allowManagedLoopback) && !production;
   const hostname = input.host?.trim().toLowerCase();
-  if (!hostname || (hostname === 'localhost' && !options.allowManagedLoopback) || /[\s/\\\[\]]/.test(hostname)) {
+  if (!hostname || (hostname === 'localhost' && !allowManagedLoopback) || /[\s/\\\[\]]/.test(hostname)) {
     throw denyTarget('DB_TARGET_INVALID_HOST');
   }
   const port = Number(input.port);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw denyTarget('DB_TARGET_INVALID_PORT');
   }
-  const production = options.production ?? process.env.NODE_ENV === 'production';
   // Port and CIDR allowlists are intentionally not environment-configured.
   // Database instances may use vendor-specific or operator-defined ports; the
   // numeric range and special-address checks below remain enforced. Keep the
@@ -99,7 +100,7 @@ export async function authorizeDatabaseTarget(
     const family = version === 4 ? 'ipv4' : version === 6 ? 'ipv6' : undefined;
     if (!family) return false;
     const isLoopback = loopback.check(address, family);
-    if (isLoopback || hostname === 'localhost') return Boolean(isLoopback && options.allowManagedLoopback && !production);
+    if (isLoopback || hostname === 'localhost') return Boolean(isLoopback && allowManagedLoopback);
     return !denied.check(address, family);
   });
   if (authorized.length !== addresses.length) throw denyTarget('DB_TARGET_ADDRESS_DENIED');

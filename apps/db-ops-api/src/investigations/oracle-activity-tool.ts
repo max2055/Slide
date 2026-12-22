@@ -8,8 +8,6 @@ import { instanceDatabaseService } from '../instance-database-service.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import {
   ensureOracleClientReady,
-  formatOracleConnectionError,
-  isOracleClientError,
   supportsOracleCallTimeout,
 } from '../oracle-client.js';
 import { withTimeout } from '../promise-timeout.js';
@@ -18,6 +16,10 @@ import { authorizeDatabaseTarget } from '../security/database-target-policy.js';
 import { rejectPlaintextCredentialArgs } from '../tools/credential-guard.js';
 import type { AnyAgentTool } from '../tools/types.js';
 import { sanitizeDiagnosticText } from './activity-redaction.js';
+import {
+  handleActivityToolFailure,
+  MANAGED_ACTIVITY_TARGET_POLICY_OPTIONS,
+} from './activity-tool-support.js';
 
 const denied = {
   success: false,
@@ -257,27 +259,6 @@ function sanitizeOracleErrorReason(err: unknown): string {
   if (oraMatch) return oraMatch[1]!.toUpperCase();
   if (/timed out|timeout/i.test(msg)) return 'QUERY_TIMEOUT';
   return 'QUERY_UNAVAILABLE';
-}
-
-function classifyOracleClientFailure(err: unknown): { errorCode: string; error: string } | null {
-  if (!isOracleClientError(err)) return null;
-  const formatted = formatOracleConnectionError(err);
-  if (formatted.startsWith('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE')) {
-    return {
-      errorCode: 'ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE',
-      error: 'Oracle 11g 需要启用 Thick 模式（Oracle Instant Client 未就绪），无法直连读取现场会话',
-    };
-  }
-  if (formatted.startsWith('ORACLE_DRIVER_MODE_INVALID')) {
-    return {
-      errorCode: 'ORACLE_DRIVER_MODE_INVALID',
-      error: 'Oracle 驱动模式配置无效，无法直连读取现场会话',
-    };
-  }
-  return {
-    errorCode: 'ORACLE_THICK_MODE_UNAVAILABLE',
-    error: 'Oracle Thick 模式客户端不可用，无法直连读取现场会话',
-  };
 }
 
 function normalizeRows(
@@ -616,11 +597,14 @@ export function createReadOracleActivityTool(deps: OracleActivityToolDependencie
             };
           }
 
-          const target = await authorizeDatabaseTarget({
-            host: instance.host,
-            port: instance.port,
-            dbType: instance.db_type,
-          });
+          const target = await authorizeDatabaseTarget(
+            {
+              host: instance.host,
+              port: instance.port,
+              dbType: instance.db_type,
+            },
+            MANAGED_ACTIVITY_TARGET_POLICY_OPTIONS,
+          );
           await instanceAccessLifecycle.assertAvailable(id);
 
           const current = await instanceDatabaseService.getPublicConnectionMetadata(id);
@@ -646,37 +630,25 @@ export function createReadOracleActivityTool(deps: OracleActivityToolDependencie
             };
           }
 
-          try {
-            ensureClient();
-          } catch (err) {
-            const clientFailure = classifyOracleClientFailure(err);
-            if (clientFailure) return { success: false, ...clientFailure };
-            throw err;
-          }
+          ensureClient();
 
           let connection: OracleConnectionLike | null = null;
           let releaseTemp: (() => Promise<void>) | null = null;
-          try {
-            context.signal?.throwIfAborted();
-            connection = await withTimeout(
-              driver.getConnection({
-                user: instance.username,
-                password,
-                connectString,
-                connectTimeout: 3,
-              }),
-              CONNECT_TIMEOUT_MS,
-              'ORACLE_CONNECT_TIMEOUT',
-              (lateConn) => {
-                const cleanup = instanceAccessLifecycle.ownTemporary(id, () => lateConn.close().catch(() => undefined));
-                void instanceAccessLifecycle.track(id, cleanup).catch(() => undefined);
-              },
-            );
-          } catch (err) {
-            const clientFailure = classifyOracleClientFailure(err);
-            if (clientFailure) return { success: false, ...clientFailure };
-            throw err;
-          }
+          context.signal?.throwIfAborted();
+          connection = await withTimeout(
+            driver.getConnection({
+              user: instance.username,
+              password,
+              connectString,
+              connectTimeout: 3,
+            }),
+            CONNECT_TIMEOUT_MS,
+            'ORACLE_CONNECT_TIMEOUT',
+            (lateConn) => {
+              const cleanup = instanceAccessLifecycle.ownTemporary(id, () => lateConn.close().catch(() => undefined));
+              void instanceAccessLifecycle.track(id, cleanup).catch(() => undefined);
+            },
+          );
 
           let activeExecuteSettled = true;
           let activeExecuteFinished: Promise<void> = Promise.resolve();
@@ -985,13 +957,13 @@ export function createReadOracleActivityTool(deps: OracleActivityToolDependencie
           }
         });
       } catch (err) {
-        const clientFailure = classifyOracleClientFailure(err);
-        if (clientFailure) return { success: false, ...clientFailure };
-        return {
-          success: false,
-          errorCode: 'ORACLE_INVESTIGATION_UNAVAILABLE',
-          error: 'Oracle 现场会话读取失败或调查权限已变化',
-        };
+        return handleActivityToolFailure(err, {
+          toolName: 'read_oracle_activity',
+          dbType: 'oracle',
+          instanceId: id,
+          investigationId: context.investigationId,
+          signal: context.signal,
+        });
       }
     },
   };

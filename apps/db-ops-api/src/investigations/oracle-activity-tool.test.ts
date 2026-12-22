@@ -423,6 +423,7 @@ describe('read_oracle_activity tool handler', () => {
   });
 
   it('surfaces explicit error codes when Thick mode is missing or Oracle 11g returns NJS-138', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { driver } = mockDriver(async () => ({ rows: [] }), {
       getConnection: vi.fn(async () => {
         throw Object.assign(new Error('NJS-138: connections to this database server version are not supported by node-oracledb in Thin mode'), { code: 'NJS-138' });
@@ -430,16 +431,36 @@ describe('read_oracle_activity tool handler', () => {
     });
     const tool = createReadOracleActivityTool({ driver, ensureClientReady: () => undefined });
     const njsRes = await tool.handler({ instance_id: 201 }, makeContext());
-    expect(njsRes).toMatchObject({ success: false, errorCode: 'ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE' });
+    expect(njsRes).toMatchObject({
+      success: false,
+      errorCode: 'ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE',
+      details: { category: 'driver_unavailable', dbType: 'oracle', reasonCode: 'NJS-138' },
+    });
 
     const thickTool = createReadOracleActivityTool({
       driver,
       ensureClientReady: () => {
-        throw new Error('ORACLE_THICK_MODE_UNAVAILABLE: DPI-1047');
+        throw new Error(`ORACLE_THICK_MODE_UNAVAILABLE: DPI-1047: Cannot locate library (${secretPw})`);
       },
     });
     const thickRes = await thickTool.handler({ instance_id: 201 }, makeContext());
-    expect(thickRes).toMatchObject({ success: false, errorCode: 'ORACLE_THICK_MODE_UNAVAILABLE' });
+    expect(thickRes).toMatchObject({
+      success: false,
+      errorCode: 'ORACLE_THICK_MODE_UNAVAILABLE',
+      details: { category: 'driver_unavailable', dbType: 'oracle', reasonCode: 'DPI-1047' },
+    });
+    expect(warnSpy).toHaveBeenLastCalledWith(
+      '[InvestigationActivityTool] Direct activity read failed',
+      expect.objectContaining({
+        toolName: 'read_oracle_activity',
+        dbType: 'oracle',
+        instanceId: 201,
+        category: 'driver_unavailable',
+        errorCode: 'ORACLE_THICK_MODE_UNAVAILABLE',
+        safeDriverCode: 'DPI-1047',
+      }),
+    );
+    expect(JSON.stringify({ thickRes, logs: warnSpy.mock.calls })).not.toContain(secretPw);
   });
 
   it('fails closed on service actor, missing permission, out-of-scope ID, wrong db_type, extra args, plaintext secret, and post-query revocation', async () => {
@@ -473,10 +494,14 @@ describe('read_oracle_activity tool handler', () => {
     expect(await tool.handler({ instance_id: 201 }, makeContext()))
       .toMatchObject({ success: false, errorCode: 'INVESTIGATION_CREDENTIAL_UNAVAILABLE' });
 
-    // SSRF / target policy rejection fails closed
+    // SSRF / target policy rejection fails closed with distinct policy code (non-auth)
     vi.spyOn(targetPolicy, 'authorizeDatabaseTarget').mockRejectedValueOnce(new Error('DB_TARGET_ADDRESS_DENIED'));
     expect(await tool.handler({ instance_id: 201 }, makeContext()))
-      .toMatchObject({ success: false, errorCode: 'ORACLE_INVESTIGATION_UNAVAILABLE' });
+      .toMatchObject({
+        success: false,
+        errorCode: 'DB_TARGET_ADDRESS_DENIED',
+        details: { category: 'target_policy_denied', dbType: 'oracle', reasonCode: 'DB_TARGET_ADDRESS_DENIED' },
+      });
 
     // TOCTOU metadata drift between first and second lookup fails closed
     vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata')
@@ -559,6 +584,136 @@ describe('read_oracle_activity tool handler', () => {
     releaseHungExecute();
     await new Promise((r) => setTimeout(r, 20));
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('aligns non-prod loopback policy, stays fail-closed in prod/metadata, and classifies Oracle failure categories without leaking secrets', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const secretSql = `SELECT salary FROM hr_secret_${randomBytes(4).toString('hex')}`;
+    const secretTns = ['oracle', '://slide_ro:', secretPw, '@priv-ora.corp:1521/ORCL'].join('');
+    vi.mocked(targetPolicy.authorizeDatabaseTarget).mockRestore();
+
+    try {
+      // Non-prod allows localhost and 127.0.0.1
+      process.env.NODE_ENV = 'test';
+      for (const host of ['localhost', '127.0.0.1']) {
+        vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue({
+          id: 201, name: 'oracle-dev', db_type: 'oracle', host, port: 1521, database_name: 'ORCL', username: 'slide_ro',
+        } as any);
+        const { driver } = mockDriver(async () => ({ rows: [] }));
+        const tool = createReadOracleActivityTool({ driver, ensureClientReady: () => undefined });
+        const res = await tool.handler({ instance_id: 201 }, makeContext());
+        expect(res.success, `non-prod ${host}`).toBe(true);
+      }
+
+      // Production denies localhost & 127.0.0.1; metadata 169.254.169.254 denied in both envs
+      for (const [env, host, expectedCode] of [
+        ['production', 'localhost', 'DB_TARGET_INVALID_HOST'],
+        ['production', '127.0.0.1', 'DB_TARGET_ADDRESS_DENIED'],
+        ['test', '169.254.169.254', 'DB_TARGET_ADDRESS_DENIED'],
+        ['production', '169.254.169.254', 'DB_TARGET_ADDRESS_DENIED'],
+      ] as const) {
+        process.env.NODE_ENV = env;
+        vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue({
+          id: 201, name: 'oracle-target', db_type: 'oracle', host, port: 1521, database_name: 'ORCL', username: 'slide_ro',
+        } as any);
+        const { driver } = mockDriver(async () => ({ rows: [] }));
+        const tool = createReadOracleActivityTool({ driver, ensureClientReady: () => undefined });
+        const res = await tool.handler({ instance_id: 201 }, makeContext());
+        expect(res, `${env}:${host}`).toMatchObject({
+          success: false,
+          errorCode: expectedCode,
+          details: { category: 'target_policy_denied', dbType: 'oracle', reasonCode: expectedCode },
+        });
+        expect(driver.getConnection).not.toHaveBeenCalled();
+      }
+
+      // Distinct failure categories with zero secret leakage
+      process.env.NODE_ENV = 'test';
+      vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue({
+        id: 201, name: 'oracle-prod', db_type: 'oracle', host: '10.20.0.11', port: 1521, database_name: 'ORCL', username: 'slide_ro',
+      } as any);
+
+      const cases: Array<{
+        phase: 'connect' | 'query';
+        err: Error;
+        code: string;
+        category: string;
+        reason?: string;
+      }> = [
+        {
+          phase: 'query',
+          err: Object.assign(new Error(`ORA-00942: table or view does not exist (${secretSql})`), { errorNum: 942 }),
+          code: 'INVESTIGATION_VIEW_OR_PRIVILEGE_UNAVAILABLE',
+          category: 'view_or_privilege_unavailable',
+          reason: 'ORA-00942',
+        },
+        {
+          phase: 'connect',
+          err: Object.assign(new Error(`ORA-01045: user lacks CREATE SESSION privilege (${secretTns})`), { errorNum: 1045 }),
+          code: 'INVESTIGATION_VIEW_OR_PRIVILEGE_UNAVAILABLE',
+          category: 'view_or_privilege_unavailable',
+          reason: 'ORA-01045',
+        },
+        {
+          phase: 'query',
+          err: Object.assign(new Error(`DPI-1067: call timeout exceeded on ${secretTns}`), { code: 'DPI-1067', errorNum: 0 }),
+          code: 'INVESTIGATION_TIMEOUT',
+          category: 'timeout',
+          reason: 'DPI-1067',
+        },
+        {
+          phase: 'connect',
+          err: Object.assign(new Error(`ORA-12541: TNS:no listener (${secretTns})`), { errorNum: 12541 }),
+          code: 'INVESTIGATION_NETWORK_UNREACHABLE',
+          category: 'network_unreachable',
+          reason: 'ORA-12541',
+        },
+        {
+          phase: 'connect',
+          err: Object.assign(new Error(`ORA-01017: invalid username/password (${secretTns})`), { errorNum: 1017 }),
+          code: 'INVESTIGATION_DB_AUTH_FAILED',
+          category: 'db_auth_failed',
+          reason: 'ORA-01017',
+        },
+        {
+          phase: 'query',
+          err: new Error(`unexpected oracle fault ${secretTns} ${secretSql}`),
+          code: 'ORACLE_INVESTIGATION_UNAVAILABLE',
+          category: 'unknown',
+        },
+      ];
+
+      for (const tc of cases) {
+        warnSpy.mockClear();
+        const { driver } = mockDriver(
+          async (sql) => {
+            if (sql === 'SET TRANSACTION READ ONLY') return {};
+            if (tc.phase === 'query') throw tc.err;
+            return { rows: [] };
+          },
+          tc.phase === 'connect' ? { getConnection: vi.fn(async () => { throw tc.err; }) } : {},
+        );
+        const tool = createReadOracleActivityTool({ driver, ensureClientReady: () => undefined });
+        const res = await tool.handler({ instance_id: 201 }, makeContext());
+        expect(res).toMatchObject({
+          success: false,
+          errorCode: tc.code,
+          details: {
+            category: tc.category,
+            dbType: 'oracle',
+            ...(tc.reason ? { reasonCode: tc.reason } : {}),
+          },
+        });
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        const combined = JSON.stringify({ res, logs: warnSpy.mock.calls });
+        expect(combined).not.toContain(secretPw);
+        expect(combined).not.toContain(secretTns);
+        expect(combined).not.toContain(secretSql);
+      }
+    } finally {
+      process.env.NODE_ENV = originalNodeEnv;
+    }
   });
 });
 

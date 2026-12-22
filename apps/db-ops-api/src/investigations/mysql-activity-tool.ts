@@ -9,6 +9,11 @@ import { instanceAccessLifecycle } from '../resources/instance-access-lifecycle.
 import { authorizeDatabaseTarget } from '../security/database-target-policy.js';
 import type { AnyAgentTool } from '../tools/types.js';
 import { databaseMonitoringApp } from '../monitoring/hertzbeat/database-snapshots.js';
+import {
+  handleActivityToolFailure,
+  MANAGED_ACTIVITY_TARGET_POLICY_OPTIONS,
+  sanitizeMysqlErrorReason,
+} from './activity-tool-support.js';
 
 const denied = { success: false, errorCode: 'MYSQL_INVESTIGATION_FORBIDDEN', error: '当前调查无权直连此实例' };
 
@@ -164,8 +169,14 @@ export function summarizeMysqlLockWaitChains(
   };
 }
 
-export function createReadMysqlActivityTool(options: { profileVersion?: 4 | 5 } = {}): AnyAgentTool {
+export interface MysqlActivityToolOptions {
+  profileVersion?: 4 | 5;
+  connect?: typeof createConnection;
+}
+
+export function createReadMysqlActivityTool(options: MysqlActivityToolOptions = {}): AnyAgentTool {
   const profileVersion = options.profileVersion ?? 4;
+  const connect = options.connect ?? createConnection;
   const extendedDiagnostics = profileVersion >= 5;
   return {
     name: 'read_mysql_activity',
@@ -214,13 +225,16 @@ export function createReadMysqlActivityTool(options: { profileVersion?: 4 | 5 } 
           if (!instance || !await verifyTargetApp(instance.db_type)) return denied;
           const password = await instanceDatabaseService.getInstancePassword(id);
           if (!password) return { success: false, errorCode: 'INVESTIGATION_CREDENTIAL_UNAVAILABLE', error: '尚未配置独立调查凭据' };
-          const target = await authorizeDatabaseTarget({ host: instance.host, port: instance.port, dbType: instance.db_type });
+          const target = await authorizeDatabaseTarget(
+            { host: instance.host, port: instance.port, dbType: instance.db_type },
+            MANAGED_ACTIVITY_TARGET_POLICY_OPTIONS,
+          );
           await instanceAccessLifecycle.assertAvailable(id);
           const current = await instanceDatabaseService.getPublicConnectionMetadata(id);
           if (!current || !await verifyTargetApp(current.db_type) || current.host !== instance.host || current.port !== instance.port
             || current.database_name !== instance.database_name || current.username !== instance.username
             || !permitted(await actorContextService.revalidateActor(actor, actor.requestId))) return denied;
-          const client = await createConnection({
+          const client = await connect({
             host: target.address, port: target.port, database: instance.database_name || undefined,
             user: instance.username, password, connectTimeout: 3000,
             connectAttributes: { program_name: 'slide_agent_investigation' },
@@ -282,8 +296,9 @@ export function createReadMysqlActivityTool(options: { profileVersion?: 4 | 5 } 
                 LIMIT ${STATE_BUCKET_LIMIT + 1}`, timeout: 3500 });
               sessionStatesTruncated = stateRows.length > STATE_BUCKET_LIMIT;
               sessionStates = sessionStatesTruncated ? stateRows.slice(0, STATE_BUCKET_LIMIT) : stateRows;
-            } catch (err: any) {
-              degradedSections.push({ section: 'session_states', reason: err?.code || 'QUERY_UNAVAILABLE' });
+            } catch (err: unknown) {
+              context.signal?.throwIfAborted();
+              degradedSections.push({ section: 'session_states', reason: sanitizeMysqlErrorReason(err) });
             }
 
             // 3. Active InnoDB transactions (scoped to current DB when set; sanitized metadata only)
@@ -310,8 +325,9 @@ export function createReadMysqlActivityTool(options: { profileVersion?: 4 | 5 } 
                 LIMIT ${TRX_LIMIT + 1}`, timeout: 3500 });
               trxTruncated = trxRows.length > TRX_LIMIT;
               activeTransactions = trxTruncated ? trxRows.slice(0, TRX_LIMIT) : trxRows;
-            } catch (err: any) {
-              degradedSections.push({ section: 'active_transactions', reason: err?.code || 'QUERY_UNAVAILABLE' });
+            } catch (err: unknown) {
+              context.signal?.throwIfAborted();
+              degradedSections.push({ section: 'active_transactions', reason: sanitizeMysqlErrorReason(err) });
             }
 
             // 4. Lock wait chains (scoped to current DB when set; up to 64 edges)
@@ -357,8 +373,9 @@ export function createReadMysqlActivityTool(options: { profileVersion?: 4 | 5 } 
                 lock_mode: r.lock_mode ?? null,
               }));
               lockChains = summarizeMysqlLockWaitChains(edges, lockTruncated);
-            } catch (err: any) {
-              degradedSections.push({ section: 'lock_wait_chains', reason: err?.code || 'QUERY_UNAVAILABLE' });
+            } catch (err: unknown) {
+              context.signal?.throwIfAborted();
+              degradedSections.push({ section: 'lock_wait_chains', reason: sanitizeMysqlErrorReason(err) });
             }
 
             const observedAt = new Date().toISOString();
@@ -385,8 +402,14 @@ export function createReadMysqlActivityTool(options: { profileVersion?: 4 | 5 } 
             client.destroy();
           }
         });
-      } catch {
-        return { success: false, errorCode: 'MYSQL_INVESTIGATION_UNAVAILABLE', error: '现场会话读取失败或调查权限已变化' };
+      } catch (err) {
+        return handleActivityToolFailure(err, {
+          toolName: 'read_mysql_activity',
+          dbType: 'mysql',
+          instanceId: id,
+          investigationId: context.investigationId,
+          signal: context.signal,
+        });
       }
     },
   };

@@ -517,7 +517,11 @@ describe('read_dameng_activity tool handler', () => {
     setTimeout(() => controller.abort(new Error('INVESTIGATION_CANCELLED')), 25);
     const abortStart = Date.now();
     const abortRes = await abortTool.handler({ instance_id: 301 }, makeContext({ signal: controller.signal }));
-    expect(abortRes).toMatchObject({ success: false, errorCode: 'DAMENG_INVESTIGATION_UNAVAILABLE' });
+    expect(abortRes).toMatchObject({
+      success: false,
+      errorCode: 'INVESTIGATION_ABORTED',
+      details: { category: 'aborted', dbType: 'dameng' },
+    });
     expect(Date.now() - abortStart).toBeLessThan(500);
     expect(abortCase.socketDestroy).toHaveBeenCalled();
     expect(abortCase.close).toHaveBeenCalledTimes(1);
@@ -550,7 +554,11 @@ describe('read_dameng_activity tool handler', () => {
 
     vi.spyOn(targetPolicy, 'authorizeDatabaseTarget').mockRejectedValueOnce(new Error('DB_TARGET_ADDRESS_DENIED'));
     expect(await tool.handler({ instance_id: 301 }, makeContext()))
-      .toMatchObject({ success: false, errorCode: 'DAMENG_INVESTIGATION_UNAVAILABLE' });
+      .toMatchObject({
+        success: false,
+        errorCode: 'DB_TARGET_ADDRESS_DENIED',
+        details: { category: 'target_policy_denied', dbType: 'dameng', reasonCode: 'DB_TARGET_ADDRESS_DENIED' },
+      });
 
     vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata')
       .mockResolvedValueOnce({
@@ -575,6 +583,136 @@ describe('read_dameng_activity tool handler', () => {
       .mockResolvedValueOnce({ ...revokingActor, permissions: ['instance:view'] });
     expect(await tool.handler({ instance_id: 301 }, makeContext()))
       .toMatchObject({ success: false, errorCode: 'DAMENG_INVESTIGATION_FORBIDDEN' });
+  });
+
+  it('aligns non-prod loopback policy, stays fail-closed in prod/metadata, and classifies Dameng failure categories without leaking secrets', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const secretSql = `SELECT balance FROM dm_secret_${randomBytes(4).toString('hex')}`;
+    const secretDsn = ['dm', '://slide_ro:', secretPw, '@priv-dm.corp:5236/FINANCE'].join('');
+    vi.mocked(targetPolicy.authorizeDatabaseTarget).mockRestore();
+
+    try {
+      // Non-prod allows localhost and 127.0.0.1
+      process.env.NODE_ENV = 'test';
+      for (const host of ['localhost', '127.0.0.1']) {
+        vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue({
+          id: 301, name: 'dm8-dev', db_type: 'dameng', host, port: 5236, database_name: 'FINANCE', username: 'slide_ro',
+        } as any);
+        const { driver } = mockDriver(async () => ({ rows: [] }));
+        const tool = createReadDamengActivityTool({ driver });
+        const res = await tool.handler({ instance_id: 301 }, makeContext());
+        expect(res.success, `non-prod ${host}`).toBe(true);
+      }
+
+      // Production denies localhost & 127.0.0.1; metadata 169.254.169.254 denied in both envs
+      for (const [env, host, expectedCode] of [
+        ['production', 'localhost', 'DB_TARGET_INVALID_HOST'],
+        ['production', '127.0.0.1', 'DB_TARGET_ADDRESS_DENIED'],
+        ['test', '169.254.169.254', 'DB_TARGET_ADDRESS_DENIED'],
+        ['production', '169.254.169.254', 'DB_TARGET_ADDRESS_DENIED'],
+      ] as const) {
+        process.env.NODE_ENV = env;
+        vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue({
+          id: 301, name: 'dm8-target', db_type: 'dameng', host, port: 5236, database_name: 'FINANCE', username: 'slide_ro',
+        } as any);
+        const { driver } = mockDriver(async () => ({ rows: [] }));
+        const tool = createReadDamengActivityTool({ driver });
+        const res = await tool.handler({ instance_id: 301 }, makeContext());
+        expect(res, `${env}:${host}`).toMatchObject({
+          success: false,
+          errorCode: expectedCode,
+          details: { category: 'target_policy_denied', dbType: 'dameng', reasonCode: expectedCode },
+        });
+        expect(driver.getConnection).not.toHaveBeenCalled();
+      }
+
+      // Distinct failure categories with zero secret leakage
+      process.env.NODE_ENV = 'test';
+      vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValue({
+        id: 301, name: 'dm8-prod', db_type: 'dameng', host: '10.30.0.12', port: 5236, database_name: 'FINANCE', username: 'slide_ro',
+      } as any);
+
+      const cases: Array<{
+        phase: 'connect' | 'query';
+        err: Error;
+        code: string;
+        category: string;
+        reason?: string;
+      }> = [
+        {
+          phase: 'query',
+          err: Object.assign(new Error(`没有查询权限: ${secretSql}`), { errCode: -5504 }),
+          code: 'INVESTIGATION_VIEW_OR_PRIVILEGE_UNAVAILABLE',
+          category: 'view_or_privilege_unavailable',
+          reason: 'DM_5504',
+        },
+        {
+          phase: 'query',
+          err: Object.assign(new Error(`无效的表或视图名 (${secretSql})`), { errCode: -2106 }),
+          code: 'INVESTIGATION_VIEW_OR_PRIVILEGE_UNAVAILABLE',
+          category: 'view_or_privilege_unavailable',
+          reason: 'DM_2106',
+        },
+        {
+          phase: 'connect',
+          err: Object.assign(new Error(`[20009] connect timeout (${secretDsn})`), { errCode: 20009 }),
+          code: 'INVESTIGATION_TIMEOUT',
+          category: 'timeout',
+          reason: 'DM_20009',
+        },
+        {
+          phase: 'connect',
+          err: Object.assign(new Error(`[6001] Communication Error (${secretDsn})`), { errCode: 6001 }),
+          code: 'INVESTIGATION_NETWORK_UNREACHABLE',
+          category: 'network_unreachable',
+          reason: 'DM_6001',
+        },
+        {
+          phase: 'connect',
+          err: Object.assign(new Error(`[-2501] 用户名或密码错误 (${secretDsn})`), { errCode: -2501 }),
+          code: 'INVESTIGATION_DB_AUTH_FAILED',
+          category: 'db_auth_failed',
+          reason: 'DM_2501',
+        },
+        {
+          phase: 'query',
+          err: new Error(`unexpected dm8 fault ${secretDsn} ${secretSql}`),
+          code: 'DAMENG_INVESTIGATION_UNAVAILABLE',
+          category: 'unknown',
+        },
+      ];
+
+      for (const tc of cases) {
+        warnSpy.mockClear();
+        const { driver } = mockDriver(
+          async (sql) => {
+            if (sql === 'SET TRANSACTION READ ONLY') return {};
+            if (tc.phase === 'query') throw tc.err;
+            return { rows: [] };
+          },
+          tc.phase === 'connect' ? { getConnection: vi.fn(async () => { throw tc.err; }) } : {},
+        );
+        const tool = createReadDamengActivityTool({ driver });
+        const res = await tool.handler({ instance_id: 301 }, makeContext());
+        expect(res).toMatchObject({
+          success: false,
+          errorCode: tc.code,
+          details: {
+            category: tc.category,
+            dbType: 'dameng',
+            ...(tc.reason ? { reasonCode: tc.reason } : {}),
+          },
+        });
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        const combined = JSON.stringify({ res, logs: warnSpy.mock.calls });
+        expect(combined).not.toContain(secretPw);
+        expect(combined).not.toContain(secretDsn);
+        expect(combined).not.toContain(secretSql);
+      }
+    } finally {
+      process.env.NODE_ENV = originalNodeEnv;
+    }
   });
 });
 
