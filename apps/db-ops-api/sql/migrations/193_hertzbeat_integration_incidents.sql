@@ -1,0 +1,20 @@
+CREATE TABLE IF NOT EXISTS hertzbeat_integration_incidents (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'Stable Slide integration incident identifier',
+  source_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'Configured HertzBeat installation identifier',
+  incident_kind ENUM('upstream_unavailable', 'auth_failed', 'sync_stale', 'sync_incomplete', 'warehouse_unavailable') NOT NULL COMMENT 'Categorized HertzBeat integration anomaly kind',
+  status ENUM('active', 'resolved') NOT NULL DEFAULT 'active' COMMENT 'Current lifecycle state of the merged integration incident',
+  severity ENUM('critical', 'warning') NOT NULL DEFAULT 'warning' COMMENT 'Derived platform impact severity of the integration incident',
+  reason_code VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'Allowlisted sanitized machine-readable failure reason code',
+  summary VARCHAR(255) NOT NULL COMMENT 'Sanitized Chinese human-readable summary without credentials or raw upstream payloads',
+  first_seen_ms BIGINT UNSIGNED NOT NULL COMMENT 'First observation timestamp of this incident episode in UTC epoch milliseconds',
+  last_seen_ms BIGINT UNSIGNED NOT NULL COMMENT 'Most recent observation timestamp of this incident episode in UTC epoch milliseconds',
+  resolved_ms BIGINT UNSIGNED NULL DEFAULT NULL COMMENT 'Automatic recovery or lifecycle closure timestamp in UTC epoch milliseconds',
+  resolution_code VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL DEFAULT NULL COMMENT 'Allowlisted sanitized machine-readable closure reason code',
+  occurrence_count INT UNSIGNED NOT NULL DEFAULT 1 COMMENT 'Deduplicated anomaly observation count within this incident episode',
+  consecutive_failures INT UNSIGNED NOT NULL DEFAULT 1 COMMENT 'Consecutive failure count observed for this incident episode',
+  active_flag TINYINT UNSIGNED GENERATED ALWAYS AS (IF(status = 'active', 1, NULL)) STORED COMMENT 'Non-null marker while incident is active to enforce single active episode per source and kind',
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_hb_integration_incident_active (source_id, incident_kind, active_flag),
+  KEY idx_hb_integration_incident_status_seen (status, last_seen_ms, id),
+  KEY idx_hb_integration_incident_source_status (source_id, status, last_seen_ms, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Deduplicated HertzBeat integration anomaly incidents and automatic recovery lifecycle';

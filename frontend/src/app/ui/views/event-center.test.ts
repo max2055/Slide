@@ -20,8 +20,20 @@ describe("event center navigation", () => {
   }
 
   const base = '/api/monitoring/hertzbeat/events';
+  const incidentsBase = '/api/monitoring/hertzbeat/integration-incidents';
   const normalized = (items: unknown[] = [], enabled = true) =>
     Response.json({ enabled, upstreamStatus: enabled ? 'fresh' : 'disabled', nextOffset: null, items });
+  const incidentPage = (overrides: Record<string, unknown> = {}) =>
+    Response.json({
+      enabled: true,
+      sourceId: 'hb-main',
+      activeCount: 0,
+      resolvedCount: 0,
+      total: 0,
+      items: [],
+      nextOffset: null,
+      ...overrides,
+    });
   const legacyPage = (items: unknown[] = []) => Response.json({ items, total: items.length });
   const external = (id: number, title: string, startedAt: number, kind: 'alert' | 'group' = 'alert') => ({
     id, kind, title, status: 'firing', startedAt, endedAt: null, lastSeenAt: startedAt,
@@ -66,6 +78,7 @@ describe("event center navigation", () => {
   it('shows native alerts and keeps internal records out of the event center', async () => {
     const request = vi.spyOn(api, 'authFetch').mockImplementation(async path => {
       if (path.startsWith(base)) return normalized([external(12, '当前 HertzBeat 告警', 30_000)]);
+      if (path.startsWith(incidentsBase)) return incidentPage();
       if (path === '/api/platform/system-events') return Response.json({ items: [], truncated: false });
       return new Response(null, { status: 403 });
     });
@@ -73,13 +86,19 @@ describe("event center navigation", () => {
     const root = element.shadowRoot!;
     await vi.waitFor(() => expect(root.querySelector('hertzbeat-event-list')?.shadowRoot
       ?.querySelector('[data-event-key]')?.textContent).toBe('当前 HertzBeat 告警'));
-    expect(request.mock.calls.map(([path]) => path)).toEqual([`${base}?kind=alert&limit=25&offset=0&status=open`]);
+    // Issue #1238: Event Center reads authorized HertzBeat integration incidents alongside alerts,
+    // while keeping legacy /api/platform/system-events out of the Event Center.
+    expect(request.mock.calls.map(([path]) => path).sort()).toEqual([
+      `${base}?kind=alert&limit=25&offset=0&status=open`,
+      `${incidentsBase}?status=active&limit=20&offset=0`,
+    ]);
     expect([...root.querySelectorAll('[role="tab"]')].map(tab => tab.textContent?.trim())).not.toContain('平台异常');
     expect(root.querySelector('system-events-page')).toBeNull();
   });
 
   it('loads HertzBeat aggregate groups immediately and follows the cursor', async () => {
     const request = vi.spyOn(api, 'authFetch').mockImplementation(async path => {
+      if (path.startsWith(incidentsBase)) return incidentPage();
       if (!path.startsWith(base)) return new Response(null, { status: 403 });
       const offset = new URL(path, location.origin).searchParams.get('offset');
       return Response.json({ enabled: true, upstreamStatus: 'fresh', nextOffset: offset === '0' ? 25 : null,
@@ -92,7 +111,7 @@ describe("event center navigation", () => {
     expect(list()?.textContent).not.toContain('历史未归类');
     [...list()!.querySelectorAll('button')].find(button => button.textContent === '下一页')!.click();
     await vi.waitFor(() => expect(list()?.querySelector('[data-event-key]')?.textContent).toBe('第二页事件'));
-    expect(request.mock.calls.map(([path]) => path)).toEqual([
+    expect(request.mock.calls.map(([path]) => path).filter(path => path.startsWith(base))).toEqual([
       `${base}?kind=group&limit=25&offset=0&groupStatus=open`,
       `${base}?kind=group&limit=25&offset=25&groupStatus=open`,
     ]);
@@ -192,6 +211,7 @@ describe("event center navigation", () => {
     const time = 2_000_000;
     const hz = Array.from({ length: 30 }, (_, i) => external(i + 1, `监控组 ${i}`, time - i * 2000, 'group'));
     const request = vi.spyOn(api, 'authFetch').mockImplementation(async path => {
+      if (path.startsWith(incidentsBase)) return incidentPage();
       const query = new URL(path, location.origin).searchParams;
       const offset = Number(query.get('offset'));
       const slice = hz.slice(offset, offset + 25);
@@ -205,7 +225,7 @@ describe("event center navigation", () => {
     [...list.querySelectorAll('button')].find(button => button.textContent === '下一页')!.click();
     await vi.waitFor(() => expect(keys()).toHaveLength(5));
     expect(new Set([...first, ...keys()]).size).toBe(30);
-    expect(request.mock.calls.map(([path]) => path)).toEqual([
+    expect(request.mock.calls.map(([path]) => path).filter(path => !path.startsWith(incidentsBase))).toEqual([
       `${base}?kind=group&limit=25&offset=0&groupStatus=open`,
       `${base}?kind=group&limit=25&offset=25&groupStatus=open`,
     ]);
@@ -221,11 +241,16 @@ describe("event center navigation", () => {
   });
 
   it('erases the current feed when an authorization check fails', async () => {
-    const request = vi.spyOn(api, 'authFetch').mockResolvedValue(normalized([external(7, '原先授权的告警', 30_000)]));
+    let denied = false;
+    vi.spyOn(api, 'authFetch').mockImplementation(async (path) => {
+      if (denied) return new Response(null, { status: 403 });
+      if (path.startsWith(incidentsBase)) return incidentPage();
+      return normalized([external(7, '原先授权的告警', 30_000)]);
+    });
     const page = await renderAt('/events');
     const list = page.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
     await vi.waitFor(() => expect(list.querySelector('[data-event-key]')).not.toBeNull());
-    request.mockResolvedValue(new Response(null, { status: 403 }));
+    denied = true;
     list.querySelector<HTMLButtonElement>('.btn-refresh')!.click();
     await vi.waitFor(() => expect(list.querySelector('[role="alert"]')?.textContent).toContain('访问权限已变更'));
     expect(list.querySelector('[data-event-key]')).toBeNull();
@@ -465,16 +490,19 @@ describe("event center navigation", () => {
     ] as const;
     for (const c of cases) {
       vi.restoreAllMocks();
-      vi.spyOn(api, 'authFetch').mockResolvedValue(Response.json({
-        enabled: true,
-        sourceId: 'hb-main',
-        upstreamStatus: c.upstreamStatus,
-        scanStatus: c.scanStatus,
-        lastSuccessAt: 1_000,
-        lastCompleteAt: c.scanStatus === 'complete' ? 1_000 : null,
-        nextOffset: null,
-        items: [],
-      }));
+      vi.spyOn(api, 'authFetch').mockImplementation(async (path) => {
+        if (path.startsWith(incidentsBase)) return incidentPage();
+        return Response.json({
+          enabled: true,
+          sourceId: 'hb-main',
+          upstreamStatus: c.upstreamStatus,
+          scanStatus: c.scanStatus,
+          lastSuccessAt: 1_000,
+          lastCompleteAt: c.scanStatus === 'complete' ? 1_000 : null,
+          nextOffset: null,
+          items: [],
+        });
+      });
       const element = await renderAt('/events?view=active');
       const listRoot = element.shadowRoot!.querySelector('hertzbeat-event-list')!.shadowRoot!;
       await vi.waitFor(() => expect(listRoot.querySelector('app-notice')?.textContent).toContain(c.expected));
@@ -482,23 +510,144 @@ describe("event center navigation", () => {
     }
   });
 
-  it('delegates refreshReadData to the active HertzBeat list and delivery receipts views', async () => {
+  it('delegates refreshReadData to the active HertzBeat list, integration incidents, and delivery receipts views', async () => {
     const request = vi.spyOn(api, 'authFetch').mockImplementation(async path => {
+      if (path.startsWith(incidentsBase)) return incidentPage();
       if (path.startsWith('/api/monitoring/hertzbeat/delivery-receipts')) {
         return Response.json({ enabled: true, items: [], nextOffset: null });
       }
       return normalized();
     });
     const element = await renderAt('/events?view=active', ['alert:view', 'notification:view']);
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    // Issue #1238: active view loads both integration incidents and alerts on mount, and refreshes both.
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
     await element.refreshReadData();
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(4);
 
     const tabs = element.shadowRoot!.querySelectorAll<HTMLButtonElement>('[role="tab"]');
     [...tabs].find(tab => tab.textContent?.trim() === '通知投递')!.click();
     await element.updateComplete;
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(5));
     await element.refreshReadData();
-    expect(request).toHaveBeenCalledTimes(4);
+    expect(request).toHaveBeenCalledTimes(6);
+  });
+
+  it('renders active, resolved, empty, and error states in the HertzBeat integration incidents panel (#1238)', async () => {
+    const activeItem = {
+      id: 11,
+      sourceId: 'hb-main',
+      incidentKind: 'auth_failed',
+      status: 'active',
+      severity: 'critical',
+      reasonCode: 'HERTZBEAT_AUTH_FAILED',
+      summary: 'HertzBeat 认证失败，请核对监控集成凭据或令牌配置。',
+      firstSeenAt: 1_700_000_000_000,
+      lastSeenAt: 1_700_000_120_000,
+      resolvedAt: null,
+      resolutionCode: null,
+      occurrenceCount: 4,
+      consecutiveFailures: 4,
+    };
+    const resolvedItem = {
+      id: 10,
+      sourceId: 'hb-main',
+      incidentKind: 'warehouse_unavailable',
+      status: 'resolved',
+      severity: 'warning',
+      reasonCode: 'HERTZBEAT_WAREHOUSE_UNAVAILABLE',
+      summary: 'HertzBeat 时序仓库状态不可用，历史指标查询可能受影响。',
+      firstSeenAt: 1_699_990_000_000,
+      lastSeenAt: 1_699_990_600_000,
+      resolvedAt: 1_699_991_200_000,
+      resolutionCode: 'RECOVERED',
+      occurrenceCount: 2,
+      consecutiveFailures: 2,
+    };
+    let mode: 'active' | 'empty' | 'error503' | 'error403' = 'active';
+    vi.spyOn(api, 'authFetch').mockImplementation(async (path) => {
+      if (path.startsWith(base)) return normalized();
+      if (path.startsWith(incidentsBase)) {
+        if (mode === 'error503') return new Response(null, { status: 503 });
+        if (mode === 'error403') return new Response(null, { status: 403 });
+        const status = new URL(path, location.origin).searchParams.get('status');
+        if (mode === 'empty') {
+          return incidentPage({ activeCount: 0, resolvedCount: 1, total: status === 'resolved' ? 1 : 0, items: status === 'resolved' ? [resolvedItem] : [] });
+        }
+        return incidentPage({
+          activeCount: 1,
+          resolvedCount: 1,
+          total: 1,
+          items: status === 'resolved' ? [resolvedItem] : [activeItem],
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const element = await renderAt('/events?view=active', ['alert:view', 'config:view']);
+    const panel = () => element.shadowRoot!.querySelector('hertzbeat-integration-incidents')!.shadowRoot!;
+
+    // 1. Active incident state
+    await vi.waitFor(() => expect(panel().textContent).toContain('认证失效'));
+    expect(panel().textContent).toContain('活跃异常 1 项');
+    expect(panel().textContent).toContain('HERTZBEAT_AUTH_FAILED');
+    expect(panel().textContent).toContain('4 次');
+
+    // 2. Switch to resolved incidents tab
+    const resolvedBtn = [...panel().querySelectorAll<HTMLButtonElement>('[role="group"] button')]
+      .find((b) => b.textContent?.includes('已恢复'))!;
+    resolvedBtn.click();
+    await vi.waitFor(() => expect(panel().textContent).toContain('时序仓库不可用'));
+    expect(panel().textContent).toContain('自动恢复');
+    expect(panel().textContent).toContain('恢复时间');
+
+    // 3. Switch back to active with empty state
+    mode = 'empty';
+    const activeBtn = [...panel().querySelectorAll<HTMLButtonElement>('[role="group"] button')]
+      .find((b) => b.textContent?.includes('活跃异常'))!;
+    activeBtn.click();
+    await vi.waitFor(() => expect(panel().textContent).toContain('集成正常'));
+    expect(panel().textContent).toContain('暂无活跃集成异常');
+
+    // 4. Honest 503 failure state (never claims healthy or empty)
+    mode = 'error503';
+    panel().querySelector<HTMLButtonElement>('.btn-refresh')!.click();
+    await vi.waitFor(() => expect(panel().querySelector('[role="alert"]')?.textContent).toContain('503'));
+    expect(panel().textContent).toContain('状态未知');
+    expect(panel().textContent).not.toContain('集成正常');
+
+    // 5. 403 revocation clears visible data
+    mode = 'error403';
+    panel().querySelector<HTMLButtonElement>('.btn-refresh')!.click();
+    await vi.waitFor(() => expect(panel().querySelector('[role="alert"]')?.textContent).toContain('无权读取平台集成异常'));
+    expect(panel().querySelector('app-data-table')).toBeNull();
+  });
+
+  it('enforces permission gating for integration incidents (denies notification-only, allows config-only without alert fetch)', async () => {
+    const request = vi.spyOn(api, 'authFetch').mockImplementation(async (path) => {
+      if (path.startsWith(incidentsBase)) return incidentPage();
+      if (path.startsWith('/api/monitoring/hertzbeat/delivery-receipts')) {
+        return Response.json({ enabled: true, items: [], nextOffset: null });
+      }
+      return normalized();
+    });
+
+    // notification:view only -> does NOT mount incidents panel and sends ZERO incident requests
+    const notifOnly = await renderAt('/events?view=notifications', ['notification:view']);
+    expect(notifOnly.shadowRoot!.querySelector('hertzbeat-integration-incidents')).toBeNull();
+    expect(request.mock.calls.some(([path]) => path.startsWith(incidentsBase))).toBe(false);
+    notifOnly.remove();
+
+    // config:view only -> mounts incidents panel and does NOT send unauthorized events requests
+    request.mockClear();
+    const configOnly = await renderAt('/events?view=active', ['config:view']);
+    await vi.waitFor(() => expect(request.mock.calls.some(([path]) => path.startsWith(incidentsBase))).toBe(true));
+    expect(configOnly.shadowRoot!.querySelector('hertzbeat-integration-incidents')).not.toBeNull();
+    expect(configOnly.shadowRoot!.querySelector('hertzbeat-event-list')).toBeNull();
+    expect(request.mock.calls.some(([path]) => path.startsWith(base))).toBe(false);
+
+    // Revoking permissions unmounts the incidents panel immediately
+    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: [] } }));
+    await configOnly.updateComplete;
+    expect(configOnly.shadowRoot!.querySelector('hertzbeat-integration-incidents')).toBeNull();
   });
 });

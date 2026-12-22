@@ -20,6 +20,8 @@ import {
   inventoryMutations,
   shouldIncludeHertzBeatInHttpReply,
 } from './src/monitoring/hertzbeat/inventory-mutations.js';
+import { hertzBeatConfigService } from './src/monitoring/hertzbeat/config-service.js';
+import { createHertzBeatIntegrationIncidentTracker } from './src/monitoring/hertzbeat/integration-incidents.js';
 import { hertzBeatRuntime } from './src/monitoring/hertzbeat/runtime.js';
 import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
 import { registerAlertListRoute } from './src/alert-list-route.js';
@@ -338,6 +340,9 @@ async function start() {
           readCache: runtime.readCache,
           signal,
         })
+        : undefined,
+      probeWarehouse: runtime.client
+        ? (probeSignal?: AbortSignal) => runtime.client!.warehouseStatus(probeSignal)
         : undefined,
     };
   };
@@ -4324,9 +4329,16 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     if (!result.success) console.warn('[InstanceRemoval]', id, result.error, result.reasons);
   }
   await startup.step(() => cronManager!.start());
+  const hertzBeatIncidentTracker = createHertzBeatIntegrationIncidentTracker();
   const hertzBeatSync = createDynamicHertzBeatEventSync(
     () => resolveHertzBeatEventOptions(startup.signal),
     startup.signal,
+    {
+      incidentTracker: hertzBeatIncidentTracker,
+      pool: () => dbConnection.getPool(),
+      inspectConfigState: () => hertzBeatRuntime.inspectConfigState(),
+      readUnusableSourceId: async () => (await hertzBeatConfigService.loadStored().catch(() => null))?.sourceId ?? null,
+    },
   );
   let hertzBeatRepoll = false;
   const pollHertzBeat = (queueIfRunning = false) => {

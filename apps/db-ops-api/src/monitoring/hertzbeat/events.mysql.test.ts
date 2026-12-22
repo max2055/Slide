@@ -116,7 +116,7 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     await new MigrationRunner(db.pool).run();
     await new MigrationRunner(db.pool).run();
     await assertSchemaInvariants(db.pool);
-    for (const migration of (await loadMigrations()).filter(value => /^(17[789]|18[01]|192)_hertzbeat/.test(value.id))) {
+    for (const migration of (await loadMigrations()).filter(value => /^(17[789]|18[01]|19[23])_hertzbeat/.test(value.id))) {
       expect(await db.rows('SELECT status, checksum FROM app_schema_migrations WHERE migration_id=?', [migration.id]))
         .toMatchObject([{ status: 'completed', checksum: migration.checksum }]);
     }
