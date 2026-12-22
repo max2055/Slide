@@ -13,6 +13,8 @@ import '../components/app-badge.ts';
 import '../components/app-card.js';
 import '../components/app-form-field.js';
 import { showToast } from '../components/app-toast-container.js';
+import './hertzbeat-alert-rule-bindings.ts';
+import type { HertzbeatAlertRuleBindings } from './hertzbeat-alert-rule-bindings.ts';
 
 export type HertzBeatAuthMode = 'password' | 'token';
 
@@ -98,7 +100,7 @@ export class HertzbeatSettingsPage extends LitElement {
   @state() private testResult: HertzBeatTestResultDto | null = null;
 
   static styles = [sharedSettingsPageStyles, settingsManagementHeaderStyles, sharedFieldStyles, sharedBtnStyles, css`
-    :host { color: var(--text); max-width: 56rem; }
+    :host { color: var(--text); max-width: 64rem; }
     .page-header { margin-bottom: 0; }
     .header-meta { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; }
     .stack { display: grid; gap: var(--space-lg); }
@@ -347,12 +349,15 @@ export class HertzbeatSettingsPage extends LitElement {
             class="btn btn-refresh"
             aria-busy=${String(this.loading)}
             ?disabled=${this.busy}
-            @click=${() => void this.load()}
+            @click=${() => {
+              void this.load();
+              void this.renderRoot.querySelector<HertzbeatAlertRuleBindings>('hertzbeat-alert-rule-bindings')?.reload();
+            }}
           >刷新</button>
         </div>
 
         ${!this.editable && this.permissions !== null ? html`
-          <div class="banner" role="note">当前账号仅具查看权限（需要 <code>config:manage</code> 或管理员权限才能修改或测试连接）。</div>
+          <div class="banner" role="note">当前账号仅具查看权限（需要 <code>config:manage</code> 或管理员权限才能修改配置、管理告警规则绑定或测试连接）。</div>
         ` : nothing}
 
         ${this.loading ? html`<div class="skeleton" role="status" aria-label="正在加载 HertzBeat 配置"></div>`
@@ -544,6 +549,8 @@ export class HertzbeatSettingsPage extends LitElement {
               </app-card>
             </form>
           `}
+
+        <hertzbeat-alert-rule-bindings .permissions=${this.permissions}></hertzbeat-alert-rule-bindings>
       </div>
     `;
   }
