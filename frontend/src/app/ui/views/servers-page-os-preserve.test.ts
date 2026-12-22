@@ -304,4 +304,35 @@ describe("servers-page preserves an unchanged operating system", () => {
     expect(edit.disabled).toBe(true);
     expect(edit.title).toBe("需要服务器管理权限");
   });
+
+  it("omits locked host and port when editing a HertzBeat-bound server while keeping them for unbound servers (#1254)", async () => {
+    const element = await mount();
+    const boundServer = server("rhel", {
+      id: 17,
+      hertzbeat: {
+        monitorId: 91,
+        app: "linux",
+        syncStatus: "synced",
+        ownership: "managed",
+        collectionInterval: 60,
+        monitorHost: null,
+        monitorPort: null,
+        lastError: null,
+      },
+    });
+    await openEdit(element, boundServer);
+    await setLabel(element, "已绑定仅改标签");
+    await element._handleSubmit();
+
+    const [boundBody] = putBodies();
+    expect(boundBody).toMatchObject({ label: "已绑定仅改标签" });
+    expect(boundBody).not.toHaveProperty("host");
+    expect(boundBody).not.toHaveProperty("port");
+
+    authFetch.mockClear();
+    await openEdit(element, server("rhel", { id: 18 }));
+    await setHost(element, "192.0.2.88");
+    await element._handleSubmit();
+    expect(putBodies()[0]).toMatchObject({ host: "192.0.2.88", port: 22 });
+  });
 });

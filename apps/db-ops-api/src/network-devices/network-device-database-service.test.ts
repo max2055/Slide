@@ -154,3 +154,35 @@ describe('nullable network device metadata SQL', () => {
     ]);
   });
 });
+
+describe('bound network device identity lock (#1254)', () => {
+  it('allows non-identity updates with omitted or normalized-equal identity fields on a bound device', async () => {
+    const existing = { id: 7, host: '192.0.2.10', snmp_port: 161, vendor: 'HUAWEI', hertzbeat_sync_status: 'synced' };
+    const execute = vi.fn().mockResolvedValue([[existing]]);
+    const service = new NetworkDeviceDatabaseService(() => poolFor(execute));
+
+    await expect(service.updateDevice(7, { name: 'core-sw-renamed' })).resolves.toEqual({ success: true });
+    await expect(service.updateDevice(7, {
+      name: 'core-sw-2',
+      host: ' 192.0.2.10 ',
+      snmpPort: 161,
+      vendor: 'huawei',
+    })).resolves.toEqual({ success: true });
+  });
+
+  it.each([
+    { label: 'host', patch: { host: '192.0.2.99' } },
+    { label: 'snmpPort', patch: { snmpPort: 1161 } },
+    { label: 'vendor', patch: { vendor: 'cisco' } },
+  ])('rejects bound device $label change with MANAGED_MONITOR_IDENTITY_LOCKED', async ({ patch }) => {
+    const existing = { id: 7, host: '192.0.2.10', snmp_port: 161, vendor: 'huawei', hertzbeat_sync_status: 'synced' };
+    const execute = vi.fn().mockResolvedValue([[existing]]);
+    const service = new NetworkDeviceDatabaseService(() => poolFor(execute));
+
+    await expect(service.updateDevice(7, patch)).resolves.toEqual({
+      success: false,
+      error: 'MANAGED_MONITOR_IDENTITY_LOCKED',
+    });
+    expect(execute.mock.calls.some(([sql]) => String(sql).startsWith('UPDATE network_devices'))).toBe(false);
+  });
+});

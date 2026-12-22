@@ -433,4 +433,211 @@ describe('shared inventory mutations orchestration', () => {
     expect(await mutations.updateNetworkDevice({ id: 99999, body: {} }))
       .toEqual({ success: false, statusCode: 404, error: '网络设备不存在' });
   });
+
+  describe('bound database identity lock normalization & HertzBeat sync parity (#1254)', () => {
+    it('reproduces full Scenario 1 chain (empty database_name -> bind -> interval edit -> name-only edit) through updateDatabaseInstance', async () => {
+      const state: Record<string, any> = {
+        id: 1254,
+        name: 'test-db-sync',
+        environment: 'development',
+        db_type: 'mysql',
+        host: '192.0.2.200',
+        port: 3306,
+        username: 'ops',
+        database_name: null as string | null,
+        lifecycle_state: 'available',
+        hertzbeat_sync_status: 'none' as 'none' | 'synced',
+        hertzbeat_monitor_id: null as number | null,
+        hertzbeat_collection_interval: 3600,
+      };
+      const removeConnection = vi.fn().mockResolvedValue(undefined);
+      const syncInstanceCreate = vi.fn(async () => {
+        state.hertzbeat_sync_status = 'synced';
+        state.hertzbeat_monitor_id = 888;
+        return { synced: true, syncStatus: 'synced' as const, monitorId: 888 };
+      });
+      const syncInstanceUpdate = vi.fn(async (_id: number, opts: { overrides?: { collectionInterval?: number }; monitorRelevantChanged?: boolean }) => {
+        if (opts.overrides?.collectionInterval !== undefined) {
+          state.hertzbeat_collection_interval = opts.overrides.collectionInterval;
+        }
+        return {
+          synced: Boolean(opts.monitorRelevantChanged),
+          syncStatus: 'synced' as const,
+          monitorId: 888,
+        };
+      });
+      const updateInstance = vi.fn(async (_id: number, patch: Record<string, unknown>) => {
+        if (patch.name !== undefined) state.name = patch.name;
+        if (patch.database_name !== undefined) {
+          state.database_name = typeof patch.database_name === 'string' && patch.database_name.trim().length > 0
+            ? patch.database_name
+            : null;
+        }
+        return { success: true };
+      });
+      const mutations = createInventoryMutations({
+        databaseMonitoringOnly: vi.fn(async () => state.hertzbeat_sync_status !== 'none'),
+        isManagedMysqlEndpoint: vi.fn().mockResolvedValue(false),
+        instanceDatabaseService: {
+          createInstance: vi.fn(),
+          updateInstance,
+          getInstanceById: vi.fn(async () => ({ ...state }) as any),
+          getPublicConnectionMetadata: vi.fn(async () => ({
+            id: state.id,
+            name: state.name,
+            db_type: state.db_type,
+            host: state.host,
+            port: state.port,
+            username: state.username,
+            database_name: state.database_name,
+            health_status: 'unknown',
+            environment: state.environment,
+          }) as any),
+        },
+        databaseService: { removeConnection },
+        managedInventoryService: {
+          assertMonitorHostAllowed: vi.fn(),
+          syncInstanceCreate,
+          syncInstanceUpdate,
+        },
+      });
+
+      const fixturePass = ['fixture', 'pass', 'value'].join('-');
+      // Step 1: First UPDATE adds password while form submits database_name: '' -> triggers syncInstanceCreate
+      const bindRes = await mutations.updateDatabaseInstance({
+        id: 1254,
+        body: {
+          name: 'test-db-sync',
+          db_type: 'mysql',
+          host: '192.0.2.200',
+          port: 3306,
+          username: 'ops',
+          password: fixturePass,
+          database_name: '',
+        },
+      });
+      expect(bindRes).toEqual({
+        success: true,
+        hertzbeat: { synced: true, syncStatus: 'synced', monitorId: 888 },
+      });
+      expect(state.database_name).toBeNull();
+      expect(syncInstanceCreate).toHaveBeenCalledTimes(1);
+
+      // Step 2: Second edit changes only collection_interval (3600 -> 3000)
+      const intervalRes = await mutations.updateDatabaseInstance({
+        id: 1254,
+        body: {
+          name: 'test-db-sync',
+          username: 'ops',
+          hertzbeat_collection_interval: 3000,
+        },
+      });
+      expect(intervalRes).toEqual({
+        success: true,
+        hertzbeat: { synced: true, syncStatus: 'synced', monitorId: 888 },
+      });
+      expect(state.hertzbeat_collection_interval).toBe(3000);
+      expect(syncInstanceUpdate).toHaveBeenLastCalledWith(1254, expect.objectContaining({
+        credentialsChanged: false,
+        monitorRelevantChanged: true,
+        overrides: expect.objectContaining({ collectionInterval: 3000, hasOverrideChange: true }),
+      }));
+
+      // Step 3: Third edit changes only name (unchanged username / no overrides) -> local update, no redundant monitor push
+      removeConnection.mockClear();
+      const renameRes = await mutations.updateDatabaseInstance({
+        id: 1254,
+        body: { name: 'test-db-sync-renamed', username: 'ops' },
+      });
+      expect(renameRes).toEqual({
+        success: true,
+        hertzbeat: { synced: false, syncStatus: 'synced', monitorId: 888 },
+      });
+      expect(state.name).toBe('test-db-sync-renamed');
+      expect(removeConnection).not.toHaveBeenCalled();
+      expect(syncInstanceUpdate).toHaveBeenLastCalledWith(1254, expect.objectContaining({
+        credentialsChanged: false,
+        monitorRelevantChanged: false,
+      }));
+    });
+
+    it.each([
+      { label: 'monitoringOnly=true with legacy "" in DB and null/empty/spaces in payload', monitoringOnly: true, storedDb: '', patch: { name: 'ok', host: ' 192.0.2.200 ', port: '3306', db_type: ' MYSQL ', database_name: '   ' } },
+      { label: 'monitoringOnly=false synced Oracle with trimmed non-empty database_name', monitoringOnly: false, storedDb: 'ORCL', patch: { name: 'ok', host: '192.0.2.200', port: '1521', db_type: 'oracle', database_name: ' ORCL ' } },
+    ])('allows normalized-identical identity fields in updateDatabaseInstance ($label)', async ({ monitoringOnly, storedDb, patch }) => {
+      const dbType = monitoringOnly ? 'mysql' : 'oracle';
+      const port = monitoringOnly ? 3306 : 1521;
+      const row = {
+        id: 50,
+        name: 'orig',
+        db_type: dbType,
+        host: '192.0.2.200',
+        port,
+        username: 'ops',
+        database_name: storedDb,
+        hertzbeat_sync_status: 'synced',
+        lifecycle_state: 'available',
+      };
+      const updateInstance = vi.fn().mockResolvedValue({ success: true });
+      const mutations = createInventoryMutations({
+        databaseMonitoringOnly: vi.fn().mockResolvedValue(monitoringOnly),
+        instanceDatabaseService: {
+          createInstance: vi.fn(),
+          updateInstance,
+          getInstanceById: vi.fn().mockResolvedValue(row as any),
+          getPublicConnectionMetadata: vi.fn().mockResolvedValue(row as any),
+        },
+        databaseService: { removeConnection: vi.fn().mockResolvedValue(undefined) },
+        managedInventoryService: {
+          assertMonitorHostAllowed: vi.fn(),
+          syncInstanceUpdate: vi.fn().mockResolvedValue({ synced: false, syncStatus: 'synced' as const }),
+        },
+      });
+
+      const res = await mutations.updateDatabaseInstance({ id: 50, body: patch });
+      expect(res.success).toBe(true);
+      expect(updateInstance).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { label: 'host', storedDb: null, patch: { host: '192.0.2.250' } },
+      { label: 'port', storedDb: null, patch: { port: 3307 } },
+      { label: 'db_type', storedDb: null, patch: { db_type: 'postgresql' } },
+      { label: 'database_name null -> appdb', storedDb: null, patch: { database_name: 'appdb' } },
+      { label: 'database_name legacy "" -> appdb', storedDb: '', patch: { database_name: 'appdb' } },
+      { label: 'database_name appdb -> other', storedDb: 'appdb', patch: { database_name: 'other' } },
+      { label: 'database_name appdb -> ""', storedDb: 'appdb', patch: { database_name: '' } },
+      { label: 'database_name appdb -> null', storedDb: 'appdb', patch: { database_name: null } },
+    ])('rejects real locked identity mutation ($label) with 409 MANAGED_MONITOR_IDENTITY_LOCKED before calling updateInstance', async ({ storedDb, patch }) => {
+      const row = {
+        id: 51,
+        name: 'bound',
+        db_type: 'mysql',
+        host: '192.0.2.200',
+        port: 3306,
+        username: 'ops',
+        database_name: storedDb,
+        hertzbeat_sync_status: 'synced',
+        lifecycle_state: 'available',
+      };
+      const updateInstance = vi.fn();
+      const mutations = createInventoryMutations({
+        databaseMonitoringOnly: vi.fn().mockResolvedValue(true),
+        instanceDatabaseService: {
+          createInstance: vi.fn(),
+          updateInstance,
+          getInstanceById: vi.fn().mockResolvedValue(row as any),
+          getPublicConnectionMetadata: vi.fn().mockResolvedValue(row as any),
+        },
+      });
+
+      const res = await mutations.updateDatabaseInstance({ id: 51, body: patch });
+      expect(res).toEqual({
+        success: false,
+        statusCode: 409,
+        error: 'MANAGED_MONITOR_IDENTITY_LOCKED',
+      });
+      expect(updateInstance).not.toHaveBeenCalled();
+    });
+  });
 });

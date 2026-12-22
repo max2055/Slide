@@ -170,7 +170,8 @@ export class NetworkDeviceDatabaseService {
       if (existing.hertzbeat_sync_status !== undefined && existing.hertzbeat_sync_status !== 'none') {
         const hostChanged = input.host !== undefined && input.host.trim().toLowerCase() !== String(existing.host ?? '').trim().toLowerCase();
         const portChanged = input.snmpPort !== undefined && Number(input.snmpPort) !== Number(existing.snmp_port);
-        const vendorChanged = input.vendor !== undefined && input.vendor !== existing.vendor;
+        const vendorChanged = input.vendor !== undefined
+          && input.vendor.trim().toLowerCase() !== String(existing.vendor ?? '').trim().toLowerCase();
         if (hostChanged || portChanged || vendorChanged) {
           await connection.rollback();
           return { success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' };

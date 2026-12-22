@@ -181,4 +181,165 @@ describe('instances-page HertzBeat v3 integration', () => {
     expect(formatHertzBeatSyncError('SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES')).toContain('authPriv');
     expect(formatHertzBeatSyncError('HERTZBEAT_ALERT_RULE_CONFIG_INVALID')).toContain('JSON');
   });
+
+  it('omits locked identity fields on bound instance edit while supporting consecutive interval, name, and monitor-override edits (#1254)', async () => {
+    let current = {
+      ...boundMysql,
+      id: 88,
+      name: 'test-db-sync',
+      host: '192.0.2.200',
+      database_name: null as string | null,
+      description: '',
+      hertzbeat: {
+        ...boundMysql.hertzbeat,
+        monitorId: 701,
+        ownership: 'managed',
+        collectionInterval: 3600,
+        monitorHost: null as string | null,
+        monitorPort: null as number | null,
+      },
+    };
+    const putPayloads: Array<Record<string, unknown>> = [];
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/database/instances' && !init?.method) return jsonRes([current]);
+      if (url === '/api/monitoring/hertzbeat/capabilities') return jsonRes({ configured: true, managedInventory: true });
+      if (url.endsWith('/monitoring-summary')) return jsonRes({ items: [{ id: 88, source: 'hertzbeat' }] });
+      if (url === '/api/database/instances/88' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        putPayloads.push(body);
+        current = {
+          ...current,
+          ...(typeof body.name === 'string' ? { name: body.name } : {}),
+          ...(typeof body.description === 'string' ? { description: body.description } : {}),
+          hertzbeat: {
+            ...current.hertzbeat,
+            ...(typeof body.hertzbeat_collection_interval === 'number' ? { collectionInterval: body.hertzbeat_collection_interval } : {}),
+            ...(Object.prototype.hasOwnProperty.call(body, 'hertzbeat_monitor_host') ? { monitorHost: body.hertzbeat_monitor_host as string | null } : {}),
+            ...(Object.prototype.hasOwnProperty.call(body, 'hertzbeat_monitor_port') ? { monitorPort: body.hertzbeat_monitor_port as number | null } : {}),
+          },
+        };
+        return jsonRes({ message: '更新成功', hertzbeat: { synced: true, syncStatus: 'synced', monitorId: 701 } });
+      }
+      return jsonRes({});
+    });
+
+    const page = document.createElement('instances-page') as any;
+    document.body.append(page);
+    await settle(page);
+
+    // Consecutive edit 1: change collection_interval 3600 -> 3000
+    page._editInstance(current);
+    await settle(page);
+    const intervalInput = page.shadowRoot.querySelector('input[aria-label="采集周期（秒）"]') as HTMLInputElement;
+    intervalInput.value = '3000';
+    intervalInput.dispatchEvent(new Event('input'));
+    await page._handleSubmit(true);
+    await settle(page);
+
+    expect(putPayloads[0]).toEqual({
+      name: 'test-db-sync',
+      environment: 'production',
+      username: 'monitor',
+      description: '',
+      hertzbeat_collection_interval: 3000,
+    });
+    expect(putPayloads[0]).not.toHaveProperty('db_type');
+    expect(putPayloads[0]).not.toHaveProperty('host');
+    expect(putPayloads[0]).not.toHaveProperty('port');
+    expect(putPayloads[0]).not.toHaveProperty('database_name');
+    expect(putPayloads[0]).not.toHaveProperty('password');
+
+    // Consecutive edit 2: change only name and description
+    page._editInstance(current);
+    await settle(page);
+    page._updateForm('name', 'test-db-sync-renamed');
+    page._updateForm('description', 'renamed cleanly');
+    await page._handleSubmit(true);
+    await settle(page);
+
+    expect(putPayloads[1]).toEqual({
+      name: 'test-db-sync-renamed',
+      environment: 'production',
+      username: 'monitor',
+      description: 'renamed cleanly',
+    });
+    expect(putPayloads[1]).not.toHaveProperty('db_type');
+    expect(putPayloads[1]).not.toHaveProperty('host');
+    expect(putPayloads[1]).not.toHaveProperty('port');
+    expect(putPayloads[1]).not.toHaveProperty('database_name');
+
+    // Consecutive edit 3: update monitor host/port overrides and supply rotated password
+    const rotatedVal = ['rotated', 'pass', 'value'].join('-');
+    page._editInstance(current);
+    await settle(page);
+    page.monitorHost = 'host.docker.internal';
+    page.monitorPort = '13306';
+    page._updateForm('password', rotatedVal);
+    await page._handleSubmit(true);
+    await settle(page);
+
+    expect(putPayloads[2]).toEqual({
+      name: 'test-db-sync-renamed',
+      environment: 'production',
+      username: 'monitor',
+      password: rotatedVal,
+      description: 'renamed cleanly',
+      hertzbeat_monitor_host: 'host.docker.internal',
+      hertzbeat_monitor_port: 13306,
+    });
+    expect(putPayloads[2]).not.toHaveProperty('host');
+    expect(putPayloads[2]).not.toHaveProperty('port');
+    expect(putPayloads[2]).not.toHaveProperty('db_type');
+    expect(putPayloads[2]).not.toHaveProperty('database_name');
+  });
+
+  it('still submits identity fields when editing an unbound database instance (#1254)', async () => {
+    const unboundMysql = {
+      ...boundMysql,
+      id: 89,
+      database_name: null,
+      hertzbeat: {
+        monitorId: null,
+        app: null,
+        syncStatus: 'none',
+        ownership: 'none',
+        collectionInterval: 60,
+        monitorHost: null,
+        monitorPort: null,
+        lastError: null,
+      },
+    };
+    const putPayloads: Array<Record<string, unknown>> = [];
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/database/instances' && !init?.method) return jsonRes([unboundMysql]);
+      if (url === '/api/monitoring/hertzbeat/capabilities') return jsonRes({ configured: true, managedInventory: true });
+      if (url.endsWith('/monitoring-summary')) return jsonRes({ items: [{ id: 89, source: 'none' }] });
+      if (url === '/api/database/instances/89' && init?.method === 'PUT') {
+        putPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return jsonRes({ message: '更新成功' });
+      }
+      return jsonRes({});
+    });
+
+    const page = document.createElement('instances-page') as any;
+    document.body.append(page);
+    await settle(page);
+
+    page._editInstance(unboundMysql);
+    await settle(page);
+    expect(page.shadowRoot.querySelector('input[aria-label="主机地址"]').disabled).toBe(false);
+    page._updateForm('host', '192.0.2.210');
+    page._updateForm('port', 3307);
+    page._updateForm('database_name', 'orders');
+    await page._handleSubmit(true);
+    await settle(page);
+
+    expect(putPayloads).toHaveLength(1);
+    expect(putPayloads[0]).toMatchObject({
+      db_type: 'mysql',
+      host: '192.0.2.210',
+      port: 3307,
+      database_name: 'orders',
+    });
+  });
 });

@@ -1147,7 +1147,20 @@ export class InstancesPage extends LitElement {
       return;
     }
 
+    const editingHb = this.editingInstance?.hertzbeat as HertzBeatResourceSummary | undefined;
+    const bound = isEdit && isHertzBeatBound(editingHb);
     const formData: Record<string, unknown> = { ...this.formData };
+    if (isEdit) {
+      if (bound) {
+        delete formData.db_type;
+        delete formData.host;
+        delete formData.port;
+        delete formData.database_name;
+      }
+      if (!this.formData.password.trim()) {
+        delete formData.password;
+      }
+    }
     appendMonitorOverrides(
       formData,
       { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort },

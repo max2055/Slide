@@ -397,11 +397,13 @@ export class NetworkDevicesPage extends LitElement {
   private requestPayload() {
     const credential = this.credentialPayload();
     const ssh = this.sshPayload();
+    const bound = this.editingId !== null && isHertzBeatBound(this.editingDevice?.hertzbeat);
     return {
-      name: this.form.name.trim(), label: this.form.label.trim() || null, host: this.form.host.trim(),
-      site: this.form.site.trim() || null, vendor: this.form.vendor, model: this.form.model.trim() || null,
+      name: this.form.name.trim(), label: this.form.label.trim() || null,
+      ...(bound ? {} : { host: this.form.host.trim(), vendor: this.form.vendor, snmpPort: Number(this.form.snmpPort) }),
+      site: this.form.site.trim() || null, model: this.form.model.trim() || null,
       osVersion: this.form.osVersion.trim() || null, serialNumber: this.form.serialNumber.trim() || null,
-      snmpPort: Number(this.form.snmpPort), sshPort: Number(this.form.sshPort),
+      sshPort: Number(this.form.sshPort),
       collectionEnabled: this.form.collectionEnabled, ...(credential ? (this.form.snmpVersion === 2 ? { snmpv2c: credential } : { snmpv3: credential }) : {}), ...(ssh ? { ssh } : this.editingId && this.form.sshCredentialType === "key" && this.form.sshTrustMode !== "pending" ? { sshTrust: { mode: this.form.sshTrustMode, fingerprint: this.form.hostKeyFingerprint } } : {}),
     };
   }
