@@ -149,6 +149,7 @@ describe('generated public API contract', () => {
       '/api/monitoring/hertzbeat/events',
       '/api/monitoring/hertzbeat/events/{kind}/{id}',
       '/api/monitoring/hertzbeat/events/{kind}/{id}/investigation',
+      '/api/monitoring/hertzbeat/integration-incidents',
       '/api/monitoring/hertzbeat/tier2/monitors',
       '/api/monitoring/hertzbeat/tier2/monitors/{monitorId}/metrics',
       '/api/monitoring/hertzbeat/tier2/monitors/{monitorId}/metrics/query',
@@ -221,6 +222,12 @@ describe('generated public API contract', () => {
     expect(eventInvestigations.parameters[0]).toMatchObject({ name: 'ids', explode: false, schema: { minItems: 1, maxItems: 20, uniqueItems: true } });
     expect(eventInvestigations.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/EventInvestigationsResponse');
     expect(buildClientTypes()).toContain('export type EventInvestigationsResponse');
+    const integrationIncidents = document.paths['/api/monitoring/hertzbeat/integration-incidents'].get;
+    expect(integrationIncidents.security).toEqual([{ bearerAuth: [] }]);
+    expect(integrationIncidents.responses['200'].content['application/json'].schema.$ref)
+      .toBe('#/components/schemas/HertzBeatIntegrationIncidentList');
+    expect(integrationIncidents.responses['403']).toBeDefined();
+    expect(buildClientTypes()).toContain('export type HertzBeatIntegrationIncidentList');
     expect(document.paths['/api/metrics/config/resources/{type}/{id}/activate']).toBeUndefined();
     expect(document.paths['/api/metrics/config/resources/{type}/{id}/operations/{key}']).toBeUndefined();
     expect(document.paths['/api/operations/knowledge'].post.security).toEqual([{ bearerAuth: [] }]);
