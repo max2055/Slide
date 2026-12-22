@@ -1,5 +1,6 @@
 import { applicableNotificationConfig } from '../notification-channel-config.js';
 import { decryptData } from '../db-connection.js';
+import { isCredentialRotationRequired } from '../credential-rotation.js';
 import type { HertzBeatResourceSummary } from '../monitoring/hertzbeat/contract.js';
 
 const HERTZBEAT_SYNC_STATUSES = new Set(['none', 'creating', 'synced', 'remote_missing', 'sync_failed']);
@@ -88,8 +89,9 @@ function assessCredential(instance: Record<string, unknown>, encrypted: unknown)
   // value pass through the public DTO, but use it to avoid guessing from a
   // ciphertext whose plaintext may be empty.
   if (Object.prototype.hasOwnProperty.call(instance, 'password')) {
-    const usable = hasText(instance.password);
-    return { hasCredential: usable, usable };
+    if (!hasText(instance.password)) return { hasCredential: false, usable: false };
+    if (isCredentialRotationRequired(instance.password.trim())) return { hasCredential: true, usable: false };
+    return { hasCredential: true, usable: true };
   }
 
   if (!hasText(encrypted)) return { hasCredential: false, usable: false };
@@ -102,11 +104,55 @@ function assessCredential(instance: Record<string, unknown>, encrypted: unknown)
   }
 
   try {
-    const usable = hasText(decryptData(ciphertext));
-    return { hasCredential: usable, usable };
+    const decrypted = decryptData(ciphertext);
+    if (!hasText(decrypted)) return { hasCredential: false, usable: false };
+    if (isCredentialRotationRequired(decrypted)) return { hasCredential: true, usable: false };
+    return { hasCredential: true, usable: true };
   } catch {
     // The secret is stored, but an invalid/undecryptable envelope cannot back
     // a health observation. Preserve presence while failing readiness closed.
+    return { hasCredential: true, usable: false };
+  }
+}
+
+function assessServerCredential(server: Record<string, unknown>, encrypted: unknown): CredentialAssessment {
+  if (!hasText(encrypted)) return { hasCredential: false, usable: false };
+  const ciphertext = encrypted.trim();
+  const recognizable = isV2Envelope(ciphertext) || isLegacyEnvelope(ciphertext);
+  if (!recognizable) {
+    return { hasCredential: true, usable: false };
+  }
+
+  try {
+    const decrypted = decryptData(ciphertext);
+    if (!hasText(decrypted)) return { hasCredential: false, usable: false };
+    if (isCredentialRotationRequired(decrypted)) return { hasCredential: true, usable: false };
+    const parsed = JSON.parse(decrypted) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { hasCredential: true, usable: false };
+    }
+    const creds = parsed as Record<string, unknown>;
+    const username = typeof creds.username === 'string' ? creds.username : '';
+    const password = typeof creds.password === 'string' ? creds.password : '';
+    const privateKey = typeof creds.privateKey === 'string' ? creds.privateKey : '';
+    if (
+      isCredentialRotationRequired(username)
+      || isCredentialRotationRequired(password)
+      || isCredentialRotationRequired(privateKey)
+    ) {
+      return { hasCredential: true, usable: false };
+    }
+    if (!hasText(username) && !hasText(password) && !hasText(privateKey)) {
+      return { hasCredential: false, usable: false };
+    }
+    const expectedType = server.credential_type;
+    const hasExpectedSecret = expectedType === 'password'
+      ? hasText(password)
+      : expectedType === 'key'
+        ? hasText(privateKey)
+        : hasText(password) || hasText(privateKey);
+    return { hasCredential: true, usable: hasText(username) && hasExpectedSecret };
+  } catch {
     return { hasCredential: true, usable: false };
   }
 }
@@ -145,6 +191,7 @@ export function publicInstanceDto(instance: Record<string, unknown>) {
     health_status: publicHealthStatus,
     health_score: readyForHealthScore ? publicFields.health_score : 0,
     hasCredential,
+    credentialUsable: credential.usable,
     credentialVersion: hasCredential ? 1 : 0,
     ...(hertzbeat ? { hertzbeat } : {}),
   };
@@ -152,7 +199,7 @@ export function publicInstanceDto(instance: Record<string, unknown>) {
 
 export function publicServerDto(server: Record<string, unknown>) {
   const {
-    credential_encrypted,
+    credential_encrypted, credential_value: _credentialValue,
     lifecycle_state: _ls, removal_requested_at: _rra, removed_at: _ra,
     removed_by: _rb, physical_occupancy_slot: _pos,
     hertzbeat_monitor_id: _hmid, hertzbeat_app: _happ, hertzbeat_sync_status: _hst,
@@ -162,10 +209,12 @@ export function publicServerDto(server: Record<string, unknown>) {
     ...publicFields
   } = server;
   const hertzbeat = projectHertzBeatSummary(server);
+  const credential = assessServerCredential(server, credential_encrypted);
   return {
     ...publicFields,
-    hasCredential: Boolean(credential_encrypted),
-    credentialVersion: credential_encrypted ? 1 : 0,
+    hasCredential: credential.hasCredential,
+    credentialUsable: credential.usable,
+    credentialVersion: credential.hasCredential ? 1 : 0,
     ...(hertzbeat ? { hertzbeat } : {}),
   };
 }

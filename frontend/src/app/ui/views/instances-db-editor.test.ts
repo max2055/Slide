@@ -94,3 +94,129 @@ it('saves a new instance once and closes without calling legacy /reload', async 
   expect(authFetch.mock.calls.filter(([url, options]) => url === '/api/database/instances' && options?.method === 'POST')).toHaveLength(1);
   expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/reload'))).toBe(false);
 });
+
+it('distinguishes saved, unsaved, and unusable database credentials in edit mode while preserving submit semantics (#1256)', async () => {
+  const passwordField = (page: any) => page.shadowRoot.querySelector('input[name="password"]')?.closest('app-form-field') as any;
+  const passwordInput = (page: any) => page.shadowRoot.querySelector('input[name="password"]') as HTMLInputElement;
+
+  // Create mode keeps neutral create label/placeholder without edit warning note
+  const createPage = await mount(false);
+  expect(passwordField(createPage).label).toBe('密码');
+  expect(passwordInput(createPage).placeholder).toBe('不超过 90 UTF-8 字节');
+  expect(createPage.shadowRoot.querySelector('[data-credential-state]')).toBeNull();
+  createPage.remove();
+
+  // State 1: saved & usable credential
+  const savedInst = { ...instance, id: 51, hasCredential: true, credentialUsable: true };
+  const putPayloads: Array<Record<string, unknown>> = [];
+  authFetch.mockImplementation(async (url, options) => {
+    if (url === '/api/database/instances/51' && options?.method === 'PUT') {
+      putPayloads.push(JSON.parse(String(options.body)));
+      return response({ ok: true });
+    }
+    return response([savedInst]);
+  });
+  const savedPage = document.createElement('instances-page') as any;
+  document.body.append(savedPage);
+  await settle(savedPage);
+  savedPage._editInstance(savedInst);
+  await settle(savedPage);
+
+  expect(passwordField(savedPage).label).toBe('密码（已保存，留空沿用）');
+  expect(passwordInput(savedPage).placeholder).toBe('已保存凭据，留空沿用');
+  expect(passwordInput(savedPage).value).toBe('');
+  expect(passwordField(savedPage).hint).toContain('当前已保存凭据，留空将沿用原密码');
+  expect(savedPage.shadowRoot.querySelector('[data-credential-state]')).toBeNull();
+
+  // Blank submit omits password (does not overwrite saved credential)
+  await savedPage._handleSubmit(true);
+  await settle(savedPage);
+  expect(putPayloads[0]).not.toHaveProperty('password');
+
+  // Entering new password submits it cleanly
+  const replacementSecret = ['rotated', 'db', 'secret'].join('-');
+  savedPage._editInstance(savedInst);
+  await settle(savedPage);
+  savedPage._updateForm('password', replacementSecret);
+  await savedPage._handleSubmit(true);
+  await settle(savedPage);
+  expect(putPayloads[1]).toMatchObject({ password: replacementSecret });
+  savedPage.remove();
+
+  // State 2: unsaved credential (e.g. HertzBeat adopt mode === 'create')
+  const unsavedInst = {
+    ...instance,
+    id: 52,
+    username: '',
+    hasCredential: false,
+    credentialUsable: false,
+    hertzbeat: {
+      monitorId: 301,
+      app: 'mysql',
+      syncStatus: 'synced',
+      ownership: 'adopted',
+      collectionInterval: 60,
+      monitorHost: null,
+      monitorPort: null,
+      lastError: null,
+    },
+  };
+  const unsavedPayloads: Array<Record<string, unknown>> = [];
+  authFetch.mockImplementation(async (url, options) => {
+    if (url === '/api/database/instances/52' && options?.method === 'PUT') {
+      unsavedPayloads.push(JSON.parse(String(options.body)));
+      return response({ ok: true });
+    }
+    return response([unsavedInst]);
+  });
+  const unsavedPage = document.createElement('instances-page') as any;
+  document.body.append(unsavedPage);
+  await settle(unsavedPage);
+  unsavedPage._editInstance(unsavedInst);
+  await settle(unsavedPage);
+
+  expect(passwordField(unsavedPage).label).toBe('密码（尚未保存）');
+  expect(passwordInput(unsavedPage).placeholder).toBe('尚未保存凭据，请补录');
+  expect(passwordInput(unsavedPage).value).toBe('');
+  const unsavedNote = unsavedPage.shadowRoot.querySelector('[data-credential-state="unsaved"]');
+  expect(unsavedNote?.textContent).toContain('尚未保存凭据，请补录');
+  expect(unsavedNote?.textContent).toContain('留空将保持为空');
+
+  // Blank submit on adopted unsaved instance omits password & locked identity fields
+  unsavedPage._updateForm('description', 'metadata only');
+  await unsavedPage._handleSubmit(true);
+  await settle(unsavedPage);
+  expect(unsavedPayloads[0]).not.toHaveProperty('password');
+  expect(unsavedPayloads[0]).not.toHaveProperty('host');
+  expect(unsavedPayloads[0]).not.toHaveProperty('port');
+  expect(unsavedPayloads[0]).not.toHaveProperty('db_type');
+  expect(unsavedPayloads[0]).not.toHaveProperty('database_name');
+  unsavedPage.remove();
+
+  // State 3: saved but undecryptable / rotation-required credential
+  const unusableInst = { ...instance, id: 53, hasCredential: true, credentialUsable: false };
+  const unusablePayloads: Array<Record<string, unknown>> = [];
+  authFetch.mockImplementation(async (url, options) => {
+    if (url === '/api/database/instances/53' && options?.method === 'PUT') {
+      unusablePayloads.push(JSON.parse(String(options.body)));
+      return response({ ok: true });
+    }
+    return response([unusableInst]);
+  });
+  const unusablePage = document.createElement('instances-page') as any;
+  document.body.append(unusablePage);
+  await settle(unusablePage);
+  unusablePage._editInstance(unusableInst);
+  await settle(unusablePage);
+
+  expect(passwordField(unusablePage).label).toBe('密码（已存凭据不可用）');
+  expect(passwordInput(unusablePage).placeholder).toBe('已存凭据不可解密/待轮换，请重新输入并保存');
+  expect(passwordInput(unusablePage).value).toBe('');
+  const unusableNote = unusablePage.shadowRoot.querySelector('[data-credential-state="unusable"]');
+  expect(unusableNote?.textContent).toContain('不可解密/待轮换');
+
+  unusablePage._updateForm('password', replacementSecret);
+  await unusablePage._handleSubmit(true);
+  await settle(unusablePage);
+  expect(unusablePayloads[0]).toMatchObject({ password: replacementSecret });
+});
