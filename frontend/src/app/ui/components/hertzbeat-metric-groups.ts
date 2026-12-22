@@ -278,6 +278,7 @@ export class HertzbeatMetricGroups extends LitElement {
   @property({ type: Boolean }) active = true;
   @property({ type: Number }) fetchKey = 0;
   @property({ type: Number }) resetKey = 0;
+  @property({ type: Boolean }) compactSingleMetrics = false;
   @property() emptyMessage = '该监控任务暂无可展示的实时指标组。';
 
   @state() private groupStates: Record<string, GroupRuntimeState> = {};
@@ -302,6 +303,14 @@ export class HertzbeatMetricGroups extends LitElement {
       min-width: 0;
       max-width: 100%;
     }
+    .groups-compact-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+      gap: var(--space-md);
+      min-width: 0;
+      max-width: 100%;
+      align-items: stretch;
+    }
     .group {
       border: 1px solid var(--border);
       border-radius: var(--radius-md);
@@ -309,6 +318,48 @@ export class HertzbeatMetricGroups extends LitElement {
       overflow: hidden;
       min-width: 0;
       max-width: 100%;
+    }
+    .group--compact {
+      display: flex;
+      flex-direction: column;
+    }
+    .group--compact .group-header {
+      align-items: flex-start;
+      gap: var(--space-xs) var(--space-sm);
+    }
+    .group--compact .group-meta {
+      gap: var(--space-xs) var(--space-sm);
+      min-width: 0;
+    }
+    .group--compact .group-time {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .group--compact .group-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: var(--space-md);
+    }
+    .group--compact .kv-grid {
+      display: block;
+    }
+    .group--compact .kv-item,
+    .group--compact .skeleton-kv {
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      padding: 0;
+    }
+    .group--compact .kv-value {
+      font-size: var(--text-lg);
+    }
+    .group--compact .kv-value--text {
+      font-size: var(--text-md);
+    }
+    .group--compact .kv-value--missing {
+      font-size: var(--text-sm);
     }
     .group-header {
       display: flex;
@@ -669,8 +720,14 @@ export class HertzbeatMetricGroups extends LitElement {
     });
   }
 
-  private renderSkeleton(group: HertzBeatMetricGroup) {
-    const count = Math.min(6, Math.max(2, group.columns.length));
+  private isCompactGroup(group: HertzBeatMetricGroup, entry: GroupRuntimeState | undefined): boolean {
+    if (!this.compactSingleMetrics || group.columns.length !== 1) return false;
+    const isMultiRow = Boolean(entry && entry.rows.length > 1 && entry.status !== 'empty' && entry.status !== 'error');
+    return !isMultiRow;
+  }
+
+  private renderSkeleton(group: HertzBeatMetricGroup, compact: boolean) {
+    const count = compact ? 1 : Math.min(6, Math.max(2, group.columns.length));
     return html`
       <div class="group-body">
         <div class="kv-grid" role="status" aria-label=${`正在读取 ${group.label}`}>
@@ -751,7 +808,7 @@ export class HertzbeatMetricGroups extends LitElement {
     `;
   }
 
-  private renderGroup(group: HertzBeatMetricGroup) {
+  private renderGroup(group: HertzBeatMetricGroup, compact = false) {
     const entry = Object.hasOwn(this.groupStates, group.id) ? this.groupStates[group.id] : undefined;
     const headingId = `hb-group-${group.id}`;
     const isMultiRow = Boolean(entry && entry.rows.length > 1 && entry.status !== 'empty' && entry.status !== 'error');
@@ -776,7 +833,7 @@ export class HertzbeatMetricGroups extends LitElement {
 
     let body;
     if (!entry) {
-      body = this.renderSkeleton(group);
+      body = this.renderSkeleton(group, compact);
     } else if (entry.status === 'error') {
       body = html`
         <div class="group-body">
@@ -804,7 +861,7 @@ export class HertzbeatMetricGroups extends LitElement {
     }
 
     return html`
-      <section class="group" data-group-id=${group.id} data-group-layout=${isMultiRow ? 'table' : 'kv'} aria-labelledby=${headingId}>
+      <section class=${compact ? 'group group--compact' : 'group'} data-group-id=${group.id} data-group-layout=${isMultiRow ? 'table' : 'kv'} aria-labelledby=${headingId}>
         <header class="group-header">
           <h3 class="group-title" id=${headingId}>${group.label}</h3>
           <div class="group-meta">
@@ -824,9 +881,48 @@ export class HertzbeatMetricGroups extends LitElement {
     if (visible.length === 0) {
       return html`<app-empty-state title="暂无实时指标组" description=${this.emptyMessage}></app-empty-state>`;
     }
+    if (!this.compactSingleMetrics) {
+      return html`
+        <div class="groups-stack">
+          ${visible.map((group) => this.renderGroup(group))}
+        </div>
+      `;
+    }
+    const compactGroups: HertzBeatMetricGroup[] = [];
+    let firstCompactIndex = -1;
+    for (let index = 0; index < visible.length; index++) {
+      const group = visible[index];
+      const entry = Object.hasOwn(this.groupStates, group.id) ? this.groupStates[group.id] : undefined;
+      if (this.isCompactGroup(group, entry)) {
+        if (firstCompactIndex === -1) firstCompactIndex = index;
+        compactGroups.push(group);
+      }
+    }
+    if (compactGroups.length === 0) {
+      return html`
+        <div class="groups-stack">
+          ${visible.map((group) => this.renderGroup(group))}
+        </div>
+      `;
+    }
+    const compactSet = new Set(compactGroups.map((group) => group.id));
+    const blocks: TemplateResult[] = [];
+    for (let index = 0; index < visible.length; index++) {
+      if (index === firstCompactIndex) {
+        blocks.push(html`
+          <div class="groups-compact-grid">
+            ${compactGroups.map((group) => this.renderGroup(group, true))}
+          </div>
+        `);
+      }
+      const group = visible[index];
+      if (!compactSet.has(group.id)) {
+        blocks.push(this.renderGroup(group, false));
+      }
+    }
     return html`
       <div class="groups-stack">
-        ${visible.map((group) => this.renderGroup(group))}
+        ${blocks}
       </div>
     `;
   }

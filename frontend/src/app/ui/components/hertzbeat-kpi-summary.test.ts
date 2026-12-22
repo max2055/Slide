@@ -131,6 +131,53 @@ describe('hertzbeat-kpi-summary', () => {
     expect(el.shadowRoot?.querySelector('a[href]')).toBeNull();
   });
 
+  it('packs single metrics only on instance details and restores the full table when a refresh adds rows', async () => {
+    const count = { id: 'count', label: '总数', type: 'number', unit: null };
+    const groups = [
+      { id: 'sessions', label: '会话总数', columns: [count] },
+      { id: 'connections', label: '连接数', columns: [count] },
+      { id: 'threads', label: '线程信息', columns: [count, { ...count, id: 'running', label: '运行中' }] },
+    ];
+    const time = Date.now() - 60_000;
+    let connections = [14];
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/hertzbeat/metrics')) return jsonRes({ source: 'hertzbeat', metrics: [], groups });
+      const { metricId, operation } = JSON.parse(String(init?.body));
+      const values = metricId === 'connections' ? connections.map(n => [n]) : metricId === 'threads' ? [[8, 3]] : [[0]];
+      return jsonRes({ code: 0, data: {
+        operation, metricId, status: metricId === 'sessions' ? 'stale' : 'available', time,
+        rows: values.map(values => ({ dimension: null, values })),
+      } });
+    });
+    const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+    el.resourceId = 7;
+    document.body.append(el);
+    const compactIds = () => Array.from(groupsRoot(el)!.querySelectorAll<HTMLElement>('.group--compact'), g => g.dataset.groupId);
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelectorAll('.kv-value')).toHaveLength(4));
+    expect(compactIds()).toEqual(['sessions', 'connections']);
+    const sessions = groupsRoot(el)!.querySelector('[data-group-id="sessions"]')!;
+    expect(sessions.querySelector('.group-title')?.textContent).toBe('会话总数');
+    expect(sessions.querySelector('.kv-label')?.textContent).toBe('总数');
+    expect(sessions.querySelector('.kv-value')?.textContent).toBe('0');
+    expect(sessions.querySelector('.group-time')?.textContent).toContain('最后采样');
+    expect(sessions.textContent).toContain('已过期');
+
+    connections = [9, 5];
+    await el.refresh(false);
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelectorAll('[data-group-id="connections"] .table-scroll tbody tr')).toHaveLength(2));
+    expect(compactIds()).toEqual(['sessions']);
+
+    el.resourceKind = 'server';
+    await el.updateComplete;
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelectorAll('.kv-value')).toHaveLength(3));
+    expect(compactIds()).toEqual([]);
+
+    el.resourceKind = 'network-device';
+    await el.updateComplete;
+    await vi.waitFor(() => expect(groupsRoot(el)?.querySelectorAll('.kv-value')).toHaveLength(3));
+    expect(compactIds()).toEqual([]);
+  });
+
   it('refetches profile at most once on catalogChanged (409) to prevent infinite loops', async () => {
     let profileCalls = 0;
     let queryCalls = 0;
