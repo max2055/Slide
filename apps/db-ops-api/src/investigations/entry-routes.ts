@@ -213,7 +213,9 @@ export async function registerInvestigationEntryRoutes(app: FastifyInstance, ver
     const bridgeVersion = typeof bridge.defaultOpsProfileVersion === 'function'
       ? await bridge.defaultOpsProfileVersion(context.resourceRefs)
       : 1;
-    const profileVersion = hasMysql || hasPg || bridgeVersion === 5 ? 5 : bridgeVersion;
+    const profileVersion = bridgeVersion >= 6
+      ? bridgeVersion
+      : (hasMysql || hasPg || bridgeVersion === 5 ? 5 : bridgeVersion);
     const title = context.sourceEventIds.length ? '事件只读调查' : context.metric ? '指标历史调查' : '资源只读调查';
     const result = await bridge.storeFor(actor).transaction(async (connection, append) => {
       const created = await bridge.createOnConnection(actor, connection, append, { title, goal: '核对所选资源与时间窗口内的授权事实，保留证据与缺口。',

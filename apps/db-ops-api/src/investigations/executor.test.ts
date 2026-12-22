@@ -95,7 +95,7 @@ describe('trusted investigation context configuration', () => {
 });
 
 describe('manual investigation default profile resolution', () => {
-  it('selects ops v5 for MySQL and PostgreSQL instances when synced or on-demand and keeps v1 for non-DB/other engines', async () => {
+  it('selects ops v6 for Oracle and ops v5 for MySQL/PostgreSQL instances when synced or on-demand and keeps v1 for unsynced/other resources', async () => {
     const { databaseService } = await import('../database-service.js');
     const { InvestigationSessionBridge } = await import('./session-bridge.js');
     const mockPool = (rows: Array<{ id: number; db_type: string; hertzbeat_sync_status: string | null; hertzbeat_monitor_id: number | null }>) => ({
@@ -110,7 +110,12 @@ describe('manual investigation default profile resolution', () => {
       const pgOnDemandBridge = new InvestigationSessionBridge(() => mockPool([{ id: 3, db_type: 'postgresql', hertzbeat_sync_status: null, hertzbeat_monitor_id: null }]));
       expect(await pgOnDemandBridge.defaultOpsProfileVersion([{ type: 'instance', id: 3 }])).toBe(5);
       const oracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 2, db_type: 'oracle', hertzbeat_sync_status: null, hertzbeat_monitor_id: null }]));
-      expect(await oracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 2 }])).toBe(1);
+      expect(await oracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 2 }])).toBe(6);
+      const mixedOracleMysqlBridge = new InvestigationSessionBridge(() => mockPool([
+        { id: 1, db_type: 'mysql', hertzbeat_sync_status: null, hertzbeat_monitor_id: null },
+        { id: 2, db_type: 'oracle', hertzbeat_sync_status: null, hertzbeat_monitor_id: null },
+      ]));
+      expect(await mixedOracleMysqlBridge.defaultOpsProfileVersion([{ type: 'instance', id: 1 }, { type: 'instance', id: 2 }])).toBe(6);
     } finally {
       spy.mockRestore();
     }
@@ -121,6 +126,10 @@ describe('manual investigation default profile resolution', () => {
       expect(await syncedPgBridge.defaultOpsProfileVersion([{ type: 'instance', id: 4 }])).toBe(5);
       const unsyncedPgBridge = new InvestigationSessionBridge(() => mockPool([{ id: 5, db_type: 'postgresql', hertzbeat_sync_status: 'none', hertzbeat_monitor_id: null }]));
       expect(await unsyncedPgBridge.defaultOpsProfileVersion([{ type: 'instance', id: 5 }])).toBe(1);
+      const syncedOracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 6, db_type: 'oracle', hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 9002 }]));
+      expect(await syncedOracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 6 }])).toBe(6);
+      const unsyncedOracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 7, db_type: 'oracle', hertzbeat_sync_status: 'none', hertzbeat_monitor_id: null }]));
+      expect(await unsyncedOracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 7 }])).toBe(1);
     } finally {
       offSpy.mockRestore();
     }

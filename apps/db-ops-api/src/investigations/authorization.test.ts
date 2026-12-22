@@ -36,7 +36,10 @@ describe('repository Profile and service identity authority', () => {
     expect(resolveInvestigationProfile('ops', 4).toolAllowlist).toContain('read_mysql_activity');
     expect(resolveInvestigationProfile('ops', 5).toolAllowlist).toContain('read_mysql_activity');
     expect(resolveInvestigationProfile('ops', 5).toolAllowlist).toContain('read_postgres_activity');
-    expect(() => resolveInvestigationProfile('ops', 6)).toThrow('PROFILE_SUBJECT_UNSUPPORTED');
+    expect(resolveInvestigationProfile('ops', 6).toolAllowlist).toContain('read_oracle_activity');
+    expect(resolveInvestigationProfile('ops', 6).toolAllowlist).toContain('read_mysql_activity');
+    expect(resolveInvestigationProfile('ops', 6).toolAllowlist).toContain('read_postgres_activity');
+    expect(() => resolveInvestigationProfile('ops', 7)).toThrow('PROFILE_SUBJECT_UNSUPPORTED');
     expect(() => resolveInvestigationProfile('model-selected', 1)).toThrow('PROFILE_SUBJECT_UNSUPPORTED');
   });
 

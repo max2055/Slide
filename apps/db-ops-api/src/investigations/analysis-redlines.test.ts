@@ -124,4 +124,41 @@ describe('analysis-redlines unit tests', () => {
     });
     expect(violatesHardRedlines('实例 101 锁等待图为空，无锁等待。', [pgTruncated])).toBe(true);
   });
+
+  it('recognizes Oracle inactive sessions and waiting_session_id lock edges for anti-masking (#1246)', () => {
+    const oraSnap = extractReceiptSnapshot('c_ora_lock', {
+      raw_json: {
+        success: true,
+        data: {
+          instanceId: 201,
+          engine: 'oracle',
+          source: 'database_direct',
+          session_states: [
+            { state: 'inactive', wait_class: null, session_count: 12 },
+            { state: 'active', wait_class: 'Application', session_count: 3 },
+          ],
+          lock_wait_chains: {
+            edges: [{ waiting_session_id: 301, blocking_session_id: 101, blocking_state: 'inactive' }],
+            root_blockers: [{ session_id: 101, state: 'inactive', blocked_session_count: 1 }],
+            has_cycle: false,
+            truncated: false,
+            graph_complete: true,
+          },
+        },
+      },
+    });
+    expect(oraSnap.mysqlActivity).toMatchObject({
+      resourceKey: 'instance:201',
+      sessionsTotal: 15,
+      sleepCount: 12,
+      queryCount: 3,
+      waitersCount: 1,
+      waitEdgesCount: 1,
+      hasActiveLockWait: true,
+      lockGraphDegraded: false,
+    });
+    expect(violatesHardRedlines('实例 201 当前无锁等待。', [oraSnap])).toBe(true);
+    expect(violatesHardRedlines('实例 201 当前 0 个空闲会话。', [oraSnap])).toBe(true);
+    expect(violatesHardRedlines('实例 201 存在 1 个被阻塞会话，根阻塞者 SID 101 状态为 inactive。', [oraSnap])).toBe(false);
+  });
 });

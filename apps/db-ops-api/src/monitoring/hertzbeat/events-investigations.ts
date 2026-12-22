@@ -116,6 +116,20 @@ export function hertzBeatSourceReturnTo(kind: 'alert' | 'group', id: number): st
   return `/events?view=${kind === 'alert' ? 'active' : 'aggregate'}&hertzbeat=${kind}:${id}`;
 }
 
+export function selectHertzBeatInvestigationProfileVersion(input: {
+  memberApps: ReadonlySet<string>;
+  primaryApp?: string;
+  hasManagedPgRule?: boolean;
+  resources?: ReadonlyArray<{ type: string; id: number }>;
+}): number {
+  const { memberApps, primaryApp, hasManagedPgRule = false } = input;
+  if (memberApps.has('oracle')) return 6;
+  const hasMysqlMember = memberApps.has('mysql');
+  const hasPgMember = memberApps.has('postgresql') && (primaryApp === 'postgresql' || hasManagedPgRule);
+  if (hasMysqlMember || hasPgMember) return 5;
+  return 1;
+}
+
 export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions) {
   const bridge = new InvestigationSessionBridge(options.pool);
   const metrics = createHertzBeatMetricReader(options.reader, options.now);
@@ -225,17 +239,14 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
         if (rule.binding.app) memberApps.add(rule.binding.app);
       }
       if (primaryApp) memberApps.add(primaryApp);
-      const hasMysqlMember = memberApps.has('mysql');
       const hasManagedPgRule = current.members.some(({ rule }) =>
         rule.binding.app === 'postgresql' && 'managed' in rule.binding && rule.binding.managed === true);
-      const hasPgMember = memberApps.has('postgresql') && (primaryApp === 'postgresql' || hasManagedPgRule);
-      // Order-invariant profile selection (§7.1): any new HertzBeat investigation
-      // involving MySQL (single-MySQL or mixed MySQL+PostgreSQL in any order)
-      // selects v5 so extended lock-wait/transaction diagnostics are reachable
-      // while historical v4 investigations keep their frozen v4 capability bound.
-      const selectedProfileVersion = hasMysqlMember
-        ? 5
-        : hasPgMember ? 3 : 1;
+      const selectedProfileVersion = selectHertzBeatInvestigationProfileVersion({
+        memberApps,
+        primaryApp,
+        hasManagedPgRule,
+        resources,
+      });
       const result = await bridge.createOnConnection(actor, connection, append, {
         title: `HertzBeat ${profile.item.kind === 'alert' ? '告警' : '聚合告警'}调查 #${profile.item.id}`,
         goal: message, profileId: 'ops',

@@ -15626,7 +15626,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 6,
+            "maxItems": 7,
             "minItems": 3,
             "type": "array"
           },

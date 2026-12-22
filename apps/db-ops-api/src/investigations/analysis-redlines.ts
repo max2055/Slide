@@ -347,7 +347,7 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
         const cnt = extractNumericValue(so.session_count ?? so.count) ?? 0;
         const cmd = String(so.command ?? so.state ?? '').trim().toLowerCase();
         total += cnt;
-        if (cmd === 'sleep' || cmd === 'idle') sleep += cnt;
+        if (cmd === 'sleep' || cmd === 'idle' || cmd === 'inactive') sleep += cnt;
         else if (cmd === 'query' || cmd === 'active') query += cnt;
       }
       sessionsTotal = total; sleepCount = sleep; queryCount = query;

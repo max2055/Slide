@@ -265,3 +265,51 @@ it('preserves bounded read_postgres_activity v5 lock_wait_chains inline and omit
   assert.equal(omitted.data.evidenceOmitted, true);
   assert.equal(omitted.data.contextReference.toolCallId, 'pg-call-big');
 });
+
+it('preserves bounded read_oracle_activity v6 lock_wait_chains inline and omits oversized payloads cleanly (#1246)', async () => {
+  const { investigationToolContextResult } = await import('./executor.js');
+  const receipt = {
+    success: true,
+    data: {
+      instanceId: 201,
+      engine: 'oracle',
+      source: 'database_direct',
+      observedAt: '2026-12-22T01:05:00.000Z',
+      rows: [{ session_id: 301, schema_name: 'ERP', state: 'active', wait_class: 'Application', wait_event: 'enq: TX - row lock contention', duration_seconds: 25 }],
+      session_states: [
+        { state: 'inactive', wait_class: null, session_count: 14, max_duration_seconds: 400 },
+        { state: 'active', wait_class: 'Application', session_count: 2, max_duration_seconds: 25 },
+      ],
+      lock_wait_chains: {
+        edges: [{ waiting_session_id: 301, blocking_session_id: 101, blocking_state: 'inactive' }],
+        root_blockers: [{ session_id: 101, state: 'inactive', blocked_session_count: 1 }],
+        has_cycle: false,
+        truncated: false,
+        graph_complete: true,
+      },
+      truncated: false,
+    },
+  };
+  const inline = JSON.parse(String(investigationToolContextResult(receipt, 'ora-call-1', 'ops', 'read_oracle_activity')));
+  assert.equal(inline.data.evidenceOmitted, undefined);
+  assert.equal(inline.data.contextReference.toolCallId, 'ora-call-1');
+  assert.equal(inline.data.lock_wait_chains.root_blockers[0].session_id, 101);
+
+  const oversized = {
+    ...receipt,
+    data: {
+      ...receipt.data,
+      lock_wait_chains: {
+        ...receipt.data.lock_wait_chains,
+        edges: Array.from({ length: 64 }, (_, i) => ({
+          waiting_session_id: 1000 + i,
+          blocking_session_id: 101,
+          waiting_module: 'x'.repeat(260),
+        })),
+      },
+    },
+  };
+  const omitted = JSON.parse(String(investigationToolContextResult(oversized, 'ora-call-big', 'ops', 'read_oracle_activity')));
+  assert.equal(omitted.data.evidenceOmitted, true);
+  assert.equal(omitted.data.contextReference.toolCallId, 'ora-call-big');
+});
