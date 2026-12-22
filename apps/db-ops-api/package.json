@@ -33,7 +33,7 @@
     "ejs": "^5.0.2",
     "fastify": "^5.12.6",
     "jsonwebtoken": "^9.0.2",
-    "mysql2": "^3.24.7",
+    "mysql2": "3.25.0",
     "net-snmp": "3.26.3",
     "node-sql-parser": "^5.4.0",
     "nodemailer": "^10.1.4",
