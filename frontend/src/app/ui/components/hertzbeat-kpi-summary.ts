@@ -628,6 +628,7 @@ export class HertzbeatKpiSummary extends LitElement {
           .active=${this.active}
           .fetchKey=${this.groupFetchKey}
           .resetKey=${this.groupResetKey}
+          .compactSingleMetrics=${this.resourceKind === 'instance'}
           emptyMessage="该监控任务暂无可展示的实时指标组，请点击右上角在 HertzBeat 中查看完整图表。"
           @catalog-changed=${() => this.handleCatalogChanged()}
           @sample-time-change=${(event: CustomEvent<number | null>) => { this.latestSampleTime = event.detail; }}

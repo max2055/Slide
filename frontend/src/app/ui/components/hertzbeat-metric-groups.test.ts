@@ -320,4 +320,92 @@ describe('<hertzbeat-metric-groups>', () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(Object.getPrototypeOf({})).toBe(Object.prototype);
   });
+
+  it('packs scattered single-value groups into one adaptive grid when compactSingleMetrics is enabled while keeping multi-column and multi-row groups full width', async () => {
+    const now = Date.now() - 5_000;
+    const singleCol = (id: string, label: string, unit: string | null = null) => [{ id, label, unit, type: 'number' as const }];
+    const el = document.createElement('hertzbeat-metric-groups') as HertzbeatMetricGroups;
+    el.compactSingleMetrics = true;
+    // Mirrors multi-DB priority shapes (e.g. PostgreSQL / Oracle / Dameng) where single-value
+    // groups are separated by multi-row tables or placed at higher priority numbers.
+    el.groups = [
+      {
+        id: 'basic',
+        label: '基本信息',
+        priority: 0,
+        columns: [
+          { id: 'version', label: '版本', unit: null, type: 'text' },
+          { id: 'max-connections', label: '最大连接数', unit: null, type: 'number' },
+        ],
+      },
+      { id: 'connection', label: '连接信息', priority: 1, columns: singleCol('active', '活动连接') },
+      {
+        id: 'connection-state',
+        label: '连接状态',
+        priority: 2,
+        columns: [
+          { id: 'state', label: '状态', unit: null, type: 'text' },
+          { id: 'num', label: '数量', unit: null, type: 'number' },
+        ],
+      },
+      { id: 'activity', label: '活动信息', priority: 4, columns: singleCol('running', '运行中') },
+      { id: 'instance-uptime', label: '实例运行时长', priority: 91, columns: singleCol('uptime-seconds', '实例运行时长', 's') },
+    ];
+    el.fetcher = vi.fn(async (groupId: string): Promise<HertzBeatMetricGroupFetchResult> => {
+      switch (groupId) {
+        case 'basic':
+          return { status: 'available', time: now, rows: [{ dimension: null, values: ['16.4', 200] }] };
+        case 'connection':
+          return { status: 'available', time: now, rows: [{ dimension: null, values: [12] }] };
+        case 'connection-state':
+          return {
+            status: 'available',
+            time: now,
+            rows: [
+              { dimension: 'active', values: ['active', 3] },
+              { dimension: 'idle', values: ['idle', 9] },
+            ],
+          };
+        case 'activity':
+          return { status: 'empty', time: null, rows: [] };
+        default:
+          return { status: 'available', time: now, rows: [{ dimension: null, values: [7200] }] };
+      }
+    });
+    document.body.append(el);
+
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-group-id="instance-uptime"] .kv-value')?.textContent).toBe('2 小时'));
+
+    const stackChildren = Array.from(el.shadowRoot!.querySelector('.groups-stack')!.children);
+    expect(stackChildren.map((node) => node.getAttribute('data-group-id') ?? node.className)).toEqual([
+      'basic',
+      'groups-compact-grid',
+      'connection-state',
+    ]);
+    const compactGrid = el.shadowRoot!.querySelector('.groups-compact-grid')!;
+    const compactIds = Array.from(compactGrid.querySelectorAll<HTMLElement>('.group--compact'), (g) => g.dataset.groupId);
+    expect(compactIds).toEqual(['connection', 'activity', 'instance-uptime']);
+    expect(el.shadowRoot!.querySelector('[data-group-id="basic"]')?.classList.contains('group--compact')).toBe(false);
+    expect(el.shadowRoot!.querySelector('[data-group-id="connection-state"]')?.classList.contains('group--compact')).toBe(false);
+    expect(el.shadowRoot!.querySelector('[data-group-id="connection-state"]')?.getAttribute('data-group-layout')).toBe('table');
+    expect(el.shadowRoot!.querySelector('[data-group-id="activity"]')?.textContent).toContain('未采集');
+
+    // Narrow-screen safety: grid uses min(..., 100%) and compact timestamps wrap cleanly.
+    const stylesText = (el.constructor as typeof HertzbeatMetricGroups).styles.map((s) => s.cssText).join('\n');
+    expect(stylesText).toContain('repeat(auto-fit, minmax(min(200px, 100%), 1fr))');
+    expect(stylesText).toContain('.group--compact .group-time');
+
+    // Turning off compactSingleMetrics restores the untouched full-width stack (server/network/Tier 2 behavior).
+    el.compactSingleMetrics = false;
+    await el.updateComplete;
+    expect(el.shadowRoot!.querySelector('.groups-compact-grid')).toBeNull();
+    expect(el.shadowRoot!.querySelectorAll('.group--compact')).toHaveLength(0);
+    expect(Array.from(el.shadowRoot!.querySelectorAll<HTMLElement>('.group'), (g) => g.dataset.groupId)).toEqual([
+      'basic',
+      'connection',
+      'connection-state',
+      'activity',
+      'instance-uptime',
+    ]);
+  });
 });
