@@ -18,11 +18,14 @@ import {
 } from './hertzbeat-metric-groups.js';
 import './hertzbeat-metric-groups.js';
 import {
+  describeResourceSyncActionToast,
   fetchHertzBeatCapabilities,
   formatHertzBeatSyncError,
   hertzbeatSyncBadge,
   safeHttpOrigin,
+  type HertzBeatCapabilitiesState,
   type HertzBeatResourceKind,
+  type HertzBeatSyncOutcomeDto,
 } from './hertzbeat-resource-helpers.js';
 
 interface ProfileMonitor {
@@ -115,6 +118,7 @@ export class HertzbeatKpiSummary extends LitElement {
   @property({ type: Number }) resourceId: number | null = null;
   @property({ type: Boolean, reflect: true }) active = true;
   @property({ attribute: false }) hertzbeat: HertzBeatResourceSummary | null | undefined = undefined;
+  @property({ attribute: false }) capabilities: HertzBeatCapabilitiesState | null | undefined = undefined;
   @property({ type: Boolean }) canManage = false;
   @property() uiOrigin: string | null | undefined = undefined;
   @property() note = '';
@@ -125,19 +129,22 @@ export class HertzbeatKpiSummary extends LitElement {
   @state() private catalogRevision: string | undefined = undefined;
   @state() private monitor: ProfileMonitor | null = null;
   @state() private resolvedUiOrigin: string | null = null;
+  @state() private resolvedManagedInventory = false;
   @state() private latestSampleTime: number | null = null;
   @state() private groupFetcher: HertzBeatMetricGroupFetcher | undefined = undefined;
   @state() private groupFetchKey = 0;
   @state() private groupResetKey = 0;
   @state() private catalogChangedNotice = '';
-  @state() private actionBusy: '' | 'sync' | 'rebuild' = '';
+  @state() private actionBusy: '' | 'push' | 'sync' | 'rebuild' = '';
   @state() private actionError = '';
+  @state() private actionErrorSeverity: 'danger' | 'warn' = 'danger';
 
   private requestSeq = 0;
   private actionSeq = 0;
   private abortController: AbortController | null = null;
   private loadedKey = '';
   private capabilitiesFetched = false;
+  private capabilitiesInFlight = false;
   private catalogRetryCount = 0;
   private lastRefreshAccess = true;
 
@@ -231,6 +238,7 @@ export class HertzbeatKpiSummary extends LitElement {
   override disconnectedCallback(): void {
     this.requestSeq += 1;
     this.actionSeq += 1;
+    this.capabilitiesInFlight = false;
     this.abortController?.abort();
     this.abortController = null;
     super.disconnectedCallback();
@@ -243,6 +251,7 @@ export class HertzbeatKpiSummary extends LitElement {
         this.loadedKey = nextKey;
         this.actionSeq += 1;
         this.catalogRetryCount = 0;
+        this.capabilitiesInFlight = false;
         this.loadState = this.resourceId ? 'loading' : 'idle';
         this.loadError = '';
         this.groups = [];
@@ -255,15 +264,28 @@ export class HertzbeatKpiSummary extends LitElement {
         this.catalogChangedNotice = '';
         this.actionBusy = '';
         this.actionError = '';
+        this.actionErrorSeverity = 'danger';
         void this.loadProfile(true, true, false);
+        return;
       }
+    }
+    if (
+      (changed.has('canManage') || changed.has('hertzbeat') || changed.has('capabilities'))
+      && this.loadState === 'unbound'
+      && this.canManage
+      && this.isUnboundSyncNone
+      && !this.capabilities
+      && !this.capabilitiesFetched
+    ) {
+      const signal = this.abortController?.signal ?? new AbortController().signal;
+      void this.ensureCapabilities(this.requestSeq, signal, true);
     }
   }
 
   async refresh(refreshAccess = true): Promise<void> {
     this.catalogRetryCount = 0;
     this.catalogChangedNotice = '';
-    if (!this.resolvedUiOrigin) this.capabilitiesFetched = false;
+    if (!this.capabilities) this.capabilitiesFetched = false;
     await this.loadProfile(refreshAccess, false, false);
   }
 
@@ -275,12 +297,33 @@ export class HertzbeatKpiSummary extends LitElement {
     }));
   }
 
-  private async ensureUiOrigin(seq: number, signal: AbortSignal): Promise<void> {
-    if (safeHttpOrigin(this.uiOrigin) || this.resolvedUiOrigin || this.capabilitiesFetched) return;
-    const caps = await fetchHertzBeatCapabilities(signal);
-    if (!caps.ok || seq !== this.requestSeq || signal.aborted) return;
-    this.capabilitiesFetched = true;
-    this.resolvedUiOrigin = caps.uiOrigin;
+  private get effectiveManagedInventory(): boolean {
+    if (this.capabilities) return this.capabilities.managedInventory === true;
+    return this.resolvedManagedInventory;
+  }
+
+  private get isUnboundSyncNone(): boolean {
+    return this.monitor === null && this.hertzbeat?.syncStatus === 'none' && this.hertzbeat.monitorId == null;
+  }
+
+  private get canPushUnbound(): boolean {
+    return this.loadState === 'unbound' && this.canManage && this.effectiveManagedInventory && this.isUnboundSyncNone;
+  }
+
+  private async ensureCapabilities(seq: number, signal: AbortSignal, requireManagedInventory = false): Promise<void> {
+    if (this.capabilities) return;
+    if (!requireManagedInventory && (safeHttpOrigin(this.uiOrigin) || this.resolvedUiOrigin)) return;
+    if (this.capabilitiesFetched || this.capabilitiesInFlight) return;
+    this.capabilitiesInFlight = true;
+    try {
+      const caps = await fetchHertzBeatCapabilities(signal);
+      if (!caps.ok || seq !== this.requestSeq || signal.aborted) return;
+      this.capabilitiesFetched = true;
+      this.resolvedUiOrigin = caps.uiOrigin;
+      this.resolvedManagedInventory = caps.managedInventory;
+    } finally {
+      if (seq === this.requestSeq) this.capabilitiesInFlight = false;
+    }
   }
 
   private createGroupFetcher(kind: HertzBeatResourceKind, id: number, refreshAccess: boolean): HertzBeatMetricGroupFetcher {
@@ -374,6 +417,9 @@ export class HertzbeatKpiSummary extends LitElement {
         this.latestSampleTime = null;
         this.groupFetcher = undefined;
         this.emitBinding(false);
+        if (this.canManage && this.isUnboundSyncNone) {
+          void this.ensureCapabilities(seq, controller.signal, true);
+        }
         return;
       }
       if (response.status === 401 || response.status === 403) {
@@ -431,7 +477,7 @@ export class HertzbeatKpiSummary extends LitElement {
 
       const effectiveMonitorId = this.monitor?.id ?? this.hertzbeat?.monitorId ?? null;
       if (effectiveMonitorId !== null) {
-        void this.ensureUiOrigin(seq, controller.signal);
+        void this.ensureCapabilities(seq, controller.signal, false);
       }
     } catch {
       if (seq !== this.requestSeq || controller.signal.aborted) return;
@@ -440,34 +486,40 @@ export class HertzbeatKpiSummary extends LitElement {
     }
   }
 
-  private async runResourceAction(action: 'sync' | 'rebuild'): Promise<void> {
+  private async runResourceAction(action: 'push' | 'sync' | 'rebuild'): Promise<void> {
     if (!this.canManage || !this.resourceId || this.actionBusy) return;
+    if (action === 'push' && !this.effectiveManagedInventory) return;
     const aSeq = ++this.actionSeq;
     const targetKey = this.loadedKey;
     const isCurrent = () => aSeq === this.actionSeq && this.isConnected && targetKey === this.loadedKey;
+    const endpointAction = action === 'rebuild' ? 'rebuild' : 'sync';
     this.actionBusy = action;
     this.actionError = '';
+    this.actionErrorSeverity = 'danger';
     try {
-      const response = await authFetch(`/api/monitoring/hertzbeat/resources/${this.resourceKind}/${this.resourceId}/${action}`, {
+      const response = await authFetch(`/api/monitoring/hertzbeat/resources/${this.resourceKind}/${this.resourceId}/${endpointAction}`, {
         method: 'POST',
       });
       const body = await response.json().catch(() => null) as Record<string, unknown> | null;
       if (!isCurrent()) return;
       if (!response.ok) {
-        const message = formatHertzBeatSyncError(typeof body?.error === 'string' ? body.error : undefined, action === 'rebuild' ? '重建监控失败' : '同步核对失败');
+        const fallback = action === 'rebuild'
+          ? '重建监控失败'
+          : action === 'push'
+            ? '推送监控到 HertzBeat 失败'
+            : '同步核对失败';
+        const message = formatHertzBeatSyncError(typeof body?.error === 'string' ? body.error : undefined, fallback);
         this.actionError = message;
+        this.actionErrorSeverity = 'danger';
         showToast(message, 'error');
         return;
       }
-      if (body?.synced === false && typeof body?.warning === 'string') {
-        const msg = formatHertzBeatSyncError(body.warning, '同步完成但存在告警');
-        this.actionError = msg;
-        showToast(msg, 'warning');
-      } else if (body?.syncStatus === 'remote_missing') {
-        showToast('核对完成：HertzBeat 中未找到该监控任务', 'warning');
-      } else {
-        showToast(action === 'rebuild' ? '监控任务已重建并同步' : '监控状态已核对同步', 'success');
+      const toast = describeResourceSyncActionToast(body as HertzBeatSyncOutcomeDto | null, action);
+      if (toast.type === 'warning') {
+        this.actionError = toast.message;
+        this.actionErrorSeverity = 'warn';
       }
+      showToast(toast.message, toast.type);
       const event = new CustomEvent('hertzbeat-updated', { bubbles: true, composed: true, cancelable: true });
       this.dispatchEvent(event);
       if (!event.defaultPrevented && isCurrent()) {
@@ -476,6 +528,7 @@ export class HertzbeatKpiSummary extends LitElement {
     } catch {
       if (!isCurrent()) return;
       this.actionError = '请求失败，请检查网络连接';
+      this.actionErrorSeverity = 'danger';
       showToast(this.actionError, 'error');
     } finally {
       if (isCurrent()) this.actionBusy = '';
@@ -485,7 +538,9 @@ export class HertzbeatKpiSummary extends LitElement {
   private get externalMonitorTarget(): { directUrl: string; jumpUrl: string } | null {
     const monitorId = this.monitor?.id ?? this.hertzbeat?.monitorId ?? null;
     if (!monitorId || !Number.isSafeInteger(monitorId) || monitorId <= 0) return null;
-    const origin = safeHttpOrigin(this.uiOrigin) ?? safeHttpOrigin(this.resolvedUiOrigin);
+    const origin = safeHttpOrigin(this.uiOrigin)
+      ?? safeHttpOrigin(this.capabilities?.uiOrigin)
+      ?? safeHttpOrigin(this.resolvedUiOrigin);
     if (!origin) return null;
     const basePath = (window as { __SLIDE_CONTROL_UI_BASE_PATH__?: string }).__SLIDE_CONTROL_UI_BASE_PATH__;
     return {
@@ -501,12 +556,25 @@ export class HertzbeatKpiSummary extends LitElement {
   private renderSyncActions() {
     const syncStatus = this.hertzbeat?.syncStatus;
     const externalTarget = this.externalMonitorTarget;
+    const showPush = this.canPushUnbound;
     const showRetry = this.canManage && (syncStatus === 'sync_failed' || syncStatus === 'creating');
     const showRebuild = this.canManage && syncStatus === 'remote_missing';
     const showVerify = this.canManage && (syncStatus === 'synced' || syncStatus === 'remote_missing');
-    if (!showRetry && !showRebuild && !showVerify && !externalTarget) return nothing;
+    if (!showPush && !showRetry && !showRebuild && !showVerify && !externalTarget) return nothing;
     return html`
       <div class="header-actions">
+        ${showPush ? html`
+          <button
+            type="button"
+            class="btn-primary btn-sm"
+            data-action="push-hertzbeat"
+            aria-busy=${String(this.actionBusy === 'push')}
+            ?disabled=${Boolean(this.actionBusy)}
+            @click=${() => void this.runResourceAction('push')}
+          >
+            ${this.actionBusy === 'push' ? '推送中…' : '推送监控到 HertzBeat'}
+          </button>
+        ` : nothing}
         ${showRetry ? html`
           <button type="button" class="btn btn-sm" ?disabled=${Boolean(this.actionBusy)} @click=${() => void this.runResourceAction('sync')}>
             ${this.actionBusy === 'sync' ? '同步中…' : '重试同步'}
@@ -573,18 +641,21 @@ export class HertzbeatKpiSummary extends LitElement {
     const syncBadge = hertzbeatSyncBadge(this.hertzbeat);
     if (this.loadState === 'unbound') {
       const hasPendingSync = Boolean(this.hertzbeat && ['creating', 'sync_failed', 'remote_missing'].includes(this.hertzbeat.syncStatus));
+      const showPush = this.canPushUnbound;
       const description = hasPendingSync
         ? (this.hertzbeat?.syncStatus === 'remote_missing'
             ? 'HertzBeat 中未找到对应监控任务，资产记录仍保留。可点击下方按钮核对状态或重建监控。'
             : '当前资源已保存但尚未完成 HertzBeat 监控同步。')
-        : '关联或导入 HertzBeat 监控任务后可在此查看实时指标并跳转完整图表。';
+        : showPush
+          ? '当前资源尚未绑定 HertzBeat 监控任务，可点击下方按钮将已保存凭据推送到 HertzBeat 创建监控。'
+          : '关联或导入 HertzBeat 监控任务后可在此查看实时指标并跳转完整图表。';
       return html`
         <app-card>
           <span slot="header">实时监控数据</span>
           ${this.hertzbeat?.lastError ? html`<div class="notice notice--danger" role="alert">${formatHertzBeatSyncError(this.hertzbeat.lastError)}</div>` : nothing}
-          ${this.actionError ? html`<div class="notice notice--danger" role="alert">${this.actionError}</div>` : nothing}
+          ${this.actionError ? html`<div class="notice ${this.actionErrorSeverity === 'warn' ? 'notice--warn' : 'notice--danger'}" role="alert">${this.actionError}</div>` : nothing}
           <app-empty-state title="未关联监控" description=${description}></app-empty-state>
-          ${hasPendingSync ? html`<div class="empty-actions">${this.renderSyncActions()}</div>` : nothing}
+          ${hasPendingSync || showPush ? html`<div class="empty-actions">${this.renderSyncActions()}</div>` : nothing}
         </app-card>
       `;
     }
@@ -635,7 +706,7 @@ export class HertzbeatKpiSummary extends LitElement {
         ${this.hertzbeat?.lastError && this.hertzbeat.syncStatus === 'sync_failed' ? html`
           <div class="notice notice--danger" role="alert">${formatHertzBeatSyncError(this.hertzbeat.lastError)}</div>
         ` : nothing}
-        ${this.actionError ? html`<div class="notice notice--danger" role="alert">${this.actionError}</div>` : nothing}
+        ${this.actionError ? html`<div class="notice ${this.actionErrorSeverity === 'warn' ? 'notice--warn' : 'notice--danger'}" role="alert">${this.actionError}</div>` : nothing}
 
         <hertzbeat-metric-groups
           .groups=${this.groups}

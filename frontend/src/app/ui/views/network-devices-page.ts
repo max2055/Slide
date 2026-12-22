@@ -23,6 +23,7 @@ import "../components/hertzbeat-adopt-dialog.js";
 import {
   appendMonitorOverrides,
   buildDeleteQuery,
+  describeResourceSyncActionToast,
   describeSyncToast,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
@@ -33,6 +34,7 @@ import {
   isHertzBeatBound,
   validateMonitorOverrides,
   type HertzBeatCapabilitiesState,
+  type HertzBeatSyncOutcomeDto,
   type HertzBeatUnclaimedKindCount,
 } from "../components/hertzbeat-resource-helpers.js";
 
@@ -94,6 +96,7 @@ export class NetworkDevicesPage extends LitElement {
   @state() private testing = false;
   @state() private testingSsh = false;
   @state() private testingDeviceId: number | null = null;
+  @state() private syncingDeviceId: number | null = null;
   @state() private deletingDevice: NetworkDevice | null = null;
   @state() private deleting = false;
   @state() private deleteError = "";
@@ -518,6 +521,27 @@ export class NetworkDevicesPage extends LitElement {
     }
   }
 
+  private async syncDeviceMonitor(device: NetworkDevice) {
+    if (!this.hertzbeatCapabilities.managedInventory || !this.canManageDeviceEditor || this.syncingDeviceId !== null) return;
+    this.syncingDeviceId = device.id;
+    try {
+      const response = await authFetch(`/api/monitoring/hertzbeat/resources/network-device/${device.id}/sync`, { method: 'POST' });
+      const body = await responseBody(response);
+      if (!this.isConnected) return;
+      if (!response.ok) {
+        showToast(formatHertzBeatSyncError(typeof body.error === 'string' ? body.error : undefined, '监控同步核对失败'), 'error');
+        return;
+      }
+      const toast = describeResourceSyncActionToast(body as HertzBeatSyncOutcomeDto, 'sync');
+      showToast(toast.message, toast.type);
+      await this.loadDevices();
+    } catch {
+      if (this.isConnected) showToast('暂时无法核对监控任务', 'error');
+    } finally {
+      this.syncingDeviceId = null;
+    }
+  }
+
   private async testDevice(device: NetworkDevice) {
     if (this.testingDeviceId !== null) return;
     this.testingDeviceId = device.id;
@@ -595,22 +619,28 @@ export class NetworkDevicesPage extends LitElement {
   }
 
   private rows() {
-    return this.filteredDevices().map((device) => ({
-      id: device.id, type: null, model: device.model, version: device.os_version,
-      searchValues: [device.name, device.label, device.host, device.site],
-      device: (() => {
-        const badge = hertzbeatSyncBadge(device.hertzbeat);
-        return html`<span class="resource-name"><button class="btn-ghost" type="button" title=${device.label || device.name} @click=${() => this.navigate(device.id)}>${device.label || device.name}</button><span class="full-value" aria-hidden="true">${device.label || device.name}</span></span>${device.sshCredentialType === "key" ? html`<app-badge variant=${device.hostKeyFingerprint ? "ok" : "warn"}>${device.hostKeyFingerprint ? "SSH 指纹校验" : device.sshTrustMode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}`;
-      })(),
-      address: device.host,
-      site: device.site || "--",
-      actions: html`<div class="actions">
-        <button class="btn-sm" type="button" data-resource-detail-id=${device.id} @click=${() => this.navigate(device.id)}>详情</button>
-        <button class="btn-sm" type="button" title=${this.canManageDeviceEditor ? "编辑网络设备" : "需要网络设备管理权限"} .disabled=${!this.canManageDeviceEditor} data-resource-edit-id=${device.id} @click=${() => this.canManageDeviceEditor && this.openEdit(device)}>编辑</button>
-        <button class="btn-sm" type="button" @click=${() => this.testDevice(device)} .disabled=${this.testingDeviceId !== null} title=${this.testingDeviceId !== null ? "已有网络设备正在探测，请稍候" : "SNMP 连通性探测（不触发正式指标采集）"}>${this.testingDeviceId === device.id ? "探测中…" : "探测连接"}</button>
-        <button class="btn-sm danger" type="button" title=${this.canManageDeviceEditor ? "删除网络设备" : "需要网络设备管理权限"} .disabled=${!this.canManageDeviceEditor} @click=${() => this.confirmDelete(device)}>删除</button>
-      </div>`,
-    }));
+    return this.filteredDevices().map((device) => {
+      const hb = device.hertzbeat;
+      const showSyncAction = this.hertzbeatCapabilities.managedInventory
+        && (hb?.syncStatus === 'creating' || hb?.syncStatus === 'sync_failed');
+      return {
+        id: device.id, type: null, model: device.model, version: device.os_version,
+        searchValues: [device.name, device.label, device.host, device.site],
+        device: (() => {
+          const badge = hertzbeatSyncBadge(hb);
+          return html`<span class="resource-name"><button class="btn-ghost" type="button" title=${device.label || device.name} @click=${() => this.navigate(device.id)}>${device.label || device.name}</button><span class="full-value" aria-hidden="true">${device.label || device.name}</span></span>${device.sshCredentialType === "key" ? html`<app-badge variant=${device.hostKeyFingerprint ? "ok" : "warn"}>${device.hostKeyFingerprint ? "SSH 指纹校验" : device.sshTrustMode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}`;
+        })(),
+        address: device.host,
+        site: device.site || "--",
+        actions: html`<div class="actions">
+          <button class="btn-sm" type="button" data-resource-detail-id=${device.id} @click=${() => this.navigate(device.id)}>详情</button>
+          ${showSyncAction ? html`<button class="btn-sm" type="button" data-resource-sync-id=${device.id} title=${!this.canManageDeviceEditor ? "需要网络设备管理权限" : this.syncingDeviceId !== null ? "已有监控任务正在同步，请稍候" : hb?.syncStatus === 'sync_failed' ? '重试向 HertzBeat 同步监控任务' : '核对 HertzBeat 监控同步状态'} .disabled=${!this.canManageDeviceEditor || this.syncingDeviceId !== null} @click=${() => void this.syncDeviceMonitor(device)}>${this.syncingDeviceId === device.id ? '同步中…' : hb?.syncStatus === 'sync_failed' ? '重试同步' : '核对监控'}</button>` : nothing}
+          <button class="btn-sm" type="button" title=${this.canManageDeviceEditor ? "编辑网络设备" : "需要网络设备管理权限"} .disabled=${!this.canManageDeviceEditor} data-resource-edit-id=${device.id} @click=${() => this.canManageDeviceEditor && this.openEdit(device)}>编辑</button>
+          <button class="btn-sm" type="button" @click=${() => this.testDevice(device)} .disabled=${this.testingDeviceId !== null} title=${this.testingDeviceId !== null ? "已有网络设备正在探测，请稍候" : "SNMP 连通性探测（不触发正式指标采集）"}>${this.testingDeviceId === device.id ? "探测中…" : "探测连接"}</button>
+          <button class="btn-sm danger" type="button" title=${this.canManageDeviceEditor ? "删除网络设备" : "需要网络设备管理权限"} .disabled=${!this.canManageDeviceEditor} @click=${() => this.confirmDelete(device)}>删除</button>
+        </div>`,
+      };
+    });
   }
 
   private renderDialog() {

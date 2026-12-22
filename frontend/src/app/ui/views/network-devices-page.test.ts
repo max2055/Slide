@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { authFetch, showToast } = vi.hoisted(() => ({ authFetch: vi.fn(), showToast: vi.fn() }));
+const { authFetch, showToast, readCurrentPermissions } = vi.hoisted(() => ({
+  authFetch: vi.fn(),
+  showToast: vi.fn(),
+  readCurrentPermissions: vi.fn(async () => [] as string[]),
+}));
 vi.mock("../../../api/index.js", () => ({ authFetch }));
 vi.mock("../components/app-toast-container.js", () => ({ showToast }));
+vi.mock("../permissions.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../permissions.js")>();
+  return { ...actual, readCurrentPermissions };
+});
 
 import "./network-devices-page.js";
 
@@ -688,5 +696,122 @@ describe('HertzBeat save sync toasts (#1266)', () => {
       '连接信息已保存，但 HertzBeat 认证失败，请在系统设置中核对账号密码或 API Token。',
       'warning',
     );
+  });
+
+  it('renders list-row sync retry/check buttons for sync_failed and creating devices, respects managedInventory and permissions, shows describeSyncToast feedback, and refreshes (#1267)', async () => {
+    localStorage.setItem('permissions', JSON.stringify(['network_devices:view', 'network_devices:manage']));
+    readCurrentPermissions.mockResolvedValue(['network_devices:view', 'network_devices:manage']);
+    const makeDevice = (id: number, name: string, syncStatus: 'none' | 'creating' | 'synced' | 'sync_failed') => ({
+      id,
+      name,
+      host: `192.0.2.${id}`,
+      snmp_port: 161,
+      ssh_port: 22,
+      vendor: 'huawei' as const,
+      snmpVersion: 2 as const,
+      status: 'online' as const,
+      collection_enabled: true,
+      hasSnmpCredential: true,
+      hasSshCredential: false,
+      last_check_at: null,
+      hertzbeat: {
+        monitorId: syncStatus === 'synced' ? 600 + id : null,
+        app: syncStatus === 'none' ? null : 'huawei_switch',
+        syncStatus,
+        ownership: syncStatus === 'none' ? 'none' : 'managed',
+        collectionInterval: 60,
+        monitorHost: null,
+        monitorPort: null,
+        lastError: syncStatus === 'sync_failed' ? 'HERTZBEAT_UPSTREAM_UNAVAILABLE' : null,
+      },
+    });
+    const devices = [
+      makeDevice(41, 'sw-failed', 'sync_failed'),
+      makeDevice(42, 'sw-creating', 'creating'),
+      makeDevice(43, 'sw-unbound', 'none'),
+      makeDevice(44, 'sw-synced', 'synced'),
+    ];
+    let managedInventory = true;
+    let listReads = 0;
+    let syncCalls = 0;
+    let resolveSync!: (v: unknown) => void;
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/network-devices') {
+        listReads += 1;
+        return response(devices);
+      }
+      if (url === '/api/monitoring/hertzbeat/capabilities') {
+        return response({ configured: managedInventory, managedInventory, uiOrigin: 'http://127.0.0.1:1157' });
+      }
+      if (url.endsWith('/monitoring-summary')) return response({ items: [] });
+      if (url === '/api/monitoring/hertzbeat/resources/network-device/41/sync' && init?.method === 'POST') {
+        syncCalls += 1;
+        return new Promise((resolve) => { resolveSync = resolve; });
+      }
+      if (url === '/api/monitoring/hertzbeat/resources/network-device/42/sync' && init?.method === 'POST') {
+        return response({ synced: false, syncStatus: 'none', warning: 'SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES' });
+      }
+      return response({});
+    });
+
+    const element = document.createElement('network-devices-page') as any;
+    document.body.append(element);
+    await settle(element);
+
+    const tableRoot = () => element.querySelector('resource-metrics-table').shadowRoot;
+    await vi.waitFor(() => expect(tableRoot().querySelector('[data-resource-sync-id="41"]')).toBeTruthy());
+
+    const retryBtn = tableRoot().querySelector('[data-resource-sync-id="41"]') as HTMLButtonElement;
+    const checkBtn = tableRoot().querySelector('[data-resource-sync-id="42"]') as HTMLButtonElement;
+    expect(retryBtn.textContent?.trim()).toBe('重试同步');
+    expect(checkBtn.textContent?.trim()).toBe('核对监控');
+    expect(tableRoot().querySelector('[data-resource-sync-id="43"]')).toBeNull();
+    expect(tableRoot().querySelector('[data-resource-sync-id="44"]')).toBeNull();
+
+    const readsBefore = listReads;
+    retryBtn.click();
+    await settle(element);
+    await vi.waitFor(() => expect((tableRoot().querySelector('[data-resource-sync-id="41"]') as HTMLButtonElement).textContent?.trim()).toBe('同步中…'));
+    expect((tableRoot().querySelector('[data-resource-sync-id="41"]') as HTMLButtonElement).disabled).toBe(true);
+    expect((tableRoot().querySelector('[data-resource-sync-id="42"]') as HTMLButtonElement).disabled).toBe(true);
+    (tableRoot().querySelector('[data-resource-sync-id="41"]') as HTMLButtonElement).click();
+    expect(syncCalls).toBe(1);
+
+    resolveSync(response({ synced: true, syncStatus: 'synced', monitorId: 641 }));
+    await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith('监控状态已核对，已同步至 HertzBeat', 'success'));
+    expect(listReads).toBeGreaterThan(readsBefore);
+    expect(authFetch).toHaveBeenCalledWith('/api/monitoring/hertzbeat/resources/network-device/41/sync', { method: 'POST' });
+
+    // Warning toast on precondition failure
+    await settle(element);
+    (tableRoot().querySelector('[data-resource-sync-id="42"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(showToast).toHaveBeenLastCalledWith(
+      expect.stringContaining('snmp_if_mib 模板仅支持 SNMPv3 authPriv'),
+      'warning',
+    ));
+
+    // managedInventory=false hides retry/check buttons
+    managedInventory = false;
+    await element.loadDevices();
+    await settle(element);
+    expect(tableRoot().querySelector('[data-resource-sync-id="41"]')).toBeNull();
+    expect(tableRoot().querySelector('[data-resource-sync-id="42"]')).toBeNull();
+
+    // managedInventory=true + read-only network_devices:view disables button and blocks POST
+    managedInventory = true;
+    localStorage.setItem('permissions', JSON.stringify(['network_devices:view']));
+    readCurrentPermissions.mockResolvedValue(['network_devices:view']);
+    authFetch.mockClear();
+    await element.loadDevices();
+    await settle(element);
+    await vi.waitFor(() => expect(tableRoot().querySelector('[data-resource-sync-id="41"]')).toBeTruthy());
+    const disabledBtn = tableRoot().querySelector('[data-resource-sync-id="41"]') as HTMLButtonElement;
+    expect(disabledBtn.disabled).toBe(true);
+    expect(disabledBtn.title).toContain('网络设备管理权限');
+    disabledBtn.click();
+    await settle(element);
+    expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/sync'))).toBe(false);
+    readCurrentPermissions.mockResolvedValue([]);
+    localStorage.clear();
   });
 });

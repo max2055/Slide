@@ -154,21 +154,21 @@ export interface InventoryMutationDeps {
     'createInstance' | 'updateInstance'
   > & Partial<Pick<
     typeof instanceDatabaseService,
-    'getInstanceById' | 'getPublicConnectionMetadata'
+    'getInstanceById' | 'getPublicConnectionMetadata' | 'getInstancePassword'
   >>;
   serverDatabaseService?: Pick<
     typeof serverDatabaseService,
     'createServer' | 'updateServer'
   > & Partial<Pick<
     typeof serverDatabaseService,
-    'getServerById'
+    'getServerById' | 'getDecryptedCredentials'
   >>;
   networkDeviceDatabaseService?: Pick<
     typeof networkDeviceDatabaseService,
     'createDevice' | 'updateDevice'
   > & Partial<Pick<
     typeof networkDeviceDatabaseService,
-    'getDeviceById'
+    'getDeviceById' | 'getCredentials'
   >>;
   databaseService?: Pick<typeof databaseService, 'removeConnection'>;
   credentialReferenceService?: Pick<typeof credentialReferenceService, 'consumeInTransaction'>;
@@ -482,7 +482,8 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     const before = typeof instances.getInstanceById === 'function'
       ? await instances.getInstanceById(input.id)
       : null;
-    const priorSyncNone = !before?.hertzbeat_sync_status || before.hertzbeat_sync_status === 'none';
+    const priorSyncNone = (!before?.hertzbeat_sync_status || before.hertzbeat_sync_status === 'none')
+      && before?.hertzbeat_monitor_id == null;
 
     const identityFields = ['host', 'port', 'database_name', 'db_type'] as const;
     const identityRequested = identityFields.some((key) => stripped[key] !== undefined);
@@ -624,8 +625,25 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
       || identityActuallyChanged
       || usernameActuallyChanged;
 
+    const priorSyncNonePrerequisiteChanged = monitorRelevantChanged || overrides.hasOverrideChange;
+
     const inventory = getInventory();
-    const sync = priorSyncNone && credentialsChanged && typeof inventory.syncInstanceCreate === 'function'
+    let shouldCreateMonitor = false;
+    if (priorSyncNone && typeof inventory.syncInstanceCreate === 'function') {
+      if (credentialsChanged) {
+        shouldCreateMonitor = true;
+      } else if (before && priorSyncNonePrerequisiteChanged) {
+        const effectiveUsername = typeof stripped.username === 'string'
+          ? stripped.username.trim()
+          : String(before.username ?? '').trim();
+        if (effectiveUsername && typeof instances.getInstancePassword === 'function') {
+          const savedPassword = await instances.getInstancePassword(input.id).catch(() => null);
+          shouldCreateMonitor = typeof savedPassword === 'string' && savedPassword.trim().length > 0;
+        }
+      }
+    }
+
+    const sync = shouldCreateMonitor && typeof inventory.syncInstanceCreate === 'function'
       ? await safeSync(inventory.syncInstanceCreate(input.id, overrides))
       : await safeSync(inventory.syncInstanceUpdate?.(input.id, {
         overrides,
@@ -776,17 +794,23 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     }
 
     const servers = getServers();
+    const credentialsChanged = Boolean(input.credentialRef)
+      || (typeof stripped.credential_value === 'string' && stripped.credential_value.length > 0);
+    const serverMonitorFieldRequested = ['host', 'port', 'os_type', 'credential_type', 'credential_username'].some(
+      (key) => Object.prototype.hasOwnProperty.call(stripped, key) && stripped[key] !== undefined,
+    );
     const needsBeforeRead = Boolean(
-      overrides.monitorHost
+      overrides.hasOverrideChange
       || stripped.ssh_trust_mode === 'insecure'
-      || input.credentialRef
-      || (typeof stripped.credential_value === 'string' && stripped.credential_value.length > 0)
+      || credentialsChanged
+      || serverMonitorFieldRequested
       || Object.keys(stripped).length === 0,
     );
     const before = needsBeforeRead && typeof servers.getServerById === 'function'
       ? await servers.getServerById(input.id)
       : null;
-    const priorSyncNone = !before?.hertzbeat_sync_status || before.hertzbeat_sync_status === 'none';
+    const priorSyncNone = (!before?.hertzbeat_sync_status || before.hertzbeat_sync_status === 'none')
+      && before?.hertzbeat_monitor_id == null;
 
     if (overrides.monitorHost) {
       const fallbackPort = overrides.monitorPort === null
@@ -817,8 +841,6 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     }
 
     const hasDataFields = Object.keys(stripped).length > 0;
-    const credentialsChanged = Boolean(input.credentialRef)
-      || (typeof stripped.credential_value === 'string' && stripped.credential_value.length > 0);
 
     if (input.credentialRef) {
       let rollbackError: string | undefined;
@@ -901,14 +923,44 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
       }
     }
 
+    const serverHostChanged = stripped.host !== undefined
+      && (!before || String(stripped.host).trim() !== String(before.host ?? '').trim());
+    const serverPortChanged = stripped.port !== undefined
+      && (!before || Number(stripped.port) !== Number(before.port));
+    const serverOsChanged = stripped.os_type !== undefined
+      && (!before || String(stripped.os_type).trim().toLowerCase() !== String(before.os_type ?? '').trim().toLowerCase());
+    const serverCredentialTypeChanged = stripped.credential_type !== undefined
+      && (!before || stripped.credential_type !== before.credential_type);
+    const serverUsernameChanged = stripped.credential_username !== undefined;
+    const serverMonitorFieldChanged = serverHostChanged
+      || serverPortChanged
+      || serverOsChanged
+      || serverCredentialTypeChanged
+      || serverUsernameChanged;
+
     const monitorRelevantChanged = credentialsChanged
       || overrides.hostOrPortChanged
-      || ['host', 'port', 'os_type', 'credential_type', 'credential_username'].some((key) =>
-        Object.prototype.hasOwnProperty.call(stripped, key),
-      );
+      || serverMonitorFieldChanged;
+
+    const priorSyncNonePrerequisiteChanged = monitorRelevantChanged || overrides.hasOverrideChange;
 
     const inventory = getInventory();
-    const sync = priorSyncNone && credentialsChanged && typeof inventory.syncServerCreate === 'function'
+    let shouldCreateMonitor = false;
+    if (priorSyncNone && typeof inventory.syncServerCreate === 'function') {
+      if (credentialsChanged) {
+        shouldCreateMonitor = true;
+      } else if (before && priorSyncNonePrerequisiteChanged) {
+        const effectiveCredentialType = typeof stripped.credential_type === 'string'
+          ? stripped.credential_type
+          : before.credential_type;
+        if (effectiveCredentialType === 'password' && typeof servers.getDecryptedCredentials === 'function') {
+          const savedCreds = await servers.getDecryptedCredentials(input.id).catch(() => null);
+          shouldCreateMonitor = Boolean(savedCreds?.username?.trim() && savedCreds?.password?.trim());
+        }
+      }
+    }
+
+    const sync = shouldCreateMonitor && typeof inventory.syncServerCreate === 'function'
       ? await safeSync(inventory.syncServerCreate(input.id, overrides))
       : await safeSync(inventory.syncServerUpdate?.(input.id, {
         overrides,
@@ -995,15 +1047,20 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     const credentialsChanged = ['version', 'snmpv3', 'snmpv2c', 'snmpv2', 'snmp'].some(
       (key) => Object.prototype.hasOwnProperty.call(stripped, key) && stripped[key] !== undefined,
     );
+    const deviceMonitorFieldRequested = ['host', 'snmpPort', 'snmp_port', 'vendor'].some(
+      (key) => Object.prototype.hasOwnProperty.call(stripped, key) && stripped[key] !== undefined,
+    );
     const needsBeforeRead = Boolean(
-      overrides.monitorHost
+      overrides.hasOverrideChange
       || credentialsChanged
+      || deviceMonitorFieldRequested
       || Object.keys(stripped).length === 0,
     );
     const before = needsBeforeRead && typeof devices.getDeviceById === 'function'
       ? await devices.getDeviceById(input.id)
       : null;
-    const priorSyncNone = !before?.hertzbeat?.syncStatus || before.hertzbeat.syncStatus === 'none';
+    const priorSyncNone = (!before?.hertzbeat?.syncStatus || before.hertzbeat.syncStatus === 'none')
+      && before?.hertzbeat?.monitorId == null;
 
     if (overrides.monitorHost) {
       const effectiveFallbackPort = overrides.monitorPort === null
@@ -1049,14 +1106,38 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
       }
     }
 
+    const deviceHostChanged = stripped.host !== undefined
+      && (!before || String(stripped.host).trim() !== String(before.host ?? '').trim());
+    const rawSnmpPort = stripped.snmpPort ?? stripped.snmp_port;
+    const deviceSnmpPortChanged = rawSnmpPort !== undefined
+      && (!before || Number(rawSnmpPort) !== Number(before.snmp_port));
+    const deviceVendorChanged = stripped.vendor !== undefined
+      && (!before || String(stripped.vendor).trim().toLowerCase() !== String(before.vendor ?? '').trim().toLowerCase());
+    const deviceMonitorFieldChanged = deviceHostChanged || deviceSnmpPortChanged || deviceVendorChanged;
+
     const monitorRelevantChanged = credentialsChanged
       || overrides.hostOrPortChanged
-      || ['host', 'snmpPort', 'snmp_port', 'vendor'].some((key) =>
-        Object.prototype.hasOwnProperty.call(stripped, key),
-      );
+      || deviceMonitorFieldChanged;
+
+    const priorSyncNonePrerequisiteChanged = monitorRelevantChanged || overrides.hasOverrideChange;
 
     const inventory = getInventory();
-    const sync = priorSyncNone && credentialsChanged && typeof inventory.syncNetworkDeviceCreate === 'function'
+    let shouldCreateMonitor = false;
+    if (priorSyncNone && typeof inventory.syncNetworkDeviceCreate === 'function') {
+      if (credentialsChanged) {
+        shouldCreateMonitor = true;
+      } else if (before && priorSyncNonePrerequisiteChanged && typeof devices.getCredentials === 'function') {
+        const v3 = await devices.getCredentials(input.id, 'snmpv3').catch(() => null);
+        if (v3) {
+          shouldCreateMonitor = true;
+        } else {
+          const v2 = await devices.getCredentials(input.id, 'snmpv2c').catch(() => null);
+          shouldCreateMonitor = Boolean(v2 && v2.protocol === 'snmpv2c' && v2.community?.trim());
+        }
+      }
+    }
+
+    const sync = shouldCreateMonitor && typeof inventory.syncNetworkDeviceCreate === 'function'
       ? await safeSync(inventory.syncNetworkDeviceCreate(input.id, overrides))
       : await safeSync(inventory.syncNetworkDeviceUpdate?.(input.id, {
         overrides,

@@ -1354,4 +1354,48 @@ describe('ManagedInventoryService unclaimed counts & deletion (#1194)', () => {
       revokeSpy.mockRestore();
     }
   });
+
+  it('returns SSH_KEY_AUTO_MONITOR_UNSUPPORTED on syncResource for unbound SSH-key servers without decrypting credentials (#1267)', async () => {
+    const getServerSpy = vi.spyOn(serverDatabaseService, 'getServerById').mockResolvedValue({
+      id: 44,
+      host: '192.0.2.44',
+      port: 22,
+      label: 'key-srv',
+      os_type: 'rhel',
+      credential_type: 'key',
+      hertzbeat_monitor_id: null,
+      hertzbeat_sync_status: 'none',
+    } as never);
+    const decryptSpy = vi.spyOn(serverDatabaseService, 'getDecryptedCredentials').mockResolvedValue(null);
+    const createMonitor = vi.fn();
+    try {
+      const pool = {
+        execute: vi.fn(async () => [[{ id: 44, hertzbeat_monitor_id: null, hertzbeat_sync_status: 'none' }], []]),
+      } as unknown as Pool;
+      const svc = new ManagedInventoryService(
+        {
+          resolve: async () => ({
+            mode: 'db',
+            sourceId: 'hb-1',
+            allowedMonitorHosts: [],
+            client: { createMonitor },
+          } as never),
+          inspectConfigState: async () => 'enabled',
+        },
+        () => pool,
+      );
+
+      const outcome = await svc.syncResource(adminActor, 'server', 44);
+      expect(outcome).toEqual({
+        synced: false,
+        syncStatus: 'none',
+        warning: 'SSH_KEY_AUTO_MONITOR_UNSUPPORTED',
+      });
+      expect(decryptSpy).not.toHaveBeenCalled();
+      expect(createMonitor).not.toHaveBeenCalled();
+    } finally {
+      getServerSpy.mockRestore();
+      decryptSpy.mockRestore();
+    }
+  });
 });
