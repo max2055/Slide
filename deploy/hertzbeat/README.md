@@ -37,6 +37,52 @@ equals(__app__,"postgresql") && equals(__metrics__,"connection") && equals(__ins
 
 同步保存页进度和发生周期，源端缺项或读失败按未知或待核对呈现。
 
+## 告警同步 Webhook 唤醒（可选，降低同步延迟）
+
+默认情况下，Slide 每 30 秒通过受检 `HertzBeatReader` 定时 Pull 拉取 HertzBeat 告警与告警组（平均延迟 15–30 秒）。如需将新告警与恢复通知在 Slide 事件中心的可见延迟降至秒级，可启用内部唤醒端点 `POST /api/monitoring/hertzbeat/events/sync-trigger`：
+
+### 1. 生成并配置 32 字节静态密钥
+
+1. 使用加密安全随机源生成 64 位小写十六进制（32 字节）静态密钥（严禁复用 `JWT_SECRET_KEY`、`ENCRYPTION_KEY` 或飞书回执令牌）：
+
+   ```bash
+   umask 077
+   openssl rand -hex 32 > /etc/slide/hertzbeat-sync-webhook.token
+   ```
+
+2. 在 Slide API 运行环境中配置以下任一环境变量（生产推荐使用只读密钥文件）：
+   - `SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN_FILE`：绝对路径密钥文件（读取时自动去除首尾空白；支持 Kubernetes/Docker Secret 符号链接）。
+   - `SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN`：直接注入 64 位小写十六进制密钥（读取时自动去除首尾空白）。
+   - **优先级与 fail-closed 规则**：
+     - 两者均未设置（或为空串）时端点默认关闭，所有请求返回 `404 HERTZBEAT_SYNC_TRIGGER_DISABLED`。
+     - 若同时设置 `*_FILE` 与直填环境变量，严格以 `*_FILE` 为准且**绝不回退**到环境变量；当 `*_FILE` 路径非绝对路径、不可读或密钥不满足 `^[a-f0-9]{64}$` 时，服务端记录脱敏诊断码（不输出密钥或路径）并 fail-closed 拒绝全部请求（`503 HERTZBEAT_SYNC_TRIGGER_UNAVAILABLE`）。
+
+### 2. 在 HertzBeat 配置 Webhook 通知策略
+
+1. 登录 HertzBeat Web UI，进入 **「告警中心 → 告警通知 → 通知媒介/接收人」**，新增 **WebHook** 接收人：
+   - **WebHook URL**：`http://<slide-api-host>:3000/api/monitoring/hertzbeat/events/sync-trigger`（不要在 URL 中拼接任何查询参数，带查询参数的请求会返回 `400` 以防敏感信息落入访问日志）。
+   - **自定义请求头**：添加 `Authorization: Bearer <64-char-lowercase-hex-token>`（方案名区分大小写且与密钥之间仅允许单个空格）。
+   - **模板内容**：可保持精简 JSON（例如 `{"event":"wake"}`）或默认告警通知模板（单次请求体须 ≤ `4096` 字节，超限将返回 `413`）。
+2. 在 **「通知策略」** 中绑定上述 WebHook 接收人（建议覆盖全部告警级别，或按需覆盖需要秒级同步的规则）并启用策略。
+3. 可通过以下只读探活方式验证唤醒链路（使用实际密钥替代占位变量）：
+
+   ```bash
+   curl -i -X POST \
+     -H "Authorization: Bearer ${SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN}" \
+     "http://<slide-api-host>:3000/api/monitoring/hertzbeat/events/sync-trigger"
+   # 预期返回 HTTP/1.1 202 Accepted 与 {"status":"triggered"} 或 {"status":"coalesced"}
+   ```
+
+### 3. 安全边界与 30 秒 Pull 对账兜底
+
+- **仅唤醒、不信 Body 写库**：Slide 在校验请求体不超过 `4096` 字节后直接丢弃原始报文，不执行 `JSON.parse`，也绝不将 Webhook 请求体中的任何字段写入 `hertzbeat_alert_occurrences` / `hertzbeat_alert_groups`；所有告警数据仍严格通过既有 `HertzBeatReader` + `createDynamicHertzBeatEventSync.run()` 向 HertzBeat 主动拉取并校验规则绑定。
+- **防抖合并与单飞防风暴**：
+  - 空闲且处于冷却窗口（默认 3 秒）外时立即触发一次拉取并返回 `202 {"status":"triggered"}`；
+  - 同步正在进行中或处于冷却窗口内时，合并唤醒并记录单次待补跑标志，返回 `202 {"status":"coalesced"}`，在本轮结束且冷却到期后仅补跑 1 次，防止告警风暴放大上游压力同时不丢失最新告警；
+  - 端点独立启用速率限制（默认 `30 req/min/IP`）与 `Cache-Control: private, no-store`，且同步任务纳入 Slide 优雅关闭 `drainWorkers` 跟踪。
+- **状态码约定**：HertzBeat 集成未启用时返回 `409 HERTZBEAT_NOT_ENABLED`；Slide 处于 standby 节点、数据库不可用、凭据不可用或密钥配置非法时返回 `503 HERTZBEAT_SYNC_TRIGGER_UNAVAILABLE`（不泄露内部主机地址或凭据）。
+- **保留 30 秒 Pull 兜底**：Webhook 唤醒是低延迟加速通道而非唯一数据源；既有 30 秒定时 Pull 持续运行，负责全量分页对账、缺失补扫与 Webhook 偶发丢包兜底。
+
 ## 平台探活与升级检查
 
 - 在 HertzBeat 中可用内置「网站监测」模板为 Slide 创建两个独立任务，分别探测 `/api/health` 和 `/api/health/ready`（保持直接响应、不经重定向、标签为空），并按需通过 `SLIDE_HERTZBEAT_PLATFORM_ALERTS` 注入（每项含 `probe`、`monitorId`、`ruleId`、`verifiedFromMs`、`monitorHost`、`monitorPort`、`monitorInstance`、`monitorRevision`、`https`）。

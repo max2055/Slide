@@ -148,6 +148,32 @@ export function buildOpenApiDocument() {
         responses: { '202': { description: 'Accepted or already linked authorized investigation', content: schemaContent(HertzBeatEventSchemas.HertzBeatInvestigationLaunch) },
           '409': { description: 'The event evidence changed during admission' }, ...hertzBeatAccessErrors },
       } },
+      '/api/monitoring/hertzbeat/events/sync-trigger': { post: {
+        operationId: 'triggerHertzBeatEventSync', security: [{ hertzBeatSyncWebhookBearerAuth: [] }],
+        description: 'Wake-up-only internal webhook trigger for HertzBeat alert synchronization. Disabled by default (fail-closed 404 unless SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN_FILE or SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN is configured with a 64-char lowercase hex 32-byte static token; _FILE takes strict precedence without fallback). Never parses or persists webhook payload fields into alert tables: enforces a 4096-byte body limit, discards request body bytes, and wakes the existing HertzBeatReader pull sync with single-flight coalescing, 3s cooldown debounce, and dedicated rate limiting while preserving the 30s periodic pull fallback. Responses carry Cache-Control: private, no-store.',
+        responses: {
+          '202': {
+            description: 'Wake-up accepted (either triggered immediately or coalesced into a single follow-up rerun)',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['status'],
+                  properties: { status: { type: 'string', enum: ['triggered', 'coalesced'] } },
+                },
+              },
+            },
+          },
+          '400': { description: 'Unexpected query parameters' },
+          '401': { description: 'Missing, malformed, or invalid static 32-byte lowercase hex Bearer token' },
+          '404': { description: 'Webhook sync trigger is disabled (no token configured)' },
+          '409': { description: 'HertzBeat integration is not enabled (HERTZBEAT_NOT_ENABLED)' },
+          '413': { description: 'Request body exceeds 4096 bytes' },
+          '429': { description: 'Webhook sync trigger rate limit exceeded' },
+          '503': { description: 'Webhook token misconfigured, standby worker, database unavailable, or HertzBeat credentials unusable' },
+        },
+      } },
       '/api/monitoring/hertzbeat/integration-incidents': { get: {
         operationId: 'listHertzBeatIntegrationIncidents', security: [{ bearerAuth: [] }],
         description: 'Read-only deduplicated HertzBeat integration anomaly incidents (upstream unavailability, auth failure, sync lag/incomplete coverage, warehouse unavailability) and their automatic recovery lifecycle. Requires live config:view, alert:view, or admin:*; denies service and resource-bounded actors. Responses carry Cache-Control: private, no-store and contain only allowlisted sanitized reason codes and summaries.',
@@ -683,7 +709,15 @@ export function buildOpenApiDocument() {
       },
     },
     components: {
-      securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } },
+      securitySchemes: {
+        bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
+        hertzBeatSyncWebhookBearerAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: '64-char lowercase hex (32 bytes)',
+          description: 'Dedicated static 32-byte lowercase hex token configured via SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN_FILE or SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN. Not a Slide JWT.',
+        },
+      },
       schemas: { ...PublicApiSchemas, ...operationsJsonSchemas, ...hertzBeatSchemas, EventInvestigationResponse, EventInvestigationsResponse },
     },
   });

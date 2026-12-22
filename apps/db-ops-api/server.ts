@@ -27,6 +27,7 @@ import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-
 import { registerAlertListRoute } from './src/alert-list-route.js';
 import { registerArchivedEventCutoverRoutes, registerEventReadRoutes } from './src/alert-event-access.js';
 import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
+import { createHertzBeatSyncTriggerScheduler, registerHertzBeatSyncTriggerRoute } from './src/monitoring/hertzbeat/sync-trigger.js';
 import { SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
 import { createDynamicHertzBeatEventSync, type HertzBeatEventOptions } from './src/monitoring/hertzbeat/events-sync.js';
 import { createTier2AlertTargetResolver } from './src/monitoring/hertzbeat/tier2-alert-resolver.js';
@@ -347,8 +348,8 @@ async function start() {
     };
   };
   let hertzBeatTimer: ReturnType<typeof setInterval> | undefined;
-  let hertzBeatRun: Promise<unknown> | undefined;
   let hertzBeatUnsubscribe: (() => void) | undefined;
+  const hertzBeatSyncTrigger = createHertzBeatSyncTriggerScheduler();
   let stopWorkersPromise: Promise<void> | undefined;
   const waitForDrain = async (stop: () => Promise<boolean>) => {
     // A bounded shutdown result of false is NOT permission to replace a worker.
@@ -363,7 +364,7 @@ async function start() {
     if (hertzBeatTimer) clearInterval(hertzBeatTimer);
     hertzBeatTimer = undefined;
     await drainWorkers([
-      { name: 'hertzbeat-events', stop: () => hertzBeatRun },
+      { name: 'hertzbeat-events', stop: () => hertzBeatSyncTrigger.stop() },
       { name: 'session-cleanup', stop: () => stopSessionCleanup() },
       { name: 'workflow-job-cleanup', stop: () => stopWorkflowJobCleanup() },
       { name: 'prompt-watch', stop: () => promptManager.stopWatch() },
@@ -515,6 +516,12 @@ async function start() {
       hertzBeatReceiptConfig,
     );
   }
+  await registerHertzBeatSyncTriggerRoute(fastify, {
+    scheduler: hertzBeatSyncTrigger,
+    pool: () => dbConnection.getPool(),
+    inspectConfigState: () => hertzBeatRuntime.inspectConfigState(),
+    env: process.env,
+  });
   const observePlatformQueue = () => new MysqlWorkflowStore(() => dbConnection.getPool() as any).observeQueue();
   await installPlatformObservation(fastify, verifyToken, undefined, observePlatformQueue, () => systemComposition!.observation());
   registerPlatformStatusRoutes(fastify, verifyToken, observePlatformQueue, async () => {
@@ -4340,34 +4347,21 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       readUnusableSourceId: async () => (await hertzBeatConfigService.loadStored().catch(() => null))?.sourceId ?? null,
     },
   );
-  let hertzBeatRepoll = false;
-  const pollHertzBeat = (queueIfRunning = false) => {
-    if (stopWorkersPromise || startup.signal.aborted) return;
-    if (hertzBeatRun) {
-      if (queueIfRunning) hertzBeatRepoll = true;
-      return;
-    }
-    hertzBeatRepoll = false;
-    hertzBeatRun = startup.assertOwned().then(() => hertzBeatSync.run()).catch(() => {
-      console.warn('HertzBeat event synchronization unavailable');
-    }).finally(() => {
-      hertzBeatRun = undefined;
-      if (hertzBeatRepoll && !stopWorkersPromise && !startup.signal.aborted) {
-        hertzBeatRepoll = false;
-        pollHertzBeat(false);
-      }
-    });
-  };
+  const runHertzBeatSync = () => startup.assertOwned().then(() => hertzBeatSync.run()).catch(() => {
+    console.warn('HertzBeat event synchronization unavailable');
+  });
   await startup.step(async () => {
-    hertzBeatTimer = setInterval(() => pollHertzBeat(false), eventPollIntervalMs);
+    hertzBeatSyncTrigger.attach(runHertzBeatSync, startup.signal);
+    hertzBeatTimer = setInterval(() => { hertzBeatSyncTrigger.poll(false); }, eventPollIntervalMs);
     hertzBeatTimer?.unref?.();
-    hertzBeatUnsubscribe = hertzBeatRuntime.onChange(() => { pollHertzBeat(true); });
-    pollHertzBeat(false);
+    hertzBeatUnsubscribe = hertzBeatRuntime.onChange(() => { hertzBeatSyncTrigger.poll(true); });
+    hertzBeatSyncTrigger.poll(false);
   }, async () => {
     hertzBeatUnsubscribe?.();
     hertzBeatUnsubscribe = undefined;
     if (hertzBeatTimer) clearInterval(hertzBeatTimer);
     hertzBeatTimer = undefined;
+    await hertzBeatSyncTrigger.stop();
   });
   await startup.assertOwned();
   let workflowAdmission: Promise<void> | undefined;

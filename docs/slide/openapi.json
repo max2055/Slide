@@ -29518,6 +29518,12 @@
         "bearerFormat": "JWT",
         "scheme": "bearer",
         "type": "http"
+      },
+      "hertzBeatSyncWebhookBearerAuth": {
+        "bearerFormat": "64-char lowercase hex (32 bytes)",
+        "description": "Dedicated static 32-byte lowercase hex token configured via SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN_FILE or SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN. Not a Slide JWT.",
+        "scheme": "bearer",
+        "type": "http"
       }
     }
   },
@@ -32493,6 +32499,63 @@
         "security": [
           {
             "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/monitoring/hertzbeat/events/sync-trigger": {
+      "post": {
+        "description": "Wake-up-only internal webhook trigger for HertzBeat alert synchronization. Disabled by default (fail-closed 404 unless SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN_FILE or SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN is configured with a 64-char lowercase hex 32-byte static token; _FILE takes strict precedence without fallback). Never parses or persists webhook payload fields into alert tables: enforces a 4096-byte body limit, discards request body bytes, and wakes the existing HertzBeatReader pull sync with single-flight coalescing, 3s cooldown debounce, and dedicated rate limiting while preserving the 30s periodic pull fallback. Responses carry Cache-Control: private, no-store.",
+        "operationId": "triggerHertzBeatEventSync",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "triggered",
+                        "coalesced"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Wake-up accepted (either triggered immediately or coalesced into a single follow-up rerun)"
+          },
+          "400": {
+            "description": "Unexpected query parameters"
+          },
+          "401": {
+            "description": "Missing, malformed, or invalid static 32-byte lowercase hex Bearer token"
+          },
+          "404": {
+            "description": "Webhook sync trigger is disabled (no token configured)"
+          },
+          "409": {
+            "description": "HertzBeat integration is not enabled (HERTZBEAT_NOT_ENABLED)"
+          },
+          "413": {
+            "description": "Request body exceeds 4096 bytes"
+          },
+          "429": {
+            "description": "Webhook sync trigger rate limit exceeded"
+          },
+          "503": {
+            "description": "Webhook token misconfigured, standby worker, database unavailable, or HertzBeat credentials unusable"
+          }
+        },
+        "security": [
+          {
+            "hertzBeatSyncWebhookBearerAuth": []
           }
         ]
       }

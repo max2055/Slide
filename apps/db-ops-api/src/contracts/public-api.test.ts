@@ -147,6 +147,7 @@ describe('generated public API contract', () => {
       '/api/logs/availability',
       '/api/monitoring/hertzbeat/capabilities',
       '/api/monitoring/hertzbeat/events',
+      '/api/monitoring/hertzbeat/events/sync-trigger',
       '/api/monitoring/hertzbeat/events/{kind}/{id}',
       '/api/monitoring/hertzbeat/events/{kind}/{id}/investigation',
       '/api/monitoring/hertzbeat/integration-incidents',
@@ -228,6 +229,17 @@ describe('generated public API contract', () => {
       .toBe('#/components/schemas/HertzBeatIntegrationIncidentList');
     expect(integrationIncidents.responses['403']).toBeDefined();
     expect(buildClientTypes()).toContain('export type HertzBeatIntegrationIncidentList');
+    const syncTrigger = document.paths['/api/monitoring/hertzbeat/events/sync-trigger'].post;
+    expect(syncTrigger.security).toEqual([{ hertzBeatSyncWebhookBearerAuth: [] }]);
+    expect(document.components.securitySchemes.hertzBeatSyncWebhookBearerAuth).toMatchObject({
+      type: 'http',
+      scheme: 'bearer',
+    });
+    expect(syncTrigger.responses['202'].content['application/json'].schema.properties.status.enum)
+      .toEqual(['triggered', 'coalesced']);
+    for (const code of ['400', '401', '404', '409', '413', '429', '503']) {
+      expect(syncTrigger.responses[code]).toBeDefined();
+    }
     expect(document.paths['/api/metrics/config/resources/{type}/{id}/activate']).toBeUndefined();
     expect(document.paths['/api/metrics/config/resources/{type}/{id}/operations/{key}']).toBeUndefined();
     expect(document.paths['/api/operations/knowledge'].post.security).toEqual([{ bearerAuth: [] }]);

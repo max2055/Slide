@@ -137,7 +137,7 @@ describe('HTTP security boundary', () => {
     await registerHttpSecurity(fastify, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
     fastify.delete<{ Params: { code: string } }>('/remove-failure/:code', async (request, reply) =>
       reply.code(503).send({ error: request.params.code, lifecycle_state: 'deleting', stack: 'internal' }));
-    const publicCodes = ['INSTANCE_REMOVAL_FAILED', 'INSTANCE_CLEANUP_UNAVAILABLE', 'INSTANCE_REMOVAL_INTENT_FAILED'];
+    const publicCodes = ['INSTANCE_REMOVAL_FAILED', 'INSTANCE_CLEANUP_UNAVAILABLE', 'INSTANCE_REMOVAL_INTENT_FAILED', 'HERTZBEAT_SYNC_TRIGGER_UNAVAILABLE'];
     try {
       for (const code of [...publicCodes, 'INSTANCE_REMOVAL_SECRET']) {
         const response = await fastify.inject({ method: 'DELETE', url: `/remove-failure/${code}` });
