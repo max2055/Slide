@@ -69,10 +69,12 @@ export const LINUX_DIAGNOSTIC_COMMANDS = Object.freeze({
   uptime: 'LC_ALL=C LANG=C uptime',
   free: 'LC_ALL=C LANG=C free -m',
   loadavg: 'LC_ALL=C LANG=C cat /proc/loadavg',
-  servicesFailed: 'LC_ALL=C LANG=C systemctl list-units --type=service --state=failed,activating,deactivating,reloading --no-legend --no-pager',
-  servicesRunning: 'LC_ALL=C LANG=C systemctl list-units --type=service --state=running --no-legend --no-pager | head -n 41',
+  // Preserve upstream exit codes via POSIX sh command substitution before piping to head,
+  // preventing `| head` from masking non-zero systemctl/ps failures as exit code 0.
+  servicesFailed: 'LC_ALL=C LANG=C sh -c \'out=$(systemctl list-units --type=service --state=failed,activating,deactivating,reloading --no-legend --no-pager) || exit $?; [ -n "$out" ] && printf "%s\\n" "$out" | head -n 41 || true\'',
+  servicesRunning: 'LC_ALL=C LANG=C sh -c \'out=$(systemctl list-units --type=service --state=running --no-legend --no-pager) || exit $?; [ -n "$out" ] && printf "%s\\n" "$out" | head -n 41 || true\'',
   listeningPorts: 'LC_ALL=C LANG=C ss -lntuH',
-  topProcesses: 'LC_ALL=C LANG=C ps -eo pid=,comm=,pcpu=,pmem=,etime= --sort=-pcpu | head -n 16',
+  topProcesses: 'LC_ALL=C LANG=C sh -c \'out=$(ps -eo pid=,comm=,pcpu=,pmem=,etime= --sort=-pcpu) || exit $?; [ -n "$out" ] && printf "%s\\n" "$out" | head -n 16 || true\'',
   dfBytes: 'LC_ALL=C LANG=C df -B1 -P',
   dfInodes: 'LC_ALL=C LANG=C df -i -P',
   netDev: 'LC_ALL=C LANG=C cat /proc/net/dev',
@@ -228,12 +230,28 @@ export function parseLinuxOverview(
   let memAvail: number | null = null;
   let swapTotal: number | null = null;
   let swapUsed: number | null = null;
+  let availableColIndex: number | null = null;
+  let sawHeader = false;
   for (const line of freeStdout.split(/\r?\n/).slice(0, 12)) {
     const parts = line.trim().split(/\s+/);
+    if (!sawHeader && parts.includes('total') && parts.includes('used')) {
+      sawHeader = true;
+      const idx = parts.findIndex(col => col.toLowerCase() === 'available');
+      // Header omits the row-label column ("Mem:"), so shift by +1 for data rows.
+      availableColIndex = idx >= 0 ? idx + 1 : null;
+      continue;
+    }
     if (parts[0] === 'Mem:' && parts.length >= 4) {
       memTotal = toNonNegInt(parts[1]);
       memUsed = toNonNegInt(parts[2]);
-      memAvail = parts.length >= 7 ? toNonNegInt(parts[6]) : null;
+      if (sawHeader) {
+        memAvail = availableColIndex !== null && parts.length > availableColIndex
+          ? toNonNegInt(parts[availableColIndex])
+          : null;
+      } else {
+        // Headerless synthetic output: standard modern procps places available at index 6.
+        memAvail = parts.length >= 7 ? toNonNegInt(parts[6]) : null;
+      }
     } else if (parts[0] === 'Swap:' && parts.length >= 3) {
       swapTotal = toNonNegInt(parts[1]);
       swapUsed = toNonNegInt(parts[2]);
@@ -299,15 +317,18 @@ export function parseLinuxServices(
 export function parseLinuxListeningPorts(stdout: string): { items: LinuxListeningPortRow[]; truncated: boolean } {
   const seen = new Set<string>();
   const rows: LinuxListeningPortRow[] = [];
-  for (const rawLine of stdout.split(/\r?\n/).slice(0, 256)) {
+  const rawLines = stdout.split(/\r?\n/).filter(l => l.trim().length > 0);
+  const rawLinesTruncated = rawLines.length > 256;
+  for (const rawLine of rawLines.slice(0, 256)) {
     const trimmed = rawLine.slice(0, 512).trim();
     if (!trimmed) continue;
     const fields = trimmed.split(/\s+/);
     if (fields.length < 5) continue;
     const proto = fields[0]?.toLowerCase();
     if (proto !== 'tcp' && proto !== 'udp') continue;
-    const local = (fields[4] && /:\d+$/.test(fields[4]) ? fields[4] : fields.slice(3, 6).find(f => /:\d+$/.test(f)));
-    if (!local) continue;
+    // With Netid present in fields[0], Local Address:Port is always fields[4] (never fields[5] peer).
+    const local = fields[4];
+    if (!local || !/:\d+$/.test(local)) continue;
     const match = /^(.*):(\d+)$/.exec(local);
     if (!match) continue;
     const port = toNonNegInt(match[2]);
@@ -323,7 +344,7 @@ export function parseLinuxListeningPorts(stdout: string): { items: LinuxListenin
   rows.sort((a, b) => a.port - b.port || a.protocol.localeCompare(b.protocol) || a.address.localeCompare(b.address));
   return {
     items: rows.slice(0, MAX_PORTS),
-    truncated: rows.length > MAX_PORTS,
+    truncated: rawLinesTruncated || rows.length > MAX_PORTS,
   };
 }
 
@@ -437,7 +458,11 @@ export function parseLinuxRecentWarnings(stdout: string): {
 } {
   const parsed = parseJournalJson(stdout);
   const items: LinuxWarningLogRow[] = [];
-  for (const entry of parsed.entries.slice(0, MAX_WARNINGS)) {
+  // journalctl outputs oldest-first; keep the most recent MAX_WARNINGS entries.
+  const recent = parsed.entries.length > MAX_WARNINGS
+    ? parsed.entries.slice(-MAX_WARNINGS)
+    : parsed.entries;
+  for (const entry of recent) {
     const message = sanitizeDiagnosticText(entry.message, 180);
     if (!message) continue;
     items.push({
@@ -552,6 +577,7 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
 
       let client: Client | null = null;
       let fatalSshError = false;
+      let fatalSshReason = 'SSH_DEADLINE_EXCEEDED';
       let clientDisposed = false;
 
       const disposeClient = (close: boolean) => {
@@ -569,6 +595,7 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
 
       const onAbort = () => {
         fatalSshError = true;
+        fatalSshReason = 'INVESTIGATION_ABORTED';
         disposeClient(true);
       };
       context.signal?.addEventListener('abort', onAbort, { once: true });
@@ -688,6 +715,7 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
           const remaining = deadlineAt - now();
           if (remaining <= 50) {
             fatalSshError = true;
+            fatalSshReason = 'SSH_DEADLINE_EXCEEDED';
             throw Object.assign(new Error('SSH_DEADLINE_EXCEEDED'), { code: 'SSH_DEADLINE_EXCEEDED' });
           }
           const timeoutMs = Math.min(perCommandTimeoutMs, remaining);
@@ -705,13 +733,15 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
             if (!res) throw Object.assign(new Error('SSH_COMMAND_PROTOCOL_ERROR'), { code: 'SSH_COMMAND_PROTOCOL_ERROR' });
             return res;
           } catch (err) {
+            const reason = stableSshErrorReason(err);
             if (
               context.signal?.aborted
               || isFatalSshCommandError(err)
-              || stableSshErrorReason(err) === 'SSH_COMMAND_TIMEOUT'
-              || stableSshErrorReason(err) === 'SSH_DEADLINE_EXCEEDED'
+              || reason === 'SSH_COMMAND_TIMEOUT'
+              || reason === 'SSH_DEADLINE_EXCEEDED'
             ) {
               fatalSshError = true;
+              fatalSshReason = context.signal?.aborted ? 'INVESTIGATION_ABORTED' : reason;
               disposeClient(true);
             }
             throw err;
@@ -735,7 +765,7 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
         for (const sectionName of sections) {
           context.signal?.throwIfAborted();
           if (fatalSshError) {
-            degradedSections.push({ section: sectionName, reason: 'SSH_DEADLINE_EXCEEDED' });
+            degradedSections.push({ section: sectionName, reason: fatalSshReason });
             dataSections[sectionName] = null;
             continue;
           }
@@ -772,6 +802,12 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
                 );
                 dataSections.services = parsed.items;
                 if (parsed.truncated || failedRes.truncated || runningRes.truncated) truncated = true;
+                if (failedRes.exitCode !== 0 || runningRes.exitCode !== 0) {
+                  degradedSections.push({
+                    section: failedRes.exitCode !== 0 ? 'services_abnormal' : 'services_running',
+                    reason: 'SYSTEMD_SUBCOMMAND_FAILED',
+                  });
+                }
               }
             } else if (sectionName === 'listening_ports') {
               const res = await runCommand(LINUX_DIAGNOSTIC_COMMANDS.listeningPorts);
@@ -790,8 +826,13 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
                 dataSections.top_processes = null;
               } else {
                 const parsed = parseLinuxTopProcesses(res.stdout);
-                dataSections.top_processes = parsed.items;
-                if (parsed.truncated || res.truncated) truncated = true;
+                if (parsed.items.length === 0) {
+                  degradedSections.push({ section: 'top_processes', reason: 'PS_PARSE_FAILED' });
+                  dataSections.top_processes = null;
+                } else {
+                  dataSections.top_processes = parsed.items;
+                  if (parsed.truncated || res.truncated) truncated = true;
+                }
               }
             } else if (sectionName === 'filesystems') {
               const bytesRes = await runCommand(LINUX_DIAGNOSTIC_COMMANDS.dfBytes);
@@ -869,7 +910,12 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
         };
       } catch (err) {
         const code = stableSshErrorReason(err);
-        if (code === 'HOST_OS_UNSUPPORTED' || code === 'SSH_HOST_KEY_MISMATCH' || code === 'SSH_HOST_KEY_FINGERPRINT_REQUIRED') {
+        if (
+          code === 'HOST_OS_UNSUPPORTED'
+          || code === 'SSH_HOST_KEY_MISMATCH'
+          || code === 'SSH_HOST_KEY_FINGERPRINT_REQUIRED'
+          || code === 'SSH_TRUST_CONFIRMATION_REQUIRED'
+        ) {
           return {
             success: false,
             errorCode: code,

@@ -61,7 +61,7 @@ function makeServer(overrides: Partial<ServerRow> = {}): ServerRow {
     credential_type: 'key',
     credential_encrypted: 'encrypted-blob',
     host_key_fingerprint: 'SHA256:abcdef1234567890',
-    ssh_trust_mode: 'strict',
+    ssh_trust_mode: 'pinned',
     status: 'online',
     last_check_at: null,
     collection_enabled: 1,
@@ -80,7 +80,7 @@ function failExec(stderr = 'command failed', exitCode = 1): ExecCommandResult {
 }
 
 describe('LINUX_DIAGNOSTIC_COMMANDS security invariants', () => {
-  it('enforces zero argv/cmdline exposure, no ss -p, no systemctl status, and no raw /var/log reads', () => {
+  it('enforces zero argv/cmdline exposure, no ss -p, no systemctl status, no raw /var/log reads, and preserves upstream exit codes before head', () => {
     const all = Object.values(LINUX_DIAGNOSTIC_COMMANDS);
     for (const cmd of all) {
       expect(cmd).not.toMatch(/ps\s+.*(?:args|cmdline|eww|aux)/i);
@@ -89,6 +89,10 @@ describe('LINUX_DIAGNOSTIC_COMMANDS security invariants', () => {
       expect(cmd).not.toContain('/var/log');
       expect(cmd).not.toMatch(/\benv\b|\bprintenv\b/);
     }
+    // Piped head commands must propagate upstream command exit status via POSIX sh `|| exit $?`
+    expect(LINUX_DIAGNOSTIC_COMMANDS.servicesFailed).toContain('|| exit $?');
+    expect(LINUX_DIAGNOSTIC_COMMANDS.servicesRunning).toContain('|| exit $?');
+    expect(LINUX_DIAGNOSTIC_COMMANDS.topProcesses).toContain('|| exit $?');
   });
 });
 
@@ -118,6 +122,18 @@ describe('Linux diagnostic parsers', () => {
       swap_used_mb: 128,
     });
 
+    // Legacy procps-ng <= 3.3.9 header has `cached` in col 6 instead of `available` -> must NOT misreport as available
+    const legacyOverview = parseLinuxOverview(
+      ' 14:22:01 up 1 day, load average: 0.10, 0.10, 0.10\n',
+      [
+        '             total       used       free     shared    buffers     cached',
+        'Mem:         16000       6400       3200        200        500       5900',
+      ].join('\n'),
+      '0.10 0.10 0.10 1/100 123\n',
+    );
+    expect(legacyOverview.memory_total_mb).toBe(16000);
+    expect(legacyOverview.memory_available_mb).toBeNull();
+
     const services = parseLinuxServices(
       `● nginx.service loaded failed failed A high performance web server token=${secret}\n`,
       'sshd.service loaded active running OpenSSH Daemon\nnginx.service loaded failed failed dup\n',
@@ -132,6 +148,8 @@ describe('Linux diagnostic parsers', () => {
       'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*',
       'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*',
       'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*',
+      // Local port wildcard with numeric peer port must NOT be misparsed from peer column
+      'udp UNCONN 0 0 0.0.0.0:* 10.0.0.1:514',
     ].join('\n'));
     expect(ports.items).toEqual([
       { protocol: 'tcp', address: '0.0.0.0', port: 22 },
@@ -179,17 +197,23 @@ describe('Linux diagnostic parsers', () => {
     });
 
     const warnings = parseLinuxRecentWarnings([
-      JSON.stringify({
-        __REALTIME_TIMESTAMP: '1766380800000000',
+      ...Array.from({ length: 22 }, (_, i) => JSON.stringify({
+        __REALTIME_TIMESTAMP: String(1766380800000000 + i * 1_000_000),
         PRIORITY: '3',
         _SYSTEMD_UNIT: 'app.service',
         SYSLOG_IDENTIFIER: 'app',
-        MESSAGE: ['upstream auth failed Bearer ', secret, ' https://ops:', secret, '@db.internal/x'].join(''),
-      }),
+        MESSAGE: i === 21
+          ? ['latest auth failed Bearer ', secret, ' https://ops:', secret, '@db.internal/x'].join('')
+          : `older warning #${i}`,
+      })),
     ].join('\n'));
-    expect(warnings.items).toHaveLength(1);
-    expect(warnings.items[0]!.severity).toBe('error');
-    expect(warnings.items[0]!.message).not.toContain(secret);
+    expect(warnings.items).toHaveLength(20);
+    expect(warnings.truncated).toBe(true);
+    // Must retain the 20 MOST RECENT entries (dropping #0 and #1, keeping #21)
+    expect(warnings.items[0]!.message).toBe('older warning #2');
+    expect(warnings.items[19]!.severity).toBe('error');
+    expect(warnings.items[19]!.message).toContain('latest auth failed');
+    expect(warnings.items[19]!.message).not.toContain(secret);
   });
 });
 
@@ -292,29 +316,66 @@ describe('read_linux_diagnostics tool handler', () => {
     });
   });
 
-  it('records degraded_sections honestly without masking failed systemctl/journalctl/df-i as empty healthy', async () => {
+  it('records degraded_sections honestly on full failure, partial services failure, and empty/unparseable top_processes (review #1248)', async () => {
     const { sshPool, serverStore, authorizeTarget } = createFixture(async (cmd) => {
       if (cmd === LINUX_DIAGNOSTIC_COMMANDS.uname) return okExec('Linux\n');
       if (cmd === LINUX_DIAGNOSTIC_COMMANDS.dfBytes) return okExec('Filesystem 1B-blocks Used Available Capacity Mounted on\n/dev/vda1 100000 50000 50000 50% /\n');
+      if (cmd === LINUX_DIAGNOSTIC_COMMANDS.topProcesses) return okExec('');
       return failExec('not found', 127);
     });
 
     const tool = createReadLinuxDiagnosticsTool({ sshPool, serverStore, authorizeTarget });
     const res = await tool.handler({
       serverId: 401,
-      sections: ['services', 'filesystems', 'recent_warnings'],
+      sections: ['services', 'top_processes', 'filesystems', 'recent_warnings'],
     }, makeContext());
 
     expect(res.success).toBe(true);
     expect(res.data).toMatchObject({
       services: null,
+      top_processes: null,
       filesystems: [{ mount: '/', usage_percent: 50, inode_usage_percent: null }],
       recent_warnings: null,
       degraded_sections: [
         { section: 'services', reason: 'SYSTEMD_UNAVAILABLE' },
+        { section: 'top_processes', reason: 'PS_PARSE_FAILED' },
         { section: 'filesystems_inodes', reason: 'DF_INODES_UNAVAILABLE' },
         { section: 'recent_warnings', reason: 'JOURNALCTL_UNAVAILABLE' },
       ],
+    });
+
+    // Partial services failure: servicesFailed fails while servicesRunning succeeds -> must record services_abnormal
+    const partialAbnormal = createFixture(async (cmd) => {
+      if (cmd === LINUX_DIAGNOSTIC_COMMANDS.uname) return okExec('Linux\n');
+      if (cmd === LINUX_DIAGNOSTIC_COMMANDS.servicesFailed) return failExec('dbus error', 1);
+      if (cmd === LINUX_DIAGNOSTIC_COMMANDS.servicesRunning) return okExec('sshd.service loaded active running OpenSSH\n');
+      return failExec();
+    });
+    const partialAbnormalRes = await createReadLinuxDiagnosticsTool(partialAbnormal).handler(
+      { serverId: 401, sections: ['services'] },
+      makeContext(),
+    );
+    expect(partialAbnormalRes.success).toBe(true);
+    expect(partialAbnormalRes.data).toMatchObject({
+      services: [{ name: 'sshd.service', active_state: 'active' }],
+      degraded_sections: [{ section: 'services_abnormal', reason: 'SYSTEMD_SUBCOMMAND_FAILED' }],
+    });
+
+    // Partial services failure: servicesRunning fails while servicesFailed succeeds -> must record services_running
+    const partialRunning = createFixture(async (cmd) => {
+      if (cmd === LINUX_DIAGNOSTIC_COMMANDS.uname) return okExec('Linux\n');
+      if (cmd === LINUX_DIAGNOSTIC_COMMANDS.servicesFailed) return okExec('● nginx.service loaded failed failed Nginx\n');
+      if (cmd === LINUX_DIAGNOSTIC_COMMANDS.servicesRunning) return failExec('dbus error', 1);
+      return failExec();
+    });
+    const partialRunningRes = await createReadLinuxDiagnosticsTool(partialRunning).handler(
+      { serverId: 401, sections: ['services'] },
+      makeContext(),
+    );
+    expect(partialRunningRes.success).toBe(true);
+    expect(partialRunningRes.data).toMatchObject({
+      services: [{ name: 'nginx.service', active_state: 'failed' }],
+      degraded_sections: [{ section: 'services_running', reason: 'SYSTEMD_SUBCOMMAND_FAILED' }],
     });
   });
 
@@ -339,8 +400,8 @@ describe('read_linux_diagnostics tool handler', () => {
       interface_errors: null,
       degraded_sections: [
         { section: 'top_processes', reason: 'SSH_COMMAND_TIMEOUT' },
-        { section: 'filesystems', reason: 'SSH_DEADLINE_EXCEEDED' },
-        { section: 'interface_errors', reason: 'SSH_DEADLINE_EXCEEDED' },
+        { section: 'filesystems', reason: 'SSH_COMMAND_TIMEOUT' },
+        { section: 'interface_errors', reason: 'SSH_COMMAND_TIMEOUT' },
       ],
     });
 
