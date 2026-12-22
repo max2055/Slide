@@ -15,6 +15,7 @@ import { PolicyError, type Ref } from '../../resources/policy-primitives.js';
 import { canReadResource, resourceService } from '../../resources/resource-service.js';
 import { hasPermission } from '../../auth/require-permission.js';
 import { discoverInvestigationMetrics, monitoringToolFailure, readInvestigationMetrics } from '../../monitoring/hertzbeat/investigation-monitoring.js';
+import { formatQueryMetricsSummary } from '../../investigations/execution-summary.js';
 class QueryMetricsArgumentError extends Error {
   constructor(readonly code: 'RESOURCE_AMBIGUOUS' | 'RESOURCE_INVALID' | 'SERIES_INDEX_UNAVAILABLE' | 'INVALID_ARGUMENTS') {
     super(code);
@@ -341,7 +342,7 @@ export function createQueryMetricsTool(service: ResourceInventoryReader = defaul
             signal: context.signal,
           });
           return chatMetricResult({ success: true, status: data.status === 'available' ? 'success' : 'warning', data,
-            summary: data.status === 'available' ? '已读取监控指标' : '监控样本缺失、过期或覆盖不完整' }, args.mode, context.policyDecision);
+            summary: formatQueryMetricsSummary(data, args.metric_ids) }, args.mode, context.policyDecision);
         } catch (error) { return monitoringToolFailure(error); }
       } catch (e) {
         return { success: false, status: 'error', errorCode: e instanceof ActorAuthenticationError ? 'AUTH_REQUIRED' : e instanceof PolicyError || e instanceof QueryMetricsArgumentError ? e.code : 'QUERY_METRICS_FAILED', error: '标准指标查询失败，未产生健康结论' };

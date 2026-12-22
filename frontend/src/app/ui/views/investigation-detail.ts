@@ -457,7 +457,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const causeFactLabel = !result || analysisRejected || clarificationOnly || !currentRoundComplete ? '原因待证'
     : causeVerified ? '已核实'
     : claims.some(c => (c.contradictingEvidenceIds?.length ?? 0) > 0) ? '证据冲突'
-    : verifyStatus === 'supported' || (claims.length > 0 && factsCount > 0) ? '证据支持'
+    : verifyStatus === 'supported' ? '证据支持'
     : '原因待证';
   const latestRetest = detail.latestRetest && !detail.latestRetest.stale ? detail.latestRetest : null;
   const recoveryFactLabel = recoveryVerified ? '复测通过'

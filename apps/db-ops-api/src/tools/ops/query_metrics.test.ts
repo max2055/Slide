@@ -355,3 +355,198 @@ describe('query_metrics ordinary chat result budget', () => {
     expect(nearEdge).toMatchObject({ success: false, errorCode: 'QUERY_METRICS_RESULT_TOO_LARGE' });
   });
 });
+
+describe('query_metrics informative status summaries (#1259)', () => {
+  it('distinguishes sampled vs missing metrics in partial results and produces distinct summaries for different queries', async () => {
+    const tool = createQueryMetricsTool(service() as any);
+    const read = vi.spyOn(monitoring, 'readInvestigationMetrics');
+
+    read.mockResolvedValueOnce({
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 1 },
+      status: 'partial',
+      truncated: false,
+      range: '1h',
+      metrics: [
+        { id: 'mysql.threads.running', status: 'available', series: [{ dimension: null, points: [{ time: 1000, value: 14 }] }] },
+        { id: 'mysql.connections.active', status: 'available', series: [{ dimension: null, points: [{ time: 1000, value: 88 }] }] },
+        { id: 'mysql.innodb.lock_waits', status: 'empty', series: [] },
+      ],
+    } as any);
+
+    const partial1 = await tool.handler({
+      instance_id: 1,
+      mode: 'history',
+      period: '1h',
+      metric_ids: ['mysql.threads.running', 'mysql.connections.active', 'mysql.innodb.lock_waits'],
+    }, { actor: admin });
+
+    expect(partial1).toMatchObject({ success: true, status: 'warning' });
+    expect(partial1.summary).toContain('mysql.threads.running');
+    expect(partial1.summary).toContain('mysql.connections.active');
+    expect(partial1.summary).toContain('mysql.innodb.lock_waits');
+    expect(partial1.summary).toContain('2 项有样本');
+    expect(partial1.summary).toContain('1 项缺失');
+    expect(partial1.summary).not.toBe('监控样本缺失、过期或覆盖不完整');
+
+    read.mockResolvedValueOnce({
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 1 },
+      status: 'partial',
+      truncated: false,
+      range: '1h',
+      metrics: [
+        { id: 'mysql.qps', status: 'available', series: [{ dimension: null, points: [{ time: 1000, value: 320 }] }] },
+        { id: 'mysql.buffer_pool.hit_ratio', status: 'unsupported', reason: 'HERTZBEAT_METRIC_UNAVAILABLE' },
+        { id: 'mysql.replication.lag', status: 'unknown', reason: 'HERTZBEAT_SAMPLE_UNAVAILABLE' },
+      ],
+    } as any);
+
+    const partial2 = await tool.handler({
+      instance_id: 1,
+      mode: 'history',
+      period: '1h',
+      metric_ids: ['mysql.qps', 'mysql.buffer_pool.hit_ratio', 'mysql.replication.lag'],
+    }, { actor: admin });
+
+    expect(partial2).toMatchObject({ success: true, status: 'warning' });
+    expect(partial2.summary).toContain('mysql.qps');
+    expect(partial2.summary).toContain('1 项有样本');
+    expect(partial2.summary).toContain('2 项缺失/覆盖不完整');
+    expect(partial2.summary).not.toEqual(partial1.summary);
+  });
+
+  it('distinguishes empty, stale, mixed stale+partial, clipped partial, and available summaries', async () => {
+    const tool = createQueryMetricsTool(service() as any);
+    const read = vi.spyOn(monitoring, 'readInvestigationMetrics');
+
+    // 1. empty
+    read.mockResolvedValueOnce({
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 1 },
+      status: 'empty',
+      truncated: false,
+      metrics: [
+        { id: 'mysql.slow_queries', status: 'empty', rows: [] },
+        { id: 'mysql.innodb.lock_waits', status: 'empty', rows: [] },
+      ],
+    } as any);
+    const emptyRes = await tool.handler({
+      instance_id: 1,
+      metric_ids: ['mysql.slow_queries', 'mysql.innodb.lock_waits'],
+    }, { actor: admin });
+    expect(emptyRes.status).toBe('warning');
+    expect(emptyRes.summary).toContain('查询指标（mysql.slow_queries、mysql.innodb.lock_waits）均无样本');
+    expect(emptyRes.summary).toContain('0 项有样本，2 项缺失');
+
+    // 2. all-stale (readInvestigationMetrics emits data.status='partial' when all entries are stale)
+    read.mockResolvedValueOnce({
+      source: 'hertzbeat',
+      resource: { type: 'server', id: 3 },
+      status: 'partial',
+      truncated: false,
+      metrics: [
+        { id: 'linux.cpu.usage', status: 'stale', rows: [{ dimension: null, value: 42 }] },
+        { id: 'linux.memory.usage', status: 'stale', rows: [{ dimension: null, value: 65 }] },
+      ],
+    } as any);
+    const staleRes = await tool.handler({
+      resourceType: 'server',
+      resourceId: 3,
+      metric_ids: ['linux.cpu.usage', 'linux.memory.usage'],
+    }, { actor: admin });
+    expect(staleRes.status).toBe('warning');
+    expect(staleRes.summary).toContain('查询指标（linux.cpu.usage、linux.memory.usage）样本已过期');
+    expect(staleRes.summary).toContain('0 项新鲜样本，2 项已过期');
+
+    // 3. mixed available + stale + empty
+    read.mockResolvedValueOnce({
+      source: 'hertzbeat',
+      resource: { type: 'server', id: 3 },
+      status: 'partial',
+      truncated: false,
+      metrics: [
+        { id: 'linux.cpu.usage', status: 'available', rows: [{ dimension: null, value: 35 }] },
+        { id: 'linux.memory.usage', status: 'stale', rows: [{ dimension: null, value: 60 }] },
+        { id: 'linux.disk.io', status: 'empty', rows: [] },
+      ],
+    } as any);
+    const mixedRes = await tool.handler({
+      resourceType: 'server',
+      resourceId: 3,
+      metric_ids: ['linux.cpu.usage', 'linux.memory.usage', 'linux.disk.io'],
+    }, { actor: admin });
+    expect(mixedRes.status).toBe('warning');
+    expect(mixedRes.summary).toContain('1 项有样本（linux.cpu.usage）');
+    expect(mixedRes.summary).toContain('1 项样本已过期（linux.memory.usage）');
+    expect(mixedRes.summary).toContain('1 项缺失（linux.disk.io）');
+
+    // 4. clipped history window with valid samples (metric-level status='partial')
+    read.mockResolvedValueOnce({
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 1 },
+      status: 'partial',
+      truncated: false,
+      metrics: [
+        { id: 'mysql.threads.running', status: 'partial', series: [{ dimension: null, points: [{ time: 1000, value: 9 }] }] },
+      ],
+    } as any);
+    const clippedRes = await tool.handler({
+      instance_id: 1,
+      mode: 'history',
+      period: '1h',
+      metric_ids: ['mysql.threads.running'],
+    }, { actor: admin });
+    expect(clippedRes.status).toBe('warning');
+    expect(clippedRes.summary).toContain('监控指标（mysql.threads.running）：1 项有样本（覆盖不完整）');
+
+    // 5. available
+    read.mockResolvedValueOnce({
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 1 },
+      status: 'available',
+      truncated: false,
+      metrics: [
+        { id: 'mysql.threads.running', status: 'available', rows: [{ dimension: null, value: 12 }] },
+        { id: 'mysql.connections.active', status: 'available', rows: [{ dimension: null, value: 50 }] },
+      ],
+    } as any);
+    const availRes = await tool.handler({
+      instance_id: 1,
+      metric_ids: ['mysql.threads.running', 'mysql.connections.active'],
+    }, { actor: admin });
+    expect(availRes.status).toBe('success');
+    expect(availRes.summary).toBe('监控指标（mysql.threads.running、mysql.connections.active）：2 项有样本');
+  });
+
+  it('bounds long metric lists with truncation counts and omits untrusted/secret metric IDs', async () => {
+    const tool = createQueryMetricsTool(service() as any);
+    const requested = Array.from({ length: 10 }, (_, idx) => `mysql.metric_${idx + 1}`);
+    vi.spyOn(monitoring, 'readInvestigationMetrics').mockResolvedValueOnce({
+      source: 'hertzbeat',
+      resource: { type: 'instance', id: 1 },
+      status: 'partial',
+      truncated: true,
+      metrics: [
+        ...requested.slice(0, 6).map(id => ({ id, status: 'available', rows: [{ dimension: null, value: 1 }] })),
+        { id: '10.20.30.40', status: 'empty', rows: [] },
+        { id: 'SELECT * FROM users; password=leaked', status: 'empty', rows: [] },
+      ],
+    } as any);
+
+    const res = await tool.handler({
+      instance_id: 1,
+      metric_ids: requested,
+    }, { actor: admin });
+
+    expect(res.status).toBe('warning');
+    expect(res.summary).toContain('等 10 项');
+    expect(res.summary).toContain('6 项有样本');
+    expect(res.summary).toContain('2 项缺失');
+    expect(res.summary).toContain('另有 4 项未读取（结果已截断）');
+    expect(res.summary).not.toContain('10.20.30.40');
+    expect(res.summary).not.toContain('SELECT');
+    expect(res.summary).not.toContain('leaked');
+    expect((res.summary ?? '').length).toBeLessThan(260);
+  });
+});

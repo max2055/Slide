@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { investigationStop, executionSummary, toolReceiptSummary } from './execution-summary.js';
+import { investigationStop, executionSummary, formatQueryMetricsSummary, toolReceiptSummary } from './execution-summary.js';
 import { modelAnalysis } from './model-analysis.js';
 import { validateMachineResult } from './result-schema.js';
 const subject = { kind: 'resource', resource: { type: 'instance', id: 1 } };
@@ -139,5 +139,119 @@ describe('durable investigation execution summary', () => {
     const completed = executionSummary({ ...run, state: 'completed', result_json: { event: { finalContent: '已检查，仍需验证。' } } }, subject as any, []);
     expect(completed.summary).toContain('模型最终输出未通过'); expect(completed.provenance.modelVersion).toBe('unavailable');
     expect(completed.problemStatus).toBe('unconfirmed');
+  });
+  it('preserves and derives distinct query_metrics summaries for partial, empty, stale, and available receipts without repetitive boilerplate (#1259)', () => {
+    const partialDataA = {
+      source: 'hertzbeat',
+      status: 'partial',
+      truncated: false,
+      metrics: [
+        { id: 'mysql.threads.running', status: 'available', series: [{ dimension: null, points: [{ time: 1, value: 12 }] }] },
+        { id: 'mysql.connections.active', status: 'available', series: [{ dimension: null, points: [{ time: 1, value: 64 }] }] },
+        { id: 'mysql.innodb.lock_waits', status: 'empty', series: [] },
+      ],
+    };
+    const partialDataB = {
+      source: 'hertzbeat',
+      status: 'partial',
+      truncated: false,
+      metrics: [
+        { id: 'mysql.qps', status: 'available', series: [{ dimension: null, points: [{ time: 1, value: 210 }] }] },
+        { id: 'mysql.replication.lag', status: 'unsupported', reason: 'HERTZBEAT_METRIC_UNAVAILABLE' },
+      ],
+    };
+
+    const summaryA = toolReceiptSummary('query_metrics', {
+      success: true,
+      status: 'warning',
+      summary: formatQueryMetricsSummary(partialDataA),
+      data: partialDataA,
+    });
+    const summaryB = toolReceiptSummary('query_metrics', {
+      success: true,
+      status: 'warning',
+      summary: formatQueryMetricsSummary(partialDataB),
+      data: partialDataB,
+    });
+
+    expect(summaryA).toBe('监控指标（mysql.threads.running、mysql.connections.active、mysql.innodb.lock_waits）：2 项有样本（mysql.threads.running、mysql.connections.active），1 项缺失（mysql.innodb.lock_waits）');
+    expect(summaryB).toBe('监控指标（mysql.qps、mysql.replication.lag）：1 项有样本（mysql.qps），1 项缺失/覆盖不完整（mysql.replication.lag）');
+    expect(summaryA).not.toEqual(summaryB);
+    expect(summaryA.split('。')[0]).not.toEqual(summaryB.split('。')[0]);
+    expect(summaryA).not.toContain('指标检查已返回（存在证据缺口）');
+
+    // Legacy generic raw.summary or missing summary falls back to deriving the rich breakdown from data.metrics
+    const derivedFromLegacy = toolReceiptSummary('query_metrics', {
+      success: true,
+      status: 'warning',
+      summary: '监控样本缺失、过期或覆盖不完整',
+      data: partialDataA,
+    });
+    expect(derivedFromLegacy).toEqual(summaryA);
+
+    const derivedWithoutSummary = toolReceiptSummary('query_metrics', {
+      success: true,
+      status: 'warning',
+      data: partialDataB,
+    });
+    expect(derivedWithoutSummary).toEqual(summaryB);
+
+    // empty, stale, and available receipts stay clearly separated
+    const emptySummary = toolReceiptSummary('query_metrics', {
+      success: true,
+      status: 'warning',
+      data: {
+        status: 'empty',
+        truncated: false,
+        metrics: [{ id: 'mysql.slow_queries', status: 'empty', rows: [] }],
+      },
+    });
+    expect(emptySummary).toBe('查询指标（mysql.slow_queries）均无样本（0 项有样本，1 项缺失）');
+
+    const staleSummary = toolReceiptSummary('query_metrics', {
+      success: true,
+      status: 'warning',
+      data: {
+        status: 'stale',
+        truncated: false,
+        metrics: [{ id: 'linux.cpu.usage', status: 'stale', rows: [{ dimension: null, value: 40 }] }],
+      },
+    });
+    expect(staleSummary).toBe('查询指标（linux.cpu.usage）样本已过期（0 项新鲜样本，1 项已过期）');
+
+    const availableSummary = toolReceiptSummary('query_metrics', {
+      success: true,
+      status: 'success',
+      data: {
+        status: 'available',
+        truncated: false,
+        metrics: [
+          { id: 'linux.cpu.usage', status: 'available', rows: [{ dimension: null, value: 25 }] },
+          { id: 'linux.memory.usage', status: 'available', rows: [{ dimension: null, value: 55 }] },
+        ],
+      },
+    });
+    expect(availableSummary).toBe('监控指标（linux.cpu.usage、linux.memory.usage）：2 项有样本');
+
+    // Error receipts still return failure summaries recognized by evidence-classification
+    expect(toolReceiptSummary('query_metrics', 'Error: HERTZBEAT_NOT_BOUND')).toContain('失败或被阻止');
+    expect(toolReceiptSummary('query_metrics', { success: false, status: 'error', error: 'secret' })).toContain('失败；工具返回未提供可用观测');
+    expect(toolReceiptSummary('query_metrics', { success: false, status: 'error', error: 'secret' })).not.toContain('secret');
+
+    // Adversarial metric IDs with private IPs / SQL / credentials are sanitized out
+    const sanitized = formatQueryMetricsSummary({
+      status: 'partial',
+      truncated: false,
+      metrics: [
+        { id: 'mysql.qps', status: 'available', rows: [{ dimension: null, value: 10 }] },
+        { id: '192.168.10.25', status: 'empty', rows: [] },
+        { id: 'token=abcd1234', status: 'unsupported' },
+      ],
+    });
+    expect(sanitized).toContain('mysql.qps');
+    expect(sanitized).toContain('1 项有样本');
+    expect(sanitized).toContain('2 项缺失/覆盖不完整');
+    expect(sanitized).not.toContain('192.168.10.25');
+    expect(sanitized).not.toContain('abcd1234');
   });
 });

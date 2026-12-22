@@ -106,6 +106,214 @@ export function stopExplanation(code: string, execution?: any): string {
   return '执行未完成，请核对停止原因与已保留的检查记录';
 }
 
+const SAFE_METRIC_ID_RE = /^[a-z][a-z0-9_.-]{0,127}$/;
+const DETAILED_QUERY_METRICS_SUMMARY_RE = /^(?:监控指标|查询指标|查询监控指标)/;
+const GENERIC_QUERY_METRICS_SUMMARIES = new Set([
+  '已读取监控指标',
+  '监控样本缺失、过期或覆盖不完整',
+  'query_metrics 执行完成',
+]);
+
+function sanitizeMetricId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return SAFE_METRIC_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+function formatMetricIdList(ids: readonly string[], maxDisplay: number): string {
+  const unique = [...new Set(ids)];
+  if (!unique.length) return '';
+  if (unique.length <= maxDisplay) return unique.join('、');
+  return `${unique.slice(0, maxDisplay).join('、')} 等 ${unique.length} 项`;
+}
+
+function metricEntryHasSamples(metric: Record<string, unknown>): boolean {
+  if (Array.isArray(metric.series)) {
+    return metric.series.some((entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      const rec = entry as Record<string, unknown>;
+      if (Array.isArray(rec.points)) {
+        return rec.points.some(point => point && typeof point === 'object'
+          && (point as Record<string, unknown>).value !== null
+          && (point as Record<string, unknown>).value !== undefined);
+      }
+      if (Array.isArray(rec.buckets)) {
+        return rec.buckets.some(bucket => bucket && typeof bucket === 'object'
+          && (bucket as Record<string, unknown>).value !== null
+          && (bucket as Record<string, unknown>).value !== undefined);
+      }
+      return false;
+    });
+  }
+  if (Array.isArray(metric.rows)) {
+    return metric.rows.some(row => row && typeof row === 'object'
+      && (row as Record<string, unknown>).value !== null
+      && (row as Record<string, unknown>).value !== undefined);
+  }
+  return false;
+}
+
+/**
+ * Build a concise, strictly sanitized summary for `query_metrics` metric-read results.
+ * Only validated metric IDs (`SAFE_METRIC_ID_RE`) and integer counts enter the output.
+ */
+export function formatQueryMetricsSummary(data: unknown, requestedIds?: readonly string[]): string {
+  const obj = data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : null;
+  const rawStatus = typeof obj?.status === 'string' ? obj.status.trim().toLowerCase() : '';
+  const truncated = obj?.truncated === true;
+  const metrics = Array.isArray(obj?.metrics)
+    ? obj.metrics.filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object' && !Array.isArray(m)))
+    : [];
+
+  const metricIds: string[] = [];
+  const metricIdSet = new Set<string>();
+  const availableIds: string[] = [];
+  const partialSampledIds: string[] = [];
+  const staleIds: string[] = [];
+  const emptyIds: string[] = [];
+  const incompleteIds: string[] = [];
+  const unavailableIds: string[] = [];
+
+  let availableCount = 0;
+  let partialSampledCount = 0;
+  let staleCount = 0;
+  let emptyCount = 0;
+  let incompleteCount = 0;
+  let unavailableCount = 0;
+
+  for (const metric of metrics) {
+    const def = metric.definition && typeof metric.definition === 'object' && !Array.isArray(metric.definition)
+      ? (metric.definition as Record<string, unknown>)
+      : null;
+    const id = sanitizeMetricId(metric.id ?? def?.id ?? metric.metricId);
+    if (id && !metricIdSet.has(id)) {
+      metricIdSet.add(id);
+      metricIds.push(id);
+    }
+    const st = typeof metric.status === 'string'
+      ? metric.status.trim().toLowerCase()
+      : (typeof metric.state === 'string' ? metric.state.trim().toLowerCase() : '');
+
+    if (st === 'available') {
+      availableCount++;
+      if (id) availableIds.push(id);
+    } else if (st === 'stale') {
+      staleCount++;
+      if (id) staleIds.push(id);
+    } else if (st === 'partial') {
+      if (metricEntryHasSamples(metric)) {
+        partialSampledCount++;
+        if (id) partialSampledIds.push(id);
+      } else {
+        incompleteCount++;
+        if (id) incompleteIds.push(id);
+      }
+    } else if (st === 'empty') {
+      emptyCount++;
+      if (id) emptyIds.push(id);
+    } else {
+      unavailableCount++;
+      if (id) unavailableIds.push(id);
+    }
+  }
+
+  const unqueriedIds: string[] = [];
+  if (Array.isArray(requestedIds)) {
+    const seenRequested = new Set<string>();
+    for (const rawId of requestedIds) {
+      const id = sanitizeMetricId(rawId);
+      if (!id || seenRequested.has(id)) continue;
+      seenRequested.add(id);
+      if (!metricIdSet.has(id)) unqueriedIds.push(id);
+    }
+  }
+
+  const allHeaderIds = [...metricIds, ...unqueriedIds];
+  const idsParen = allHeaderIds.length > 0 ? `（${formatMetricIdList(allHeaderIds, 4)}）` : '';
+  const totalMetrics = metrics.length;
+  const sampledCount = availableCount + partialSampledCount;
+  const sampledIds = [...availableIds, ...partialSampledIds];
+  const missingCount = emptyCount + unavailableCount + incompleteCount;
+  const missingIds = [...emptyIds, ...unavailableIds, ...incompleteIds];
+  const unqueriedCount = unqueriedIds.length;
+
+  if ((rawStatus === 'empty' && sampledCount === 0 && staleCount === 0 && unavailableCount === 0 && incompleteCount === 0)
+    || (totalMetrics > 0 && emptyCount === totalMetrics && !truncated && unqueriedCount === 0)) {
+    const missingTotal = Math.max(emptyCount + unqueriedCount, allHeaderIds.length);
+    const truncNote = truncated ? '，结果已截断' : '';
+    if (allHeaderIds.length > 0) {
+      return `查询指标${idsParen}均无样本（0 项有样本，${missingTotal} 项缺失${truncNote}）`;
+    }
+    if (missingTotal > 0) {
+      return `查询监控指标均无样本（0 项有样本，${missingTotal} 项缺失${truncNote}）`;
+    }
+    return `查询监控指标均无样本（0 项有样本${truncNote}）`;
+  }
+
+  if ((rawStatus === 'stale' && sampledCount === 0 && missingCount === 0 && unqueriedCount === 0)
+    || (totalMetrics > 0 && staleCount === totalMetrics && unqueriedCount === 0)) {
+    const truncNote = truncated ? '，结果已截断' : '';
+    if (staleCount > 0) {
+      return `查询指标${idsParen}样本已过期（0 项新鲜样本，${staleCount} 项已过期${truncNote}）`;
+    }
+    return allHeaderIds.length > 0
+      ? `查询指标${idsParen}样本已过期`
+      : '查询监控指标样本已过期';
+  }
+
+  if (rawStatus === 'available' && !truncated && unqueriedCount === 0 && staleCount === 0 && missingCount === 0 && partialSampledCount === 0) {
+    if (availableCount > 0) return `监控指标${idsParen}：${availableCount} 项有样本`;
+    return allHeaderIds.length > 0 ? `监控指标${idsParen}：已读取（0 项返回）` : '已读取监控指标';
+  }
+
+  const bucketCount = Number(sampledCount > 0) + Number(staleCount > 0) + Number(missingCount > 0) + Number(unqueriedCount > 0);
+  const showPerBucketIds = bucketCount > 1;
+  const parts: string[] = [];
+
+  if (sampledCount > 0) {
+    if (partialSampledCount > 0 && availableCount === 0) {
+      parts.push(showPerBucketIds && partialSampledIds.length > 0
+        ? `${sampledCount} 项有样本但覆盖不完整（${formatMetricIdList(partialSampledIds, 3)}）`
+        : `${sampledCount} 项有样本（覆盖不完整）`);
+    } else if (partialSampledCount > 0 && availableCount > 0) {
+      parts.push(showPerBucketIds && sampledIds.length > 0
+        ? `${sampledCount} 项有样本（${formatMetricIdList(sampledIds, 3)}，其中 ${partialSampledCount} 项覆盖不完整：${formatMetricIdList(partialSampledIds, 2)}）`
+        : `${sampledCount} 项有样本（其中 ${partialSampledCount} 项覆盖不完整：${formatMetricIdList(partialSampledIds, 3)}）`);
+    } else {
+      parts.push(showPerBucketIds && availableIds.length > 0
+        ? `${sampledCount} 项有样本（${formatMetricIdList(availableIds, 3)}）`
+        : `${sampledCount} 项有样本`);
+    }
+  } else {
+    parts.push('0 项有样本');
+  }
+
+  if (staleCount > 0) {
+    parts.push(showPerBucketIds && staleIds.length > 0
+      ? `${staleCount} 项样本已过期（${formatMetricIdList(staleIds, 3)}）`
+      : `${staleCount} 项样本已过期`);
+  }
+
+  if (missingCount > 0) {
+    const missingLabel = incompleteCount > 0 && emptyCount === 0 && unavailableCount === 0
+      ? '项覆盖不完整'
+      : (incompleteCount > 0 || unavailableCount > 0 ? '项缺失/覆盖不完整' : '项缺失');
+    parts.push(showPerBucketIds && missingIds.length > 0
+      ? `${missingCount} ${missingLabel}（${formatMetricIdList(missingIds, 3)}）`
+      : `${missingCount} ${missingLabel}`);
+  }
+
+  if (unqueriedCount > 0) {
+    parts.push(`另有 ${unqueriedCount} 项未读取（结果已截断）`);
+  } else if (truncated) {
+    parts.push(missingCount === 0 && staleCount === 0 && partialSampledCount === 0 ? '结果已截断（覆盖不完整）' : '结果已截断');
+  } else if (totalMetrics === 0 && unqueriedCount === 0) {
+    parts.push('样本缺失或覆盖不完整');
+  }
+
+  return `监控指标${idsParen}：${parts.join('，')}`;
+}
+
 export function toolReceiptSummary(name: string | undefined, raw: any): string {
   const labels: Record<string, string> = { query_metrics: '指标检查', get_instance_summary: '资源信息检查',
     get_resource_observations: '正式观测检查', list_active_alerts: '告警检查', get_server_metrics: '服务器指标检查',
@@ -116,6 +324,15 @@ export function toolReceiptSummary(name: string | undefined, raw: any): string {
   if (typeof raw === 'string' && raw.startsWith('Error:')) return `${label}失败或被阻止；具体原因见关联证据。`;
   if (raw?.success === false || raw?.status === 'error') return `${label}失败；工具返回未提供可用观测，请查看证据详情。`;
   if (raw?.data?.observations?.length === 0) return `${label}已完成；本次查询返回 0 条观测，不能据此判断资源正常。`;
+  if (name === 'query_metrics') {
+    const rawSummary = typeof raw?.summary === 'string' ? raw.summary.trim() : '';
+    if (rawSummary && DETAILED_QUERY_METRICS_SUMMARY_RE.test(rawSummary) && !GENERIC_QUERY_METRICS_SUMMARIES.has(rawSummary)) {
+      return rawSummary.slice(0, 1000);
+    }
+    if (raw?.data && typeof raw.data === 'object' && Array.isArray(raw.data.metrics)) {
+      return formatQueryMetricsSummary(raw.data).slice(0, 1000);
+    }
+  }
   return `${label}已返回${raw?.status === 'warning' ? '（存在证据缺口）' : ''}。${typeof raw?.summary === 'string' ? `工具报告：${raw.summary.slice(0, 1000)}` : '具体观测见关联证据。'}`;
 }
 
