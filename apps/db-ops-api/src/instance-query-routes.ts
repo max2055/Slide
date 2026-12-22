@@ -38,6 +38,7 @@ export async function handleInstanceDatabasesRequest(request: FastifyRequest, re
   const { id } = request.params as { id: string };
   const instanceId = Number(id);
   try {
+    if (await replyMissingOrRemovedInstance(reply, instanceId)) return reply;
     const databases = await listDatabasesOnDemand(instanceId);
     if (databases !== null) return reply.send(databases);
     if (await replyMissingOrRemovedInstance(reply, instanceId)) return reply;
@@ -98,12 +99,11 @@ export async function registerInstanceQueryRoutes(fastify: FastifyInstance, veri
     const { id } = request.params as { id: string };
     const instanceId = Number(id);
     try {
+      if (await replyMissingOrRemovedInstance(reply, instanceId)) return reply;
       let issue: QueryReadIssue = 'not-connected';
       const objects = await databaseService.getSchemaObjects(instanceId, value => { issue = value; });
       if (objects !== null) return reply.send(objects);
-      if (issue === 'not-connected' && await replyMissingOrRemovedInstance(reply, instanceId)) {
-        return reply;
-      }
+      if (await replyMissingOrRemovedInstance(reply, instanceId)) return reply;
       return queryFailure(reply, issue, '无法获取结构目录，实例未连接');
     } catch {
       return queryFailure(reply, 'read-failed', '');

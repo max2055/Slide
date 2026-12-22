@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { databaseService } from './database-service.js';
 import { instanceDatabaseService } from './instance-database-service.js';
+import * as onDemandDb from './on-demand-db.js';
 import * as snapshots from './monitoring/hertzbeat/database-snapshots.js';
 import { requirePermission } from './auth/require-permission.js';
 import { requireInstanceAccess } from './auth/require-instance-access.js';
@@ -44,6 +45,12 @@ describe('instance query routes serve HertzBeat snapshots and never fall back to
   });
 
   it('keeps missing or stale monitoring samples off legacy DB reads while restoring on-demand schema-objects', async () => {
+    vi.spyOn(instanceDatabaseService, 'getInstanceById').mockResolvedValue({
+      id: 991,
+      name: 'mysql-main',
+      db_type: 'mysql',
+      lifecycle_state: 'available',
+    } as any);
     const sample = vi.spyOn(snapshots, 'readDatabaseSnapshot').mockImplementation(async (_id, kind) => {
       throw new Error(kind === 'sessions' ? 'SOURCE_NOT_BOUND' : kind === 'topsql' ? 'SOURCE_NOT_COLLECTED' : 'SOURCE_STALE');
     });
@@ -83,14 +90,20 @@ describe('instance query routes serve HertzBeat snapshots and never fall back to
     } finally { await app.close(); }
   });
 
-  it.each([['no permission', [], { 991: 'read-only' }], ['no instance access', ['instance:view'], {}]] as const)('blocks %s before querying monitoring snapshots', async (_name, permissions, scopes) => {
+  it.each([['no permission', [], { 991: 'read-only' }], ['no instance access', ['instance:view'], {}]] as const)('blocks %s before querying monitoring snapshots or instance existence', async (_name, permissions, scopes) => {
     const sample = vi.spyOn(snapshots, 'readDatabaseSnapshot');
+    const getInstanceSpy = vi.spyOn(instanceDatabaseService, 'getInstanceById');
+    const schemaSpy = vi.spyOn(databaseService, 'getSchemaObjects');
+    const listDbsOnDemandSpy = vi.spyOn(onDemandDb, 'listDatabasesOnDemand');
     const app = await appWithAccess([...permissions], scopes);
     try {
       for (const kind of ['topsql', 'sessions', 'schema-objects', 'capacity', 'databases']) {
         expect((await app.inject(`/api/database/instances/991/${kind}`)).statusCode).toBe(403);
       }
       expect(sample).not.toHaveBeenCalled();
+      expect(getInstanceSpy).not.toHaveBeenCalled();
+      expect(schemaSpy).not.toHaveBeenCalled();
+      expect(listDbsOnDemandSpy).not.toHaveBeenCalled();
     } finally { await app.close(); }
   });
 
@@ -126,12 +139,10 @@ describe('instance query routes serve HertzBeat snapshots and never fall back to
     } finally { await app.close(); }
   });
 
-  it('distinguishes missing (404) and deleted (410) instances from connection failures on schema-objects and databases (#1260)', async () => {
-    vi.spyOn(databaseService, 'getSchemaObjects').mockImplementation(async (_id, onUnavailable) => {
-      onUnavailable?.('not-connected');
-      return null;
-    });
-    vi.spyOn(databaseService, 'listDatabases').mockResolvedValue(null);
+  it('rejects missing (404), deleting (410), and deleted (410) instances before touching on-demand DB connections (#1260)', async () => {
+    const schemaSpy = vi.spyOn(databaseService, 'getSchemaObjects');
+    const listDbsSpy = vi.spyOn(databaseService, 'listDatabases');
+    const listDbsOnDemandSpy = vi.spyOn(onDemandDb, 'listDatabasesOnDemand');
     const getInstanceSpy = vi.spyOn(instanceDatabaseService, 'getInstanceById');
 
     const app = await appWithAccess(
@@ -149,18 +160,61 @@ describe('instance query routes serve HertzBeat snapshots and never fall back to
       expect(missingDbs.statusCode).toBe(404);
       expect(missingDbs.json()).toEqual({ error: '实例不存在' });
 
-      getInstanceSpy.mockResolvedValue({ id: 991, lifecycle_state: 'deleted' } as any);
-      const deletedSchema = await app.inject('/api/database/instances/991/schema-objects');
-      expect(deletedSchema.statusCode).toBe(410);
-      expect(deletedSchema.json()).toEqual({ error: 'INSTANCE_REMOVED', lifecycle_state: 'deleted' });
+      for (const lifecycleState of ['deleting', 'deleted'] as const) {
+        getInstanceSpy.mockResolvedValue({ id: 991, lifecycle_state: lifecycleState } as any);
+        const removedSchema = await app.inject('/api/database/instances/991/schema-objects');
+        expect(removedSchema.statusCode).toBe(410);
+        expect(removedSchema.json()).toEqual({ error: 'INSTANCE_REMOVED', lifecycle_state: lifecycleState });
 
-      const deletedDbs = await app.inject('/api/database/instances/991/databases');
-      expect(deletedDbs.statusCode).toBe(410);
-      expect(deletedDbs.json()).toEqual({ error: 'INSTANCE_REMOVED', lifecycle_state: 'deleted' });
+        const removedDbs = await app.inject('/api/database/instances/991/databases');
+        expect(removedDbs.statusCode).toBe(410);
+        expect(removedDbs.json()).toEqual({ error: 'INSTANCE_REMOVED', lifecycle_state: lifecycleState });
+      }
+
+      expect(schemaSpy).not.toHaveBeenCalled();
+      expect(listDbsSpy).not.toHaveBeenCalled();
+      expect(listDbsOnDemandSpy).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it('catches concurrent instance deletion between pre-check and DB failure even for non-connection issues (#1260)', async () => {
+    const getInstanceSpy = vi.spyOn(instanceDatabaseService, 'getInstanceById');
+    const schemaSpy = vi.spyOn(databaseService, 'getSchemaObjects').mockImplementation(async (_id, onUnavailable) => {
+      onUnavailable?.('read-failed');
+      return null;
+    });
+    vi.spyOn(databaseService, 'listDatabases').mockResolvedValue(null);
+
+    const app = await appWithAccess(
+      ['instance:view'],
+      { 991: 'read-only' },
+      { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' },
+    );
+    try {
+      getInstanceSpy
+        .mockResolvedValueOnce({ id: 991, lifecycle_state: 'available' } as any)
+        .mockResolvedValueOnce({ id: 991, lifecycle_state: 'deleting' } as any);
+      const schemaResp = await app.inject('/api/database/instances/991/schema-objects');
+      expect(schemaResp.statusCode).toBe(410);
+      expect(schemaResp.json()).toEqual({ error: 'INSTANCE_REMOVED', lifecycle_state: 'deleting' });
+      expect(schemaSpy).toHaveBeenCalledTimes(1);
+
+      getInstanceSpy
+        .mockResolvedValueOnce({ id: 991, lifecycle_state: 'available' } as any)
+        .mockResolvedValueOnce({ id: 991, lifecycle_state: 'deleted' } as any);
+      const dbResp = await app.inject('/api/database/instances/991/databases');
+      expect(dbResp.statusCode).toBe(410);
+      expect(dbResp.json()).toEqual({ error: 'INSTANCE_REMOVED', lifecycle_state: 'deleted' });
     } finally { await app.close(); }
   });
 
   it('preserves non-connection schema-objects issues and successful databases reads (#1260)', async () => {
+    vi.spyOn(instanceDatabaseService, 'getInstanceById').mockResolvedValue({
+      id: 991,
+      name: 'mysql-main',
+      db_type: 'mysql',
+      lifecycle_state: 'available',
+    } as any);
     vi.spyOn(databaseService, 'listDatabases').mockResolvedValue(['app', 'analytics']);
     const schemaSpy = vi.spyOn(databaseService, 'getSchemaObjects');
 
