@@ -459,4 +459,61 @@ describe('hertzbeat-kpi-summary', () => {
     resolveSecondQuery(jsonRes({ code: 0, data: { operation: 'latest-group', metricId: 'status', status: 'available', time: t1 + 5000, staleAfterMs: 60_000, rows: [{ dimension: null, values: [5] }] } }));
     await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="status"]')?.textContent).toContain('5'));
   });
+
+  it('displays live Cron schedule and HertzBeat schedule ownership guidance without falling back to stale local collectionInterval (#1265)', async () => {
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/resources/instance/14/hertzbeat/metrics') {
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          catalogRevision: REV_A,
+          monitor: { id: 501, name: 'cron-ora', intervalSeconds: null, cronExpression: '0 */5 * * * ?', status: 'up', instance: '192.0.2.20:1521' },
+          metrics: [],
+          groups: [],
+        });
+      }
+      if (url === '/api/resources/instance/15/hertzbeat/metrics') {
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          catalogRevision: REV_A,
+          monitor: { id: 502, name: 'custom-sched', intervalSeconds: null, cronExpression: null, status: 'up', instance: '192.0.2.21:3306' },
+          metrics: [],
+          groups: [],
+        });
+      }
+      if (url === '/api/resources/instance/16/hertzbeat/metrics') {
+        return jsonRes({
+          source: 'hertzbeat',
+          profileVersion: 1,
+          catalogRevision: REV_A,
+          monitor: { id: 503, name: 'live-interval', intervalSeconds: 300, cronExpression: null, status: 'up', instance: '192.0.2.22:3306' },
+          metrics: [],
+          groups: [],
+        });
+      }
+      return jsonRes({ configured: true, managedInventory: true, uiOrigin: 'http://127.0.0.1:1157' });
+    });
+
+    const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+    el.resourceKind = 'instance';
+    el.resourceId = 14;
+    el.uiOrigin = 'http://127.0.0.1:1157';
+    el.hertzbeat = { monitorId: 501, app: 'oracle', syncStatus: 'synced', ownership: 'adopted', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
+    document.body.append(el);
+
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).toContain('Cron 0 */5 * * * ?'));
+    expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).not.toContain('采集周期 60s');
+    expect(el.shadowRoot?.querySelector('[data-schedule-hint="hertzbeat"]')?.textContent).toContain('HertzBeat');
+    expect(el.shadowRoot?.querySelector('[data-schedule-hint="hertzbeat"]')?.textContent).toContain('在 HertzBeat 中查看完整图表');
+
+    el.resourceId = 15;
+    el.hertzbeat = { monitorId: 502, app: 'mysql', syncStatus: 'synced', ownership: 'adopted', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).toContain('自定义调度（以 HertzBeat 为准）'));
+    expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).not.toContain('采集周期 60s');
+
+    el.resourceId = 16;
+    el.hertzbeat = { monitorId: 503, app: 'mysql', syncStatus: 'synced', ownership: 'adopted', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
+    await vi.waitFor(() => expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).toContain('采集周期 300s'));
+  });
 });

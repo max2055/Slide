@@ -620,7 +620,7 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     }
 
     const monitorRelevantChanged = credentialsChanged
-      || overrides.hasOverrideChange
+      || overrides.hostOrPortChanged
       || identityActuallyChanged
       || usernameActuallyChanged;
 
@@ -902,7 +902,7 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     }
 
     const monitorRelevantChanged = credentialsChanged
-      || overrides.hasOverrideChange
+      || overrides.hostOrPortChanged
       || ['host', 'port', 'os_type', 'credential_type', 'credential_username'].some((key) =>
         Object.prototype.hasOwnProperty.call(stripped, key),
       );
@@ -1050,7 +1050,7 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     }
 
     const monitorRelevantChanged = credentialsChanged
-      || overrides.hasOverrideChange
+      || overrides.hostOrPortChanged
       || ['host', 'snmpPort', 'snmp_port', 'vendor'].some((key) =>
         Object.prototype.hasOwnProperty.call(stripped, key),
       );

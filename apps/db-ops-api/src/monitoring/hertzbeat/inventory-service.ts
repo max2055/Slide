@@ -33,6 +33,7 @@ import {
   buildServerMonitorParams,
   databaseTypeForApp,
   DEFAULT_COLLECTION_INTERVAL,
+  DEFAULT_ONLY_MONITOR_PARAM_FIELDS,
   extractAdoptableMonitorInfo,
   formatMonitorInstance,
   isAllowedHertzBeatApp,
@@ -358,12 +359,14 @@ export class ManagedInventoryService {
     kind: HertzBeatResourceKind,
     id: number,
     overrides: MonitorOverrideInput,
+    options: { includeInterval?: boolean } = {},
   ): Promise<void> {
     if (!overrides.hasOverrideChange) return;
+    const includeInterval = options.includeInterval !== false;
     const table = tableForKind(kind);
     const sets: string[] = [];
     const values: Array<string | number | null> = [];
-    if (overrides.collectionInterval !== undefined) {
+    if (includeInterval && overrides.collectionInterval !== undefined) {
       sets.push('hertzbeat_collection_interval = ?');
       values.push(overrides.collectionInterval);
     }
@@ -508,10 +511,10 @@ export class ManagedInventoryService {
     monitorId: number,
     effectiveHost: string,
     effectivePort: number,
-    interval: number,
     desiredParams: HertzBeatMonitorParam[],
     updateSecrets: boolean,
     clearFields?: ReadonlySet<string>,
+    preserveExistingFields?: ReadonlySet<string>,
   ): Promise<SyncOutcome> {
     const failCode = (code: string) =>
       updateSecrets && !code.startsWith('CREDENTIAL_') ? `CREDENTIAL_${code}`.slice(0, 64) : code;
@@ -536,14 +539,18 @@ export class ManagedInventoryService {
       await this.setSyncColumns(pool, kind, id, { syncStatus: 'sync_failed', lastError: code, expectedMonitorId: monitorId });
       return { synced: false, syncStatus: 'sync_failed', monitorId, warning: code };
     }
-    const mergedParams = mergeMonitorParams(detail.params, desiredParams, { updateSecrets, clearFields })
-      .map((param) => (param.monitorId === undefined ? { ...param, monitorId } : param));
+    const mergedParams = mergeMonitorParams(detail.params, desiredParams, {
+      updateSecrets,
+      clearFields,
+      preserveExistingFields,
+    }).map((param) => (param.monitorId === undefined ? { ...param, monitorId } : param));
     const instanceChanged = detail.monitor.instance !== instance;
+    // Schedule (intervals / scheduleType / cronExpression) is owned by HertzBeat once bound;
+    // preserve detail.monitor schedule fields verbatim instead of overwriting from Slide.
     const updated = await client.updateMonitor({
       monitor: {
         ...detail.monitor,
         instance,
-        intervals: interval,
         labels: detail.monitor.labels ?? {},
         annotations: detail.monitor.annotations ?? {},
       },
@@ -645,15 +652,22 @@ export class ManagedInventoryService {
               throw err;
             }
           }
-          await this.persistOverrides(pool, 'instance', id, opts.overrides);
+          await this.persistOverrides(pool, 'instance', id, opts.overrides, { includeInterval: currentMonitorId === null });
           if (opts.overrides.monitorHost !== undefined) effectiveHost = opts.overrides.monitorHost || inst.host;
           if (opts.overrides.monitorPort !== undefined) effectivePort = opts.overrides.monitorPort ?? inst.port;
-          if (opts.overrides.collectionInterval !== undefined) effectiveInterval = opts.overrides.collectionInterval;
+          if (currentMonitorId === null && opts.overrides.collectionInterval !== undefined) {
+            effectiveInterval = opts.overrides.collectionInterval;
+          }
         }
         if (status === 'none' || (!currentMonitorId && !inst.hertzbeat_owner_key)) {
           return { synced: false, syncStatus: 'none' };
         }
-        const relevant = Boolean(opts.monitorRelevantChanged || opts.credentialsChanged || opts.overrides?.hasOverrideChange);
+        const relevant = Boolean(
+          opts.monitorRelevantChanged
+          || opts.credentialsChanged
+          || opts.overrides?.hostOrPortChanged
+          || (currentMonitorId === null && opts.overrides?.hasOverrideChange),
+        );
         if (!relevant) return { synced: false, syncStatus: status, monitorId: currentMonitorId };
         if (!runtime) return { synced: false, syncStatus: status, monitorId: currentMonitorId, warning: 'HERTZBEAT_DISABLED' };
         const persistedMonitorHost = opts.overrides?.monitorHost !== undefined ? opts.overrides.monitorHost : inst.hertzbeat_monitor_host;
@@ -699,10 +713,14 @@ export class ManagedInventoryService {
             fullBuilt.value.params,
           );
         }
+        const preserveFields = built.value.app === 'postgresql' && !(inst.database_name ?? '').trim()
+          ? new Set([...DEFAULT_ONLY_MONITOR_PARAM_FIELDS, 'database'])
+          : undefined;
         return this.pushUpdateExisting(
           pool, runtime.client, 'instance', id, currentMonitorId,
-          effectiveHost, effectivePort, effectiveInterval,
+          effectiveHost, effectivePort,
           built.value.params, Boolean(opts.credentialsChanged && dbSecret),
+          undefined, preserveFields,
         );
       });
       if (outcome !== 'retry') return outcome;
@@ -798,15 +816,22 @@ export class ManagedInventoryService {
               throw err;
             }
           }
-          await this.persistOverrides(pool, 'server', id, opts.overrides);
+          await this.persistOverrides(pool, 'server', id, opts.overrides, { includeInterval: currentMonitorId === null });
           if (opts.overrides.monitorHost !== undefined) effectiveHost = opts.overrides.monitorHost || srv.host;
           if (opts.overrides.monitorPort !== undefined) effectivePort = opts.overrides.monitorPort ?? srv.port;
-          if (opts.overrides.collectionInterval !== undefined) effectiveInterval = opts.overrides.collectionInterval;
+          if (currentMonitorId === null && opts.overrides.collectionInterval !== undefined) {
+            effectiveInterval = opts.overrides.collectionInterval;
+          }
         }
         if (status === 'none' || (!currentMonitorId && !srv.hertzbeat_owner_key)) {
           return { synced: false, syncStatus: 'none' };
         }
-        const relevant = Boolean(opts.monitorRelevantChanged || opts.credentialsChanged || opts.overrides?.hasOverrideChange);
+        const relevant = Boolean(
+          opts.monitorRelevantChanged
+          || opts.credentialsChanged
+          || opts.overrides?.hostOrPortChanged
+          || (currentMonitorId === null && opts.overrides?.hasOverrideChange),
+        );
         if (!relevant) return { synced: false, syncStatus: status, monitorId: currentMonitorId };
         if (!runtime) return { synced: false, syncStatus: status, monitorId: currentMonitorId, warning: 'HERTZBEAT_DISABLED' };
         const persistedMonitorHost = opts.overrides?.monitorHost !== undefined ? opts.overrides.monitorHost : srv.hertzbeat_monitor_host;
@@ -854,7 +879,7 @@ export class ManagedInventoryService {
         }
         return this.pushUpdateExisting(
           pool, runtime.client, 'server', id, currentMonitorId,
-          effectiveHost, effectivePort, effectiveInterval,
+          effectiveHost, effectivePort,
           built.value.params, Boolean(opts.credentialsChanged && srvSecret),
         );
       });
@@ -949,15 +974,22 @@ export class ManagedInventoryService {
               throw err;
             }
           }
-          await this.persistOverrides(pool, 'network-device', id, opts.overrides);
+          await this.persistOverrides(pool, 'network-device', id, opts.overrides, { includeInterval: currentMonitorId === null });
           if (opts.overrides.monitorHost !== undefined) effectiveHost = opts.overrides.monitorHost || row.host;
           if (opts.overrides.monitorPort !== undefined) effectivePort = opts.overrides.monitorPort ?? Number(row.snmp_port);
-          if (opts.overrides.collectionInterval !== undefined) effectiveInterval = opts.overrides.collectionInterval;
+          if (currentMonitorId === null && opts.overrides.collectionInterval !== undefined) {
+            effectiveInterval = opts.overrides.collectionInterval;
+          }
         }
         if (status === 'none' || (!currentMonitorId && !row.hertzbeat_owner_key)) {
           return { synced: false, syncStatus: 'none' };
         }
-        const relevant = Boolean(opts.monitorRelevantChanged || opts.credentialsChanged || opts.overrides?.hasOverrideChange);
+        const relevant = Boolean(
+          opts.monitorRelevantChanged
+          || opts.credentialsChanged
+          || opts.overrides?.hostOrPortChanged
+          || (currentMonitorId === null && opts.overrides?.hasOverrideChange),
+        );
         if (!relevant) return { synced: false, syncStatus: status, monitorId: currentMonitorId };
         if (!runtime) return { synced: false, syncStatus: status, monitorId: currentMonitorId, warning: 'HERTZBEAT_DISABLED' };
         const persistedMonitorHost = opts.overrides?.monitorHost !== undefined ? opts.overrides.monitorHost : row.hertzbeat_monitor_host;
@@ -994,14 +1026,14 @@ export class ManagedInventoryService {
           }
           return this.pushUpdateExisting(
             pool, runtime.client, 'network-device', id, currentMonitorId,
-            effectiveHost, effectivePort, effectiveInterval,
+            effectiveHost, effectivePort,
             built.value.params, Boolean(opts.credentialsChanged),
             opts.credentialsChanged ? SNMP_CREDENTIAL_PARAM_FIELDS : undefined,
           );
         }
         return this.pushUpdateExisting(
           pool, runtime.client, 'network-device', id, currentMonitorId,
-          effectiveHost, effectivePort, effectiveInterval,
+          effectiveHost, effectivePort,
           [
             { field: 'host', type: 1, paramValue: unbracketHost(effectiveHost) },
             { field: 'port', type: 0, paramValue: String(effectivePort) },
@@ -1705,6 +1737,15 @@ export class ManagedInventoryService {
         let resourceId: number;
         let finalSlideHost = slideHost;
         let finalSlidePort = slidePort;
+        // hertzbeat_collection_interval is NOT NULL in MySQL and is never written back on
+        // update (schedule is owned by HertzBeat). Store remote interval without [30, 3600]
+        // clamping when within DTO bounds, or DEFAULT_COLLECTION_INTERVAL for cron/out-of-range.
+        const storedFallbackInterval = info.scheduleType === 'interval'
+          && info.intervals !== null
+          && info.intervals >= 1
+          && info.intervals <= 86_400
+          ? info.intervals
+          : DEFAULT_COLLECTION_INTERVAL;
 
         if (input.mode === 'create') {
           const monitorHost = info.host !== slideHost ? info.host : null;
@@ -1736,7 +1777,7 @@ export class ManagedInventoryService {
                       hertzbeat_owner_key = NULL, hertzbeat_monitor_host = ?, hertzbeat_monitor_port = ?,
                       hertzbeat_collection_interval = ?, hertzbeat_bound_at_ms = 1, hertzbeat_last_error = NULL
                 WHERE id = ?`,
-              [info.monitorId, info.app, monitorHost, monitorPort, info.intervals, resourceId],
+              [info.monitorId, info.app, monitorHost, monitorPort, storedFallbackInterval, resourceId],
             );
             if (!hasUnrestrictedInstanceAccess(actor)) {
               await conn.execute(
@@ -1754,7 +1795,7 @@ export class ManagedInventoryService {
                   hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval, hertzbeat_bound_at_ms)
                VALUES (?, ?, ?, ?, 'password', '', 1, ?, ?, ?, 'synced', NULL, ?, ?, ?, 1)`,
               [slideHost, slidePort, (input.label?.trim() || name).slice(0, 128), osType, input.environment ?? null,
-                info.monitorId, info.app, monitorHost, monitorPort, info.intervals],
+                info.monitorId, info.app, monitorHost, monitorPort, storedFallbackInterval],
             ) as [{ insertId: number }, unknown];
             resourceId = Number(res.insertId);
           } else {
@@ -1765,7 +1806,7 @@ export class ManagedInventoryService {
                   hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval, hertzbeat_bound_at_ms)
                VALUES (?, ?, ?, ?, ?, ?, 22, 1, ?, ?, 'synced', NULL, ?, ?, ?, 1)`,
               [name, input.label?.trim().slice(0, 128) || null, slideHost, input.site?.trim().slice(0, 128) || null, vendor!, slidePort,
-                info.monitorId, info.app, monitorHost, monitorPort, info.intervals],
+                info.monitorId, info.app, monitorHost, monitorPort, storedFallbackInterval],
             ) as [{ insertId: number }, unknown];
             resourceId = Number(res.insertId);
           }
@@ -1818,7 +1859,7 @@ export class ManagedInventoryService {
                     hertzbeat_owner_key = NULL, hertzbeat_monitor_host = ?, hertzbeat_monitor_port = ?,
                     hertzbeat_collection_interval = ?, hertzbeat_bound_at_ms = 1, hertzbeat_last_error = NULL
               WHERE id = ?`,
-            [info.monitorId, info.app, monitorHost, monitorPort, info.intervals, resourceId],
+            [info.monitorId, info.app, monitorHost, monitorPort, storedFallbackInterval, resourceId],
           );
         }
 
@@ -1973,9 +2014,13 @@ export class ManagedInventoryService {
       await this.validateMonitorHost(kind, row.hertzbeat_monitor_host, effectivePort, runtime.allowedMonitorHosts, row.db_type);
       const freshOwner = randomUUID();
       await this.setSyncColumns(pool, kind, id, { monitorId: null, ownerKey: freshOwner, syncStatus: 'creating', lastError: null });
+      const rawRebuildInterval = Number(row.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL);
+      const rebuildInterval = Number.isInteger(rawRebuildInterval) && rawRebuildInterval >= 10 && rawRebuildInterval <= 86_400
+        ? rawRebuildInterval
+        : DEFAULT_COLLECTION_INTERVAL;
       return this.pushCreateOrDedup(
         pool, runtime.client, kind, id, label, freshOwner, built.value.app,
-        effectiveHost, effectivePort, Number(row.hertzbeat_collection_interval ?? DEFAULT_COLLECTION_INTERVAL),
+        effectiveHost, effectivePort, rebuildInterval,
         built.value.params,
       );
     });

@@ -1004,10 +1004,11 @@ export class InstancesPage extends LitElement {
 
   private _editInstance(inst: DatabaseInstance) {
     const hb = inst.hertzbeat as HertzBeatResourceSummary | undefined;
-    this.monitorInterval = String(hb?.collectionInterval ?? 60);
+    const bound = isHertzBeatBound(hb);
+    this.monitorInterval = bound ? '60' : String(hb?.collectionInterval ?? 60);
     this.monitorHost = hb?.monitorHost ?? '';
     this.monitorPort = hb?.monitorPort ? String(hb.monitorPort) : '';
-    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60');
+    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || (!bound && this.monitorInterval !== '60'));
     this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     this.hostRelationRequestVersion += 1;
     this.editingInstance = inst;
@@ -1145,7 +1146,9 @@ export class InstancesPage extends LitElement {
       control?.focus();
       return;
     }
-    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort, this.monitorHost);
+    const editingHb = this.editingInstance?.hertzbeat as HertzBeatResourceSummary | undefined;
+    const bound = isEdit && isHertzBeatBound(editingHb);
+    const overrideError = validateMonitorOverrides(bound ? '60' : this.monitorInterval, this.monitorPort, this.monitorHost);
     if (overrideError) {
       this.saveError = overrideError;
       return;
@@ -1157,8 +1160,6 @@ export class InstancesPage extends LitElement {
       return;
     }
 
-    const editingHb = this.editingInstance?.hertzbeat as HertzBeatResourceSummary | undefined;
-    const bound = isEdit && isHertzBeatBound(editingHb);
     const formData: Record<string, unknown> = { ...this.formData };
     if (isEdit) {
       if (bound) {
@@ -1173,8 +1174,8 @@ export class InstancesPage extends LitElement {
     }
     appendMonitorOverrides(
       formData,
-      { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort },
-      this.initialMonitorOverrides,
+      { interval: bound ? '60' : this.monitorInterval, host: this.monitorHost, port: this.monitorPort },
+      bound ? { ...this.initialMonitorOverrides, interval: '60' } : this.initialMonitorOverrides,
       isEdit,
     );
     const instanceHosts = (this.instanceHosts ?? []).map((host) => ({ ...host }));
@@ -1438,10 +1439,16 @@ export class InstancesPage extends LitElement {
         <details class="advanced-monitor" ?open=${this.advancedMonitorOpen} @toggle=${(e: Event) => { this.advancedMonitorOpen = (e.target as HTMLDetailsElement).open; }}>
           <summary>高级监控选项</summary>
           <div class="form-row">
-            <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}>
-              <input class="form-input" aria-label="采集周期（秒）" type="number" min="30" max="3600" .value=${this.monitorInterval}
-                .disabled=${baseFieldsLocked} @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; this.saveError = ''; }} />
-            </app-form-field>
+            ${bound ? html`
+              <p class="monitor-note" role="note" data-schedule-ownership="hertzbeat">
+                采集周期、Cron 调度及采集器高级参数（如超时、SSH 隧道、自定义 JDBC URL）由 HertzBeat 统一管理，Slide 保存时不会覆盖；如需调整请前往详情页「实时监控数据」跳转至 HertzBeat 原生页面修改。
+              </p>
+            ` : html`
+              <app-form-field label="初始采集周期（秒）" hint="仅首次创建监控任务时写入（30–3600 秒，默认 60 秒）；绑定后请在 HertzBeat 中调整" .inline=${true}>
+                <input class="form-input" aria-label="采集周期（秒）" type="number" min="30" max="3600" .value=${this.monitorInterval}
+                  .disabled=${baseFieldsLocked} @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; this.saveError = ''; }} />
+              </app-form-field>
+            `}
             <app-form-field label="采集主机覆盖（可选）" hint="仅当 HertzBeat 需经不同地址采集时填写（如 host.docker.internal），留空沿用上方主机" .inline=${true}>
               <input class="form-input" aria-label="采集主机覆盖" type="text" .value=${this.monitorHost} placeholder="留空沿用主机地址"
                 .disabled=${baseFieldsLocked} @input=${(e: Event) => { this.monitorHost = (e.target as HTMLInputElement).value; this.saveError = ''; }} />

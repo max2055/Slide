@@ -41,6 +41,17 @@ export const SNMP_CREDENTIAL_PARAM_FIELDS: ReadonlySet<string> = new Set([
   'privPassphrase',
 ]);
 
+// Collector tuning defaults populated on create but not editable in Slide UI.
+// On update of an existing monitor, preserve any remote row verbatim and only backfill when missing.
+export const DEFAULT_ONLY_MONITOR_PARAM_FIELDS: ReadonlySet<string> = new Set([
+  'timeout',
+  'enableSshTunnel',
+  'sshShareConnection',
+  'reuseConnection',
+  'useProxy',
+  'contextName',
+]);
+
 export type CatalogMetricApp = 'mysql' | 'postgresql' | 'oracle' | 'dm' | 'linux' | 'huawei_switch' | 'snmp_if_mib';
 
 export function catalogApp(app: HertzBeatMetricApp): CatalogMetricApp {
@@ -312,18 +323,96 @@ export function buildNetworkMonitorParams(input: NetworkProfileInput): BuildPara
   return { supported: false, reason: 'SNMP_CREDENTIAL_REQUIRED' };
 }
 
+const SLASH_JDBC_URL_PATTERN = /^(jdbc:(?:mysql|postgresql|dm|mariadb):\/\/)(\[[^\]]+\]|[^/?#,@:;]+)(?::(\d+))?([/?;].*)?$/iu;
+const ORACLE_SERVICE_JDBC_URL_PATTERN = /^(jdbc:oracle:thin:@\/\/)(\[[^\]]+\]|[^/?#,@:;]+)(?::(\d+))?([/?;].*)?$/iu;
+const ORACLE_COLON_JDBC_URL_PATTERN = /^(jdbc:oracle:thin:@)(\[[^\]]+\]|[^/?#,@:;()]+):(\d+)([:/][^/?#,@:;()]+)([?].*)?$/iu;
+
+function formatJdbcUrlHost(host: string): string {
+  const bare = unbracketHost(host.trim());
+  return bare.includes(':') ? `[${bare}]` : bare;
+}
+
+function replaceSlashJdbcDatabase(
+  rest: string,
+  previousDatabase: string | null | undefined,
+  nextDatabase: string | null | undefined,
+): string {
+  if (!previousDatabase || !nextDatabase || previousDatabase === nextDatabase) return rest;
+  const prefix = `/${previousDatabase}`;
+  if (!rest.startsWith(prefix)) return rest;
+  const boundary = rest[prefix.length];
+  if (boundary !== undefined && boundary !== '?' && boundary !== ';') return rest;
+  return `/${nextDatabase}${rest.slice(prefix.length)}`;
+}
+
+/**
+ * Rewrites ONLY the host (and port / database when changed) of a single-host JDBC URL while
+ * preserving custom query parameters (SSL/TLS, timezone, timeouts, etc.) and Oracle SID vs
+ * Service Name format. Returns null for exotic URLs (embedded credentials, multi-host, TNS
+ * descriptors) so callers preserve the remote value rather than corrupting it.
+ */
+export function rewriteJdbcUrlTarget(
+  existingUrl: string,
+  nextTarget: { host: string | null; port: string | null; database?: string | null },
+  previousTarget?: { host?: string | null; port?: string | null; database?: string | null; portChanged?: boolean },
+): string | null {
+  const trimmed = existingUrl.trim();
+  if (!trimmed || !nextTarget.host) return null;
+  const formattedHost = formatJdbcUrlHost(nextTarget.host);
+  const nextPort = nextTarget.port?.trim() || null;
+
+  const slashMatch = SLASH_JDBC_URL_PATTERN.exec(trimmed) ?? ORACLE_SERVICE_JDBC_URL_PATTERN.exec(trimmed);
+  if (slashMatch) {
+    const [, prefix, , existingPort, rawRest = ''] = slashMatch;
+    const portSuffix = existingPort || previousTarget?.portChanged
+      ? (nextPort ? `:${nextPort}` : existingPort ? `:${existingPort}` : '')
+      : '';
+    const updatedRest = replaceSlashJdbcDatabase(rawRest, previousTarget?.database, nextTarget.database);
+    return `${prefix}${formattedHost}${portSuffix}${updatedRest}`;
+  }
+
+  const oracleColonMatch = ORACLE_COLON_JDBC_URL_PATTERN.exec(trimmed);
+  if (oracleColonMatch) {
+    const [, prefix, , existingPort, dbPart, query = ''] = oracleColonMatch;
+    const effectivePort = nextPort || existingPort;
+    let updatedDbPart = dbPart;
+    if (
+      nextTarget.database
+      && previousTarget?.database
+      && nextTarget.database !== previousTarget.database
+      && dbPart.slice(1) === previousTarget.database
+    ) {
+      updatedDbPart = `${dbPart[0]}${nextTarget.database}`;
+    }
+    return `${prefix}${formattedHost}:${effectivePort}${updatedDbPart}${query}`;
+  }
+
+  return null;
+}
+
+export interface MergeMonitorParamsOptions {
+  updateSecrets: boolean;
+  clearFields?: ReadonlySet<string>;
+  preserveExistingFields?: ReadonlySet<string>;
+}
+
 /**
  * Merges desired monitor params onto existing GET /api/monitor/:id params while:
  * 1. Preserving existing param.id / monitorId / type metadata (omitting id hits UK_HZB_PARAM_MONITOR_FIELD_INDEX_1).
  * 2. Omitting untouched type=2 secrets (password) so we never send '' or '******'.
  * 3. Preserving untouched type=1 plaintext secrets (community, authPassphrase, privPassphrase),
  *    including already-null rows so active PUT jobs substitute null instead of raw ^_^field^_^ placeholders.
+ * 4. Preserving HertzBeat-side collector tuning params (timeout, enableSshTunnel, sshShareConnection,
+ *    reuseConnection, useProxy, contextName) when already present remotely, only backfilling defaults when missing.
+ * 5. Preserving custom JDBC `url` verbatim when target host/port/database did not change, and updating
+ *    only host/port (preserving SSL/TLS query params & Oracle SID format) when the collection target changes.
  */
 export function mergeMonitorParams(
   existingParams: readonly HertzBeatMonitorParam[],
   desiredParams: readonly HertzBeatMonitorParam[],
-  options: { updateSecrets: boolean; clearFields?: ReadonlySet<string> },
+  options: MergeMonitorParamsOptions,
 ): HertzBeatMonitorParam[] {
+  const preserveFields = options.preserveExistingFields ?? DEFAULT_ONLY_MONITOR_PARAM_FIELDS;
   const existingByField = new Map<string, HertzBeatMonitorParam>();
   for (const param of existingParams) {
     if (typeof param.field === 'string') existingByField.set(param.field, param);
@@ -332,6 +421,19 @@ export function mergeMonitorParams(
   for (const param of desiredParams) {
     desiredByField.set(param.field, param);
   }
+
+  const normHost = (v: string | null | undefined) => (typeof v === 'string' && v.trim() ? unbracketHost(v.trim()) : null);
+  const normTrim = (v: string | null | undefined) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const prevHost = normHost(existingByField.get('host')?.paramValue);
+  const nextHost = normHost(desiredByField.get('host')?.paramValue);
+  const prevPort = normTrim(existingByField.get('port')?.paramValue);
+  const nextPort = normTrim(desiredByField.get('port')?.paramValue);
+  const prevDb = normTrim(existingByField.get('database')?.paramValue);
+  const nextDb = normTrim(desiredByField.get('database')?.paramValue);
+  const hostChanged = nextHost !== null && nextHost !== prevHost;
+  const portChanged = nextPort !== null && nextPort !== prevPort;
+  const databaseChanged = !preserveFields.has('database') && nextDb !== null && prevDb !== null && nextDb !== prevDb;
+  const targetChanged = hostChanged || portChanged || databaseChanged;
 
   const merged: HertzBeatMonitorParam[] = [];
   const handled = new Set<string>();
@@ -376,6 +478,43 @@ export function mergeMonitorParams(
       continue;
     }
 
+    if (field === 'url') {
+      if (!targetChanged || typeof existing.paramValue !== 'string' || !existing.paramValue.trim()) {
+        merged.push({ ...existing });
+      } else {
+        const rewritten = rewriteJdbcUrlTarget(
+          existing.paramValue,
+          {
+            host: nextHost ?? prevHost,
+            port: nextPort ?? prevPort,
+            database: databaseChanged ? nextDb : undefined,
+          },
+          { host: prevHost, port: prevPort, database: prevDb, portChanged },
+        );
+        if (rewritten !== null) {
+          merged.push({ ...existing, paramValue: rewritten, type: existing.type ?? desired?.type ?? 1 });
+        } else {
+          merged.push({ ...existing });
+        }
+      }
+      continue;
+    }
+
+    if (preserveFields.has(field)) {
+      if (existing.paramValue !== undefined) {
+        merged.push({ ...existing });
+      } else if (desired) {
+        merged.push({
+          ...existing,
+          paramValue: desired.paramValue,
+          type: existing.type ?? desired.type ?? 1,
+        });
+      } else {
+        merged.push({ ...existing });
+      }
+      continue;
+    }
+
     if (desired) {
       merged.push({
         ...existing,
@@ -411,7 +550,9 @@ export interface AdoptableMonitorInfo {
   host: string;
   port: number;
   database: string | null;
-  intervals: number;
+  scheduleType: string;
+  intervals: number | null;
+  cronExpression: string | null;
   status: number;
 }
 
@@ -430,10 +571,20 @@ export function extractAdoptableMonitorInfo(detail: HertzBeatMonitorDetail): Ado
   const port = Number(portRaw);
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
   const database = paramMap.get('database') || null;
-  const rawInterval = typeof monitor.intervals === 'number' && Number.isInteger(monitor.intervals)
+  const scheduleType = typeof monitor.scheduleType === 'string' && monitor.scheduleType.trim()
+    ? monitor.scheduleType.trim()
+    : 'interval';
+  const intervals = scheduleType === 'interval'
+    && typeof monitor.intervals === 'number'
+    && Number.isSafeInteger(monitor.intervals)
+    && monitor.intervals > 0
     ? monitor.intervals
-    : DEFAULT_COLLECTION_INTERVAL;
-  const intervals = Math.min(MAX_COLLECTION_INTERVAL, Math.max(MIN_COLLECTION_INTERVAL, rawInterval));
+    : null;
+  const cronExpression = scheduleType !== 'interval'
+    && typeof monitor.cronExpression === 'string'
+    && monitor.cronExpression.trim()
+    ? monitor.cronExpression.trim()
+    : null;
   const instance = typeof monitor.instance === 'string' && monitor.instance.trim()
     ? monitor.instance.trim()
     : formatMonitorInstance(host, port);
@@ -446,7 +597,9 @@ export function extractAdoptableMonitorInfo(detail: HertzBeatMonitorDetail): Ado
     host: unbracketHost(host),
     port,
     database,
+    scheduleType,
     intervals,
+    cronExpression,
     status: typeof monitor.status === 'number' ? monitor.status : 0,
   };
 }

@@ -83,7 +83,9 @@ describe('instances-page HertzBeat v3 integration', () => {
     // Username and credential input stay visible on edit (no dual-form hiding)
     expect(page.shadowRoot.querySelector('input[name="username"]')).not.toBeNull();
     expect(page.shadowRoot.querySelector('input[aria-label="密码"]')).not.toBeNull();
-    expect(page.shadowRoot.querySelector('input[aria-label="采集周期（秒）"]').value).toBe('120');
+    // Schedule is owned by HertzBeat on bound instances: no editable collection interval input (#1265)
+    expect(page.shadowRoot.querySelector('input[aria-label="采集周期（秒）"]')).toBeNull();
+    expect(page.shadowRoot.querySelector('[data-schedule-ownership="hertzbeat"]')?.textContent).toContain('HertzBeat');
     expect(page.shadowRoot.querySelector('input[aria-label="采集主机覆盖"]').value).toBe('host.docker.internal');
     expect(page.shadowRoot.textContent).toContain('未实机验证');
 
@@ -182,7 +184,7 @@ describe('instances-page HertzBeat v3 integration', () => {
     expect(formatHertzBeatSyncError('HERTZBEAT_ALERT_RULE_CONFIG_INVALID')).toContain('JSON');
   });
 
-  it('omits locked identity fields on bound instance edit while supporting consecutive interval, name, and monitor-override edits (#1254)', async () => {
+  it('omits locked identity fields and collection interval on bound instance edit while supporting consecutive name and monitor-override edits (#1254, #1265)', async () => {
     let current = {
       ...boundMysql,
       id: 88,
@@ -213,7 +215,6 @@ describe('instances-page HertzBeat v3 integration', () => {
           ...(typeof body.description === 'string' ? { description: body.description } : {}),
           hertzbeat: {
             ...current.hertzbeat,
-            ...(typeof body.hertzbeat_collection_interval === 'number' ? { collectionInterval: body.hertzbeat_collection_interval } : {}),
             ...(Object.prototype.hasOwnProperty.call(body, 'hertzbeat_monitor_host') ? { monitorHost: body.hertzbeat_monitor_host as string | null } : {}),
             ...(Object.prototype.hasOwnProperty.call(body, 'hertzbeat_monitor_port') ? { monitorPort: body.hertzbeat_monitor_port as number | null } : {}),
           },
@@ -227,48 +228,31 @@ describe('instances-page HertzBeat v3 integration', () => {
     document.body.append(page);
     await settle(page);
 
-    // Consecutive edit 1: change collection_interval 3600 -> 3000
+    // Consecutive edit 1: bound form has no editable interval input and never sends hertzbeat_collection_interval
     page._editInstance(current);
     await settle(page);
-    const intervalInput = page.shadowRoot.querySelector('input[aria-label="采集周期（秒）"]') as HTMLInputElement;
-    intervalInput.value = '3000';
-    intervalInput.dispatchEvent(new Event('input'));
+    expect(page.shadowRoot.querySelector('input[aria-label="采集周期（秒）"]')).toBeNull();
+    expect(page.shadowRoot.querySelector('[data-schedule-ownership="hertzbeat"]')?.textContent).toContain('HertzBeat');
+    page.monitorInterval = '3000'; // defensive check: even programmatic mutation is ignored for bound resources
+    page._updateForm('name', 'test-db-sync-renamed');
+    page._updateForm('description', 'renamed cleanly');
     await page._handleSubmit(true);
     await settle(page);
 
     expect(putPayloads[0]).toEqual({
-      name: 'test-db-sync',
+      name: 'test-db-sync-renamed',
       environment: 'production',
       username: 'monitor',
-      description: '',
-      hertzbeat_collection_interval: 3000,
+      description: 'renamed cleanly',
     });
+    expect(putPayloads[0]).not.toHaveProperty('hertzbeat_collection_interval');
     expect(putPayloads[0]).not.toHaveProperty('db_type');
     expect(putPayloads[0]).not.toHaveProperty('host');
     expect(putPayloads[0]).not.toHaveProperty('port');
     expect(putPayloads[0]).not.toHaveProperty('database_name');
     expect(putPayloads[0]).not.toHaveProperty('password');
 
-    // Consecutive edit 2: change only name and description
-    page._editInstance(current);
-    await settle(page);
-    page._updateForm('name', 'test-db-sync-renamed');
-    page._updateForm('description', 'renamed cleanly');
-    await page._handleSubmit(true);
-    await settle(page);
-
-    expect(putPayloads[1]).toEqual({
-      name: 'test-db-sync-renamed',
-      environment: 'production',
-      username: 'monitor',
-      description: 'renamed cleanly',
-    });
-    expect(putPayloads[1]).not.toHaveProperty('db_type');
-    expect(putPayloads[1]).not.toHaveProperty('host');
-    expect(putPayloads[1]).not.toHaveProperty('port');
-    expect(putPayloads[1]).not.toHaveProperty('database_name');
-
-    // Consecutive edit 3: update monitor host/port overrides and supply rotated password
+    // Consecutive edit 2: update monitor host/port overrides and supply rotated password
     const rotatedVal = ['rotated', 'pass', 'value'].join('-');
     page._editInstance(current);
     await settle(page);
@@ -278,7 +262,7 @@ describe('instances-page HertzBeat v3 integration', () => {
     await page._handleSubmit(true);
     await settle(page);
 
-    expect(putPayloads[2]).toEqual({
+    expect(putPayloads[1]).toEqual({
       name: 'test-db-sync-renamed',
       environment: 'production',
       username: 'monitor',
@@ -287,10 +271,11 @@ describe('instances-page HertzBeat v3 integration', () => {
       hertzbeat_monitor_host: 'host.docker.internal',
       hertzbeat_monitor_port: 13306,
     });
-    expect(putPayloads[2]).not.toHaveProperty('host');
-    expect(putPayloads[2]).not.toHaveProperty('port');
-    expect(putPayloads[2]).not.toHaveProperty('db_type');
-    expect(putPayloads[2]).not.toHaveProperty('database_name');
+    expect(putPayloads[1]).not.toHaveProperty('hertzbeat_collection_interval');
+    expect(putPayloads[1]).not.toHaveProperty('host');
+    expect(putPayloads[1]).not.toHaveProperty('port');
+    expect(putPayloads[1]).not.toHaveProperty('db_type');
+    expect(putPayloads[1]).not.toHaveProperty('database_name');
   });
 
   it('still submits identity fields when editing an unbound database instance (#1254)', async () => {
@@ -328,6 +313,11 @@ describe('instances-page HertzBeat v3 integration', () => {
     page._editInstance(unboundMysql);
     await settle(page);
     expect(page.shadowRoot.querySelector('input[aria-label="主机地址"]').disabled).toBe(false);
+    // Unbound edit retains editable initial interval input (#1265)
+    const unboundInterval = page.shadowRoot.querySelector('input[aria-label="采集周期（秒）"]') as HTMLInputElement;
+    expect(unboundInterval).not.toBeNull();
+    unboundInterval.value = '120';
+    unboundInterval.dispatchEvent(new Event('input'));
     page._updateForm('host', '192.0.2.210');
     page._updateForm('port', 3307);
     page._updateForm('database_name', 'orders');
@@ -340,6 +330,7 @@ describe('instances-page HertzBeat v3 integration', () => {
       host: '192.0.2.210',
       port: 3307,
       database_name: 'orders',
+      hertzbeat_collection_interval: 120,
     });
   });
 });

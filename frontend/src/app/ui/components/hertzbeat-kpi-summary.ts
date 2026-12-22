@@ -170,6 +170,11 @@ export class HertzbeatKpiSummary extends LitElement {
       font-size: var(--text-xs);
       color: var(--muted);
     }
+    .header-hint {
+      font-size: var(--text-xs);
+      color: var(--muted);
+      line-height: 1.4;
+    }
     .header-actions {
       display: flex;
       align-items: center;
@@ -585,15 +590,27 @@ export class HertzbeatKpiSummary extends LitElement {
     }
 
     const monitorId = this.monitor?.id ?? this.hertzbeat?.monitorId ?? null;
-    const interval = this.monitor?.intervalSeconds ?? this.hertzbeat?.collectionInterval ?? null;
+    const intervalSeconds = this.monitor?.intervalSeconds ?? null;
+    const cronExpression = this.monitor?.cronExpression?.trim() || null;
+    const scheduleLabel = intervalSeconds !== null
+      ? `采集周期 ${intervalSeconds}s`
+      : cronExpression
+        ? `Cron ${cronExpression}`
+        : this.monitor
+          ? '自定义调度（以 HertzBeat 为准）'
+          : '';
     const badge = this.monitor ? taskStatusBadge(this.monitor.status) : null;
     const latest = this.latestSampleTime;
     const meta = [
       monitorId !== null ? `任务 #${monitorId}` : '',
-      interval !== null ? `采集周期 ${interval}s` : this.monitor?.cronExpression ? `Cron ${this.monitor.cronExpression}` : '',
+      scheduleLabel,
       this.monitor?.instance ? `采集目标 ${this.monitor.instance}` : '',
       latest !== null ? `最近采样 ${formatMetricTimestamp(latest)}` : '',
     ].filter(Boolean);
+    const hasExternalLink = Boolean(this.externalMonitorTarget);
+    const scheduleHint = hasExternalLink
+      ? '采集周期、Cron 调度与高级采集参数由 HertzBeat 管理，可点击右侧「在 HertzBeat 中查看完整图表」前往调整'
+      : '采集周期、Cron 调度与高级采集参数由 HertzBeat 管理，请在 HertzBeat 原生界面调整';
 
     return html`
       <app-card>
@@ -605,6 +622,7 @@ export class HertzbeatKpiSummary extends LitElement {
               ${syncBadge ? html`<app-badge variant=${syncBadge.variant} title=${syncBadge.title}>${syncBadge.label}</app-badge>` : nothing}
             </div>
             ${meta.length ? html`<div class="header-meta">${meta.join(' · ')}</div>` : nothing}
+            ${monitorId !== null ? html`<div class="header-hint" data-schedule-hint="hertzbeat">${scheduleHint}</div>` : nothing}
           </div>
           ${this.renderSyncActions()}
         </div>

@@ -489,10 +489,11 @@ export class ServersPage extends LitElement {
     const request = ++this.editorRequest;
     this._editingId = server.id;
     this._editingServer = server;
-    this.monitorInterval = String(server.hertzbeat?.collectionInterval ?? 60);
+    const bound = isHertzBeatBound(server.hertzbeat);
+    this.monitorInterval = bound ? '60' : String(server.hertzbeat?.collectionInterval ?? 60);
     this.monitorHost = server.hertzbeat?.monitorHost ?? '';
     this.monitorPort = server.hertzbeat?.monitorPort ? String(server.hertzbeat.monitorPort) : '';
-    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60');
+    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || (!bound && this.monitorInterval !== '60'));
     this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     // Fetch detail to get credential_username (stripped from list response)
     let credentialUsername = "";
@@ -617,7 +618,9 @@ export class ServersPage extends LitElement {
       showToast("请输入SSH密码或私钥", "warning");
       return;
     }
-    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort, this.monitorHost);
+    const isEdit = this._editingId !== null;
+    const bound = isEdit && isHertzBeatBound(this._editingServer?.hertzbeat);
+    const overrideError = validateMonitorOverrides(bound ? '60' : this.monitorInterval, this.monitorPort, this.monitorHost);
     if (overrideError) {
       showToast(overrideError, "warning");
       return;
@@ -625,8 +628,6 @@ export class ServersPage extends LitElement {
 
     this._isSubmitting = true;
     try {
-      const isEdit = this._editingId !== null;
-      const bound = isEdit && isHertzBeatBound(this._editingServer?.hertzbeat);
       const url = isEdit ? `/api/servers/${this._editingId}` : "/api/servers";
       const body: Record<string, unknown> = {
         ...this._form,
@@ -650,8 +651,8 @@ export class ServersPage extends LitElement {
       }
       appendMonitorOverrides(
         body,
-        { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort },
-        this.initialMonitorOverrides,
+        { interval: bound ? '60' : this.monitorInterval, host: this.monitorHost, port: this.monitorPort },
+        bound ? { ...this.initialMonitorOverrides, interval: '60' } : this.initialMonitorOverrides,
         isEdit,
       );
 
@@ -1175,11 +1176,17 @@ export class ServersPage extends LitElement {
           <details class="advanced-monitor" ?open=${this.advancedMonitorOpen} @toggle=${(e: Event) => { this.advancedMonitorOpen = (e.target as HTMLDetailsElement).open; }}>
             <summary>高级监控选项</summary>
             <div class="form-grid">
-              <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}>
-                <input class="form-input" aria-label="采集周期（秒）" type="number" min="30" max="3600"
-                  .value=${this.monitorInterval} .disabled=${this._isSubmitting}
-                  @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; }} />
-              </app-form-field>
+              ${bound ? html`
+                <p class="monitor-note" role="note" data-schedule-ownership="hertzbeat">
+                  采集周期、Cron 调度及采集器高级参数（如超时、连接复用、代理设置）由 HertzBeat 统一管理，Slide 保存时不会覆盖；如需调整请前往详情页「实时监控数据」跳转至 HertzBeat 原生页面修改。
+                </p>
+              ` : html`
+                <app-form-field label="初始采集周期（秒）" hint="仅首次创建监控任务时写入（30–3600 秒，默认 60 秒）；绑定后请在 HertzBeat 中调整" .inline=${true}>
+                  <input class="form-input" aria-label="采集周期（秒）" type="number" min="30" max="3600"
+                    .value=${this.monitorInterval} .disabled=${this._isSubmitting}
+                    @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; }} />
+                </app-form-field>
+              `}
               <app-form-field label="采集主机覆盖（可选）" hint="仅当 HertzBeat 需经不同地址采集时填写（如 host.docker.internal）" .inline=${true}>
                 <input class="form-input" aria-label="采集主机覆盖" type="text" placeholder="留空沿用主机地址"
                   .value=${this.monitorHost} .disabled=${this._isSubmitting}

@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'mysql2/promise';
 import { auditLogManager } from '../../audit/audit-log.js';
 import type { ActorContext } from '../../auth/actor-context.js';
+import { instanceDatabaseService } from '../../instance-database-service.js';
 import { networkDeviceDatabaseService } from '../../network-devices/network-device-database-service.js';
+import { serverDatabaseService } from '../../server-database-service.js';
 import { AsyncKeyMutex, extractMonitorOverrides, InventoryActionError, ManagedInventoryService } from './inventory-service.js';
 
 const adminActor: ActorContext = {
@@ -350,7 +352,7 @@ describe('ManagedInventoryService', () => {
     expect(createMonitor).toHaveBeenCalledWith('huawei_switch', expect.objectContaining({ detected: false }), 'owner-4', expect.any(String));
 
     const updated = await (svc as any).pushUpdateExisting(
-      pool, client, 'network-device', 4, 77, '192.0.2.10', 161, 60,
+      pool, client, 'network-device', 4, 77, '192.0.2.10', 161,
       [
         { field: 'host', type: 1, paramValue: '192.0.2.10' },
         { field: 'username', type: 1, paramValue: 'snmp-v3-user' },
@@ -436,23 +438,448 @@ describe('ManagedInventoryService', () => {
         { monitorId: 77, field: 'community', type: 1, paramValue: 'dummy-comm-1' },
       ]));
 
-      // 2. Non-credential update (credentialsChanged: false): preserves community and already-null v3 passphrases.
+      // 2. Non-credential update (credentialsChanged: false, port override): preserves community and already-null v3 passphrases.
       credSpy.mockImplementation(async (_id, protocol) => (
         protocol === 'snmpv2c' ? { protocol: 'snmpv2c', username: '', community: 'should-not-replace' } : null
       ));
-      const intervalOutcome = await svc.syncNetworkDeviceUpdate(4, {
+      const portOutcome = await svc.syncNetworkDeviceUpdate(4, {
         credentialsChanged: false,
-        overrides: { collectionInterval: 120, hasOverrideChange: true, hostOrPortChanged: false },
+        overrides: { monitorPort: 1161, hasOverrideChange: true, hostOrPortChanged: true },
       });
-      expect(intervalOutcome).toMatchObject({ synced: true, syncStatus: 'synced', monitorId: 77 });
-      const intervalPayload = updateMonitor.mock.calls[1][0];
-      expect(intervalPayload.params).toEqual(expect.arrayContaining([
+      expect(portOutcome).toMatchObject({ synced: true, syncStatus: 'synced', monitorId: 77, bindingKeyRotated: true });
+      const portPayload = updateMonitor.mock.calls[1][0];
+      expect(portPayload.params).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: 2, monitorId: 77, field: 'port', type: 0, paramValue: '1161' }),
         expect.objectContaining({ id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: null }),
         expect.objectContaining({ id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: null }),
         expect.objectContaining({ monitorId: 77, field: 'community', type: 1, paramValue: 'dummy-comm-1' }),
       ]));
     } finally {
       credSpy.mockRestore();
+    }
+  });
+
+  it('preserves HertzBeat schedule (custom intervals & cron), collector tuning params, and custom JDBC URLs across updates (#1265)', async () => {
+    const pool = {
+      execute: vi.fn(async () => [{ affectedRows: 1 }, []]),
+    } as unknown as Pool;
+
+    // 1. Adopted MySQL with 300s interval, timeout=15000, SSH tunnel enabled, custom SSL JDBC URL
+    const mysqlRow: Record<string, any> = {
+      id: 10,
+      name: 'prod-mysql',
+      db_type: 'mysql',
+      host: '192.0.2.10',
+      port: 3306,
+      database_name: 'appdb',
+      username: 'mon',
+      lifecycle_state: 'available',
+      hertzbeat_monitor_id: 201,
+      hertzbeat_app: 'mysql',
+      hertzbeat_sync_status: 'synced',
+      hertzbeat_owner_key: null,
+      hertzbeat_collection_interval: 60,
+      hertzbeat_monitor_host: null,
+      hertzbeat_monitor_port: null,
+    };
+    const customMysqlUrl = 'jdbc:mysql://192.0.2.10:3306/appdb?useSSL=true&requireSSL=true&serverTimezone=UTC';
+    const mysqlRemoteDetail = {
+      monitor: {
+        id: 201,
+        app: 'mysql',
+        name: 'prod-mysql',
+        instance: '192.0.2.10:3306',
+        status: 1,
+        intervals: 300,
+        scheduleType: 'interval',
+        cronExpression: null as string | null,
+        labels: { env: 'prod' } as Record<string, string>,
+        annotations: {} as Record<string, string>,
+      },
+      params: [
+        { id: 1, monitorId: 201, field: 'host', type: 1, paramValue: '192.0.2.10' },
+        { id: 2, monitorId: 201, field: 'port', type: 0, paramValue: '3306' },
+        { id: 3, monitorId: 201, field: 'timeout', type: 0, paramValue: '15000' },
+        { id: 4, monitorId: 201, field: 'enableSshTunnel', type: 1, paramValue: 'true' },
+        { id: 5, monitorId: 201, field: 'sshShareConnection', type: 1, paramValue: 'true' },
+        { id: 6, monitorId: 201, field: 'database', type: 1, paramValue: 'appdb' },
+        { id: 7, monitorId: 201, field: 'url', type: 1, paramValue: customMysqlUrl },
+        { id: 8, monitorId: 201, field: 'username', type: 1, paramValue: 'mon' },
+        { id: 9, monitorId: 201, field: 'password', type: 2, paramValue: '******' },
+      ],
+    };
+    const getMonitor = vi.fn(async () => ({
+      kind: 'found' as const,
+      data: {
+        monitor: { ...mysqlRemoteDetail.monitor },
+        params: mysqlRemoteDetail.params.map((p) => ({ ...p })),
+      },
+    }));
+    const updateMonitor = vi.fn(async (_payload: any) => ({ kind: 'found' as const, data: true as const }));
+    const svc = new ManagedInventoryService({
+      resolve: async () => ({
+        mode: 'db',
+        sourceId: 'default',
+        allowedMonitorHosts: ['host.docker.internal'],
+        client: { getMonitor, updateMonitor },
+      } as never),
+      inspectConfigState: async () => 'enabled',
+    }, () => pool);
+
+    const getInstSpy = vi.spyOn(instanceDatabaseService, 'getInstanceById').mockImplementation(async () => ({ ...mysqlRow }) as any);
+    const getPwSpy = vi.spyOn(instanceDatabaseService, 'getInstancePassword').mockResolvedValue('rotated-db-val');
+    try {
+      // 1a. Password-only update preserves intervals=300, timeout=15000, SSH tunnel, and custom SSL URL verbatim.
+      const pwOutcome = await svc.syncInstanceUpdate(10, { credentialsChanged: true, monitorRelevantChanged: true });
+      expect(pwOutcome).toEqual({ synced: true, syncStatus: 'synced', monitorId: 201 });
+      const pwPayload = updateMonitor.mock.calls[0][0] as any;
+      expect(pwPayload.monitor).toMatchObject({
+        intervals: 300,
+        scheduleType: 'interval',
+        cronExpression: null,
+        instance: '192.0.2.10:3306',
+      });
+      const pwParams = new Map(pwPayload.params.map((p: any) => [p.field, p]));
+      expect(pwParams.get('timeout')).toMatchObject({ id: 3, paramValue: '15000' });
+      expect(pwParams.get('enableSshTunnel')).toMatchObject({ id: 4, paramValue: 'true' });
+      expect(pwParams.get('sshShareConnection')).toMatchObject({ id: 5, paramValue: 'true' });
+      expect(pwParams.get('url')).toMatchObject({ id: 7, paramValue: customMysqlUrl });
+      expect(pwParams.get('password')).toMatchObject({ id: 9, paramValue: 'rotated-db-val' });
+
+      // 1b. Monitor host/port override update preserves intervals=300 & tuning params while rewriting host:port in custom SSL URL.
+      const overrideOutcome = await svc.syncInstanceUpdate(10, {
+        credentialsChanged: false,
+        monitorRelevantChanged: true,
+        overrides: { monitorHost: 'host.docker.internal', monitorPort: 13306, hasOverrideChange: true, hostOrPortChanged: true },
+      });
+      expect(overrideOutcome).toEqual({ synced: true, syncStatus: 'synced', monitorId: 201, bindingKeyRotated: true });
+      const overridePayload = updateMonitor.mock.calls[1][0] as any;
+      expect(overridePayload.monitor).toMatchObject({
+        intervals: 300,
+        scheduleType: 'interval',
+        instance: 'host.docker.internal:13306',
+      });
+      const ovParams = new Map(overridePayload.params.map((p: any) => [p.field, p]));
+      expect(ovParams.get('host')).toMatchObject({ id: 1, paramValue: 'host.docker.internal' });
+      expect(ovParams.get('port')).toMatchObject({ id: 2, paramValue: '13306' });
+      expect(ovParams.get('timeout')).toMatchObject({ id: 3, paramValue: '15000' });
+      expect(ovParams.get('enableSshTunnel')).toMatchObject({ id: 4, paramValue: 'true' });
+      expect(ovParams.get('url')).toMatchObject({
+        id: 7,
+        paramValue: 'jdbc:mysql://host.docker.internal:13306/appdb?useSSL=true&requireSSL=true&serverTimezone=UTC',
+      });
+      expect(ovParams.get('password')).toBeUndefined();
+
+      // 1c. Legacy interval-only override on already-bound monitor is a safe no-op (no PUT, no local interval write).
+      updateMonitor.mockClear();
+      (pool.execute as any).mockClear();
+      const noopOutcome = await svc.syncInstanceUpdate(10, {
+        credentialsChanged: false,
+        monitorRelevantChanged: false,
+        overrides: { collectionInterval: 180, hasOverrideChange: true, hostOrPortChanged: false },
+      });
+      expect(noopOutcome).toEqual({ synced: false, syncStatus: 'synced', monitorId: 201 });
+      expect(updateMonitor).not.toHaveBeenCalled();
+      expect(pool.execute).not.toHaveBeenCalled();
+
+      // 2. Adopted Oracle with Cron schedule, reuseConnection=false, timeout=20000, and SID format URL
+      const oracleRow = {
+        ...mysqlRow,
+        id: 11,
+        name: 'prod-oracle',
+        db_type: 'oracle',
+        host: '192.0.2.20',
+        port: 1521,
+        database_name: 'ORCL',
+        hertzbeat_monitor_id: 202,
+        hertzbeat_app: 'oracle',
+      };
+      getInstSpy.mockImplementation(async () => ({ ...oracleRow }) as any);
+      getMonitor.mockResolvedValue({
+        kind: 'found' as const,
+        data: {
+          monitor: {
+            id: 202,
+            app: 'oracle',
+            name: 'prod-oracle',
+            instance: '192.0.2.20:1521',
+            status: 1,
+            intervals: 60,
+            scheduleType: 'cron',
+            cronExpression: '0 */5 * * * ?',
+            labels: {},
+            annotations: {},
+          },
+          params: [
+            { id: 1, monitorId: 202, field: 'host', type: 1, paramValue: '192.0.2.20' },
+            { id: 2, monitorId: 202, field: 'port', type: 0, paramValue: '1521' },
+            { id: 3, monitorId: 202, field: 'timeout', type: 0, paramValue: '20000' },
+            { id: 4, monitorId: 202, field: 'reuseConnection', type: 1, paramValue: 'false' },
+            { id: 5, monitorId: 202, field: 'database', type: 1, paramValue: 'ORCL' },
+            { id: 6, monitorId: 202, field: 'url', type: 1, paramValue: 'jdbc:oracle:thin:@192.0.2.20:1521:ORCL' },
+            { id: 7, monitorId: 202, field: 'username', type: 1, paramValue: 'mon' },
+            { id: 8, monitorId: 202, field: 'password', type: 2, paramValue: '******' },
+          ],
+        },
+      });
+      await svc.syncInstanceUpdate(11, { credentialsChanged: true, monitorRelevantChanged: true });
+      const oraPwPayload = updateMonitor.mock.calls[0][0] as any;
+      expect(oraPwPayload.monitor).toMatchObject({
+        scheduleType: 'cron',
+        cronExpression: '0 */5 * * * ?',
+        intervals: 60,
+      });
+      const oraPwParams = new Map(oraPwPayload.params.map((p: any) => [p.field, p]));
+      expect(oraPwParams.get('timeout')).toMatchObject({ id: 3, paramValue: '20000' });
+      expect(oraPwParams.get('reuseConnection')).toMatchObject({ id: 4, paramValue: 'false' });
+      expect(oraPwParams.get('url')).toMatchObject({ id: 6, paramValue: 'jdbc:oracle:thin:@192.0.2.20:1521:ORCL' });
+
+      await svc.syncInstanceUpdate(11, {
+        credentialsChanged: false,
+        monitorRelevantChanged: true,
+        overrides: { monitorHost: 'host.docker.internal', monitorPort: 11521, hasOverrideChange: true, hostOrPortChanged: true },
+      });
+      const oraMovePayload = updateMonitor.mock.calls[1][0] as any;
+      expect(oraMovePayload.monitor).toMatchObject({
+        scheduleType: 'cron',
+        cronExpression: '0 */5 * * * ?',
+        instance: 'host.docker.internal:11521',
+      });
+      expect(oraMovePayload.params.find((p: any) => p.field === 'url')).toMatchObject({
+        id: 6,
+        paramValue: 'jdbc:oracle:thin:@host.docker.internal:11521:ORCL',
+      });
+    } finally {
+      getInstSpy.mockRestore();
+      getPwSpy.mockRestore();
+    }
+
+    // 3. Server with custom 15s interval, useProxy=true, reuseConnection=false, missing timeout -> preserves existing & backfills missing
+    const srvGetSpy = vi.spyOn(serverDatabaseService, 'getServerById').mockResolvedValue({
+      id: 21,
+      host: '192.0.2.30',
+      port: 22,
+      label: 'srv-proxy',
+      os_type: 'rhel',
+      credential_type: 'password',
+      hertzbeat_monitor_id: 301,
+      hertzbeat_app: 'linux',
+      hertzbeat_sync_status: 'synced',
+      hertzbeat_owner_key: 'srv-owner',
+      hertzbeat_collection_interval: 60,
+      hertzbeat_monitor_host: null,
+      hertzbeat_monitor_port: null,
+    } as any);
+    const fixtureVal = 'fixture-srv-val';
+    const srvCredSpy = vi.spyOn(serverDatabaseService, 'getDecryptedCredentials').mockResolvedValue({
+      username: 'ops',
+      password: fixtureVal,
+      credentialType: 'password',
+    } as any);
+    updateMonitor.mockClear();
+    getMonitor.mockResolvedValue({
+      kind: 'found' as const,
+      data: {
+        monitor: {
+          id: 301, app: 'linux', name: 'srv-proxy', instance: '192.0.2.30:22',
+          status: 1, intervals: 15, scheduleType: 'interval', cronExpression: null, labels: {}, annotations: {},
+        },
+        params: [
+          { id: 1, monitorId: 301, field: 'host', type: 1, paramValue: '192.0.2.30' },
+          { id: 2, monitorId: 301, field: 'port', type: 0, paramValue: '22' },
+          { id: 3, monitorId: 301, field: 'reuseConnection', type: 1, paramValue: 'false' },
+          { id: 4, monitorId: 301, field: 'useProxy', type: 1, paramValue: 'true' },
+          { id: 5, monitorId: 301, field: 'username', type: 1, paramValue: 'ops' },
+          { id: 6, monitorId: 301, field: 'password', type: 2, paramValue: '******' },
+        ],
+      },
+    });
+    try {
+      const srvOutcome = await svc.syncServerUpdate(21, { credentialsChanged: true, monitorRelevantChanged: true });
+      expect(srvOutcome).toEqual({ synced: true, syncStatus: 'synced', monitorId: 301 });
+      const srvPayload = updateMonitor.mock.calls[0][0] as any;
+      expect(srvPayload.monitor).toMatchObject({ intervals: 15, scheduleType: 'interval' });
+      const srvParams = new Map(srvPayload.params.map((p: any) => [p.field, p]));
+      expect(srvParams.get('reuseConnection')).toMatchObject({ id: 3, paramValue: 'false' });
+      expect(srvParams.get('useProxy')).toMatchObject({ id: 4, paramValue: 'true' });
+      expect(srvParams.get('timeout')).toMatchObject({ monitorId: 301, paramValue: '6000' }); // backfilled when missing
+      expect(srvParams.get('password')).toMatchObject({ id: 6, paramValue: fixtureVal });
+    } finally {
+      srvGetSpy.mockRestore();
+      srvCredSpy.mockRestore();
+    }
+
+    // 4. Network device with custom 7200s interval & timeout=12000 preserves both on SNMP rotation
+    const netPool = {
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes('SELECT * FROM network_devices')) {
+          return [[{
+            id: 31,
+            name: 'sw-7200',
+            host: '192.0.2.40',
+            vendor: 'huawei',
+            snmp_port: 161,
+            lifecycle_state: 'available',
+            hertzbeat_monitor_id: 401,
+            hertzbeat_app: 'huawei_switch',
+            hertzbeat_sync_status: 'synced',
+            hertzbeat_owner_key: null,
+            hertzbeat_collection_interval: 60,
+            hertzbeat_monitor_host: null,
+            hertzbeat_monitor_port: null,
+          }], []];
+        }
+        return [{ affectedRows: 1 }, []];
+      }),
+    } as unknown as Pool;
+    const netUpdateMonitor = vi.fn(async (_payload: any) => ({ kind: 'found' as const, data: true as const }));
+    const netGetMonitor = vi.fn(async () => ({
+      kind: 'found' as const,
+      data: {
+        monitor: {
+          id: 401, app: 'huawei_switch', name: 'sw-7200', instance: '192.0.2.40:161',
+          status: 1, intervals: 7200, scheduleType: 'interval', cronExpression: null, labels: {}, annotations: {},
+        },
+        params: [
+          { id: 1, monitorId: 401, field: 'host', type: 1, paramValue: '192.0.2.40' },
+          { id: 2, monitorId: 401, field: 'port', type: 0, paramValue: '161' },
+          { id: 3, monitorId: 401, field: 'timeout', type: 0, paramValue: '12000' },
+          { id: 4, monitorId: 401, field: 'snmpVersion', type: 1, paramValue: '1' },
+          { id: 5, monitorId: 401, field: 'community', type: 1, paramValue: 'old-comm' },
+        ],
+      },
+    }));
+    const netSvc = new ManagedInventoryService({
+      resolve: async () => ({
+        mode: 'db', sourceId: 'default', allowedMonitorHosts: [],
+        client: { getMonitor: netGetMonitor, updateMonitor: netUpdateMonitor },
+      } as never),
+      inspectConfigState: async () => 'enabled',
+    }, () => netPool);
+    const netCredSpy = vi.spyOn(networkDeviceDatabaseService, 'getCredentials').mockImplementation(async (_id, proto) => (
+      proto === 'snmpv2c' ? { protocol: 'snmpv2c', username: '', community: 'rotated-comm' } : null
+    ));
+    try {
+      const netOutcome = await netSvc.syncNetworkDeviceUpdate(31, { credentialsChanged: true, monitorRelevantChanged: true });
+      expect(netOutcome).toEqual({ synced: true, syncStatus: 'synced', monitorId: 401 });
+      const netPayload = netUpdateMonitor.mock.calls[0][0] as any;
+      expect(netPayload.monitor).toMatchObject({ intervals: 7200, scheduleType: 'interval' });
+      const netParams = new Map(netPayload.params.map((p: any) => [p.field, p]));
+      expect(netParams.get('timeout')).toMatchObject({ id: 3, paramValue: '12000' });
+      expect(netParams.get('community')).toMatchObject({ id: 5, paramValue: 'rotated-comm' });
+    } finally {
+      netCredSpy.mockRestore();
+    }
+
+    // 5. Initial create (syncInstanceCreate -> pushCreateOrDedup) still populates initial interval and defaults
+    const createMonitor = vi.fn(async (_app: string, _payload: any) => ({ kind: 'found' as const, data: 501 }));
+    const createSvc = new ManagedInventoryService({
+      resolve: async () => ({
+        mode: 'db',
+        sourceId: 'default',
+        allowedMonitorHosts: [],
+        client: {
+          findMonitorByOwnerKey: vi.fn(async () => ({ kind: 'found' as const, data: null })),
+          createMonitor,
+        },
+      } as never),
+      inspectConfigState: async () => 'enabled',
+    }, () => pool);
+    const createInstSpy = vi.spyOn(instanceDatabaseService, 'getInstanceById').mockResolvedValue({
+      id: 41,
+      name: 'fresh-mysql',
+      db_type: 'mysql',
+      host: '192.0.2.50',
+      port: 3306,
+      database_name: 'billing',
+      username: 'mon',
+      lifecycle_state: 'available',
+      hertzbeat_monitor_id: null,
+      hertzbeat_sync_status: 'none',
+      hertzbeat_owner_key: null,
+      hertzbeat_collection_interval: 120,
+      hertzbeat_monitor_host: null,
+      hertzbeat_monitor_port: null,
+    } as any);
+    const createPwSpy = vi.spyOn(instanceDatabaseService, 'getInstancePassword').mockResolvedValue('init-db-val');
+    try {
+      const created = await createSvc.syncInstanceCreate(41, {
+        collectionInterval: 120,
+        hasOverrideChange: true,
+        hostOrPortChanged: false,
+      });
+      expect(created).toEqual({ synced: true, syncStatus: 'synced', monitorId: 501 });
+      const createdPayload = createMonitor.mock.calls[0][1] as any;
+      expect(createdPayload.monitor).toMatchObject({ intervals: 120, scheduleType: 'interval', instance: '192.0.2.50:3306' });
+      const createdParams = new Map(createdPayload.params.map((p: any) => [p.field, p]));
+      expect(createdParams.get('timeout')).toMatchObject({ paramValue: '6000' });
+      expect(createdParams.get('enableSshTunnel')).toMatchObject({ paramValue: 'false' });
+      expect(createdParams.get('url')).toMatchObject({ paramValue: 'jdbc:mysql://192.0.2.50:3306/billing' });
+    } finally {
+      createInstSpy.mockRestore();
+      createPwSpy.mockRestore();
+    }
+
+    // 6. adoptMonitor does not clamp remote intervals to [30, 3600] and handles cron cleanly
+    const auditSpy = vi.spyOn(auditLogManager, 'logConfigChange').mockResolvedValue();
+    const insertedIntervals: number[] = [];
+    const adoptConn = {
+      beginTransaction: vi.fn(async () => undefined),
+      execute: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('UNION ALL')) return [[], []];
+        if (sql.includes('INSERT INTO servers')) {
+          insertedIntervals.push(Number(params?.[params.length - 1]));
+          return [{ insertId: 70 + insertedIntervals.length }, []];
+        }
+        return [[], []];
+      }),
+      commit: vi.fn(async () => undefined),
+      rollback: vi.fn(async () => undefined),
+      release: vi.fn(),
+    };
+    const adoptPool = {
+      execute: vi.fn(async () => [[], []]),
+      getConnection: vi.fn(async () => adoptConn),
+    } as unknown as Pool;
+    const adoptGetMonitor = vi.fn()
+      .mockResolvedValueOnce({
+        kind: 'found' as const,
+        data: {
+          monitor: { id: 601, app: 'linux', name: 'fast-15s', instance: '192.0.2.61:22', status: 1, scheduleType: 'interval', intervals: 15 },
+          params: [{ field: 'host', paramValue: '192.0.2.61' }, { field: 'port', paramValue: '22' }],
+        },
+      })
+      .mockResolvedValueOnce({
+        kind: 'found' as const,
+        data: {
+          monitor: { id: 602, app: 'linux', name: 'slow-7200s', instance: '192.0.2.62:22', status: 1, scheduleType: 'interval', intervals: 7200 },
+          params: [{ field: 'host', paramValue: '192.0.2.62' }, { field: 'port', paramValue: '22' }],
+        },
+      })
+      .mockResolvedValueOnce({
+        kind: 'found' as const,
+        data: {
+          monitor: {
+            id: 603, app: 'linux', name: 'cron-srv', instance: '192.0.2.63:22', status: 1,
+            scheduleType: 'cron', cronExpression: '0 */5 * * * ?', intervals: 15,
+          },
+          params: [{ field: 'host', paramValue: '192.0.2.63' }, { field: 'port', paramValue: '22' }],
+        },
+      });
+    const adoptSvc = new ManagedInventoryService({
+      resolve: async () => ({
+        mode: 'db', sourceId: 'default', allowedMonitorHosts: [],
+        client: { getMonitor: adoptGetMonitor },
+      } as never),
+      inspectConfigState: async () => 'enabled',
+    }, () => adoptPool);
+    try {
+      await adoptSvc.adoptMonitor(adminActor, { monitorId: 601, mode: 'create', resourceKind: 'server' });
+      await adoptSvc.adoptMonitor(adminActor, { monitorId: 602, mode: 'create', resourceKind: 'server' });
+      await adoptSvc.adoptMonitor(adminActor, { monitorId: 603, mode: 'create', resourceKind: 'server' });
+      expect(insertedIntervals).toEqual([15, 7200, 60]);
+    } finally {
+      auditSpy.mockRestore();
     }
   });
 });
