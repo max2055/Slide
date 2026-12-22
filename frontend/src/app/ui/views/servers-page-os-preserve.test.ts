@@ -305,7 +305,7 @@ describe("servers-page preserves an unchanged operating system", () => {
     expect(edit.title).toBe("需要服务器管理权限");
   });
 
-  it("omits locked host and port when editing a HertzBeat-bound server while keeping them for unbound servers (#1254)", async () => {
+  it("omits locked host, port, and collection interval when editing a HertzBeat-bound server while keeping them for unbound servers (#1254, #1265)", async () => {
     const element = await mount();
     const boundServer = server("rhel", {
       id: 17,
@@ -321,6 +321,9 @@ describe("servers-page preserves an unchanged operating system", () => {
       },
     });
     await openEdit(element, boundServer);
+    expect(element.shadowRoot.querySelector('input[aria-label="采集周期（秒）"]')).toBeNull();
+    expect(element.shadowRoot.querySelector('[data-schedule-ownership="hertzbeat"]')?.textContent).toContain("HertzBeat");
+    element.monitorInterval = "180";
     await setLabel(element, "已绑定仅改标签");
     await element._handleSubmit();
 
@@ -328,11 +331,16 @@ describe("servers-page preserves an unchanged operating system", () => {
     expect(boundBody).toMatchObject({ label: "已绑定仅改标签" });
     expect(boundBody).not.toHaveProperty("host");
     expect(boundBody).not.toHaveProperty("port");
+    expect(boundBody).not.toHaveProperty("hertzbeat_collection_interval");
 
     authFetch.mockClear();
     await openEdit(element, server("rhel", { id: 18 }));
+    const unboundInterval = element.shadowRoot.querySelector('input[aria-label="采集周期（秒）"]') as HTMLInputElement;
+    expect(unboundInterval).not.toBeNull();
+    unboundInterval.value = "120";
+    unboundInterval.dispatchEvent(new Event("input"));
     await setHost(element, "192.0.2.88");
     await element._handleSubmit();
-    expect(putBodies()[0]).toMatchObject({ host: "192.0.2.88", port: 22 });
+    expect(putBodies()[0]).toMatchObject({ host: "192.0.2.88", port: 22, hertzbeat_collection_interval: 120 });
   });
 });

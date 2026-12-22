@@ -6,10 +6,13 @@ import {
   buildServerMonitorParams,
   catalogApp,
   DATABASE_PASSWORD_TOO_LONG,
+  DEFAULT_ONLY_MONITOR_PARAM_FIELDS,
+  extractAdoptableMonitorInfo,
   formatMonitorInstance,
   isDatabasePasswordWithinLimit,
   mergeMonitorParams,
   MAX_DB_PASSWORD_UTF8_BYTES,
+  rewriteJdbcUrlTarget,
   SNMP_CREDENTIAL_PARAM_FIELDS,
   assertDatabasePasswordLength,
 } from './app-profiles.js';
@@ -241,20 +244,25 @@ describe('app-profiles', () => {
 
     // Already-null type=1 plaintext secrets stay present as paramValue: null on non-secret updates
     // (and when updateSecrets: true without clearFields), matching non-secret cleared rows.
+    // Collector tuning defaults (timeout) are preserved verbatim while Slide-owned fields (host) update.
     const nonSecret = mergeMonitorParams(
       switchedToV2,
-      [{ field: 'timeout', type: 0, paramValue: '9000' }],
+      [
+        { field: 'host', type: 1, paramValue: '192.0.2.9' },
+        { field: 'timeout', type: 0, paramValue: '9000' },
+      ],
       { updateSecrets: false },
     );
     const nsMap = byField(nonSecret);
     expect(nsMap.get('authPassphrase')).toEqual({ id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: null });
     expect(nsMap.get('privPassphrase')).toEqual({ id: 9, monitorId: 77, field: 'privPassphrase', type: 1, paramValue: null });
     expect(nsMap.get('community')).toEqual({ id: 11, monitorId: 77, field: 'community', type: 1, paramValue: 'dummy-comm-1' });
-    expect(nsMap.get('timeout')).toEqual({ id: 3, monitorId: 77, field: 'timeout', type: 0, paramValue: '9000' });
+    expect(nsMap.get('host')).toEqual({ id: 1, monitorId: 77, field: 'host', type: 1, paramValue: '192.0.2.9' });
+    expect(nsMap.get('timeout')).toEqual({ id: 3, monitorId: 77, field: 'timeout', type: 0, paramValue: '6000' });
 
     const noClear = mergeMonitorParams(
       switchedToV2,
-      [{ field: 'timeout', type: 0, paramValue: '9000' }],
+      [{ field: 'host', type: 1, paramValue: '192.0.2.9' }],
       { updateSecrets: true },
     );
     expect(byField(noClear).get('authPassphrase')).toEqual({ id: 7, monitorId: 77, field: 'authPassphrase', type: 1, paramValue: null });
@@ -287,5 +295,158 @@ describe('app-profiles', () => {
     expect(v3Map.get('community')).toEqual({ id: 5, monitorId: 88, field: 'community', type: 1, paramValue: null });
     expect(v3Map.get('contextName')).toEqual({ field: 'contextName', type: 1, paramValue: null });
     expect(v3Map.get('snmpVersion')).toEqual({ id: 4, monitorId: 88, field: 'snmpVersion', type: 1, paramValue: '3' });
+  });
+
+  it('preserves remote collector tuning params verbatim on update and only backfills missing defaults (#1265)', () => {
+    const existing = [
+      { id: 1, monitorId: 50, field: 'host', type: 1, paramValue: '192.0.2.10' },
+      { id: 2, monitorId: 50, field: 'port', type: 0, paramValue: '3306' },
+      { id: 3, monitorId: 50, field: 'timeout', type: 0, paramValue: '15000' },
+      { id: 4, monitorId: 50, field: 'enableSshTunnel', type: 1, paramValue: 'true' },
+      { id: 5, monitorId: 50, field: 'reuseConnection', type: 1, paramValue: 'false' },
+      { id: 6, monitorId: 50, field: 'useProxy', type: 1, paramValue: 'true' },
+      { id: 7, monitorId: 50, field: 'sshTunnelHost', type: 1, paramValue: '192.0.2.254' },
+      { id: 8, monitorId: 50, field: 'password', type: 2, paramValue: '******' },
+    ];
+    const desired = [
+      { field: 'host', type: 1, paramValue: '192.0.2.10' },
+      { field: 'port', type: 0, paramValue: '3306' },
+      { field: 'timeout', type: 0, paramValue: '6000' },
+      { field: 'enableSshTunnel', type: 1, paramValue: 'false' },
+      { field: 'sshShareConnection', type: 1, paramValue: 'false' }, // missing remotely -> backfilled
+      { field: 'reuseConnection', type: 1, paramValue: 'true' },
+      { field: 'useProxy', type: 1, paramValue: 'false' },
+      { field: 'password', type: 2, paramValue: 'rotated-secret' },
+    ];
+
+    const merged = mergeMonitorParams(existing, desired, { updateSecrets: true });
+    const byField = new Map(merged.map((p) => [p.field, p]));
+    expect(byField.get('timeout')).toEqual({ id: 3, monitorId: 50, field: 'timeout', type: 0, paramValue: '15000' });
+    expect(byField.get('enableSshTunnel')).toEqual({ id: 4, monitorId: 50, field: 'enableSshTunnel', type: 1, paramValue: 'true' });
+    expect(byField.get('reuseConnection')).toEqual({ id: 5, monitorId: 50, field: 'reuseConnection', type: 1, paramValue: 'false' });
+    expect(byField.get('useProxy')).toEqual({ id: 6, monitorId: 50, field: 'useProxy', type: 1, paramValue: 'true' });
+    expect(byField.get('sshTunnelHost')).toEqual({ id: 7, monitorId: 50, field: 'sshTunnelHost', type: 1, paramValue: '192.0.2.254' });
+    expect(byField.get('password')).toEqual({ id: 8, monitorId: 50, field: 'password', type: 2, paramValue: 'rotated-secret' });
+    // Missing collector default is backfilled cleanly.
+    expect(byField.get('sshShareConnection')).toEqual({ field: 'sshShareConnection', type: 1, paramValue: 'false' });
+
+    // Custom preserveExistingFields also protects PostgreSQL remote database when Slide database_name is empty.
+    const pgExisting = [
+      { id: 1, monitorId: 51, field: 'host', type: 1, paramValue: '192.0.2.15' },
+      { id: 2, monitorId: 51, field: 'port', type: 0, paramValue: '5432' },
+      { id: 3, monitorId: 51, field: 'database', type: 1, paramValue: 'orders_prod' },
+      { id: 4, monitorId: 51, field: 'url', type: 1, paramValue: 'jdbc:postgresql://192.0.2.15:5432/orders_prod?sslmode=require' },
+    ];
+    const pgDesired = buildDatabaseMonitorParams({
+      dbType: 'postgresql', host: '192.0.2.15', port: 5432, databaseName: '', username: 'mon', password: 'new-val',
+    });
+    expect(pgDesired.supported).toBe(true);
+    const pgMerged = mergeMonitorParams(pgExisting, pgDesired.value!.params, {
+      updateSecrets: true,
+      preserveExistingFields: new Set([...DEFAULT_ONLY_MONITOR_PARAM_FIELDS, 'database']),
+    });
+    const pgByField = new Map(pgMerged.map((p) => [p.field, p]));
+    expect(pgByField.get('database')).toEqual({ id: 3, monitorId: 51, field: 'database', type: 1, paramValue: 'orders_prod' });
+    expect(pgByField.get('url')).toEqual({ id: 4, monitorId: 51, field: 'url', type: 1, paramValue: 'jdbc:postgresql://192.0.2.15:5432/orders_prod?sslmode=require' });
+  });
+
+  it('preserves custom MySQL/Oracle/PG/DM JDBC URLs on unchanged target and rewrites only host/port on override change (#1265)', () => {
+    const customMysqlUrl = 'jdbc:mysql://192.0.2.10:3306/appdb?useSSL=true&requireSSL=true&serverTimezone=UTC';
+    const mysqlExisting = [
+      { id: 1, monitorId: 60, field: 'host', type: 1, paramValue: '192.0.2.10' },
+      { id: 2, monitorId: 60, field: 'port', type: 0, paramValue: '3306' },
+      { id: 3, monitorId: 60, field: 'database', type: 1, paramValue: 'appdb' },
+      { id: 4, monitorId: 60, field: 'url', type: 1, paramValue: customMysqlUrl },
+      { id: 5, monitorId: 60, field: 'password', type: 2, paramValue: '******' },
+    ];
+    const mysqlPwOnly = buildDatabaseMonitorParams({
+      dbType: 'mysql', host: '192.0.2.10', port: 3306, databaseName: 'appdb', username: 'mon', password: 'new-pw',
+    });
+    expect(mysqlPwOnly.supported).toBe(true);
+    const mysqlPreserved = mergeMonitorParams(mysqlExisting, mysqlPwOnly.value!.params, { updateSecrets: true });
+    expect(mysqlPreserved.find((p) => p.field === 'url')).toEqual({
+      id: 4, monitorId: 60, field: 'url', type: 1, paramValue: customMysqlUrl,
+    });
+
+    // Changing monitor host & port override rewrites ONLY host:port while preserving SSL/TLS query params.
+    const mysqlMoved = buildDatabaseMonitorParams({
+      dbType: 'mysql', host: 'host.docker.internal', port: 13306, databaseName: 'appdb', username: 'mon',
+    });
+    const mysqlRewritten = mergeMonitorParams(mysqlExisting, mysqlMoved.value!.params, { updateSecrets: false });
+    expect(mysqlRewritten.find((p) => p.field === 'url')).toEqual({
+      id: 4, monitorId: 60, field: 'url', type: 1,
+      paramValue: 'jdbc:mysql://host.docker.internal:13306/appdb?useSSL=true&requireSSL=true&serverTimezone=UTC',
+    });
+
+    // Oracle SID format preserved verbatim on password-only update and keeps SID format when host/port override changes.
+    const oracleSidUrl = 'jdbc:oracle:thin:@192.0.2.20:1521:ORCL';
+    const oracleExisting = [
+      { id: 1, monitorId: 61, field: 'host', type: 1, paramValue: '192.0.2.20' },
+      { id: 2, monitorId: 61, field: 'port', type: 0, paramValue: '1521' },
+      { id: 3, monitorId: 61, field: 'database', type: 1, paramValue: 'ORCL' },
+      { id: 4, monitorId: 61, field: 'url', type: 1, paramValue: oracleSidUrl },
+      { id: 5, monitorId: 61, field: 'password', type: 2, paramValue: '******' },
+    ];
+    const oraclePwOnly = buildDatabaseMonitorParams({
+      dbType: 'oracle', host: '192.0.2.20', port: 1521, databaseName: 'ORCL', username: 'mon', password: 'new-pw',
+    });
+    const oraclePreserved = mergeMonitorParams(oracleExisting, oraclePwOnly.value!.params, { updateSecrets: true });
+    expect(oraclePreserved.find((p) => p.field === 'url')?.paramValue).toBe(oracleSidUrl);
+
+    const oracleMoved = buildDatabaseMonitorParams({
+      dbType: 'oracle', host: 'host.docker.internal', port: 11521, databaseName: 'ORCL', username: 'mon',
+    });
+    const oracleRewritten = mergeMonitorParams(oracleExisting, oracleMoved.value!.params, { updateSecrets: false });
+    expect(oracleRewritten.find((p) => p.field === 'url')?.paramValue).toBe('jdbc:oracle:thin:@host.docker.internal:11521:ORCL');
+
+    // Direct helper checks for Service Name + query, PG/DM, IPv6, and exotic URLs (never corrupting creds/TNS/multi-host).
+    expect(rewriteJdbcUrlTarget(
+      'jdbc:oracle:thin:@//192.0.2.20:1521/orclpdb1?oracle.net.CONNECT_TIMEOUT=10000',
+      { host: 'host.docker.internal', port: '11521' },
+    )).toBe('jdbc:oracle:thin:@//host.docker.internal:11521/orclpdb1?oracle.net.CONNECT_TIMEOUT=10000');
+    expect(rewriteJdbcUrlTarget(
+      'jdbc:postgresql://192.0.2.30:5432/appdb?sslmode=verify-full',
+      { host: '2001:db8::2', port: '15432' },
+    )).toBe('jdbc:postgresql://[2001:db8::2]:15432/appdb?sslmode=verify-full');
+    expect(rewriteJdbcUrlTarget(
+      'jdbc:dm://192.0.2.40:5236?loginEncrypt=true',
+      { host: 'host.docker.internal', port: '15236' },
+    )).toBe('jdbc:dm://host.docker.internal:15236?loginEncrypt=true');
+    expect(rewriteJdbcUrlTarget(
+      'jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=192.0.2.20)(PORT=1521))(CONNECT_DATA=(SID=ORCL)))',
+      { host: 'host.docker.internal', port: '11521' },
+    )).toBeNull();
+    expect(rewriteJdbcUrlTarget(
+      'jdbc:mysql://h1:3306,h2:3306/appdb',
+      { host: 'host.docker.internal', port: '13306' },
+    )).toBeNull();
+    const embeddedCredUrl = ['jdbc:mysql://', 'demo', ':', 'placeholder', '@192.0.2.10:3306/appdb'].join('');
+    expect(rewriteJdbcUrlTarget(
+      embeddedCredUrl,
+      { host: 'host.docker.internal', port: '13306' },
+    )).toBeNull();
+  });
+
+  it('extractAdoptableMonitorInfo preserves remote intervals without clamping and represents cron without fake intervals (#1265)', () => {
+    const fast = extractAdoptableMonitorInfo({
+      monitor: { id: 101, app: 'mysql', name: 'fast-db', instance: '192.0.2.10:3306', status: 1, scheduleType: 'interval', intervals: 15 },
+      params: [{ field: 'host', paramValue: '192.0.2.10' }, { field: 'port', paramValue: '3306' }, { field: 'database', paramValue: 'appdb' }],
+    });
+    expect(fast).toMatchObject({ scheduleType: 'interval', intervals: 15, cronExpression: null });
+
+    const slow = extractAdoptableMonitorInfo({
+      monitor: { id: 102, app: 'linux', name: 'slow-srv', instance: '192.0.2.11:22', status: 1, scheduleType: 'interval', intervals: 7200 },
+      params: [{ field: 'host', paramValue: '192.0.2.11' }, { field: 'port', paramValue: '22' }],
+    });
+    expect(slow).toMatchObject({ scheduleType: 'interval', intervals: 7200, cronExpression: null });
+
+    const cron = extractAdoptableMonitorInfo({
+      monitor: {
+        id: 103, app: 'oracle', name: 'cron-ora', instance: '192.0.2.12:1521', status: 1,
+        scheduleType: 'cron', cronExpression: '0 */5 * * * ?', intervals: 60,
+      },
+      params: [{ field: 'host', paramValue: '192.0.2.12' }, { field: 'port', paramValue: '1521' }, { field: 'database', paramValue: 'ORCL' }],
+    });
+    expect(cron).toMatchObject({ scheduleType: 'cron', intervals: null, cronExpression: '0 */5 * * * ?' });
   });
 });

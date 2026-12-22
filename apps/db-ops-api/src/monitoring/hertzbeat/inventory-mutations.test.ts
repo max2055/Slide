@@ -523,7 +523,8 @@ describe('shared inventory mutations orchestration', () => {
       expect(state.database_name).toBeNull();
       expect(syncInstanceCreate).toHaveBeenCalledTimes(1);
 
-      // Step 2: Second edit changes only collection_interval (3600 -> 3000)
+      // Step 2: Legacy collection_interval-only payload on bound monitor remains backward-compatible (no 400)
+      // and does not mark monitorRelevantChanged since schedule is owned by HertzBeat (#1265)
       const intervalRes = await mutations.updateDatabaseInstance({
         id: 1254,
         body: {
@@ -534,13 +535,32 @@ describe('shared inventory mutations orchestration', () => {
       });
       expect(intervalRes).toEqual({
         success: true,
+        hertzbeat: { synced: false, syncStatus: 'synced', monitorId: 888 },
+      });
+      expect(syncInstanceUpdate).toHaveBeenLastCalledWith(1254, expect.objectContaining({
+        credentialsChanged: false,
+        monitorRelevantChanged: false,
+        overrides: expect.objectContaining({ collectionInterval: 3000, hasOverrideChange: true, hostOrPortChanged: false }),
+      }));
+
+      // Step 2b: Changing monitor host/port override IS monitor-relevant
+      const overrideRes = await mutations.updateDatabaseInstance({
+        id: 1254,
+        body: {
+          name: 'test-db-sync',
+          username: 'ops',
+          hertzbeat_monitor_host: 'host.docker.internal',
+          hertzbeat_monitor_port: 13306,
+        },
+      });
+      expect(overrideRes).toEqual({
+        success: true,
         hertzbeat: { synced: true, syncStatus: 'synced', monitorId: 888 },
       });
-      expect(state.hertzbeat_collection_interval).toBe(3000);
       expect(syncInstanceUpdate).toHaveBeenLastCalledWith(1254, expect.objectContaining({
         credentialsChanged: false,
         monitorRelevantChanged: true,
-        overrides: expect.objectContaining({ collectionInterval: 3000, hasOverrideChange: true }),
+        overrides: expect.objectContaining({ monitorHost: 'host.docker.internal', monitorPort: 13306, hostOrPortChanged: true }),
       }));
 
       // Step 3: Third edit changes only name (unchanged username / no overrides) -> local update, no redundant monitor push

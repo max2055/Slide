@@ -315,7 +315,7 @@ describe('network device port editing', () => {
     expect(JSON.parse(write?.[1].body)).toMatchObject({ snmpPort: Number(value), sshPort: Number(value) });
   });
 
-  it('omits locked host, vendor, and snmpPort when editing a HertzBeat-bound network device (#1254)', async () => {
+  it('omits locked host, vendor, snmpPort, and collection interval when editing a HertzBeat-bound network device (#1254, #1265)', async () => {
     authFetch.mockImplementation(async (_url: string, init?: RequestInit) => response(init?.method === 'PUT' ? { id: 9 } : []));
     const element = document.createElement('network-devices-page') as any;
     document.body.append(element);
@@ -341,14 +341,18 @@ describe('network device port editing', () => {
       },
     });
     await settle(element);
+    expect(element.querySelector('input[aria-label="采集周期（秒）"]')).toBeNull();
+    expect(element.querySelector('[data-schedule-ownership="hertzbeat"]')?.textContent).toContain('HertzBeat');
     element.updateForm('name', 'core-sw-renamed');
-    element.monitorInterval = '120';
+    element.monitorInterval = '120'; // defensive check: ignored on bound edit
+    element.monitorHost = '10.0.0.90';
     await element.saveDevice();
 
     const write = authFetch.mock.calls.find(([url, init]) => url === '/api/network-devices/9' && init?.method === 'PUT');
     expect(write).toBeTruthy();
     const body = JSON.parse(write?.[1].body);
-    expect(body).toMatchObject({ name: 'core-sw-renamed', sshPort: 22, hertzbeat_collection_interval: 120 });
+    expect(body).toMatchObject({ name: 'core-sw-renamed', sshPort: 22, hertzbeat_monitor_host: '10.0.0.90' });
+    expect(body).not.toHaveProperty('hertzbeat_collection_interval');
     expect(body).not.toHaveProperty('host');
     expect(body).not.toHaveProperty('vendor');
     expect(body).not.toHaveProperty('snmpPort');

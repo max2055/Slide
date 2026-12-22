@@ -280,10 +280,11 @@ export class NetworkDevicesPage extends LitElement {
     this.showSshPrivateKey = false;
     this.editingId = device.id;
     this.editingDevice = device;
-    this.monitorInterval = String(device.hertzbeat?.collectionInterval ?? 60);
+    const bound = isHertzBeatBound(device.hertzbeat);
+    this.monitorInterval = bound ? '60' : String(device.hertzbeat?.collectionInterval ?? 60);
     this.monitorHost = device.hertzbeat?.monitorHost ?? '';
     this.monitorPort = device.hertzbeat?.monitorPort ? String(device.hertzbeat.monitorPort) : '';
-    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || this.monitorInterval !== '60');
+    this.advancedMonitorOpen = Boolean(this.monitorHost || this.monitorPort || (!bound && this.monitorInterval !== '60'));
     this.initialMonitorOverrides = { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort };
     this.savedSnmpVersion = device.snmpVersion ?? 2;
     this.savedSnmpSettings = EMPTY_FORM;
@@ -424,13 +425,14 @@ export class NetworkDevicesPage extends LitElement {
       this.formError = "请完整填写 SSH 用户名和凭据，或全部留空";
       return;
     }
-    const overrideError = validateMonitorOverrides(this.monitorInterval, this.monitorPort, this.monitorHost);
+    const bound = this.editingId !== null && isHertzBeatBound(this.editingDevice?.hertzbeat);
+    const overrideError = validateMonitorOverrides(bound ? '60' : this.monitorInterval, this.monitorPort, this.monitorHost);
     if (overrideError) { this.formError = overrideError; return; }
     const payload: Record<string, unknown> = this.requestPayload();
     appendMonitorOverrides(
       payload,
-      { interval: this.monitorInterval, host: this.monitorHost, port: this.monitorPort },
-      this.initialMonitorOverrides,
+      { interval: bound ? '60' : this.monitorInterval, host: this.monitorHost, port: this.monitorPort },
+      bound ? { ...this.initialMonitorOverrides, interval: '60' } : this.initialMonitorOverrides,
       this.editingId !== null,
     );
     this.saving = true;
@@ -710,7 +712,13 @@ export class NetworkDevicesPage extends LitElement {
         <details class="hb-advanced" ?open=${this.advancedMonitorOpen} @toggle=${(e: Event) => { this.advancedMonitorOpen = (e.target as HTMLDetailsElement).open; }}>
           <summary>高级监控选项</summary>
           <div class="hb-advanced-grid">
-            <app-form-field label="采集周期（秒）" hint="30–3600 秒，默认 60 秒" .inline=${true}><input class="field" aria-label="采集周期（秒）" type="number" min="30" max="3600" .value=${this.monitorInterval} .disabled=${this.saving} @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; }}></app-form-field>
+            ${bound ? html`
+              <p class="hb-note" role="note" data-schedule-ownership="hertzbeat">
+                采集周期、Cron 调度及采集器高级参数（如超时）由 HertzBeat 统一管理，Slide 保存时不会覆盖；如需调整请前往详情页「实时监控数据」跳转至 HertzBeat 原生页面修改。
+              </p>
+            ` : html`
+              <app-form-field label="初始采集周期（秒）" hint="仅首次创建监控任务时写入（30–3600 秒，默认 60 秒）；绑定后请在 HertzBeat 中调整" .inline=${true}><input class="field" aria-label="采集周期（秒）" type="number" min="30" max="3600" .value=${this.monitorInterval} .disabled=${this.saving} @input=${(e: Event) => { this.monitorInterval = (e.target as HTMLInputElement).value; }}></app-form-field>
+            `}
             <app-form-field label="采集主机覆盖（可选）" hint="仅当 HertzBeat 需经不同地址采集时填写" .inline=${true}><input class="field" aria-label="采集主机覆盖" type="text" placeholder="留空沿用主机地址" .value=${this.monitorHost} .disabled=${this.saving} @input=${(e: Event) => { this.monitorHost = (e.target as HTMLInputElement).value; }}></app-form-field>
             <app-form-field label="采集端口覆盖（可选）" hint="1–65535，留空沿用 SNMP 端口" .inline=${true}><input class="field" aria-label="采集端口覆盖" type="number" min="1" max="65535" placeholder="留空沿用端口" .value=${this.monitorPort} .disabled=${this.saving} @input=${(e: Event) => { this.monitorPort = (e.target as HTMLInputElement).value; }}></app-form-field>
           </div>
