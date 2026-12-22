@@ -148,6 +148,57 @@ describe('HTTP security boundary', () => {
     } finally { await fastify.close(); }
   });
 
+  it('preserves SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE and SOURCE_UNAVAILABLE on 503 in production without leaking details (#1260)', async () => {
+    const fastify = Fastify();
+    await registerHttpSecurity(fastify, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
+    fastify.get('/schema-unavailable', async (_request, reply) =>
+      reply.code(503).send({
+        error: '无法获取结构目录，实例未连接',
+        code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE',
+        detail: 'password=secret',
+        stack: 'internal',
+      }));
+    fastify.get('/schema-untrusted-error', async (_request, reply) =>
+      reply.code(503).send({
+        error: 'connect ECONNREFUSED 10.0.0.5:5432 password=secret',
+        code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE',
+        stack: 'internal',
+      }));
+    fastify.get('/databases-unavailable', async (_request, reply) =>
+      reply.code(503).send({ error: 'SOURCE_UNAVAILABLE', detail: 'password=secret' }));
+    fastify.get('/unknown-coded-error', async (_request, reply) =>
+      reply.code(503).send({ error: 'password=secret', code: 'UNKNOWN_CONNECTION_CODE' }));
+    try {
+      const schemaRes = await fastify.inject({ method: 'GET', url: '/schema-unavailable' });
+      expect(schemaRes.statusCode).toBe(503);
+      expect(schemaRes.json()).toEqual({
+        error: '无法获取结构目录，实例未连接',
+        code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE',
+      });
+      expect(schemaRes.body).not.toContain('secret');
+      expect(schemaRes.body).not.toContain('internal');
+
+      const untrustedRes = await fastify.inject({ method: 'GET', url: '/schema-untrusted-error' });
+      expect(untrustedRes.statusCode).toBe(503);
+      expect(untrustedRes.json()).toEqual({
+        error: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE',
+        code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE',
+      });
+      expect(untrustedRes.body).not.toContain('ECONNREFUSED');
+      expect(untrustedRes.body).not.toContain('secret');
+
+      const dbRes = await fastify.inject({ method: 'GET', url: '/databases-unavailable' });
+      expect(dbRes.statusCode).toBe(503);
+      expect(dbRes.json()).toEqual({ error: 'SOURCE_UNAVAILABLE' });
+      expect(dbRes.body).not.toContain('secret');
+
+      const unknownRes = await fastify.inject({ method: 'GET', url: '/unknown-coded-error' });
+      expect(unknownRes.statusCode).toBe(503);
+      expect(unknownRes.json()).toEqual({ error: 'INTERNAL_ERROR' });
+      expect(unknownRes.body).not.toContain('secret');
+    } finally { await fastify.close(); }
+  });
+
   it('enforces the explicit body limit', async () => {
     const fastify = await app();
     const response = await fastify.inject({ method: 'POST', url: '/echo', payload: { value: 'x'.repeat(API_BODY_LIMIT) } });

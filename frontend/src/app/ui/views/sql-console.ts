@@ -783,6 +783,60 @@ export class SqlConsolePage extends LitElement {
     return this.selectedId > 0 && hasListPermission('instance:manage');
   }
 
+  private _isConnectionUnavailablePayload(payload: { code?: unknown; error?: unknown } | null): boolean {
+    const code = typeof payload?.code === 'string' ? payload.code.trim() : '';
+    const error = typeof payload?.error === 'string' ? payload.error.trim() : '';
+    return code === 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE'
+      || error === 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE'
+      || error === 'SOURCE_UNAVAILABLE';
+  }
+
+  private _formatInstanceMetadataError(
+    subject: '对象目录' | '数据库列表',
+    status: number,
+    payload: { code?: unknown; error?: unknown } | null,
+  ): string {
+    const error = typeof payload?.error === 'string' ? payload.error.trim() : '';
+    if (status === 401 || status === 403) {
+      return `无权读取${subject}`;
+    }
+    if (this._isConnectionUnavailablePayload(payload) || status === 503) {
+      return `${subject}读取失败：实例当前无法直连，请核对目标连通性或驱动配置`;
+    }
+    if (error === 'SOURCE_PERMISSION_DENIED' || status === 424) {
+      return `${subject}读取失败：目标数据库账号缺少访问权限`;
+    }
+    if (error === 'SOURCE_READ_FAILED' || status === 502) {
+      return `${subject}读取失败：目标数据库查询异常，请稍后重试`;
+    }
+    if (status === 404 || status === 410 || error === 'INSTANCE_REMOVED' || error === 'INSTANCE_NOT_FOUND') {
+      return `${subject}读取失败：实例不存在或已删除`;
+    }
+    return `${subject}读取失败（HTTP ${status}）`;
+  }
+
+  private _formatReconnectError(data: { code?: unknown; error?: unknown } | null, status: number): string {
+    const error = typeof data?.error === 'string' ? data.error.trim() : '';
+    if (status === 401 || status === 403) return '无权执行重建连接';
+    if (this._isConnectionUnavailablePayload(data) || status === 503) {
+      return '重建连接失败：实例当前无法直连，请核对目标连通性或驱动配置';
+    }
+    if (status === 404 || status === 410 || error === 'INSTANCE_REMOVED' || error === 'INSTANCE_NOT_FOUND') {
+      return '重建连接失败：实例不存在或已删除';
+    }
+    if (error && error !== 'INTERNAL_ERROR') return error;
+    return `重建连接失败（HTTP ${status}）`;
+  }
+
+  private _formatExecutionFailure(data: { code?: unknown; error?: unknown } | null, status: number, ok: boolean): string {
+    if (this._isConnectionUnavailablePayload(data)) {
+      return '实例当前无法直连，请核对目标连通性或驱动配置';
+    }
+    const error = typeof data?.error === 'string' ? data.error.trim() : '';
+    if (error && error !== 'INTERNAL_ERROR') return error;
+    return ok ? '执行失败' : `执行失败（HTTP ${status}）`;
+  }
+
   private async _reconnectSelectedInstance() {
     if (!this._canReloadInstance || this.reconnecting) return;
     const id = this.selectedId;
@@ -794,10 +848,10 @@ export class SqlConsolePage extends LitElement {
       });
       if (!res.ok) {
         const data = await res.json().catch(() => null);
-        this.objectsError = data?.error || `重建连接失败（HTTP ${res.status}）`;
+        this.objectsError = this._formatReconnectError(data, res.status);
         return;
       }
-      if (this.activeTab?.error?.includes('实例未连接')) {
+      if (this.activeTab?.error && (this.activeTab.error.includes('实例未连接') || this.activeTab.error.includes('无法直连'))) {
         this.activeTab.error = null;
         this.tabs = [...this.tabs];
       }
@@ -1624,8 +1678,11 @@ export class SqlConsolePage extends LitElement {
           this.schemas = schemas;
           this.expandedSchemas = new Set(schemas.map(s => s.schema));
         }
-      } else if (!signal.aborted) {
-        this.objectsError = res.status === 401 || res.status === 403 ? '无权读取对象目录' : `对象目录读取失败（HTTP ${res.status}）`;
+      } else {
+        const payload = await res.json().catch(() => null) as { code?: unknown; error?: unknown } | null;
+        if (!signal.aborted) {
+          this.objectsError = this._formatInstanceMetadataError('对象目录', res.status, payload);
+        }
       }
     } catch {
       if (!signal.aborted) this.objectsError = '对象目录读取失败，请重试';
@@ -1642,8 +1699,11 @@ export class SqlConsolePage extends LitElement {
           this.databases = databases;
           this.databasesError = '';
         }
-      } else if (!signal.aborted) {
-        this.databasesError = res.status === 401 || res.status === 403 ? '无权读取数据库列表' : `数据库列表读取失败（HTTP ${res.status}）`;
+      } else {
+        const payload = await res.json().catch(() => null) as { code?: unknown; error?: unknown } | null;
+        if (!signal.aborted) {
+          this.databasesError = this._formatInstanceMetadataError('数据库列表', res.status, payload);
+        }
       }
     } catch {
       if (!signal.aborted) this.databasesError = '数据库列表读取失败，请重试';
@@ -2327,7 +2387,7 @@ export class SqlConsolePage extends LitElement {
             if (res.status === 409 && data?.reasonCode === 'NEEDS_APPROVAL') {
               this._setTabError(targetTabId, '文档在执行期间发生变化，需审批写入未自动提交，请确认语句后重新执行。', sourceLabel);
             } else if (!res.ok || !data?.success) {
-              this._setTabError(targetTabId, data?.error || (res.ok ? '执行失败' : `执行失败（HTTP ${res.status}）`), sourceLabel);
+              this._setTabError(targetTabId, this._formatExecutionFailure(data, res.status, res.ok), sourceLabel);
             }
           }
         }
@@ -2369,7 +2429,7 @@ export class SqlConsolePage extends LitElement {
         if (res.status >= 400 && res.status < 500) {
           this._clearIdempotencyBinding(targetTab, binding?.idempotencyFingerprint, caller.storageKey, true);
         }
-        this._setTabError(targetTabId, data?.error || (res.ok ? "执行失败" : `执行失败（HTTP ${res.status}）`), sourceLabel);
+        this._setTabError(targetTabId, this._formatExecutionFailure(data, res.status, res.ok), sourceLabel);
       }
     } catch (e: any) {
       if (mayMutate) {
@@ -3042,7 +3102,10 @@ export class SqlConsolePage extends LitElement {
       if (this._explainRead !== read) return;
       if (!res.ok) {
         if (res.status === 504) throw new Error('读取执行计划超时，请重试');
-        throw new Error(resp?.error || `请求失败（HTTP ${res.status}）`);
+        if (this._isConnectionUnavailablePayload(resp)) {
+          throw new Error('实例当前无法直连，请核对目标连通性或驱动配置');
+        }
+        throw new Error(resp?.error && resp.error !== 'INTERNAL_ERROR' ? resp.error : `请求失败（HTTP ${res.status}）`);
       }
       const plan = resp && typeof resp === 'object' && 'plan' in resp ? resp.plan : resp;
       if (!plan || typeof plan !== 'object') throw new Error('执行计划响应无效，请重试');
@@ -3447,7 +3510,7 @@ export class SqlConsolePage extends LitElement {
           })()}
           ${(() => {
             const tabError = this.activeTab?.error ?? this.error;
-            const needsReconnect = Boolean(tabError && tabError.includes('实例未连接'));
+            const needsReconnect = Boolean(tabError && (tabError.includes('实例未连接') || tabError.includes('无法直连')));
             return tabError ? html`<div class="error-box" role="alert">❌ ${tabError}${needsReconnect && this._canReloadInstance ? html` <button class="btn btn-sm" ?disabled=${this.reconnecting} @click=${() => void this._reconnectSelectedInstance()}>${this.reconnecting ? '连接中...' : '重建连接'}</button>` : nothing}</div>` : "";
           })()}
           ${this.explainData ? html`

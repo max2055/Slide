@@ -4,7 +4,7 @@
 import 'dotenv/config';
 import { drainWorkers } from './src/lifecycle/drain-workers.js';
 import { registerIndexRoutes } from './src/index-routes.js';
-import { createRegisteredInstanceLoader, listDatabasesOnDemand, probeInstanceOnDemand } from './src/on-demand-db.js';
+import { createRegisteredInstanceLoader, probeInstanceOnDemand } from './src/on-demand-db.js';
 import { evaluateSqlWritePolicy, isSqlWorkbenchWriteEnabled } from './src/approval-service.js';
 import { resolveEffectiveTargetDatabase } from './src/security/sql-target-binding.js';
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
@@ -81,7 +81,7 @@ import { RbacService } from './src/auth/rbac-service.js';
 import { rbacApiRoutes } from './src/auth/rbac-api.js';
 import { registerAuthSessionConfigRoutes } from './src/auth/session-config-routes.js';
 import { registerInstanceListRoutes } from './src/instance-list-routes.js';
-import { registerInstanceQueryRoutes } from './src/instance-query-routes.js';
+import { handleInstanceDatabasesRequest, registerInstanceQueryRoutes } from './src/instance-query-routes.js';
 import { registerQueryAnalysisRoutes } from './src/query-analysis-routes.js';
 import { registerFeedbackRoutes } from './src/feedback-routes.js';
 import { authSessionConfigService } from './src/auth/session-config.js';
@@ -2411,14 +2411,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   // 按需列出目标实例的数据库/Schema 列表（执行完毕立即释放短连接）
   fastify.get('/api/database/instances/:id/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
-    const { id } = request.params as any;
-    try {
-      const databases = await listDatabasesOnDemand(Number(id));
-      if (!databases) return reply.code(503).send({ error: 'SOURCE_UNAVAILABLE' });
-      return reply.send(databases);
-    } catch {
-      return reply.code(502).send({ error: 'SOURCE_READ_FAILED' });
-    }
+    return handleInstanceDatabasesRequest(request, reply);
   });
 
   // 查询历史（SQL 控制台用）— 数据库持久化版本
