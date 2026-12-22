@@ -1,5 +1,8 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import type { HertzBeatConfigService, StoredHertzBeatConfig } from './config-service.js';
+import type { HertzBeatPinnedFetchHandle } from './pinned-fetch.js';
 import { HertzBeatRuntimeManager } from './runtime.js';
 
 function makeConfigService(initial: { stored: StoredHertzBeatConfig | null; password?: string; token?: string }) {
@@ -252,5 +255,83 @@ describe('HertzBeatRuntimeManager', () => {
     const rt3 = (await mgr.resolve())!;
     expect(rt3.readCache).not.toBe(rt2.readCache);
     expect(rt3.client).not.toBe(rt2.client);
+  });
+
+  it('wires default pinned undici fetch, blocks DNS rebinding, and closes old dispatchers on hot-reload/disable/close (#1237)', async () => {
+    let hits = 0;
+    const server = http.createServer((req, res) => {
+      hits += 1;
+      if (req.url === '/api/summary') {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify({ code: 0, data: { apps: [{ app: 'mysql', size: 2 }] } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+
+    let dnsTarget = '127.0.0.1';
+    const baseStored: StoredHertzBeatConfig = {
+      enabled: true,
+      sourceId: 'default',
+      apiOrigin: `http://hb.internal:${port}`,
+      uiOrigin: null,
+      authMode: 'token',
+      username: '',
+      passwordEncrypted: null,
+      tokenEncrypted: 'cipher-1',
+      allowedMonitorHosts: [],
+    };
+    const cfg = makeConfigService({ stored: baseStored, token: 'tok-1' });
+    const mgr = new HertzBeatRuntimeManager(
+      cfg.service,
+      () => null,
+      () => ({ PORT: '3000', AGENT_WS_PORT: '28888' }),
+      undefined,
+      { lookup: async () => [{ address: dnsTarget }] },
+    );
+
+    const getCachedPinned = () => (mgr as unknown as {
+      cachedClient: { pinnedFetch?: HertzBeatPinnedFetchHandle } | null;
+    }).cachedClient?.pinnedFetch;
+
+    try {
+      const rt1 = (await mgr.resolve())!;
+      const pinned1 = getCachedPinned();
+      expect(pinned1).toBeDefined();
+      expect(pinned1!.dispatcher.closed).toBe(false);
+
+      expect(await rt1.client!.summary()).toEqual({ kind: 'found', data: { apps: [{ app: 'mysql', size: 2 }] } });
+      expect(hits).toBe(1);
+
+      // Rebind DNS to cloud metadata IP -> blocked fail-closed without reaching server.
+      dnsTarget = '169.254.169.254';
+      expect(await rt1.client!.summary()).toEqual({ kind: 'upstream_unavailable', reason: 'HERTZBEAT_ORIGIN_DENIED' });
+      expect(hits).toBe(1);
+
+      // Restore valid DNS and hot-reload credentials -> old dispatcher must be closed, new one active.
+      dnsTarget = '127.0.0.1';
+      cfg.setState({ stored: { ...baseStored, tokenEncrypted: 'cipher-2' }, token: 'tok-2' });
+      expect(pinned1!.dispatcher.closed).toBe(true);
+
+      const rt2 = (await mgr.resolve())!;
+      const pinned2 = getCachedPinned();
+      expect(pinned2).toBeDefined();
+      expect(pinned2).not.toBe(pinned1);
+      expect(await rt2.client!.summary()).toEqual({ kind: 'found', data: { apps: [{ app: 'mysql', size: 2 }] } });
+      expect(hits).toBe(2);
+
+      // Explicit runtime.close() drains and destroys the active and previously invalidated dispatchers.
+      await mgr.close();
+      expect(pinned1!.dispatcher.destroyed).toBe(true);
+      expect(pinned2!.dispatcher.closed).toBe(true);
+      expect(pinned2!.dispatcher.destroyed).toBe(true);
+      expect(getCachedPinned()).toBeUndefined();
+    } finally {
+      await mgr.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

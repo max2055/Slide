@@ -17,6 +17,11 @@ import {
   type DirectHertzBeatReaderCache,
 } from './direct-reader.js';
 import { resolveAlertRuleBindings } from './events-source.js';
+import {
+  createHertzBeatPinnedFetch,
+  type CreateHertzBeatPinnedFetchOptions,
+  type HertzBeatPinnedFetchHandle,
+} from './pinned-fetch.js';
 import type { HertzBeatReader } from './transport.js';
 
 export type HertzBeatSyncStatus = 'none' | 'creating' | 'synced' | 'remote_missing' | 'sync_failed';
@@ -200,17 +205,20 @@ interface CachedHertzBeatClient {
   fingerprint: string;
   client: HertzBeatClient;
   readCache: DirectHertzBeatReaderCache;
+  pinnedFetch?: HertzBeatPinnedFetchHandle;
 }
 
 export class HertzBeatRuntimeManager {
   private cachedClient: CachedHertzBeatClient | null = null;
+  private readonly closingDispatchers = new Set<Promise<void>>();
   private readonly listeners = new Set<() => void>();
 
   constructor(
     private readonly configService: HertzBeatConfigService = hertzBeatConfigService,
     private readonly poolProvider: () => Pool | null = () => dbConnection.getPool(),
     private readonly envProvider: () => NodeJS.ProcessEnv = () => process.env,
-    private readonly request: typeof fetch = fetch,
+    private readonly request?: typeof fetch,
+    private readonly pinnedFetchOptions?: Omit<CreateHertzBeatPinnedFetchOptions, 'origin' | 'env' | 'envProvider'>,
   ) {
     this.configService.onChange(() => {
       this.invalidate();
@@ -223,9 +231,17 @@ export class HertzBeatRuntimeManager {
   }
 
   private clearCachedClient(): void {
-    this.cachedClient?.client.clearToken();
-    this.cachedClient?.readCache.clear();
+    const previous = this.cachedClient;
     this.cachedClient = null;
+    if (!previous) return;
+    previous.client.clearToken();
+    previous.readCache.clear();
+    if (previous.pinnedFetch) {
+      const closing = previous.pinnedFetch.close().catch(() => undefined).finally(() => {
+        this.closingDispatchers.delete(closing);
+      });
+      this.closingDispatchers.add(closing);
+    }
   }
 
   invalidate(): void {
@@ -233,6 +249,11 @@ export class HertzBeatRuntimeManager {
     for (const listener of this.listeners) {
       try { listener(); } catch { /* Isolate listener errors. */ }
     }
+  }
+
+  async close(): Promise<void> {
+    this.clearCachedClient();
+    await Promise.all(this.closingDispatchers);
   }
 
   isCachedDbEnabled(): boolean {
@@ -270,9 +291,20 @@ export class HertzBeatRuntimeManager {
       return { client: this.cachedClient.client, readCache: this.cachedClient.readCache };
     }
     this.clearCachedClient();
-    const client = new HertzBeatClient({ origin: stored.apiOrigin, auth, request: this.request });
+    const pinnedFetch = this.request
+      ? undefined
+      : createHertzBeatPinnedFetch({
+          origin: stored.apiOrigin,
+          envProvider: this.envProvider,
+          ...this.pinnedFetchOptions,
+        });
+    const client = new HertzBeatClient({
+      origin: stored.apiOrigin,
+      auth,
+      request: this.request ?? pinnedFetch!.fetch,
+    });
     const readCache = createDirectHertzBeatReaderCache();
-    this.cachedClient = { fingerprint: fp, client, readCache };
+    this.cachedClient = { fingerprint: fp, client, readCache, pinnedFetch };
     return { client, readCache };
   }
 
