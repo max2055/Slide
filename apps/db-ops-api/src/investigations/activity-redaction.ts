@@ -8,8 +8,8 @@ const JDBC_USERINFO_RE = /(jdbc:[a-z0-9+.-]+:(?:[a-z0-9+.-]+:)?)(?!\/\/)([^\s:@]
 // Bare `user:password@host` or `user:password@(TNS)` — only exclude `jdbc:` (which is handled above without `//`).
 // Scheme URLs (`https://...`) never match because `/` is disallowed in the secret segment.
 const BARE_USERINFO_RE = /(?:^|(?<=[\s=,('";]))(?!jdbc:)(?:[^\s/@=,("']*):(?:[^\s/,)"']*)@(?=[a-zA-Z0-9[(])/gi;
-// Oracle / OCI native `user/password@host` or `user/password@(DESCRIPTION=...)` (handles `@` inside password greedily).
-const ORACLE_SLASH_USERINFO_RE = /(?:^|(?<=[\s=,('";]))(?!https?:)(?:[A-Za-z0-9_.$#-]{1,64})\/(?:[^\s/,"'<>]+(?:@[^\s/,"'<>]+)*)@(?=[a-zA-Z0-9[(])/gi;
+// Oracle / OCI native `user/password@host` or `user/password@(DESCRIPTION=...)` (linear O(n), handles `@` inside password greedily).
+const ORACLE_SLASH_USERINFO_RE = /(?:^|(?<=[\s=,('";]))(?!https?:)(?:[A-Za-z0-9_.$#-]{1,64})\/[^\s/,"'<>]+@(?=[a-zA-Z0-9[(])/gi;
 const RELATIVE_PATH_QUERY_RE = /(\/[^\s"'<>?#]*)\?[^\s"'<>#]+/g;
 const BEARER_AUTH_RE = /\bBearer\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&"'}\]`]+)/gi;
 const BASIC_AUTH_RE = /\bBasic\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z0-9+/=._%-]{4,})/gi;
@@ -17,8 +17,8 @@ const BARE_JWT_RE = /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]
 const COMPACT_SENSITIVE_KEY_RE = /password|passwd|passphrase|credential|secret|token|apikey|accesskey|privatekey|secretkey|clientsecret|subscriptionkey|subscription|authorization|cookie|community|webhook|connectionstring|connstr|bearer|sessionid|sessionkey|signature/i;
 const SENSITIVE_KEY_TOKENS = new Set(['pwd', 'pass', 'jwt', 'dsn', 'auth', 'sig', 'cert', 'bearer', 'salt', 'hash']);
 const BENIGN_KEY_SUFFIX_TOKENS = new Set(['name', 'count', 'size', 'space', 'type', 'ttl', 'hits', 'misses', 'evicted', 'expired']);
-// Handles both standard JSON (`"key":"val"`) and escaped-quote JSON (`\"key\":\"val\"`).
-const QUOTED_JSON_KV_RE = /(\\?)(["'])([a-zA-Z0-9_.:%-]{1,64})\1\2(\s*:\s*)(\\?"(?:\\.|[^"\\])*"|\\?"(?:\\.|[^"\\])*$|\\?'(?:\\.|[^'\\])*'|\\?'(?:\\.|[^'\\])*'$|\[REDACTED\]|[^\s,}\]]+)/g;
+// Handles both standard JSON (`"key":"val"`) and escaped-quote JSON (`\"key\":\"val\"`) in linear O(n) time without consuming closing `\"` / `\'`.
+const QUOTED_JSON_KV_RE = /(\\?)(["'])([a-zA-Z0-9_.:%-]{1,64})\1\2(\s*:\s*)(\\"(?:\\\\|\\[^"\\]|[^"\\])*(?:\\"|$)|\\'(?:\\\\|\\[^'\\]|[^'\\])*(?:\\'|$)|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|\[REDACTED\]|[^\s,}\]]+)/g;
 // Lookbehind delimiter prevents non-sensitive `a=1%26password%3Dsec` from swallowing the next sensitive pair.
 const KV_PAIR_RE = /(?<=^|[\s,&({;?[#\/|)\]]|%26|%3[bB])([a-zA-Z0-9_.:%-]{1,64})(\s*(?:[=:]|%3[dDaA])\s*)((?:(?:Bearer|Basic)\s+)?(?:"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*$|'(?:\\.|[^'\\])*'|'(?:\\.|[^'\\])*'$|\[REDACTED\]|(?:(?!%26|%3[bB])[^\s&#;,\]}"'])+))/gi;
 
@@ -96,14 +96,18 @@ function redactSemicolonSegments(text: string): string {
   return text
     .split(';')
     .map((segment) => {
-      // Allow optional leading non-KV label (e.g. `ora-worker pwd=my secret pass;User=app`)
-      // so spaced secrets inside semicolon-delimited connection strings cannot leak tail words.
-      const match = /^(.*?(?:^|[\s,]))([a-zA-Z0-9_.:%-]{1,64})(\s*=\s*)(.+)$/.exec(segment);
-      if (!match) return segment;
-      const [, leading, key, sep, value] = match;
-      if (!isSensitiveDiagnosticKey(key!)) return segment;
-      if (value!.trim() === '[REDACTED]') return segment;
-      return `${leading}${key}${sep}[REDACTED]`;
+      // Scan all key= occurrences inside each semicolon-delimited segment so leading labels
+      // or non-sensitive pairs (e.g. `app=erp pwd=my secret pass;User=app`) still redact to `;`.
+      const kvRe = /(?:^|[\s,])([a-zA-Z0-9_.:%-]{1,64})(\s*=\s*)/g;
+      for (const match of segment.matchAll(kvRe)) {
+        const key = match[1]!;
+        if (!isSensitiveDiagnosticKey(key)) continue;
+        const valueStart = (match.index ?? 0) + match[0].length;
+        const value = segment.slice(valueStart);
+        if (!value || value.trim() === '[REDACTED]') return segment;
+        return `${segment.slice(0, valueStart)}[REDACTED]`;
+      }
+      return segment;
     })
     .join(';');
 }

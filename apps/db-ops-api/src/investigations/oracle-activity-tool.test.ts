@@ -115,6 +115,7 @@ describe('sanitizeOracleMetadata & mapOracleLockMode', () => {
       ['jdbc:oracle:thin:sys/', secret, '@10.0.0.8:1521/ORCL'].join(''),
       ['jdbc:oracle:thin:app/p@', secret, '@10.0.0.8:1521:ORCL'].join(''),
       ['sqlplus system/', secret, '@10.0.0.8:1521/ORCL'].join(''),
+      ['sqlplus sys/p@@', secret, '@10.0.0.8:1521/ORCL'].join(''),
       ['app/', secret, '@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=10.0.0.8)(PORT=1521)))'].join(''),
       ['oracle:', secret, '@10.0.0.8:1521'].join(''),
       ['dm:', secret, '@10.0.0.8:5236'].join(''),
@@ -125,8 +126,10 @@ describe('sanitizeOracleMetadata & mapOracleLockMode', () => {
       ['eyJhbGciOiJIUzI1NiJ9.', secret, '.sig1234'].join(''),
       JSON.stringify({ clientSecret: secret, app: 'erp' }),
       ['{\\"client', 'Secret\\":\\"', secret, '\\",\\"app\\":\\"erp\\"}'].join(''),
+      ['{\\"app\\":\\"erp\\",\\"client', 'Secret\\":\\"', secret, '\\"}'].join(''),
       ['DSN=orcl;Pass', 'word=', secret, ';User=app'].join(''),
       ['ora-worker p', 'wd=my ', secret, ' tail;User=app'].join(''),
+      ['app=erp p', 'wd=my ', secret, ' tail;User=app'].join(''),
       ['ora-worker client', 'Secret=part1 ', secret, ';User=app'].join(''),
       ['worker pass', 'word%3D', secret].join(''),
       ['worker a=1%26pass', 'word%3D', secret].join(''),
@@ -140,6 +143,11 @@ describe('sanitizeOracleMetadata & mapOracleLockMode', () => {
       const cleaned = sanitizeOracleMetadata(sample, 160);
       expect(cleaned, sample).not.toContain(secret);
     }
+    // Linear-time ReDoS regression guard for repeated `@` in Oracle slash userinfo pattern
+    const redosStart = Date.now();
+    const redosOut = sanitizeOracleMetadata(`a/${'@a'.repeat(30)}!`, 128);
+    expect(Date.now() - redosStart).toBeLessThan(50);
+    expect(redosOut).toBeTruthy();
     expect(sanitizeOracleMetadata('JDBC Thin Client', 64)).toBe('JDBC Thin Client');
     expect(sanitizeOracleMetadata('/usr/local/bin/app', 64)).toBe('/usr/local/bin/app');
     expect(sanitizeOracleMetadata('x'.repeat(100), Number.NaN)).toHaveLength(64);
