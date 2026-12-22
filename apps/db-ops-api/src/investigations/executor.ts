@@ -45,6 +45,7 @@ import { createReadPostgresActivityTool, readPostgresActivityTool } from './post
 import { createReadMysqlActivityTool, readMysqlActivityTool } from './mysql-activity-tool.js';
 import { createReadOracleActivityTool } from './oracle-activity-tool.js';
 import { createReadDamengActivityTool } from './dameng-activity-tool.js';
+import { createReadLinuxDiagnosticsTool } from './linux-diagnostics-tool.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import { resolveToolResourceFromArgs } from '../tools/resource-resolver.js';
@@ -429,6 +430,9 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
     && Array.isArray(data.rows) && data.rows.length <= directActivityLimit && Buffer.byteLength(compact) <= 16384) {
     return JSON.stringify({ ...observation, data: { ...data, contextReference: reference } });
   }
+  if (toolName === 'read_linux_diagnostics' && data?.source === 'ssh_direct' && Buffer.byteLength(compact) <= 16384) {
+    return JSON.stringify({ ...observation, data: { ...data, contextReference: reference } });
+  }
   if ((boundedObservations || boundedServerMetrics) && Buffer.byteLength(compact) <= 16384) {
     return JSON.stringify({ ...observation, data: { ...data,
       contextProjection: boundedObservations ? 'bounded_observations_v1' : 'bounded_server_metrics_v1',
@@ -499,6 +503,7 @@ const BACKGROUND_SAFE = new Set([
   'read_mysql_activity',
   'read_oracle_activity',
   'read_dameng_activity',
+  'read_linux_diagnostics',
   'list_active_alerts',
   'get_server_metrics',
   'get_server_alerts',
@@ -1336,10 +1341,13 @@ export class InvestigationExecutor {
             registerDirectActivity(createReadPostgresActivityTool({ profileVersion: 5 }));
             registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 5 }));
           }
-          // v6 extends live direct activity diagnostics to additional engines (Oracle 11g+, Dameng DM8).
+          // v6 extends live direct activity diagnostics to additional engines (Oracle 11g+, Dameng DM8) and Linux hosts.
           if (profile.version >= 6 && (hbDbEnabled || databaseService.isOnDemandMode())) {
             registerDirectActivity(createReadOracleActivityTool());
             registerDirectActivity(createReadDamengActivityTool());
+          }
+          if (profile.version >= 6) {
+            registerDirectActivity(createReadLinuxDiagnosticsTool());
           }
         }
         return registry;

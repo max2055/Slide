@@ -128,6 +128,7 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   read_postgres_activity: definition('actor', 'read', 'instance', ['instance:query'], 'never', 'registered-database', 'use'),
   read_oracle_activity: definition('actor', 'read', 'instance', ['instance:query'], 'never', 'registered-database', 'use'),
   read_dameng_activity: definition('actor', 'read', 'instance', ['instance:query'], 'never', 'registered-database', 'use'),
+  read_linux_diagnostics: definition('actor', 'read', 'server', ['servers:manage'], 'never', 'registered-server', 'use'),
   get_instance_summary: definition('actor', 'read', 'instance', ['instance:view'], 'never', 'none', 'none'),
   list_active_alerts: definition('actor', 'read', 'instance', ['alert:view'], 'never', 'none', 'none'),
   query_metrics: Object.freeze({ ...definition('actor', 'read', 'instance', ['metric:view'], 'never', 'none', 'none'),

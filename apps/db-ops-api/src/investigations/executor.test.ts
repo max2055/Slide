@@ -106,7 +106,8 @@ describe('manual investigation default profile resolution', () => {
     try {
       const mysqlBridge = new InvestigationSessionBridge(() => mockPool([{ id: 1, db_type: 'mysql', hertzbeat_sync_status: null, hertzbeat_monitor_id: null }]));
       expect(await mysqlBridge.defaultOpsProfileVersion([{ type: 'instance', id: 1 }])).toBe(5);
-      expect(await mysqlBridge.defaultOpsProfileVersion([{ type: 'server', id: 9 }])).toBe(1);
+      expect(await mysqlBridge.defaultOpsProfileVersion([{ type: 'server', id: 9 }])).toBe(6);
+      expect(await mysqlBridge.defaultOpsProfileVersion([{ type: 'network_device', id: 11 }])).toBe(1);
       const pgOnDemandBridge = new InvestigationSessionBridge(() => mockPool([{ id: 3, db_type: 'postgresql', hertzbeat_sync_status: null, hertzbeat_monitor_id: null }]));
       expect(await pgOnDemandBridge.defaultOpsProfileVersion([{ type: 'instance', id: 3 }])).toBe(5);
       const oracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 2, db_type: 'oracle', hertzbeat_sync_status: null, hertzbeat_monitor_id: null }]));

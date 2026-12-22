@@ -54,7 +54,7 @@ export const COMPOSITE_INVESTIGATION_PROFILE = Object.freeze({ ...INVESTIGATION_
     'read_mysql_activity',
   ]) as unknown as string[],
 });
-const MULTI_RESOURCE_INVESTIGATION_PROMPT = `${INVESTIGATION_PROMPTS.ops} 跨资源或多引擎调查按每个已授权目标的实际类型选择只读取证工具：MySQL 使用 read_mysql_activity（核对会话状态分布含 Sleep、事务与锁等待链及根阻塞者），PostgreSQL 使用 read_postgres_activity，Oracle 使用 read_oracle_activity（核对活动会话、INACTIVE 持锁会话、活动事务与阻塞链，不含原始 SQL 文本），达梦 DM8 使用 read_dameng_activity（核对 V$SESSIONS 状态分布、V$TRX 活动事务与 V$TRXWAIT/V$LOCK 阻塞链，不含原始 SQL 文本）；历史案例使用 search_case_references 且严格与当前 evidence 分离，不能作为本次事实、根因或恢复证明。`;
+const MULTI_RESOURCE_INVESTIGATION_PROMPT = `${INVESTIGATION_PROMPTS.ops} 跨资源或多引擎调查按每个已授权目标的实际类型选择只读取证工具：MySQL 使用 read_mysql_activity（核对会话状态分布含 Sleep、事务与锁等待链及根阻塞者），PostgreSQL 使用 read_postgres_activity，Oracle 使用 read_oracle_activity（核对活动会话、INACTIVE 持锁会话、活动事务与阻塞链，不含原始 SQL 文本），达梦 DM8 使用 read_dameng_activity（核对 V$SESSIONS 状态分布、V$TRX 活动事务与 V$TRXWAIT/V$LOCK 阻塞链，不含原始 SQL 文本），Linux 服务器在具备 servers:manage 权限时使用 read_linux_diagnostics（固定白名单无参数只读快照，不含进程 argv）；历史案例使用 search_case_references 且严格与当前 evidence 分离，不能作为本次事实、根因或恢复证明。`;
 export const MULTI_RESOURCE_INVESTIGATION_PROFILE = Object.freeze({ ...INVESTIGATION_PROFILES.ops, version: 6,
   prompt: Object.freeze({ version: '6', hash: hash(MULTI_RESOURCE_INVESTIGATION_PROMPT) }),
   toolAllowlist: Object.freeze([
@@ -64,6 +64,7 @@ export const MULTI_RESOURCE_INVESTIGATION_PROFILE = Object.freeze({ ...INVESTIGA
     'read_mysql_activity',
     'read_oracle_activity',
     'read_dameng_activity',
+    'read_linux_diagnostics',
   ]) as unknown as string[],
 });
 export const INVESTIGATION_PROFILE_VERSIONS = Object.freeze([
