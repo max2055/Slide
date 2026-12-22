@@ -313,3 +313,51 @@ it('preserves bounded read_oracle_activity v6 lock_wait_chains inline and omits 
   assert.equal(omitted.data.evidenceOmitted, true);
   assert.equal(omitted.data.contextReference.toolCallId, 'ora-call-big');
 });
+
+it('preserves bounded read_dameng_activity v6 lock_wait_chains inline and omits oversized payloads cleanly (#1247)', async () => {
+  const { investigationToolContextResult } = await import('./executor.js');
+  const receipt = {
+    success: true,
+    data: {
+      instanceId: 301,
+      engine: 'dameng',
+      source: 'database_direct',
+      observedAt: '2026-12-22T02:05:00.000Z',
+      rows: [{ session_id: '14001', trx_id: '9002', schema_name: 'FINANCE', state: 'active', duration_seconds: 18 }],
+      session_states: [
+        { state: 'idle', session_count: 11, max_duration_seconds: 320 },
+        { state: 'active', session_count: 2, max_duration_seconds: 18 },
+      ],
+      lock_wait_chains: {
+        edges: [{ waiting_trx_id: '9002', blocking_trx_id: '9001', blocking_state: 'idle' }],
+        root_blockers: [{ trx_id: '9001', session_id: '14000', state: 'idle', blocked_session_count: 1 }],
+        has_cycle: false,
+        truncated: false,
+        graph_complete: true,
+      },
+      truncated: false,
+    },
+  };
+  const inline = JSON.parse(String(investigationToolContextResult(receipt, 'dm-call-1', 'ops', 'read_dameng_activity')));
+  assert.equal(inline.data.evidenceOmitted, undefined);
+  assert.equal(inline.data.contextReference.toolCallId, 'dm-call-1');
+  assert.equal(inline.data.lock_wait_chains.root_blockers[0].trx_id, '9001');
+
+  const oversized = {
+    ...receipt,
+    data: {
+      ...receipt.data,
+      lock_wait_chains: {
+        ...receipt.data.lock_wait_chains,
+        edges: Array.from({ length: 64 }, (_, i) => ({
+          waiting_trx_id: String(9000 + i),
+          blocking_trx_id: '9001',
+          waiting_app_name: 'x'.repeat(260),
+        })),
+      },
+    },
+  };
+  const omitted = JSON.parse(String(investigationToolContextResult(oversized, 'dm-call-big', 'ops', 'read_dameng_activity')));
+  assert.equal(omitted.data.evidenceOmitted, true);
+  assert.equal(omitted.data.contextReference.toolCallId, 'dm-call-big');
+});

@@ -111,6 +111,8 @@ describe('manual investigation default profile resolution', () => {
       expect(await pgOnDemandBridge.defaultOpsProfileVersion([{ type: 'instance', id: 3 }])).toBe(5);
       const oracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 2, db_type: 'oracle', hertzbeat_sync_status: null, hertzbeat_monitor_id: null }]));
       expect(await oracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 2 }])).toBe(6);
+      const damengBridge = new InvestigationSessionBridge(() => mockPool([{ id: 8, db_type: 'dameng', hertzbeat_sync_status: null, hertzbeat_monitor_id: null }]));
+      expect(await damengBridge.defaultOpsProfileVersion([{ type: 'instance', id: 8 }])).toBe(6);
       const mixedOracleMysqlBridge = new InvestigationSessionBridge(() => mockPool([
         { id: 1, db_type: 'mysql', hertzbeat_sync_status: null, hertzbeat_monitor_id: null },
         { id: 2, db_type: 'oracle', hertzbeat_sync_status: null, hertzbeat_monitor_id: null },
@@ -130,6 +132,10 @@ describe('manual investigation default profile resolution', () => {
       expect(await syncedOracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 6 }])).toBe(6);
       const unsyncedOracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 7, db_type: 'oracle', hertzbeat_sync_status: 'none', hertzbeat_monitor_id: null }]));
       expect(await unsyncedOracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 7 }])).toBe(1);
+      const syncedDamengBridge = new InvestigationSessionBridge(() => mockPool([{ id: 9, db_type: 'dameng', hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 9003 }]));
+      expect(await syncedDamengBridge.defaultOpsProfileVersion([{ type: 'instance', id: 9 }])).toBe(6);
+      const unsyncedDamengBridge = new InvestigationSessionBridge(() => mockPool([{ id: 10, db_type: 'dameng', hertzbeat_sync_status: 'none', hertzbeat_monitor_id: null }]));
+      expect(await unsyncedDamengBridge.defaultOpsProfileVersion([{ type: 'instance', id: 10 }])).toBe(1);
     } finally {
       offSpy.mockRestore();
     }

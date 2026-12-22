@@ -44,6 +44,7 @@ import { executeToolWithPolicy } from '../tools/policy.js';
 import { createReadPostgresActivityTool, readPostgresActivityTool } from './postgres-activity-tool.js';
 import { createReadMysqlActivityTool, readMysqlActivityTool } from './mysql-activity-tool.js';
 import { createReadOracleActivityTool } from './oracle-activity-tool.js';
+import { createReadDamengActivityTool } from './dameng-activity-tool.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import { resolveToolResourceFromArgs } from '../tools/resource-resolver.js';
@@ -421,7 +422,7 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
   const boundedServerMetrics = toolName === 'get_server_metrics'
     && Array.isArray(data?.latest) && data.latest.length <= 1
     && Array.isArray(data?.history) && data.history.length <= 1;
-  const directActivityLimit = toolName === 'read_mysql_activity' || toolName === 'read_oracle_activity'
+  const directActivityLimit = toolName === 'read_mysql_activity' || toolName === 'read_oracle_activity' || toolName === 'read_dameng_activity'
     ? 25
     : toolName === 'read_postgres_activity' ? 50 : 0;
   if (directActivityLimit && data?.source === 'database_direct'
@@ -497,6 +498,7 @@ const BACKGROUND_SAFE = new Set([
   'read_postgres_activity',
   'read_mysql_activity',
   'read_oracle_activity',
+  'read_dameng_activity',
   'list_active_alerts',
   'get_server_metrics',
   'get_server_alerts',
@@ -1334,9 +1336,10 @@ export class InvestigationExecutor {
             registerDirectActivity(createReadPostgresActivityTool({ profileVersion: 5 }));
             registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 5 }));
           }
-          // v6 extends live direct activity diagnostics to additional engines (Oracle 11g+).
+          // v6 extends live direct activity diagnostics to additional engines (Oracle 11g+, Dameng DM8).
           if (profile.version >= 6 && (hbDbEnabled || databaseService.isOnDemandMode())) {
             registerDirectActivity(createReadOracleActivityTool());
+            registerDirectActivity(createReadDamengActivityTool());
           }
         }
         return registry;

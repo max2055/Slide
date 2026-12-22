@@ -90,7 +90,7 @@ export class InvestigationSessionBridge {
     const isEligible = (row: RowDataPacket) =>
       databaseService.isOnDemandMode()
       || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null);
-    if (rows.some(row => row.db_type === 'oracle' && isEligible(row))) return 6;
+    if (rows.some(row => (row.db_type === 'oracle' || row.db_type === 'dameng') && isEligible(row))) return 6;
     if (rows.some(row => (row.db_type === 'mysql' || row.db_type === 'postgresql') && isEligible(row))) return 5;
     return 1;
   }
