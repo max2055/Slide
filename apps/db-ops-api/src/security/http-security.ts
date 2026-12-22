@@ -113,7 +113,17 @@ const PUBLIC_5XX_ERROR_CODES = new Set([
   'INSTANCE_REMOVAL_FAILED',
   'INSTANCE_CLEANUP_UNAVAILABLE',
   'INSTANCE_REMOVAL_INTENT_FAILED',
+  'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE',
+  'SOURCE_UNAVAILABLE',
 ]);
+
+// Fixed public messages allowed alongside a whitelisted 5xx `code` (never forward arbitrary exception text).
+const PUBLIC_5XX_CODED_MESSAGES: Readonly<Record<string, ReadonlySet<string>>> = {
+  SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE: new Set([
+    'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE',
+    '无法获取结构目录，实例未连接',
+  ]),
+};
 
 export async function registerHttpSecurity(fastify: FastifyInstance, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   await fastify.register(cors, { origin: resolveCorsOrigins(env) });
@@ -140,6 +150,12 @@ export async function registerHttpSecurity(fastify: FastifyInstance, env: NodeJS
       const reasonCode = (payload as { reasonCode?: unknown }).reasonCode;
       if (typeof reasonCode === 'string' && PUBLIC_5XX_REASON_CODES.has(reasonCode)) {
         return { reasonCode };
+      }
+      const code = (payload as { code?: unknown }).code;
+      if (typeof code === 'string' && Object.hasOwn(PUBLIC_5XX_CODED_MESSAGES, code)) {
+        const error = (payload as { error?: unknown }).error;
+        const safeError = typeof error === 'string' && PUBLIC_5XX_CODED_MESSAGES[code].has(error) ? error : code;
+        return { error: safeError, code };
       }
       const error = (payload as { error?: unknown }).error;
       if (typeof error === 'string' && (PUBLIC_5XX_ERROR_CODES.has(error) || error.startsWith('SOURCE_'))) {

@@ -1,14 +1,27 @@
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { databaseService } from './database-service.js';
+import { instanceDatabaseService } from './instance-database-service.js';
 import * as snapshots from './monitoring/hertzbeat/database-snapshots.js';
-import { registerInstanceQueryRoutes } from './instance-query-routes.js';
+import { requirePermission } from './auth/require-permission.js';
+import { requireInstanceAccess } from './auth/require-instance-access.js';
+import { handleInstanceDatabasesRequest, registerInstanceQueryRoutes } from './instance-query-routes.js';
 import { registerHttpSecurity } from './security/http-security.js';
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
-async function appWithAccess(permissions: string[] = ['instance:view'], instanceScopes: Record<number, string> = { 991: 'read-only' }) {
+async function appWithAccess(
+  permissions: string[] = ['instance:view'],
+  instanceScopes: Record<number, string> = { 991: 'read-only' },
+  env: NodeJS.ProcessEnv = {},
+) {
   const app = Fastify();
-  await registerHttpSecurity(app, {});
-  await registerInstanceQueryRoutes(app, async request => { (request as any).user = { permissions, instanceScopes }; });
+  await registerHttpSecurity(app, env);
+  const verifyToken = async (request: any) => { request.user = { permissions, instanceScopes }; };
+  await registerInstanceQueryRoutes(app, verifyToken);
+  app.get(
+    '/api/database/instances/:id/databases',
+    { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] },
+    async (request, reply) => handleInstanceDatabasesRequest(request, reply),
+  );
   return app;
 }
 describe('instance query routes serve HertzBeat snapshots and never fall back to direct DB reads', () => {
@@ -74,10 +87,106 @@ describe('instance query routes serve HertzBeat snapshots and never fall back to
     const sample = vi.spyOn(snapshots, 'readDatabaseSnapshot');
     const app = await appWithAccess([...permissions], scopes);
     try {
-      for (const kind of ['topsql', 'sessions', 'schema-objects', 'capacity']) {
+      for (const kind of ['topsql', 'sessions', 'schema-objects', 'capacity', 'databases']) {
         expect((await app.inject(`/api/database/instances/991/${kind}`)).statusCode).toBe(403);
       }
       expect(sample).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it('returns 503 with unmasked connection-unavailable semantics in production when an existing instance cannot connect (#1260)', async () => {
+    vi.spyOn(instanceDatabaseService, 'getInstanceById').mockResolvedValue({
+      id: 991,
+      name: 'pg-unreachable',
+      db_type: 'postgresql',
+      lifecycle_state: 'available',
+    } as any);
+    vi.spyOn(databaseService, 'getSchemaObjects').mockImplementation(async (_id, onUnavailable) => {
+      onUnavailable?.('not-connected');
+      return null;
+    });
+    vi.spyOn(databaseService, 'listDatabases').mockResolvedValue(null);
+
+    const app = await appWithAccess(
+      ['instance:view'],
+      { 991: 'read-only' },
+      { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' },
+    );
+    try {
+      const schemaResp = await app.inject('/api/database/instances/991/schema-objects');
+      expect(schemaResp.statusCode).toBe(503);
+      expect(schemaResp.json()).toEqual({
+        error: '无法获取结构目录，实例未连接',
+        code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE',
+      });
+
+      const dbResp = await app.inject('/api/database/instances/991/databases');
+      expect(dbResp.statusCode).toBe(503);
+      expect(dbResp.json()).toEqual({ error: 'SOURCE_UNAVAILABLE' });
+    } finally { await app.close(); }
+  });
+
+  it('distinguishes missing (404) and deleted (410) instances from connection failures on schema-objects and databases (#1260)', async () => {
+    vi.spyOn(databaseService, 'getSchemaObjects').mockImplementation(async (_id, onUnavailable) => {
+      onUnavailable?.('not-connected');
+      return null;
+    });
+    vi.spyOn(databaseService, 'listDatabases').mockResolvedValue(null);
+    const getInstanceSpy = vi.spyOn(instanceDatabaseService, 'getInstanceById');
+
+    const app = await appWithAccess(
+      ['*'],
+      {},
+      { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' },
+    );
+    try {
+      getInstanceSpy.mockResolvedValue(null);
+      const missingSchema = await app.inject('/api/database/instances/99999/schema-objects');
+      expect(missingSchema.statusCode).toBe(404);
+      expect(missingSchema.json()).toEqual({ error: '实例不存在' });
+
+      const missingDbs = await app.inject('/api/database/instances/99999/databases');
+      expect(missingDbs.statusCode).toBe(404);
+      expect(missingDbs.json()).toEqual({ error: '实例不存在' });
+
+      getInstanceSpy.mockResolvedValue({ id: 991, lifecycle_state: 'deleted' } as any);
+      const deletedSchema = await app.inject('/api/database/instances/991/schema-objects');
+      expect(deletedSchema.statusCode).toBe(410);
+      expect(deletedSchema.json()).toEqual({ error: 'INSTANCE_REMOVED', lifecycle_state: 'deleted' });
+
+      const deletedDbs = await app.inject('/api/database/instances/991/databases');
+      expect(deletedDbs.statusCode).toBe(410);
+      expect(deletedDbs.json()).toEqual({ error: 'INSTANCE_REMOVED', lifecycle_state: 'deleted' });
+    } finally { await app.close(); }
+  });
+
+  it('preserves non-connection schema-objects issues and successful databases reads (#1260)', async () => {
+    vi.spyOn(databaseService, 'listDatabases').mockResolvedValue(['app', 'analytics']);
+    const schemaSpy = vi.spyOn(databaseService, 'getSchemaObjects');
+
+    const app = await appWithAccess(
+      ['instance:view'],
+      { 991: 'read-only' },
+      { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' },
+    );
+    try {
+      const dbResp = await app.inject('/api/database/instances/991/databases');
+      expect(dbResp.statusCode).toBe(200);
+      expect(dbResp.json()).toEqual(['app', 'analytics']);
+
+      for (const [issue, status, error] of [
+        ['source-forbidden', 424, 'SOURCE_PERMISSION_DENIED'],
+        ['source-unavailable', 503, 'SOURCE_UNAVAILABLE'],
+        ['read-failed', 502, 'SOURCE_READ_FAILED'],
+      ] as const) {
+        schemaSpy.mockImplementationOnce(async (_id, onUnavailable) => {
+          onUnavailable?.(issue);
+          return null;
+        });
+        const resp = await app.inject('/api/database/instances/991/schema-objects');
+        expect(resp.statusCode).toBe(status);
+        expect(resp.json()).toEqual({ error });
+      }
     } finally { await app.close(); }
   });
 });

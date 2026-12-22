@@ -1,8 +1,10 @@
-import type { FastifyInstance, FastifyReply, preHandlerHookHandler } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify';
 import { requirePermission } from './auth/require-permission.js';
 import { requireInstanceAccess } from './auth/require-instance-access.js';
 import { ActorAuthenticationError, type ActorContext } from './auth/actor-context.js';
 import { databaseService, type QueryReadIssue } from './database-service.js';
+import { instanceDatabaseService } from './instance-database-service.js';
+import { listDatabasesOnDemand } from './on-demand-db.js';
 import { databaseSnapshotError, projectDatabaseCapacity, projectDatabaseRanking, projectDatabaseSessions, readDatabaseSnapshot } from './monitoring/hertzbeat/database-snapshots.js';
 
 const sourceFailure = {
@@ -12,9 +14,37 @@ const sourceFailure = {
 } as const;
 
 export function queryFailure(reply: FastifyReply, issue: QueryReadIssue, connectionMessage: string) {
-  if (issue === 'not-connected') return reply.code(404).send({ error: connectionMessage, code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' });
+  if (issue === 'not-connected') {
+    return reply.code(503).send({ error: connectionMessage, code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' });
+  }
   const { status, error } = sourceFailure[issue];
   return reply.code(status).send({ error });
+}
+
+async function replyMissingOrRemovedInstance(reply: FastifyReply, instanceId: number): Promise<boolean> {
+  const instance = await instanceDatabaseService.getInstanceById(instanceId);
+  if (!instance) {
+    reply.code(404).send({ error: '实例不存在' });
+    return true;
+  }
+  if (instance.lifecycle_state && instance.lifecycle_state !== 'available') {
+    reply.code(410).send({ error: 'INSTANCE_REMOVED', lifecycle_state: instance.lifecycle_state });
+    return true;
+  }
+  return false;
+}
+
+export async function handleInstanceDatabasesRequest(request: FastifyRequest, reply: FastifyReply) {
+  const { id } = request.params as { id: string };
+  const instanceId = Number(id);
+  try {
+    const databases = await listDatabasesOnDemand(instanceId);
+    if (databases !== null) return reply.send(databases);
+    if (await replyMissingOrRemovedInstance(reply, instanceId)) return reply;
+    return reply.code(503).send({ error: 'SOURCE_UNAVAILABLE' });
+  } catch {
+    return reply.code(502).send({ error: 'SOURCE_READ_FAILED' });
+  }
 }
 
 async function readSnapshot(reply: FastifyReply, id: number, kind: 'sessions' | 'topsql' | 'capacity', actor: ActorContext) {
@@ -66,11 +96,15 @@ export async function registerInstanceQueryRoutes(fastify: FastifyInstance, veri
 
   fastify.get('/api/database/instances/:id/schema-objects', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (request, reply) => {
     const { id } = request.params as { id: string };
+    const instanceId = Number(id);
     try {
       let issue: QueryReadIssue = 'not-connected';
-      const objects = await databaseService.getSchemaObjects(Number(id), value => { issue = value; });
-      if (objects === null) return queryFailure(reply, issue, '无法获取结构目录，实例未连接');
-      return reply.send(objects);
+      const objects = await databaseService.getSchemaObjects(instanceId, value => { issue = value; });
+      if (objects !== null) return reply.send(objects);
+      if (issue === 'not-connected' && await replyMissingOrRemovedInstance(reply, instanceId)) {
+        return reply;
+      }
+      return queryFailure(reply, issue, '无法获取结构目录，实例未连接');
     } catch {
       return queryFailure(reply, 'read-failed', '');
     }

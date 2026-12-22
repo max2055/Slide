@@ -1259,4 +1259,129 @@ describe('SQL Console connection recovery entry', () => {
       history.replaceState({}, '', '/');
     }
   });
+
+  describe('SQL Console metadata error semantics (#1260)', () => {
+    it('shows consistent direct-connection guidance for 503 SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE and SOURCE_UNAVAILABLE without raw HTTP 404/503', async () => {
+      const subject = page();
+      subject.instances = [{ id: 12, name: 'pg-unreachable', db_type: 'postgresql', host: '10.0.0.12', port: 5432 }];
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/schema-objects')) {
+          return Response.json(
+            { error: '无法获取结构目录，实例未连接', code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' },
+            { status: 503 },
+          );
+        }
+        if (url.endsWith('/databases')) {
+          return Response.json({ error: 'SOURCE_UNAVAILABLE' }, { status: 503 });
+        }
+        return Response.json([]);
+      });
+      try {
+        await subject._selectInstance(12);
+        await Promise.resolve();
+        expect(subject.objectsError).toBe('对象目录读取失败：实例当前无法直连，请核对目标连通性或驱动配置');
+        expect(subject.objectsError).not.toContain('HTTP 404');
+        expect(subject.objectsError).not.toContain('HTTP 503');
+        expect(subject.databasesError).toBe('数据库列表读取失败：实例当前无法直连，请核对目标连通性或驱动配置');
+        expect(subject.databasesError).not.toContain('HTTP 503');
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it('still maps SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE on legacy 404 as connection unavailable instead of missing instance', async () => {
+      const subject = page();
+      subject.instances = [{ id: 12, name: 'oracle-legacy', db_type: 'oracle', host: '10.0.0.13', port: 1521 }];
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/schema-objects')) {
+          return Response.json(
+            { error: '无法获取结构目录，实例未连接', code: 'SLIDE_DIAGNOSIS_CONNECTION_UNAVAILABLE' },
+            { status: 404 },
+          );
+        }
+        if (url.endsWith('/databases')) {
+          return Response.json({ error: 'SOURCE_UNAVAILABLE' }, { status: 503 });
+        }
+        return Response.json([]);
+      });
+      try {
+        await subject._selectInstance(12);
+        await Promise.resolve();
+        expect(subject.objectsError).toBe('对象目录读取失败：实例当前无法直连，请核对目标连通性或驱动配置');
+        expect(subject.objectsError).not.toContain('HTTP 404');
+        expect(subject.objectsError).not.toContain('实例不存在');
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it('distinguishes 403 permission denial, 424 source privilege denial, true 404/410 missing instance, and sanitized unknown errors', async () => {
+      const subject = page();
+      subject.instances = [{ id: 12, name: 'mysql-1', db_type: 'mysql', host: '10.0.0.14', port: 3306 }];
+
+      // 403 permission denied
+      let fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+        Response.json({ error: '无权访问该实例' }, { status: 403 }),
+      );
+      try {
+        await subject._selectInstance(12);
+        await Promise.resolve();
+        expect(subject.objectsError).toBe('无权读取对象目录');
+        expect(subject.databasesError).toBe('无权读取数据库列表');
+      } finally {
+        fetchSpy.mockRestore();
+      }
+
+      // True 404 instance not found
+      fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+        Response.json({ error: '实例不存在' }, { status: 404 }),
+      );
+      try {
+        await subject._selectInstance(12);
+        await Promise.resolve();
+        expect(subject.objectsError).toBe('对象目录读取失败：实例不存在或已删除');
+        expect(subject.databasesError).toBe('数据库列表读取失败：实例不存在或已删除');
+      } finally {
+        fetchSpy.mockRestore();
+      }
+
+      // 410 deleted instance & 424 target DB permission denied
+      fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/schema-objects')) {
+          return Response.json({ error: 'SOURCE_PERMISSION_DENIED' }, { status: 424 });
+        }
+        return Response.json({ error: 'INSTANCE_REMOVED', lifecycle_state: 'deleted' }, { status: 410 });
+      });
+      try {
+        await subject._selectInstance(12);
+        await Promise.resolve();
+        expect(subject.objectsError).toBe('对象目录读取失败：目标数据库账号缺少访问权限');
+        expect(subject.databasesError).toBe('数据库列表读取失败：实例不存在或已删除');
+      } finally {
+        fetchSpy.mockRestore();
+      }
+
+      // Unknown non-JSON / internal 500 error uses sanitized fallback without reflecting raw body
+      fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/schema-objects')) {
+          return new Response('<html>500 secret-stack</html>', { status: 500 });
+        }
+        return Response.json({ error: 'password=secret' }, { status: 500 });
+      });
+      try {
+        await subject._selectInstance(12);
+        await Promise.resolve();
+        expect(subject.objectsError).toBe('对象目录读取失败（HTTP 500）');
+        expect(subject.objectsError).not.toContain('secret');
+        expect(subject.databasesError).toBe('数据库列表读取失败（HTTP 500）');
+        expect(subject.databasesError).not.toContain('secret');
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+  });
 });
