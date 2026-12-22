@@ -516,4 +516,152 @@ describe('hertzbeat-kpi-summary', () => {
     el.hertzbeat = { monitorId: 503, app: 'mysql', syncStatus: 'synced', ownership: 'adopted', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null };
     await vi.waitFor(() => expect(el.shadowRoot?.querySelector('.header-meta')?.textContent).toContain('采集周期 300s'));
   });
+
+  describe('manual push for unbound syncStatus=none resources (#1267)', () => {
+    const unboundSummary = {
+      monitorId: null,
+      app: null,
+      syncStatus: 'none' as const,
+      ownership: 'none' as const,
+      collectionInterval: 60,
+      monitorHost: null,
+      monitorPort: null,
+      lastError: null,
+    };
+
+    it('renders "推送监控到 HertzBeat" when managedInventory=true and canManage=true, prevents double-clicks, and smoothly transitions to live metrics on success', async () => {
+      let bound = false;
+      let syncCalls = 0;
+      let resolveSync!: (v: unknown) => void;
+      authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === '/api/monitoring/hertzbeat/capabilities') {
+          return jsonRes({ configured: true, managedInventory: true, uiOrigin: 'http://127.0.0.1:1157' });
+        }
+        if (url === '/api/resources/instance/31/hertzbeat/metrics') {
+          if (!bound) return jsonRes({ error: 'HERTZBEAT_NOT_BOUND' }, 404);
+          return jsonRes({
+            source: 'hertzbeat',
+            profileVersion: 1,
+            catalogRevision: REV_A,
+            monitor: { id: 601, name: 'pushed-db', intervalSeconds: 60, status: 'up', instance: '192.0.2.31:3306' },
+            metrics: [],
+            groups: [{ id: 'status', label: '状态信息', columns: [{ id: 'threads', label: '连接线程', unit: null, type: 'number' }] }],
+          });
+        }
+        if (url === '/api/resources/instance/31/hertzbeat/metrics/query') {
+          return jsonRes({ code: 0, data: { operation: 'latest-group', metricId: 'status', status: 'available', time: Date.now() - 1000, staleAfterMs: 60_000, rows: [{ dimension: null, values: [18] }] } });
+        }
+        if (url === '/api/monitoring/hertzbeat/resources/instance/31/sync' && init?.method === 'POST') {
+          syncCalls += 1;
+          return new Promise((resolve) => { resolveSync = resolve; });
+        }
+        return jsonRes({}, 500);
+      });
+
+      const updatedEvents: Event[] = [];
+      const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+      el.resourceKind = 'instance';
+      el.resourceId = 31;
+      el.canManage = true;
+      el.hertzbeat = unboundSummary;
+      el.addEventListener('hertzbeat-updated', (e) => updatedEvents.push(e));
+      document.body.append(el);
+
+      await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-action="push-hertzbeat"]')?.textContent?.trim()).toBe('推送监控到 HertzBeat'));
+
+      const pushBtn = el.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="push-hertzbeat"]')!;
+      pushBtn.click();
+      await el.updateComplete;
+      expect(pushBtn.disabled).toBe(true);
+      expect(pushBtn.textContent?.trim()).toBe('推送中…');
+      // Double-click while in flight must not emit a second POST
+      pushBtn.click();
+      expect(syncCalls).toBe(1);
+
+      bound = true;
+      resolveSync(jsonRes({ synced: true, syncStatus: 'synced', monitorId: 601 }));
+
+      await vi.waitFor(() => expect(groupsRoot(el)?.querySelector('[data-group-id="status"]')?.textContent).toContain('18'));
+      expect(updatedEvents).toHaveLength(1);
+      expect(showToast).toHaveBeenCalledWith('监控任务已创建，已同步至 HertzBeat', 'success');
+      expect(el.shadowRoot?.querySelector('[data-action="push-hertzbeat"]')).toBeNull();
+      expect(el.shadowRoot?.querySelector('[data-schedule-hint="hertzbeat"]')?.textContent).toContain('HertzBeat');
+    });
+
+    it.each([
+      ['CREDENTIAL_REQUIRED_FOR_MONITOR', '缺少可用的监控凭据'],
+      ['SSH_KEY_AUTO_MONITOR_UNSUPPORTED', '暂不支持自动推送 SSH 私钥认证'],
+      ['ORACLE_DATABASE_REQUIRED', 'Oracle 监控任务缺少数据库标识'],
+      ['ORACLE_DATABASE_NAME_REQUIRED', 'Oracle 监控任务缺少数据库标识'],
+      ['SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES', 'snmp_if_mib 模板仅支持 SNMPv3 authPriv'],
+      ['HUAWEI_SWITCH_V3_REQUIRES_AUTHPRIV', 'huawei_switch 模板的 SNMPv3 仅支持 authPriv'],
+      ['MONITOR_HOST_DENIED', '采集主机覆盖地址被安全策略拒绝'],
+      ['HERTZBEAT_DISABLED', 'HertzBeat 集成已禁用'],
+    ] as const)('surfaces localized warning toast and inline alert on precondition failure %s', async (warningCode, expectedText) => {
+      authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === '/api/resources/server/32/hertzbeat/metrics') return jsonRes({ error: 'HERTZBEAT_NOT_BOUND' }, 404);
+        if (url === '/api/monitoring/hertzbeat/resources/server/32/sync' && init?.method === 'POST') {
+          return jsonRes({ synced: false, syncStatus: 'none', warning: warningCode });
+        }
+        return jsonRes({ configured: true, managedInventory: true, uiOrigin: 'http://127.0.0.1:1157' });
+      });
+
+      const el = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+      el.resourceKind = 'server';
+      el.resourceId = 32;
+      el.canManage = true;
+      el.capabilities = { ok: true, configured: true, managedInventory: true, uiOrigin: 'http://127.0.0.1:1157' };
+      el.hertzbeat = unboundSummary;
+      document.body.append(el);
+
+      await vi.waitFor(() => expect(el.shadowRoot?.querySelector('[data-action="push-hertzbeat"]')).toBeTruthy());
+      el.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="push-hertzbeat"]')!.click();
+
+      await vi.waitFor(() => expect(showToast).toHaveBeenCalledTimes(1));
+      const [message, type] = showToast.mock.calls[0];
+      expect(type).toBe('warning');
+      expect(message).toContain('未能推送监控到 HertzBeat');
+      expect(message).toContain(expectedText);
+      await el.updateComplete;
+      expect(el.shadowRoot?.querySelector('[role="alert"]')?.textContent).toContain(expectedText);
+      expect(el.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="push-hertzbeat"]')?.disabled).toBe(false);
+    });
+
+    it('keeps read-only empty state without push button when managedInventory=false or canManage=false', async () => {
+      authFetch.mockImplementation(async (url: string) => {
+        if (url.endsWith('/hertzbeat/metrics')) return jsonRes({ error: 'HERTZBEAT_NOT_BOUND' }, 404);
+        if (url === '/api/monitoring/hertzbeat/capabilities') {
+          return jsonRes({ configured: false, managedInventory: false, uiOrigin: null });
+        }
+        return jsonRes({}, 500);
+      });
+
+      // Case 1: canManage=true, managedInventory=false
+      const disabledEl = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+      disabledEl.resourceKind = 'network-device';
+      disabledEl.resourceId = 33;
+      disabledEl.canManage = true;
+      disabledEl.hertzbeat = unboundSummary;
+      document.body.append(disabledEl);
+      await vi.waitFor(() => expect(disabledEl.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
+      await new Promise((r) => setTimeout(r, 10));
+      await disabledEl.updateComplete;
+      expect(disabledEl.shadowRoot?.querySelector('[data-action="push-hertzbeat"]')).toBeNull();
+      expect(disabledEl.shadowRoot?.textContent).not.toContain('推送监控到 HertzBeat');
+      disabledEl.remove();
+
+      // Case 2: canManage=false even if capabilities.managedInventory=true
+      authFetch.mockClear();
+      const readonlyEl = document.createElement('hertzbeat-kpi-summary') as HertzbeatKpiSummary;
+      readonlyEl.resourceKind = 'instance';
+      readonlyEl.resourceId = 34;
+      readonlyEl.canManage = false;
+      readonlyEl.capabilities = { ok: true, configured: true, managedInventory: true, uiOrigin: 'http://127.0.0.1:1157' };
+      readonlyEl.hertzbeat = unboundSummary;
+      document.body.append(readonlyEl);
+      await vi.waitFor(() => expect(readonlyEl.shadowRoot?.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控'));
+      expect(readonlyEl.shadowRoot?.querySelector('[data-action="push-hertzbeat"]')).toBeNull();
+      expect(authFetch).toHaveBeenCalledTimes(1);
+    });
+  });
 });

@@ -25,6 +25,7 @@ import { showToast } from "../components/app-toast-container.js";
 import {
   appendMonitorOverrides,
   buildDeleteQuery,
+  describeResourceSyncActionToast,
   describeSyncToast,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
@@ -171,7 +172,9 @@ export class ServersPage extends LitElement {
 
     .actions {
       display: flex;
-      gap: var(--space-sm);
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-xs);
       justify-content: center;
     }
 
@@ -288,6 +291,7 @@ export class ServersPage extends LitElement {
   @state() private _isDeleting = false;
   @state() private _deleteError = "";
   @state() private _testingServerId: number | null = null;
+  @state() private _syncingServerId: number | null = null;
   @state() private _testingConnection = false;
   @state() private _isSubmitting = false;
   @state() private _form: ServerFormData = {
@@ -740,6 +744,27 @@ export class ServersPage extends LitElement {
     }
   }
 
+  private async _syncServerMonitor(srv: ServerRow) {
+    if (!this.hertzbeatCapabilities.managedInventory || !this.canManageServerEditor || this._syncingServerId !== null) return;
+    this._syncingServerId = srv.id;
+    try {
+      const response = await authFetch(`/api/monitoring/hertzbeat/resources/server/${srv.id}/sync`, { method: 'POST' });
+      const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+      if (!this.isConnected) return;
+      if (!response.ok) {
+        showToast(formatHertzBeatSyncError(typeof body?.error === 'string' ? body.error : undefined, '监控同步核对失败'), 'error');
+        return;
+      }
+      const toast = describeResourceSyncActionToast(body as HertzBeatSyncOutcomeDto | null, 'sync');
+      showToast(toast.message, toast.type);
+      await this._loadServers();
+    } catch {
+      if (this.isConnected) showToast('暂时无法核对监控任务', 'error');
+    } finally {
+      this._syncingServerId = null;
+    }
+  }
+
   private async _testServer(server: ServerRow) {
     if (this._testingServerId !== null) return;
     this._testingServerId = server.id;
@@ -849,11 +874,14 @@ export class ServersPage extends LitElement {
 
   private _getRows() {
     return this._filteredServers.map((srv) => {
+      const hb = srv.hertzbeat;
+      const showSyncAction = this.hertzbeatCapabilities.managedInventory
+        && (hb?.syncStatus === 'creating' || hb?.syncStatus === 'sync_failed');
       return {
         id: srv.id, type: canonicalOsLabel(srv.os_type), version: srv.os_version,
         searchValues: [srv.label, srv.host, srv.os_type],
         host: (() => {
-          const badge = hertzbeatSyncBadge(srv.hertzbeat);
+          const badge = hertzbeatSyncBadge(hb);
           return html`<span class="resource-name"><button class="btn-ghost" title=${srv.label?.trim() || srv.host} @click=${() => this._navigateToDetail(srv.id)}>${srv.label?.trim() || srv.host}</button><span class="full-value" aria-hidden="true">${srv.label?.trim() || srv.host}</span></span>${srv.credential_type === "key" ? html`<app-badge variant=${srv.host_key_fingerprint ? "ok" : "warn"}>${srv.host_key_fingerprint ? "SSH 指纹校验" : srv.ssh_trust_mode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}`;
         })(),
         address: `${srv.host}:${srv.port ?? 22}`,
@@ -862,6 +890,7 @@ export class ServersPage extends LitElement {
         actions: html`
           <div class="actions">
             <button class="btn-sm" data-resource-detail-id=${srv.id} @click=${() => this._navigateToDetail(srv.id)}>详情</button>
+            ${showSyncAction ? html`<button type="button" class="btn-sm" data-resource-sync-id=${srv.id} title=${!this.canManageServerEditor ? "需要服务器管理权限" : this._syncingServerId !== null ? "已有监控任务正在同步，请稍候" : hb?.syncStatus === 'sync_failed' ? '重试向 HertzBeat 同步监控任务' : '核对 HertzBeat 监控同步状态'} .disabled=${!this.canManageServerEditor || this._syncingServerId !== null} @click=${() => void this._syncServerMonitor(srv)}>${this._syncingServerId === srv.id ? '同步中…' : hb?.syncStatus === 'sync_failed' ? '重试同步' : '核对监控'}</button>` : nothing}
             <button class="btn-sm" title=${this.canManageServerEditor ? "编辑服务器" : "需要服务器管理权限"} .disabled=${!this.canManageServerEditor} data-resource-edit-id=${srv.id} @click=${() => this.canManageServerEditor && this._openEditDialog(srv)}>编辑</button>
             <button class="btn-sm" @click=${() => this._testServer(srv)} .disabled=${!this.canManageServerEditor || this._testingServerId !== null} title=${!this.canManageServerEditor ? "需要服务器管理权限" : this._testingServerId !== null ? "已有服务器正在采集，请稍候" : "主动采集一次 SSH 诊断证据（非表单连通性测试）"}>${this._testingServerId === srv.id ? "采集中…" : "诊断采集"}</button>
             <button class="btn-sm danger" title=${this.canManageServerEditor ? "删除服务器" : "需要服务器管理权限"} .disabled=${!this.canManageServerEditor} @click=${() => this._confirmDelete(srv)}>删除</button>

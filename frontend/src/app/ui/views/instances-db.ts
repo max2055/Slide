@@ -28,6 +28,7 @@ import type {
 import {
   appendMonitorOverrides,
   buildDeleteQuery,
+  describeResourceSyncActionToast,
   describeSyncToast,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
@@ -186,25 +187,21 @@ export class InstancesPage extends LitElement {
   private initialMonitorOverrides = { interval: '60', host: '', port: '' };
 
   private async syncInstanceMonitor(inst: DatabaseInstance) {
-    if (this.syncingInstanceId !== null) return;
+    if (!this.hertzbeatCapabilities.managedInventory || !hasListPermission("instance:update") || this.syncingInstanceId !== null) return;
     this.syncingInstanceId = inst.id;
     try {
       const response = await authFetch(`/api/monitoring/hertzbeat/resources/instance/${inst.id}/sync`, { method: 'POST' });
       const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+      if (!this.isConnected) return;
       if (!response.ok) {
         showToast(formatHertzBeatSyncError(typeof body?.error === 'string' ? body.error : undefined, '监控同步核对失败'), 'error');
         return;
       }
-      if (body?.synced === false && typeof body?.warning === 'string') {
-        showToast(formatHertzBeatSyncError(body.warning, '同步未完成'), 'warning');
-      } else if (body?.syncStatus === 'remote_missing') {
-        showToast('HertzBeat 中未找到对应监控任务，请到详情页核对或重建', 'warning');
-      } else {
-        showToast('监控任务已核对同步', 'success');
-      }
+      const toast = describeResourceSyncActionToast(body as HertzBeatSyncOutcomeDto | null, 'sync');
+      showToast(toast.message, toast.type);
       await this.loadInstances();
     } catch {
-      showToast('暂时无法核对监控任务', 'error');
+      if (this.isConnected) showToast('暂时无法核对监控任务', 'error');
     } finally {
       this.syncingInstanceId = null;
     }
@@ -919,14 +916,15 @@ export class InstancesPage extends LitElement {
             .entries=${filtered.map(inst => {
               const hb = inst.hertzbeat as HertzBeatResourceSummary | undefined;
               const badge = hertzbeatSyncBadge(hb);
-              const showSyncAction = hb?.syncStatus === 'creating' || hb?.syncStatus === 'sync_failed';
+              const showSyncAction = this.hertzbeatCapabilities.managedInventory
+                && (hb?.syncStatus === 'creating' || hb?.syncStatus === 'sync_failed');
               return { id: inst.id, type: inst.db_type, version: inst.db_version,
                 searchValues: [inst.name, inst.host],
                 name: html`<span class="name-cell"><span class="resource-name"><button class="btn-ghost" title=${inst.name} @click=${() => this._viewDetail(inst)}>${inst.name}</button><span class="full-value" aria-hidden="true">${inst.name}</span></span>${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`,
                 address: `${inst.host}:${inst.port}`,
                 actions: html`<div class="actions instance-actions">
                   <button type="button" class="btn-sm" data-resource-detail-id=${inst.id} @click=${() => this._viewDetail(inst)}>详情</button>
-                  ${showSyncAction ? html`<button type="button" class="btn-sm" ?disabled=${!hasListPermission("instance:update") || this.syncingInstanceId !== null} @click=${() => void this.syncInstanceMonitor(inst)}>${this.syncingInstanceId === inst.id ? '同步中…' : hb?.syncStatus === 'sync_failed' ? '重试同步' : '核对监控'}</button>` : nothing}
+                  ${showSyncAction ? html`<button type="button" class="btn-sm" data-resource-sync-id=${inst.id} title=${!hasListPermission("instance:update") ? "需要实例修改权限" : this.syncingInstanceId !== null ? "已有监控任务正在同步，请稍候" : hb?.syncStatus === 'sync_failed' ? '重试向 HertzBeat 同步监控任务' : '核对 HertzBeat 监控同步状态'} ?disabled=${!hasListPermission("instance:update") || this.syncingInstanceId !== null} @click=${() => void this.syncInstanceMonitor(inst)}>${this.syncingInstanceId === inst.id ? '同步中…' : hb?.syncStatus === 'sync_failed' ? '重试同步' : '核对监控'}</button>` : nothing}
                   <button type="button" class="btn-sm" title=${hasListPermission("instance:update") ? "编辑实例" : "需要实例修改权限"} .disabled=${!hasListPermission("instance:update")} data-resource-edit-id=${inst.id} @click=${() => this._editInstance(inst)}>编辑</button>
                   <button type="button" class="btn-sm danger" title=${hasListPermission("instance:delete") ? "删除实例" : "需要实例删除权限"} .disabled=${!hasListPermission("instance:delete")} @click=${() => this._deleteInstance(inst)}>删除</button>
                 </div>`

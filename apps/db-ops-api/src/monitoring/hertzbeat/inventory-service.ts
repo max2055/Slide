@@ -761,8 +761,11 @@ export class ManagedInventoryService {
         if (err instanceof InventoryActionError) return { synced: false, syncStatus: 'none', warning: err.code };
         throw err;
       }
+      if (srv.credential_type !== 'password') {
+        return { synced: false, syncStatus: 'none', warning: 'SSH_KEY_AUTO_MONITOR_UNSUPPORTED' };
+      }
       const creds = await serverDatabaseService.getDecryptedCredentials(id).catch(() => null);
-      if (!creds?.username || (srv.credential_type === 'password' && !creds.password)) {
+      if (!creds?.username?.trim() || !creds.password?.trim()) {
         return { synced: false, syncStatus: 'none', warning: 'CREDENTIAL_REQUIRED_FOR_MONITOR' };
       }
       const { password: srvPassword } = creds;

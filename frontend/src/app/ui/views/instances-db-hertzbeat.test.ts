@@ -333,4 +333,61 @@ describe('instances-page HertzBeat v3 integration', () => {
       hertzbeat_collection_interval: 120,
     });
   });
+
+  it('renders list-row sync retry/check buttons for sync_failed and creating only when managedInventory=true, calls /sync, shows describeSyncToast feedback, and refreshes (#1267)', async () => {
+    const failedInst = {
+      ...boundMysql,
+      id: 91,
+      name: 'db-failed',
+      hertzbeat: { ...boundMysql.hertzbeat, monitorId: null, syncStatus: 'sync_failed' as const, lastError: 'HERTZBEAT_AUTH_FAILED' },
+    };
+    const creatingInst = {
+      ...boundMysql,
+      id: 92,
+      name: 'db-creating',
+      hertzbeat: { ...boundMysql.hertzbeat, monitorId: null, syncStatus: 'creating' as const, lastError: null },
+    };
+    let managedInventory = true;
+    let listReads = 0;
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/database/instances') {
+        listReads += 1;
+        return jsonRes([failedInst, creatingInst, boundMysql]);
+      }
+      if (url === '/api/monitoring/hertzbeat/capabilities') {
+        return jsonRes({ configured: managedInventory, managedInventory, uiOrigin: null });
+      }
+      if (url.endsWith('/monitoring-summary')) return jsonRes({ items: [] });
+      if (url === '/api/monitoring/hertzbeat/resources/instance/91/sync' && init?.method === 'POST') {
+        return jsonRes({ synced: true, syncStatus: 'synced', monitorId: 801 });
+      }
+      return jsonRes({});
+    });
+
+    const page = document.createElement('instances-page') as any;
+    document.body.append(page);
+    await settle(page);
+
+    const tableRoot = () => page.shadowRoot.querySelector('resource-metrics-table').shadowRoot;
+    await vi.waitFor(() => expect(tableRoot().querySelector('[data-resource-sync-id="91"]')).toBeTruthy());
+
+    const retryBtn = tableRoot().querySelector('[data-resource-sync-id="91"]') as HTMLButtonElement;
+    const checkBtn = tableRoot().querySelector('[data-resource-sync-id="92"]') as HTMLButtonElement;
+    expect(retryBtn.textContent?.trim()).toBe('重试同步');
+    expect(checkBtn.textContent?.trim()).toBe('核对监控');
+    expect(tableRoot().querySelector('[data-resource-sync-id="12"]')).toBeNull();
+
+    const beforeReads = listReads;
+    retryBtn.click();
+    await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith('监控状态已核对，已同步至 HertzBeat', 'success'));
+    expect(listReads).toBeGreaterThan(beforeReads);
+    expect(authFetch).toHaveBeenCalledWith('/api/monitoring/hertzbeat/resources/instance/91/sync', { method: 'POST' });
+
+    // When managedInventory=false, list-row retry/check buttons are hidden
+    managedInventory = false;
+    await page.loadInstances();
+    await settle(page);
+    expect(tableRoot().querySelector('[data-resource-sync-id="91"]')).toBeNull();
+    expect(tableRoot().querySelector('[data-resource-sync-id="92"]')).toBeNull();
+  });
 });

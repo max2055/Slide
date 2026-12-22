@@ -207,6 +207,7 @@ const SYNC_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   NETWORK_DEVICE_VENDOR_REQUIRED: '导入网络设备时必须选择厂商（Huawei / Cisco）。',
   NETWORK_DEVICE_VENDOR_MISMATCH: '所选厂商与 HertzBeat 监控任务类型不匹配。',
   ORACLE_DATABASE_REQUIRED: 'Oracle 监控任务缺少数据库标识（SID/Service Name），无法自动创建。',
+  ORACLE_DATABASE_NAME_REQUIRED: 'Oracle 监控任务缺少数据库标识（SID/Service Name），无法自动创建。',
   CREDENTIAL_REQUIRED_FOR_MONITOR: '缺少可用的监控凭据，未自动创建或推送 HertzBeat 监控任务。',
   CREDENTIAL_REQUIRED_FOR_REBUILD: 'Slide 中未保存可用监控凭据，无法重建；请先编辑资源补录用户名与密码/凭据。',
   REBUILD_REQUIRES_REMOTE_MISSING: '仅在远端监控任务缺失时允许重建。',
@@ -264,6 +265,47 @@ export function describeSyncToast(
     return { message: `${baseMessage}，已同步至 HertzBeat`, type: 'success' };
   }
   return { message: baseMessage, type: 'success' };
+}
+
+export function describeResourceSyncActionToast(
+  outcome: HertzBeatSyncOutcomeDto | null | undefined,
+  mode: 'push' | 'sync' | 'rebuild',
+): { message: string; type: 'success' | 'warning' } {
+  if (!outcome) {
+    const fallback = mode === 'rebuild'
+      ? '监控任务已重建并同步'
+      : mode === 'push'
+        ? '已推送监控到 HertzBeat'
+        : '监控状态已核对同步';
+    return { message: fallback, type: 'success' };
+  }
+  if (outcome.syncStatus === 'remote_missing' && !outcome.warning && !outcome.lastError) {
+    return {
+      message: '核对完成：HertzBeat 中未找到对应监控任务，请在详情页核对或重建',
+      type: 'warning',
+    };
+  }
+  if (
+    outcome.synced === false
+    && outcome.syncStatus !== 'sync_failed'
+    && !outcome.warning
+    && !outcome.lastError
+  ) {
+    return {
+      message: mode === 'push'
+        ? '未创建监控任务，请检查 HertzBeat 集成与资源配置'
+        : mode === 'rebuild'
+          ? '监控重建未完成，请稍后核对'
+          : '监控同步未完成，请检查 HertzBeat 集成与资源配置',
+      type: 'warning',
+    };
+  }
+  const baseMessage = mode === 'rebuild'
+    ? (outcome.synced ? '监控任务已重建' : '监控任务重建未完成')
+    : mode === 'push'
+      ? (outcome.synced ? '监控任务已创建' : '未能推送监控到 HertzBeat')
+      : (outcome.synced ? '监控状态已核对' : '监控同步核对未完成');
+  return describeSyncToast(outcome, baseMessage);
 }
 
 export function buildDeleteQuery(opts: { deleteRemote?: boolean; forceLocal?: boolean }): string {
