@@ -45,6 +45,7 @@ describe('Wave 3 (3C + 4B): v5 composite profile, MySQL lock wait chains, and E4
     expect(v6.toolAllowlist).toContain('read_mysql_activity');
     expect(v6.toolAllowlist).toContain('read_oracle_activity');
     expect(v6.toolAllowlist).toContain('read_dameng_activity');
+    expect(v6.toolAllowlist).toContain('read_linux_diagnostics');
     expect(investigationProfileHash(v6)).not.toBe(investigationProfileHash(v5));
     expect(() => resolveInvestigationProfile('system', 6)).toThrow();
   });

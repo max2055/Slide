@@ -361,3 +361,39 @@ it('preserves bounded read_dameng_activity v6 lock_wait_chains inline and omits 
   assert.equal(omitted.data.evidenceOmitted, true);
   assert.equal(omitted.data.contextReference.toolCallId, 'dm-call-big');
 });
+
+it('preserves bounded read_linux_diagnostics v6 ssh_direct snapshots inline and omits oversized payloads cleanly (#1248)', async () => {
+  const { investigationToolContextResult } = await import('./executor.js');
+  const receipt = {
+    success: true,
+    data: {
+      serverId: 401,
+      os_type: 'centos',
+      source: 'ssh_direct',
+      observedAt: '2026-12-22T03:05:00.000Z',
+      requested_sections: ['overview', 'top_processes'],
+      overview: { load_1m: 1.2, memory_total_mb: 16000, memory_available_mb: 4200 },
+      top_processes: [{ pid: 102, comm: 'mysqld', cpu_percent: 78.2, mem_percent: 42.1, elapsed: '05:10:00' }],
+      truncated: false,
+    },
+  };
+  const inline = JSON.parse(String(investigationToolContextResult(receipt, 'linux-call-1', 'ops', 'read_linux_diagnostics')));
+  assert.equal(inline.data.evidenceOmitted, undefined);
+  assert.equal(inline.data.contextReference.toolCallId, 'linux-call-1');
+  assert.equal(inline.data.top_processes[0].comm, 'mysqld');
+
+  const oversized = {
+    ...receipt,
+    data: {
+      ...receipt.data,
+      recent_warnings: Array.from({ length: 120 }, (_, i) => ({
+        unit: 'app.service',
+        severity: 'error',
+        message: `msg-${i}-${'x'.repeat(180)}`,
+      })),
+    },
+  };
+  const omitted = JSON.parse(String(investigationToolContextResult(oversized, 'linux-call-big', 'ops', 'read_linux_diagnostics')));
+  assert.equal(omitted.data.evidenceOmitted, true);
+  assert.equal(omitted.data.contextReference.toolCallId, 'linux-call-big');
+});

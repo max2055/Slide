@@ -157,6 +157,11 @@ describe('agent tool security catalog', () => {
       permissions: ['instance:query'],
       approval: 'never', network: 'registered-database', credentials: 'use',
     });
+    expect(getToolSecurityDefinition('read_linux_diagnostics')).toEqual({
+      audience: 'actor', effect: 'read', resource: 'server',
+      permissions: ['servers:manage'],
+      approval: 'never', network: 'registered-server', credentials: 'use',
+    });
     expect(getToolSecurityDefinition('collect_server_diagnostics')).toEqual({
       audience: 'actor', effect: 'execute', resource: 'server',
       permissions: ['servers:manage'],
