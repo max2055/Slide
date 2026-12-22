@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import jwt from 'jsonwebtoken';
-import { registerInvestigationRoutes } from './routes.js';
+import { buildLastRequestReconciliation, registerInvestigationRoutes } from './routes.js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { dbConnection } from '../db-connection.js';
 import { MigrationRunner } from '../migrations/runner.js';
 import { ActorContextService, signAccessToken, type ActorContext } from '../auth/actor-context.js';
 import { createVerifyToken } from '../auth-middleware.js';
@@ -349,5 +350,276 @@ describe.skipIf(!port)('T02-C real investigation HTTP/JWT/MySQL', () => {
       expect(detailResp.json().derivedRunState).toBe(expected);
       expect(byId.get(id)?.derivedRunState).toBe(expected);
     }
+  });
+});
+
+describe('GET /api/investigations/:id lastRequestReconciliation (#1257)', () => {
+  const investigationId = '12345678-1234-4234-a234-123456781234';
+  const governanceActor: ActorContext = {
+    userId: 7,
+    username: 'ops-admin',
+    roles: ['admin'],
+    sessionVersion: 1,
+    requestId: 'reconciliation-test',
+    permissions: ['chat:view', 'ai:view', 'config:manage'],
+    instanceScopes: {},
+  };
+  let unitApp: FastifyInstance | undefined;
+
+  afterEach(async () => {
+    await unitApp?.close();
+    unitApp = undefined;
+    vi.restoreAllMocks();
+  });
+
+  async function readDetail(options: {
+    activeRequestId: string | null;
+    runs: Array<{ requestId: string; runId: string; state: string; resolution: 'known' | 'outcome_unknown' }>;
+    agentRunsByKey: Record<string, { id: string; state: string; result_json: unknown }>;
+  }) {
+    const execute = vi.fn(async (sql: string, values: unknown[]) => {
+      if (sql.includes('FROM agent_runs')) {
+        const key = String(values[0] ?? '');
+        const row = options.agentRunsByKey[key];
+        return [row ? [row] : []];
+      }
+      throw new Error(`Unexpected SQL: ${sql}`);
+    });
+    vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as never);
+    const bridge = {
+      storeFor: () => ({
+        detail: async () => ({
+          id: investigationId,
+          sessionId: 'sess-1257',
+          title: 'Active investigation',
+          goal: 'Check MySQL latency',
+          profileId: 'ops',
+          profileVersion: 5,
+          scopeVersion: 'scope-1',
+          lifecycle: 'open',
+          problemStatus: 'unconfirmed',
+          version: 2,
+          owner: { kind: 'user', id: 7 },
+          resources: [{ type: 'instance', id: 101, role: 'primary' }],
+          activeRequestId: options.activeRequestId,
+          context: { entry: { sourceEventIds: [], returnTo: '/workbench' } },
+          createdAt: new Date('2026-12-22T00:00:00.000Z'),
+          updatedAt: new Date('2026-12-22T00:01:00.000Z'),
+        }),
+      }),
+      workflowService: () => ({ canOperate: async () => true }),
+    };
+    const observation = {
+      stream: { snapshot: async () => ({ runs: options.runs, watermark: 1 }) },
+      results: { list: async () => ({ items: [] }) },
+      evidence: {},
+    };
+    unitApp = Fastify();
+    await registerInvestigationRoutes(
+      unitApp,
+      async request => { Object.assign(request, { user: governanceActor }); },
+      bridge as unknown as InvestigationSessionBridge,
+      observation as never,
+      { read: async () => null } as never,
+    );
+    const response = await unitApp.inject({ method: 'GET', url: `/api/investigations/${investigationId}` });
+    return { response, execute };
+  }
+
+  it('does not mark active running request with in-flight provider call as outcome_unknown', async () => {
+    const reqId = '11111111-1111-4111-8111-111111111111';
+    const { response } = await readDetail({
+      activeRequestId: reqId,
+      runs: [{ requestId: reqId, runId: 'run-live-1', state: 'running', resolution: 'known' }],
+      agentRunsByKey: {
+        [`investigation:${reqId}`]: {
+          id: 'run-live-1',
+          state: 'running',
+          result_json: {
+            investigationExecution: {
+              usageUnknown: false,
+              provider: { id: 'prov-1', sourceRequestId: 'src-prov-1', status: 'sent' },
+              usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+              tools: {},
+            },
+          },
+        },
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body.derivedRunState).toBe('running');
+    expect(body.lastRequestReconciliation).toMatchObject({
+      requestId: reqId,
+      runId: 'run-live-1',
+      state: 'running',
+      resolution: null,
+      pendingOperationId: 'src-prov-1',
+      usageStatus: 'unavailable',
+    });
+  });
+
+  it('does not mark active running or queued request with running tool as outcome_unknown', async () => {
+    const reqId = '22222222-2222-4222-8222-222222222222';
+    const { response } = await readDetail({
+      activeRequestId: reqId,
+      runs: [{ requestId: reqId, runId: 'run-tool-1', state: 'running', resolution: 'known' }],
+      agentRunsByKey: {
+        [`investigation:${reqId}`]: {
+          id: 'run-tool-1',
+          state: 'running',
+          result_json: {
+            investigationExecution: {
+              usageUnknown: false,
+              provider: null,
+              usage: { inputTokens: 900, cachedInputTokens: 100, outputTokens: 150 },
+              tools: { tc1: { name: 'read_mysql_activity', status: 'running' } },
+            },
+          },
+        },
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().lastRequestReconciliation).toMatchObject({
+      requestId: reqId,
+      state: 'running',
+      resolution: null,
+      usageStatus: 'partial',
+    });
+
+    const queuedRec = buildLastRequestReconciliation(reqId, {
+      id: 'run-queued-1',
+      state: 'queued',
+      result_json: {
+        investigationExecution: {
+          usageUnknown: false,
+          provider: { id: 'prov-q', status: 'sent' },
+          tools: { tc1: { status: 'running' } },
+        },
+      },
+    });
+    expect(queuedRec.resolution).toBeNull();
+  });
+
+  it('targets activeRequestId on queued follow-up without leaking prior run reconciliation', async () => {
+    const oldReqId = '33333333-3333-4333-8333-333333333333';
+    const nextReqId = '44444444-4444-4444-8444-444444444444';
+    const { response, execute } = await readDetail({
+      activeRequestId: nextReqId,
+      runs: [{ requestId: oldReqId, runId: 'run-old', state: 'completed', resolution: 'known' }],
+      agentRunsByKey: {
+        [`investigation:${oldReqId}`]: {
+          id: 'run-old',
+          state: 'completed',
+          result_json: { resolution: { kind: 'completed' }, investigationExecution: { usageUnknown: false, provider: null, tools: {} } },
+        },
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(execute).toHaveBeenCalledWith(expect.stringContaining('FROM agent_runs'), [`investigation:${nextReqId}`]);
+    expect(response.json().derivedRunState).toBe('queued');
+    expect(response.json().lastRequestReconciliation).toBeUndefined();
+  });
+
+  it.each(['failed', 'partial', 'aborted', 'cancelled', 'timed_out', 'unknown'] as const)(
+    'preserves fail-closed resolution outcome_unknown for terminal/interrupted %s run with unresolved provider or tool receipt',
+    async terminalState => {
+      const reqId = '55555555-5555-4555-8555-555555555555';
+      const { response } = await readDetail({
+        activeRequestId: null,
+        runs: [{ requestId: reqId, runId: `run-${terminalState}`, state: terminalState, resolution: terminalState === 'partial' ? 'outcome_unknown' : 'known' }],
+        agentRunsByKey: {
+          [`investigation:${reqId}`]: {
+            id: `run-${terminalState}`,
+            state: terminalState,
+            result_json: {
+              investigationExecution: {
+                usageUnknown: false,
+                provider: { id: 'prov-stuck', sourceRequestId: 'src-stuck-1', status: 'sent' },
+                usage: { inputTokens: 800, cachedInputTokens: 0, outputTokens: 120 },
+                tools: {},
+              },
+            },
+          },
+        },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().lastRequestReconciliation).toMatchObject({
+        requestId: reqId,
+        state: terminalState,
+        resolution: 'outcome_unknown',
+        pendingOperationId: 'src-stuck-1',
+        usageStatus: 'partial',
+        knownUsage: { inputTokens: 800, cachedInputTokens: 0, outputTokens: 120 },
+      });
+    },
+  );
+
+  it('preserves explicit outcome_unknown and terminal provider-unknown reasonCode while keeping known partial/completed intact', () => {
+    const explicit = buildLastRequestReconciliation('req-explicit', {
+      id: 'run-explicit',
+      state: 'partial',
+      result_json: {
+        resolution: { kind: 'outcome_unknown', reasonCode: 'PROVIDER_UNKNOWN' },
+        investigationExecution: { usageUnknown: false, provider: null, tools: {} },
+      },
+    });
+    expect(explicit.resolution).toBe('outcome_unknown');
+
+    const terminatedUnknown = buildLastRequestReconciliation('req-term-unk', {
+      id: 'run-term-unk',
+      state: 'partial',
+      result_json: {
+        resolution: { kind: 'partial', reasonCode: 'INVESTIGATION_PROVIDER_UNKNOWN' },
+        investigationExecution: {
+          usageUnknown: false,
+          provider: { id: 'prov-2', sourceRequestId: 'src-2', status: 'sent' },
+          tools: {},
+        },
+      },
+    });
+    expect(terminatedUnknown.resolution).toBe('outcome_unknown');
+    expect(terminatedUnknown.pendingOperationId).toBe('src-2');
+
+    const terminatedUnknownWithoutProvider = buildLastRequestReconciliation('req-term-unk-no-prov', {
+      id: 'run-term-unk-no-prov',
+      state: 'partial',
+      result_json: {
+        resolution: { kind: 'partial', reasonCode: 'INVESTIGATION_PROVIDER_UNKNOWN' },
+      },
+    });
+    expect(terminatedUnknownWithoutProvider.resolution).toBe('outcome_unknown');
+
+    const knownPartial = buildLastRequestReconciliation('req-known-partial', {
+      id: 'run-known-partial',
+      state: 'partial',
+      result_json: {
+        resolution: { kind: 'partial', reasonCode: 'MAX_TOOL_CALLS' },
+        investigationExecution: {
+          usageUnknown: false,
+          provider: null,
+          usage: { inputTokens: 600, cachedInputTokens: 0, outputTokens: 200 },
+          tools: { t1: { status: 'returned' } },
+        },
+      },
+    });
+    expect(knownPartial.resolution).toBe('partial');
+    expect(knownPartial.usageStatus).toBe('available');
+
+    const cleanFailed = buildLastRequestReconciliation('req-clean-failed', {
+      id: 'run-clean-failed',
+      state: 'failed',
+      result_json: {
+        resolution: { kind: 'failed', reasonCode: 'CONTEXT_UNRECOVERABLE' },
+        investigationExecution: {
+          usageUnknown: false,
+          provider: null,
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+          tools: {},
+        },
+      },
+    });
+    expect(cleanFailed.resolution).toBe('failed');
+    expect(cleanFailed.usageStatus).toBe('available');
   });
 });

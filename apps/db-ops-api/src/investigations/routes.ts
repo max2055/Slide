@@ -52,6 +52,56 @@ function listInput(request: FastifyRequest): { options: InvestigationList; finge
     resource: ref, query: search, offset, limit }, fingerprint, limit, offset };
 }
 
+export interface LastRequestReconciliation {
+  requestId: string;
+  runId: string | null;
+  state: string;
+  resolution: string | null;
+  pendingOperationId: string | null;
+  usageStatus: 'available' | 'partial' | 'unavailable';
+  knownUsage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | null;
+  reasonCode: string | null;
+}
+
+export function buildLastRequestReconciliation(
+  requestId: string,
+  ar: { id: unknown; state: unknown; result_json: unknown },
+): LastRequestReconciliation {
+  const decoded = typeof ar.result_json === 'string' ? JSON.parse(ar.result_json) : ar.result_json;
+  const exec = decoded?.investigationExecution;
+  const usage = exec?.usage;
+  const hasSubtotal = Boolean(usage && (Number(usage.inputTokens ?? 0) + Number(usage.outputTokens ?? 0)) > 0);
+  const pending = Boolean(exec?.provider) || Object.values(exec?.tools ?? {}).some((t: any) => t?.status === 'running');
+  const usageStatus: 'available' | 'partial' | 'unavailable' = exec && !exec.usageUnknown && !pending
+    ? 'available' : hasSubtotal ? 'partial' : 'unavailable';
+  const state = String(ar.state);
+  const isActiveRun = state === 'running' || state === 'queued';
+  const explicitResolution = typeof decoded?.resolution?.kind === 'string' ? decoded.resolution.kind : null;
+  const reasonCode = decoded?.resolution?.reasonCode ?? exec?.terminal?.reasonCode ?? null;
+  const unknownTerminalReason = state === 'partial' && typeof reasonCode === 'string' && /UNKNOWN/.test(reasonCode);
+  const resolution = explicitResolution === 'outcome_unknown'
+    ? 'outcome_unknown'
+    : isActiveRun
+      ? explicitResolution
+      : (pending || state === 'unknown' || unknownTerminalReason)
+        ? 'outcome_unknown'
+        : explicitResolution;
+  return {
+    requestId,
+    runId: String(ar.id),
+    state,
+    resolution,
+    pendingOperationId: exec?.provider?.sourceRequestId ?? exec?.provider?.id ?? null,
+    usageStatus,
+    knownUsage: usage ? {
+      inputTokens: Number(usage.inputTokens ?? 0),
+      cachedInputTokens: Number(usage.cachedInputTokens ?? 0),
+      outputTokens: Number(usage.outputTokens ?? 0),
+    } : null,
+    reasonCode,
+  };
+}
+
 /** Authenticated HTTP only; no caller-selected actor/Profile authority, models,
  * executor registration, Run state owner, or secondary enqueue path. */
 export async function registerInvestigationRoutes(app: FastifyInstance, verifyToken: preHandlerHookHandler,
@@ -163,12 +213,7 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
     const canOperate = await workflow.canOperate(actor, id);
     const legacyAnalysis = await legacy.read(actor, id);
     const sourceEventIds = await automaticSourceEventIds(actor, record);
-    let lastRequestReconciliation: {
-      requestId: string; runId: string | null; state: string; resolution: string | null;
-      pendingOperationId: string | null; usageStatus: 'available' | 'partial' | 'unavailable';
-      knownUsage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | null;
-      reasonCode: string | null;
-    } | null = null;
+    let lastRequestReconciliation: LastRequestReconciliation | null = null;
     const targetRequestId = record.activeRequestId ?? run?.requestId ?? null;
     const actorPermissions = new Set(actor.permissions);
     const canReadGovernanceUsage = hasPermission(actorPermissions, 'ai:view') && hasPermission(actorPermissions, 'config:manage');
@@ -181,27 +226,7 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
         );
         const ar = runRows[0];
         if (ar) {
-          const decoded = typeof ar.result_json === 'string' ? JSON.parse(ar.result_json) : ar.result_json;
-          const exec = decoded?.investigationExecution;
-          const usage = exec?.usage;
-          const hasSubtotal = Boolean(usage && (Number(usage.inputTokens ?? 0) + Number(usage.outputTokens ?? 0)) > 0);
-          const pending = Boolean(exec?.provider) || Object.values(exec?.tools ?? {}).some((t: any) => t?.status === 'running');
-          const usageStatus: 'available' | 'partial' | 'unavailable' = exec && !exec.usageUnknown && !pending
-            ? 'available' : hasSubtotal ? 'partial' : 'unavailable';
-          lastRequestReconciliation = {
-            requestId: targetRequestId,
-            runId: String(ar.id),
-            state: String(ar.state),
-            resolution: decoded?.resolution?.kind ?? (pending ? 'outcome_unknown' : null),
-            pendingOperationId: exec?.provider?.sourceRequestId ?? exec?.provider?.id ?? null,
-            usageStatus,
-            knownUsage: usage ? {
-              inputTokens: Number(usage.inputTokens ?? 0),
-              cachedInputTokens: Number(usage.cachedInputTokens ?? 0),
-              outputTokens: Number(usage.outputTokens ?? 0),
-            } : null,
-            reasonCode: decoded?.resolution?.reasonCode ?? exec?.terminal?.reasonCode ?? null,
-          };
+          lastRequestReconciliation = buildLastRequestReconciliation(targetRequestId, ar);
         }
       }
     }
