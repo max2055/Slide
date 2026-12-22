@@ -10466,7 +10466,7 @@
             ]
           },
           "profileVersion": {
-            "maximum": 5,
+            "maximum": 6,
             "minimum": 1,
             "type": "integer"
           },
@@ -15626,7 +15626,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 6,
+            "maxItems": 7,
             "minItems": 3,
             "type": "array"
           },

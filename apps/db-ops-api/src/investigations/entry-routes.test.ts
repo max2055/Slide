@@ -194,6 +194,47 @@ it('selects profileVersion 5 for new MySQL and PostgreSQL drafts while leaving n
     expect(mixedBridge.defaultOpsProfileVersion).toHaveBeenCalledWith(mixedContext.resourceRefs);
     expect(mixedCreate.mock.calls[0][3].profileVersion).toBe(5);
   } finally { await mixedApp.close(); }
+
+  // Mixed Oracle (v6 via bridge) + MySQL must preserve ops v6 and never downgrade to v5 (#1246)
+  vi.spyOn(snapshots, 'databaseMonitoringApp')
+    .mockResolvedValueOnce('mysql')
+    .mockResolvedValueOnce(undefined);
+  const v6App = Fastify();
+  const v6Create = vi.fn().mockResolvedValue({ investigation: { id: '00000000-0000-4000-8000-000000000003' } });
+  const v6Store = { transaction: (fn: (c: unknown, append: unknown) => unknown) => fn({}, vi.fn()), detail: vi.fn() };
+  const v6Bridge = {
+    createOnConnection: v6Create,
+    storeFor: () => v6Store,
+    defaultOpsProfileVersion: vi.fn().mockResolvedValue(6),
+  };
+  await registerInvestigationEntryRoutes(
+    v6App,
+    async r => { (r as any).user = { userId: 1, principalKind: 'user', permissions: ['*'] }; },
+    v6Bridge as never,
+    { observations: vi.fn().mockResolvedValue({ total: 0, observations: [] }), query: vi.fn().mockResolvedValue({ metrics: [] }) } as never,
+    vi.fn().mockResolvedValue(undefined),
+  );
+  try {
+    const v6Context = {
+      schemaVersion: 1,
+      resourceRefs: [
+        { type: 'instance', id: 101, role: 'primary' },
+        { type: 'instance', id: 201, role: 'related' },
+      ],
+      from: '2026-10-30T00:00:00.000Z',
+      to: '2026-10-30T01:00:00.000Z',
+      sourceEventIds: [],
+      returnTo: '/instance-detail?id=101',
+    };
+    const r = await v6App.inject({
+      method: 'POST',
+      url: '/api/investigations/drafts',
+      payload: v6Context,
+      headers: { 'idempotency-key': 'mixed-mysql-oracle-v6' },
+    });
+    expect(r.statusCode).toBe(200);
+    expect(v6Create.mock.calls[0][3].profileVersion).toBe(6);
+  } finally { await v6App.close(); }
 });
 
 import * as boundMetrics from '../monitoring/hertzbeat/bound-metrics.js';

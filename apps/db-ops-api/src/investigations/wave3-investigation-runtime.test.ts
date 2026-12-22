@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   COMPOSITE_INVESTIGATION_PROFILE,
   INVESTIGATION_PROFILES,
+  MULTI_RESOURCE_INVESTIGATION_PROFILE,
   MYSQL_INVESTIGATION_PROFILE,
   OPS_CASE_PROFILE,
   POSTGRES_INVESTIGATION_PROFILE,
@@ -34,6 +35,17 @@ describe('Wave 3 (3C + 4B): v5 composite profile, MySQL lock wait chains, and E4
     expect(investigationProfileHash(v5)).not.toBe(investigationProfileHash(MYSQL_INVESTIGATION_PROFILE));
     expect(investigationProfileHash(v5)).not.toBe(investigationProfileHash(POSTGRES_INVESTIGATION_PROFILE));
     expect(() => resolveInvestigationProfile('system', 5)).toThrow();
+
+    // v6 multi-resource profile extends v5 without altering v1-v5 hashes
+    const v6 = resolveInvestigationProfile('ops', 6);
+    expect(v6).toBe(MULTI_RESOURCE_INVESTIGATION_PROFILE);
+    expect(v6.readonly).toBe(true);
+    expect(v6.toolAllowlist).toContain('search_case_references');
+    expect(v6.toolAllowlist).toContain('read_postgres_activity');
+    expect(v6.toolAllowlist).toContain('read_mysql_activity');
+    expect(v6.toolAllowlist).toContain('read_oracle_activity');
+    expect(investigationProfileHash(v6)).not.toBe(investigationProfileHash(v5));
+    expect(() => resolveInvestigationProfile('system', 6)).toThrow();
   });
 
   it('traces Sleep root blockers across chained InnoDB lock waits and flags cycles cleanly', () => {

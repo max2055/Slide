@@ -95,7 +95,7 @@ describe('trusted investigation context configuration', () => {
 });
 
 describe('manual investigation default profile resolution', () => {
-  it('selects ops v5 for MySQL and PostgreSQL instances when synced or on-demand and keeps v1 for non-DB/other engines', async () => {
+  it('selects ops v6 for Oracle and ops v5 for MySQL/PostgreSQL instances when synced or on-demand and keeps v1 for unsynced/other resources', async () => {
     const { databaseService } = await import('../database-service.js');
     const { InvestigationSessionBridge } = await import('./session-bridge.js');
     const mockPool = (rows: Array<{ id: number; db_type: string; hertzbeat_sync_status: string | null; hertzbeat_monitor_id: number | null }>) => ({
@@ -110,7 +110,12 @@ describe('manual investigation default profile resolution', () => {
       const pgOnDemandBridge = new InvestigationSessionBridge(() => mockPool([{ id: 3, db_type: 'postgresql', hertzbeat_sync_status: null, hertzbeat_monitor_id: null }]));
       expect(await pgOnDemandBridge.defaultOpsProfileVersion([{ type: 'instance', id: 3 }])).toBe(5);
       const oracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 2, db_type: 'oracle', hertzbeat_sync_status: null, hertzbeat_monitor_id: null }]));
-      expect(await oracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 2 }])).toBe(1);
+      expect(await oracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 2 }])).toBe(6);
+      const mixedOracleMysqlBridge = new InvestigationSessionBridge(() => mockPool([
+        { id: 1, db_type: 'mysql', hertzbeat_sync_status: null, hertzbeat_monitor_id: null },
+        { id: 2, db_type: 'oracle', hertzbeat_sync_status: null, hertzbeat_monitor_id: null },
+      ]));
+      expect(await mixedOracleMysqlBridge.defaultOpsProfileVersion([{ type: 'instance', id: 1 }, { type: 'instance', id: 2 }])).toBe(6);
     } finally {
       spy.mockRestore();
     }
@@ -121,9 +126,36 @@ describe('manual investigation default profile resolution', () => {
       expect(await syncedPgBridge.defaultOpsProfileVersion([{ type: 'instance', id: 4 }])).toBe(5);
       const unsyncedPgBridge = new InvestigationSessionBridge(() => mockPool([{ id: 5, db_type: 'postgresql', hertzbeat_sync_status: 'none', hertzbeat_monitor_id: null }]));
       expect(await unsyncedPgBridge.defaultOpsProfileVersion([{ type: 'instance', id: 5 }])).toBe(1);
+      const syncedOracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 6, db_type: 'oracle', hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 9002 }]));
+      expect(await syncedOracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 6 }])).toBe(6);
+      const unsyncedOracleBridge = new InvestigationSessionBridge(() => mockPool([{ id: 7, db_type: 'oracle', hertzbeat_sync_status: 'none', hertzbeat_monitor_id: null }]));
+      expect(await unsyncedOracleBridge.defaultOpsProfileVersion([{ type: 'instance', id: 7 }])).toBe(1);
     } finally {
       offSpy.mockRestore();
     }
+  });
+
+  it('accepts explicit profileVersion 6 in InvestigationCreateRequestSchema and enforces case-reference egress on ops v2/v5/v6 (review #1246)', async () => {
+    const { Value } = await import('@sinclair/typebox/value');
+    const { InvestigationCreateRequestSchema } = await import('./http-contracts.js');
+    const { profileSupportsCaseReferences } = await import('./executor.js');
+    const baseReq = {
+      title: 'Oracle 现场调查',
+      goal: '核对锁等待链',
+      profileId: 'ops',
+      subject: { kind: 'resource', resource: { type: 'instance', id: 201 } },
+      resourceRefs: [{ type: 'instance', id: 201, role: 'primary' }],
+    };
+    expect(Value.Check(InvestigationCreateRequestSchema, { ...baseReq, profileVersion: 6 })).toBe(true);
+    expect(Value.Check(InvestigationCreateRequestSchema, { ...baseReq, profileVersion: 7 })).toBe(false);
+
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 1 })).toBe(false);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 2 })).toBe(true);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 3 })).toBe(false);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 4 })).toBe(false);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 5 })).toBe(true);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 6 })).toBe(true);
+    expect(profileSupportsCaseReferences({ id: 'system', version: 1 })).toBe(false);
   });
 });
 

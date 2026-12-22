@@ -147,6 +147,11 @@ describe('agent tool security catalog', () => {
       permissions: ['instance:view'], requiredInstanceLevel: 'read-only',
       approval: 'never', network: 'internal', credentials: 'none',
     });
+    expect(getToolSecurityDefinition('read_oracle_activity')).toEqual({
+      audience: 'actor', effect: 'read', resource: 'instance',
+      permissions: ['instance:query'],
+      approval: 'never', network: 'registered-database', credentials: 'use',
+    });
     expect(getToolSecurityDefinition('collect_server_diagnostics')).toEqual({
       audience: 'actor', effect: 'execute', resource: 'server',
       permissions: ['servers:manage'],

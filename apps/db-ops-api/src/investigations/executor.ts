@@ -43,6 +43,7 @@ import {
 import { executeToolWithPolicy } from '../tools/policy.js';
 import { createReadPostgresActivityTool, readPostgresActivityTool } from './postgres-activity-tool.js';
 import { createReadMysqlActivityTool, readMysqlActivityTool } from './mysql-activity-tool.js';
+import { createReadOracleActivityTool } from './oracle-activity-tool.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import { getToolSecurityDefinition } from '../tools/security-catalog.js';
 import { resolveToolResourceFromArgs } from '../tools/resource-resolver.js';
@@ -53,6 +54,10 @@ import { systemInvestigationHistory } from './system-tools.js';
 import { investigationStop, type InvestigationStop } from './execution-summary.js';
 import { watchExecutionAuthority } from './execution-wake.js';
 import { analysisProviderIdentity } from '../analysis/analysis-execution.js';
+
+export function profileSupportsCaseReferences(profile: Pick<InvestigationProfile, 'id' | 'version'>): boolean {
+  return profile.id === 'ops' && (profile.version === 2 || profile.version >= 5);
+}
 
 const decode = (v: any) => (typeof v === 'string' ? JSON.parse(v) : v);
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -416,7 +421,9 @@ export function investigationToolContextResult(result: unknown, toolCallId: stri
   const boundedServerMetrics = toolName === 'get_server_metrics'
     && Array.isArray(data?.latest) && data.latest.length <= 1
     && Array.isArray(data?.history) && data.history.length <= 1;
-  const directActivityLimit = toolName === 'read_mysql_activity' ? 25 : toolName === 'read_postgres_activity' ? 50 : 0;
+  const directActivityLimit = toolName === 'read_mysql_activity' || toolName === 'read_oracle_activity'
+    ? 25
+    : toolName === 'read_postgres_activity' ? 50 : 0;
   if (directActivityLimit && data?.source === 'database_direct'
     && Array.isArray(data.rows) && data.rows.length <= directActivityLimit && Buffer.byteLength(compact) <= 16384) {
     return JSON.stringify({ ...observation, data: { ...data, contextReference: reference } });
@@ -489,6 +496,7 @@ const BACKGROUND_SAFE = new Set([
   'query_metrics',
   'read_postgres_activity',
   'read_mysql_activity',
+  'read_oracle_activity',
   'list_active_alerts',
   'get_server_metrics',
   'get_server_alerts',
@@ -1227,7 +1235,7 @@ export class InvestigationExecutor {
         try {
           const egress = await this.transaction(async c => {
             await this.canonical.lockInvestigationExecution(c, actor, binding);
-            if (profile.id !== 'ops' || profile.version !== 2) return { actor, refs: [] };
+            if (!profileSupportsCaseReferences(profile)) return { actor, refs: [] };
             const live = await this.authorization.authorize(c, actor, await this.authorization.load(c, investigationId), 'continue', [], frozen);
             return { actor: live.actor, refs: await this.cases.load(c, investigationId) };
           });
@@ -1304,13 +1312,13 @@ export class InvestigationExecutor {
         if (profile.id === 'system') return this.options.systemToolsForInvestigation?.(actor, snapshot) ?? new ToolRegistry();
         const base = runtime.toolsForActor(actor), registry = new ToolRegistry();
         for (const name of base.toolNames) registry.register(base.get(name)!);
-        if (profile.version === 2 || profile.version === 5) this.cases.register(registry, actor);
-        const registerDirectActivity = (activityTool: typeof readPostgresActivityTool | typeof readMysqlActivityTool) => {
+        if (profileSupportsCaseReferences(profile)) this.cases.register(registry, actor);
+        const registerDirectActivity = (activityTool: Pick<typeof readPostgresActivityTool, 'name' | 'description' | 'parameters' | 'handler' | 'readOnly'>) => {
           registry.register({
             name: activityTool.name, description: activityTool.description,
             parameters: activityTool.parameters, readOnly: true, concurrencySafe: false, exclusive: true,
             execute: async (value, toolContext) => {
-              const { decision, result } = await executeToolWithPolicy(actor, activityTool,
+              const { decision, result } = await executeToolWithPolicy(actor, activityTool as typeof readPostgresActivityTool,
                 value as Record<string, unknown>, undefined, undefined, undefined, undefined,
                 { investigationId, sessionKey: access.sessionId, signal: toolContext?.signal ?? control.signal });
               return { ...result, policyDecision: decision };
@@ -1321,10 +1329,14 @@ export class InvestigationExecutor {
           if (profile.version === 3 && hbDbEnabled) {
             registerDirectActivity(createReadPostgresActivityTool({ profileVersion: 3 }));
           }
-          // v5 unlocks extended lock-wait chain diagnostics and on-demand DB reads for MySQL and PostgreSQL.
-          if (profile.version === 5 && (hbDbEnabled || databaseService.isOnDemandMode())) {
+          // v5+ unlocks extended lock-wait chain diagnostics and on-demand DB reads for MySQL and PostgreSQL.
+          if (profile.version >= 5 && (hbDbEnabled || databaseService.isOnDemandMode())) {
             registerDirectActivity(createReadPostgresActivityTool({ profileVersion: 5 }));
             registerDirectActivity(createReadMysqlActivityTool({ profileVersion: 5 }));
+          }
+          // v6 extends live direct activity diagnostics to additional engines (Oracle 11g+).
+          if (profile.version >= 6 && (hbDbEnabled || databaseService.isOnDemandMode())) {
+            registerDirectActivity(createReadOracleActivityTool());
           }
         }
         return registry;

@@ -87,16 +87,11 @@ export class InvestigationSessionBridge {
         WHERE id IN (${placeholders})`,
       instanceIds,
     ) as [RowDataPacket[], unknown];
-    const hasMysql = rows.some(row => row.db_type === 'mysql' && (
+    const isEligible = (row: RowDataPacket) =>
       databaseService.isOnDemandMode()
-      || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null)
-    ));
-    if (hasMysql) return 5;
-    const hasPg = rows.some(row => row.db_type === 'postgresql' && (
-      databaseService.isOnDemandMode()
-      || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null)
-    ));
-    if (hasPg) return 5;
+      || (row.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null);
+    if (rows.some(row => row.db_type === 'oracle' && isEligible(row))) return 6;
+    if (rows.some(row => (row.db_type === 'mysql' || row.db_type === 'postgresql') && isEligible(row))) return 5;
     return 1;
   }
   observationServices() {
