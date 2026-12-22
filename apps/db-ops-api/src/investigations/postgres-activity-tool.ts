@@ -1,4 +1,5 @@
 import { Client } from 'pg';
+import { redactJsonSensitiveValues } from '@slide/agent-core/tool-stream';
 import { actorContextService } from '../auth/actor-context.js';
 import { hasInstanceAccess } from '../auth/require-instance-access.js';
 import { hasPermission } from '../auth/require-permission.js';
@@ -20,8 +21,18 @@ const LOCK_EDGE_LIMIT = 64;
 const APPLICATION_NAME_MAX_LEN = 64;
 const WAIT_GRAPH_TRUNCATED_NOTE = 'WAIT_GRAPH_TRUNCATED_COUNTS_AND_CYCLES_MAY_BE_INCOMPLETE';
 
-const URL_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi;
-const GENERIC_SECRET_ASSIGNMENT_RE = /(\b[\w-]*(?:pass(?:word|wd)?|pwd|secret|token|key|auth(?:orization)?|cred(?:ential)?|cookie)\s*[=:]\s*)[^\s,;&]+/gi;
+const URL_TOKEN_RE = /(?:jdbc:[a-z0-9+.-]+:(?:[a-z0-9+.-]+:)?(?:\/\/)?|[a-z][a-z0-9+.-]*:\/\/)[^\s"'<>]+/gi;
+const JDBC_USERINFO_RE = /(jdbc:[a-z0-9+.-]+:(?:[a-z0-9+.-]+:)?)(?!\/\/)([^\s:@][^?\s#]*\/[^?\s#]*|[^\s:@][^?\s#]*:[^?\s#]+)@/gi;
+const BARE_USERINFO_RE = /(?:^|(?<=[\s=,(]))(?!(?:https?|jdbc|redis|rediss|mongodb(?:\+srv)?|amqp|amqps|postgres|postgresql|mysql|ftp|ftps|ssh|tcp|udp|ws|wss):)(?:[^\s/@=,("']*):(?:[^\s/,)"']*)@(?=[a-zA-Z0-9[])/gi;
+const RELATIVE_PATH_QUERY_RE = /(\/[^\s"'<>?#]*)\?[^\s"'<>#]+/g;
+const BEARER_AUTH_RE = /\bBearer\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&"'}\]`]+)/gi;
+const BASIC_AUTH_RE = /\bBasic\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z0-9+/=._-]{4,})/gi;
+const BARE_JWT_RE = /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b/g;
+const COMPACT_SENSITIVE_KEY_RE = /password|passwd|passphrase|credential|secret|token|apikey|accesskey|privatekey|secretkey|clientsecret|subscriptionkey|subscription|authorization|cookie|community|webhook|connectionstring|connstr|bearer|sessionid|sessionkey|signature/i;
+const SENSITIVE_KEY_TOKENS = new Set(['pwd', 'pass', 'jwt', 'dsn', 'auth', 'sig', 'cert', 'bearer', 'salt', 'hash']);
+const BENIGN_KEY_SUFFIX_TOKENS = new Set(['name', 'count', 'size', 'space', 'type', 'ttl', 'hits', 'misses', 'evicted', 'expired']);
+const QUOTED_JSON_KV_RE = /(["'])([a-zA-Z0-9_.:-]{1,64})\1(\s*:\s*)("(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*$|'(?:\\.|[^'\\])*'|'(?:\\.|[^'\\])*'$|\[REDACTED\]|[^\s,}\]]+)/g;
+const KV_PAIR_RE = /(^|[\s,&({;?[])([a-zA-Z0-9_.:-]{1,64})(\s*(?:[=:]|%3[dDaA])\s*)((?:(?:Bearer|Basic)\s+)?(?:"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*$|'(?:\\.|[^'\\])*'|'(?:\\.|[^'\\])*'$|\[REDACTED\]|[^\s&#;,\]}"']+))/gi;
 
 export interface PostgresActiveSessionRow {
   pid: number;
@@ -132,15 +143,106 @@ function stripControlChars(value: string): string {
   return out.trim();
 }
 
+function isSensitiveApplicationKey(rawKey: string): boolean {
+  const compact = rawKey.replace(/[_.:-]/g, '').toLowerCase();
+  if (!compact) return false;
+  if (COMPACT_SENSITIVE_KEY_RE.test(compact)) return true;
+  const tokens = rawKey
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  if (tokens.some((tok) => SENSITIVE_KEY_TOKENS.has(tok))) return true;
+  if (!tokens.includes('key')) return false;
+  return !(tokens.length > 1 && BENIGN_KEY_SUFFIX_TOKENS.has(tokens[tokens.length - 1]!));
+}
+
+const SENSITIVE_KEY_MATCHER = { test: (key: string) => isSensitiveApplicationKey(key) } as unknown as RegExp;
+
+function sanitizeUrlToken(token: string): string {
+  const schemeEnd = token.indexOf('://');
+  if (schemeEnd >= 0) {
+    const scheme = token.slice(0, schemeEnd + 3);
+    const rest = token.slice(schemeEnd + 3);
+    const slashIdx = rest.indexOf('/');
+    const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+    const pathAndTail = slashIdx >= 0 ? rest.slice(slashIdx) : '';
+    const lastAt = authority.lastIndexOf('@');
+    let cleanAuthority = authority;
+    if (lastAt >= 0) {
+      const beforeAt = authority.slice(0, lastAt);
+      const queryIdx = beforeAt.indexOf('?');
+      const colonIdx = beforeAt.indexOf(':');
+      if (queryIdx >= 0 && (colonIdx < 0 || queryIdx < colonIdx)) {
+        cleanAuthority = authority.slice(0, queryIdx);
+      } else {
+        cleanAuthority = `[REDACTED]@${authority.slice(lastAt + 1)}`;
+      }
+    }
+    const combined = `${scheme}${cleanAuthority}${pathAndTail}`;
+    const cutIdx = combined.search(/[?#;]/);
+    return cutIdx >= 0 ? combined.slice(0, cutIdx) : combined;
+  }
+  const cleaned = token.replace(JDBC_USERINFO_RE, '$1[REDACTED]@');
+  const cutIdx = cleaned.search(/[?#;]/);
+  return cutIdx >= 0 ? cleaned.slice(0, cutIdx) : cleaned;
+}
+
+function redactSemicolonSegments(text: string): string {
+  if (!text.includes(';') || !text.includes('=')) return text;
+  return text
+    .split(';')
+    .map((segment) => {
+      const match = /^(\s*)([a-zA-Z0-9_.:-]{1,64})(\s*=\s*)(.+)$/.exec(segment);
+      if (!match) return segment;
+      const [, leading, key, sep, value] = match;
+      if (!isSensitiveApplicationKey(key!)) return segment;
+      if (value!.trim() === '[REDACTED]') return segment;
+      return `${leading}${key}${sep}[REDACTED]`;
+    })
+    .join(';');
+}
+
 export function sanitizePostgresApplicationName(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
-  const cleaned = stripControlChars(raw);
-  if (!cleaned) return null;
-  const redacted = redactSensitiveText(
-    cleaned
-      .replace(URL_CREDENTIALS_RE, '$1[REDACTED]@')
-      .replace(GENERIC_SECRET_ASSIGNMENT_RE, '$1[REDACTED]'),
-  );
+  let text = stripControlChars(raw);
+  if (!text) return null;
+
+  // 1. Scrub URL/JDBC/bare userinfo (greedy across `@` in password) and strip `?query`/`#fragment`/`;attr` tails
+  text = text.replace(URL_TOKEN_RE, (token) => sanitizeUrlToken(token));
+  text = text.replace(JDBC_USERINFO_RE, '$1[REDACTED]@');
+  text = text.replace(BARE_USERINFO_RE, '[REDACTED]@');
+  text = text.replace(RELATIVE_PATH_QUERY_RE, '$1');
+
+  // 2. Scrub Bearer/Basic auth schemes and bare JWTs BEFORE generic KV redaction so scheme prefixes cannot mask tokens
+  text = text.replace(BEARER_AUTH_RE, '[REDACTED]');
+  text = text.replace(BASIC_AUTH_RE, '[REDACTED]');
+  text = text.replace(BARE_JWT_RE, '[REDACTED]');
+
+  // 3. Scrub JSON key-values (full and embedded/truncated) and semicolon-delimited connection string attributes
+  text = redactJsonSensitiveValues(text, SENSITIVE_KEY_MATCHER);
+  text = text.replace(QUOTED_JSON_KV_RE, (full, quote: string, key: string, sep: string, val: string) => {
+    if (!isSensitiveApplicationKey(key)) return full;
+    if (val === '[REDACTED]' || val === '"[REDACTED]"' || val === "'[REDACTED]'") return full;
+    if (val.startsWith('"')) return `${quote}${key}${quote}${sep}"[REDACTED]"`;
+    if (val.startsWith("'")) return `${quote}${key}${quote}${sep}'[REDACTED]'`;
+    return `${quote}${key}${quote}${sep}[REDACTED]`;
+  });
+  text = redactSemicolonSegments(text);
+
+  // 4. Scrub sensitive key-value pairs (including quoted values with spaces, percent-encoded `=`/`:`, and optional auth prefixes)
+  text = text.replace(KV_PAIR_RE, (full, prefix: string, key: string, sep: string, val: string) => {
+    if (!isSensitiveApplicationKey(key)) return full;
+    if (val === '[REDACTED]' || val === '"[REDACTED]"' || val === "'[REDACTED]'") return full;
+    if (val.startsWith('"')) return `${prefix}${key}${sep}"[REDACTED]"`;
+    if (val.startsWith("'")) return `${prefix}${key}${sep}'[REDACTED]'`;
+    return `${prefix}${key}${sep}[REDACTED]`;
+  });
+
+  // 5. Final defense-in-depth text redaction before truncation
+  const redacted = redactSensitiveText(text).trim();
+  if (!redacted) return null;
   return redacted.length > APPLICATION_NAME_MAX_LEN
     ? `${redacted.slice(0, APPLICATION_NAME_MAX_LEN - 3)}...`
     : redacted;
@@ -228,9 +330,15 @@ export function summarizePostgresLockWaitChains(
       || compareNullableString(a.lock_type, b.lock_type)
       || compareNullableString(a.lock_mode, b.lock_mode)
       || compareNullableString(a.blocking_state, b.blocking_state)
+      || compareNullableString(a.blocking_wait_event_type, b.blocking_wait_event_type)
+      || compareNullableString(a.blocking_wait_event, b.blocking_wait_event)
       || compareNullableString(a.waiting_state, b.waiting_state)
+      || compareNullableString(a.waiting_wait_event_type, b.waiting_wait_event_type)
+      || compareNullableString(a.waiting_wait_event, b.waiting_wait_event)
       || compareNullableNumberDesc(a.blocking_xact_age_seconds, b.blocking_xact_age_seconds)
       || compareNullableNumberDesc(a.blocking_query_age_seconds, b.blocking_query_age_seconds)
+      || compareNullableNumberDesc(a.waiting_xact_age_seconds, b.waiting_xact_age_seconds)
+      || compareNullableNumberDesc(a.waiting_query_age_seconds, b.waiting_query_age_seconds)
       || compareNullableString(a.blocking_xact_started, b.blocking_xact_started)
       || compareNullableString(a.blocking_application_name, b.blocking_application_name)
       || compareNullableString(a.waiting_application_name, b.waiting_application_name));

@@ -271,6 +271,99 @@ describe('sanitizePostgresApplicationName', () => {
     expect(sanitizePostgresApplicationName('   \n\t  ')).toBeNull();
     expect(sanitizePostgresApplicationName(null)).toBeNull();
   });
+
+  it('closes adversarial redaction bypasses from PR #1242 review (Bearer/Basic inside KV, quoted spaces, @ in URL password, bare JWT, JSON, percent-encoded/query URLs)', () => {
+    const s1 = randomBytes(6).toString('hex');
+    const s2 = randomBytes(6).toString('hex');
+    const s3 = randomBytes(6).toString('hex');
+    const s4 = randomBytes(6).toString('hex');
+    const s5 = randomBytes(6).toString('hex');
+    const s6 = randomBytes(6).toString('hex');
+    const jwtHeader = 'eyJhbGciOiJIUzI1NiJ9';
+    const jwtPayload = Buffer.from(`{"sub":"${s1}"}`).toString('base64url');
+    const jwtSig = randomBytes(8).toString('base64url');
+    const basicB64 = Buffer.from(`user:${s2}`).toString('base64');
+    const bearerWord = ['Bear', 'er'].join('');
+    const basicWord = ['Bas', 'ic'].join('');
+
+    // 1. Bearer / Basic schemes nested inside KV assignments (must NOT lose scheme before token redaction)
+    const kvBearer = sanitizePostgresApplicationName(`app auth=${bearerWord} ${jwtHeader}.${jwtPayload}`);
+    expect(kvBearer).toBe('app auth=[REDACTED]');
+    expect(kvBearer).not.toContain(jwtHeader);
+    expect(kvBearer).not.toContain(jwtPayload);
+
+    const subBearer = sanitizePostgresApplicationName(`svc subscription-key=${bearerWord} ${jwtHeader}.${jwtPayload}`);
+    expect(subBearer).toBe('svc subscription-key=[REDACTED]');
+    expect(subBearer).not.toContain(jwtPayload);
+
+    const kvBasic = sanitizePostgresApplicationName(`svc x-auth: ${basicWord} ${basicB64}`);
+    expect(kvBasic).toBe('svc x-auth: [REDACTED]');
+    expect(kvBasic).not.toContain(basicB64);
+
+    // 2. Standalone Basic auth and bare 2-part / 3-part JWTs
+    const standaloneBasic = sanitizePostgresApplicationName(`${basicWord} ${basicB64}`);
+    expect(standaloneBasic).toBe('[REDACTED]');
+    expect(standaloneBasic).not.toContain(basicB64);
+
+    const bareJwt3 = sanitizePostgresApplicationName(`worker ${jwtHeader}.${jwtPayload}.${jwtSig}`);
+    expect(bareJwt3).toBe('worker [REDACTED]');
+    expect(bareJwt3).not.toContain(jwtPayload);
+    expect(bareJwt3).not.toContain(jwtSig);
+
+    const bareJwt2 = sanitizePostgresApplicationName(`worker ${jwtHeader}.${jwtPayload}`);
+    expect(bareJwt2).toBe('worker [REDACTED]');
+    expect(bareJwt2).not.toContain(jwtPayload);
+
+    // 3. Quoted values with spaces (closed & unterminated)
+    const quotedDouble = sanitizePostgresApplicationName(`app key="my ${s3} val"`);
+    expect(quotedDouble).toBe('app key="[REDACTED]"');
+    expect(quotedDouble).not.toContain(s3);
+    expect(quotedDouble).not.toContain('val');
+
+    const quotedSingle = sanitizePostgresApplicationName(`app key='my ${s3} val'`);
+    expect(quotedSingle).toBe("app key='[REDACTED]'");
+    expect(quotedSingle).not.toContain(s3);
+
+    const quotedUnterminated = sanitizePostgresApplicationName(`app key="my ${s3} val`);
+    expect(quotedUnterminated).toBe('app key="[REDACTED]"');
+    expect(quotedUnterminated).not.toContain(s3);
+
+    // 4. JSON (full & embedded/truncated) with subscription-key and auth
+    const jsonSub = sanitizePostgresApplicationName(JSON.stringify({ 'subscription-key': s4, app: 'db' }));
+    expect(jsonSub).toBe('{"subscription-key":"[REDACTED]","app":"db"}');
+    expect(jsonSub).not.toContain(s4);
+
+    const jsonAuth = sanitizePostgresApplicationName(JSON.stringify({ auth: s5, app: 'orders' }));
+    expect(jsonAuth).toBe('{"auth":"[REDACTED]","app":"orders"}');
+    expect(jsonAuth).not.toContain(s5);
+
+    const jsonEmbedded = sanitizePostgresApplicationName(`svc {"subscription-key":"${s4}","auth":"${s5}"}`);
+    expect(jsonEmbedded).not.toContain(s4);
+    expect(jsonEmbedded).not.toContain(s5);
+    expect(jsonEmbedded).toContain('"subscription-key":"[REDACTED]"');
+
+    // 5. URL password containing `@` (greedy userinfo must not leak suffix after first `@`)
+    const atInPassUrl = ['postgres', '://admin:p@', s6, '@10.0.0.8:5432/prod'].join('');
+    const cleanAtUrl = sanitizePostgresApplicationName(atInPassUrl);
+    expect(cleanAtUrl).toBe('postgres://[REDACTED]@10.0.0.8:5432/prod');
+    expect(cleanAtUrl).not.toContain(s6);
+
+    // 6. URL query strings (percent-encoded `=` and arbitrary query params / fragments)
+    const pctUrl = `https://h/cb?clientSecret%3D${s4}&sig=${s5}#frag=${s6}`;
+    const cleanPctUrl = sanitizePostgresApplicationName(pctUrl);
+    expect(cleanPctUrl).toBe('https://h/cb');
+    expect(cleanPctUrl).not.toContain(s4);
+    expect(cleanPctUrl).not.toContain(s5);
+    expect(cleanPctUrl).not.toContain(s6);
+
+    // 7. Bare percent-encoded secret assignment outside URL
+    const barePct = sanitizePostgresApplicationName(`worker clientSecret%3D${s4}`);
+    expect(barePct).toBe('worker clientSecret%3D[REDACTED]');
+    expect(barePct).not.toContain(s4);
+
+    // 8. Benign key_count metadata preserved
+    expect(sanitizePostgresApplicationName('orders-worker key_count=5')).toBe('orders-worker key_count=5');
+  });
 });
 
 describe('createReadPostgresActivityTool execution, compatibility, and security boundaries', () => {
