@@ -1346,4 +1346,139 @@ describe('investigation-detail audit fixes', () => {
     expect(collapseB.classList.contains('is-open')).toBe(true);
     expect(collapseB.querySelector('.chat-tool-msg-body')?.textContent).toContain('mysql-b');
   });
+
+  it('keeps left root-cause verification badge and right causeFactLabel consistent across unverified, supported, verified, conflict, and legacy missing status (#1259)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const renderWithVerification = (
+      rootCauseVerification?: Record<string, unknown>,
+      options?: {
+        claims?: Array<Record<string, unknown>>;
+        facts?: Array<Record<string, unknown>>;
+        executionState?: string;
+      },
+    ) => {
+      const controller = makeController({
+        evidence: [
+          {
+            id: 'ev-1',
+            investigationId: 'inv-1',
+            requestId: 'req-1',
+            runId: 'run-1',
+            source: 'tool:call_1',
+            summary: '监控指标（mysql.threads.running、mysql.innodb.lock_waits）：1 项有样本（mysql.threads.running），1 项缺失（mysql.innodb.lock_waits）',
+            resources: [{ type: 'instance', id: 1 }],
+            observedFrom: null,
+            observedTo: null,
+            collectedAt: '2026-12-22T10:00:00.000Z',
+            contentHash: 'a'.repeat(64),
+            expiresAt: '2026-12-29T10:00:00.000Z',
+            status: 'available',
+          },
+        ],
+        results: {
+          items: [{
+            id: 'res-1259',
+            version: 1,
+            requestId: 'req-1',
+            runId: 'run-1',
+            result: {
+              schemaVersion: 2,
+              subject: { kind: 'resource', resource: { type: 'instance', id: 1 } },
+              summary: '当前存在锁等待征兆，但根因仍待人工核实。',
+              facts: options?.facts ?? [{ statement: '监控指标（mysql.threads.running）：1 项有样本', evidenceIds: ['ev-1'] }],
+              claims: options?.claims ?? [{
+                statement: '疑似慢查询导致连接堆积。',
+                kind: 'inference',
+                supportingEvidenceIds: ['ev-1'],
+                contradictingEvidenceIds: [],
+              }],
+              hypotheses: [],
+              unresolvedQuestions: ['缺少慢日志原文。'],
+              recommendations: [{ action: '补充慢查询日志后复核。', priority: 'medium' }],
+              problemStatus: 'unconfirmed',
+              ...(rootCauseVerification === undefined ? {} : { rootCauseVerification }),
+              execution: {
+                state: options?.executionState ?? 'completed',
+                stopReason: 'completed',
+                reasonCode: 'RUNTIME_RESPONSE_READY',
+                source: 'runtime',
+              },
+              provenance: { modelVersion: 'deepseek', promptVersion: 'ops@1', toolVersions: {}, usageStatus: 'available' },
+              createdAt: '2026-12-22T10:01:00.000Z',
+            },
+          }],
+          nextBefore: null,
+        },
+      });
+      controller.detail.derivedRunState = options?.executionState ?? 'completed';
+      controller.detail.lastRequestReconciliation = null;
+
+      render(renderInvestigationDetail(controller, {
+        permissions: new Set(['*']),
+        draft: '',
+        onDraft: () => {},
+        onContinue: () => {},
+        onEvidence: () => {},
+      }), container);
+
+      const leftBadge = container.querySelector('.inv-conclusion-head app-badge')?.textContent?.trim() ?? '';
+      const factsStrip = container.querySelector('[aria-label="调查三态事实"]')?.textContent ?? '';
+      return { leftBadge, factsStrip };
+    };
+
+    // 1. unverified with non-empty claims & facts must NEVER show 「原因判断：证据支持」
+    const unverified = renderWithVerification({ status: 'unverified' });
+    expect(unverified.leftBadge).toBe('根因待验证');
+    expect(unverified.factsStrip).toContain('原因判断：原因待证');
+    expect(unverified.factsStrip).not.toContain('原因判断：证据支持');
+
+    // 2. supported aligns left badge and right 「原因判断：证据支持」
+    const supported = renderWithVerification({ status: 'supported', evidenceIds: ['ev-1'] });
+    expect(supported.leftBadge).toBe('有证据支持 · 待人工验证');
+    expect(supported.factsStrip).toContain('原因判断：证据支持');
+
+    // 3. human_confirmed and experimentally_verified align with 「原因判断：已核实」
+    const humanConfirmed = renderWithVerification({
+      status: 'human_confirmed',
+      method: '人工核对',
+      from: '2026-12-22T09:50:00.000Z',
+      to: '2026-12-22T10:00:00.000Z',
+      evidenceIds: ['ev-1'],
+      verifiedAt: '2026-12-22T10:05:00.000Z',
+      verifiedBy: 1,
+    });
+    expect(humanConfirmed.leftBadge).toBe('人工已确认');
+    expect(humanConfirmed.factsStrip).toContain('原因判断：已核实');
+
+    const expVerified = renderWithVerification({
+      status: 'experimentally_verified',
+      method: '复现验证',
+      from: '2026-12-22T09:50:00.000Z',
+      to: '2026-12-22T10:00:00.000Z',
+      evidenceIds: ['ev-1'],
+      verifiedAt: '2026-12-22T10:05:00.000Z',
+      verifiedBy: 1,
+    });
+    expect(expVerified.leftBadge).toBe('实验已验证');
+    expect(expVerified.factsStrip).toContain('原因判断：已核实');
+
+    // 4. Legacy / missing rootCauseVerification defaults left badge to 「根因待验证」 and must NOT show 「证据支持」
+    const legacyMissing = renderWithVerification(undefined);
+    expect(legacyMissing.leftBadge).toBe('根因待验证');
+    expect(legacyMissing.factsStrip).toContain('原因判断：原因待证');
+    expect(legacyMissing.factsStrip).not.toContain('原因判断：证据支持');
+
+    // 5. Contradicting evidence on claims surfaces 「证据冲突」 while left stays 「根因待验证」
+    const conflicting = renderWithVerification({ status: 'unverified' }, {
+      claims: [{
+        statement: '存在冲突指标。',
+        kind: 'inference',
+        supportingEvidenceIds: ['ev-1'],
+        contradictingEvidenceIds: ['ev-2'],
+      }],
+    });
+    expect(conflicting.leftBadge).toBe('根因待验证');
+    expect(conflicting.factsStrip).toContain('原因判断：证据冲突');
+    expect(conflicting.factsStrip).not.toContain('原因判断：证据支持');
+  });
 });
