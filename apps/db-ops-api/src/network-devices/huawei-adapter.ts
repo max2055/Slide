@@ -113,10 +113,22 @@ function byOid(varbinds: SnmpVarbind[]): Map<string, SnmpVarbind> {
   return new Map(varbinds.map((varbind) => [varbind.oid, varbind]));
 }
 
-function rowValue(row: SnmpTableRow, definition: HuaweiOidDefinition, column: number, names: string[] = []): unknown {
+function rowValue(
+  row: SnmpTableRow,
+  definition: HuaweiOidDefinition,
+  column: number,
+  names: string[] = [],
+  tableOid?: string,
+): unknown {
   const values = row.values ?? {};
+  // Short numeric column keys from net-snmp table() belong strictly to the walked table;
+  // cross-table OIDs (e.g. ifXTable .31.1.1.1.* on an ifTable .2.2 walk) must never collide
+  // with unrelated RFC 1213 columns (e.g. '6' ifPhysAddress, '10' ifInOctets, '18' ifOutNUcastPkts).
+  const belongsToWalkedTable = !tableOid || definition.oid.startsWith(`${tableOid}.1.`);
   const suffix = definition.oid.split('.').at(-1)!;
-  const candidates = [definition.oid, suffix, String(column), ...names];
+  const candidates = belongsToWalkedTable
+    ? [definition.oid, suffix, String(column), ...names]
+    : [definition.oid, ...names];
   for (const key of candidates) {
     if (Object.prototype.hasOwnProperty.call(values, key)) return values[key];
   }
@@ -205,30 +217,31 @@ export class HuaweiAdapter {
     if (!Array.isArray(rows) || rows.length > 2_000) throw new Error('SNMP_TABLE_LIMIT');
     const interfaces: HuaweiInterfaceSnapshot[] = [];
     const observations: HuaweiMetricObservation[] = [];
+    const tableOid = this.catalog.interfaces.tableOid;
     for (const row of rows) {
-      const ifIndex = numberValue(row.index) ?? numberValue(rowValue(row, this.catalog.interfaces.ifIndex, 1));
+      const ifIndex = numberValue(row.index) ?? numberValue(rowValue(row, this.catalog.interfaces.ifIndex, 1, [], tableOid));
       if (ifIndex == null || !Number.isSafeInteger(ifIndex) || ifIndex < 1) continue;
-      const name = textValue(rowValue(row, this.catalog.interfaces.ifDescr, 2, ['ifDescr', 'ifName'])) || `if-${ifIndex}`;
-      const alias = textValue(rowValue(row, this.catalog.interfaces.ifAlias, 18, ['ifAlias']));
-      const speed = numberValue(rowValue(row, this.catalog.interfaces.ifSpeed, 5, ['ifSpeed']));
-      const adminStatus = mapStatus(rowValue(row, this.catalog.interfaces.ifAdminStatus, 7, ['ifAdminStatus']));
-      const operStatus = mapStatus(rowValue(row, this.catalog.interfaces.ifOperStatus, 8, ['ifOperStatus']));
+      const name = textValue(rowValue(row, this.catalog.interfaces.ifDescr, 2, ['ifDescr', 'ifName'], tableOid)) || `if-${ifIndex}`;
+      const alias = textValue(rowValue(row, this.catalog.interfaces.ifAlias, 18, ['ifAlias'], tableOid));
+      const speed = numberValue(rowValue(row, this.catalog.interfaces.ifSpeed, 5, ['ifSpeed'], tableOid));
+      const adminStatus = mapStatus(rowValue(row, this.catalog.interfaces.ifAdminStatus, 7, ['ifAdminStatus'], tableOid));
+      const operStatus = mapStatus(rowValue(row, this.catalog.interfaces.ifOperStatus, 8, ['ifOperStatus'], tableOid));
       interfaces.push({ ifIndex, name, alias, speedBps: speed, adminStatus, operStatus });
       const baseDimensions = { interface: name, if_index: String(ifIndex) };
       if (!requested || requested.has('interface_oper_status')) {
         observations.push(this.metric('interface_oper_status', operStatus === 'up' ? 1 : operStatus === 'down' ? 0 : null, observedAt, operStatus === 'unknown' ? 'unknown' : 'good', operStatus === 'unknown' ? 'status_unknown' : undefined, undefined, baseDimensions));
       }
-      const counter = (metricId: string, direction: 'in' | 'out', preferred: HuaweiOidDefinition, fallback: HuaweiOidDefinition, preferredColumn: number, fallbackColumn: number, names: string[]) => {
-        const [current, bits] = this.counterValue(row, preferred, fallback, preferredColumn, fallbackColumn, names);
+      const counter = (metricId: string, direction: 'in' | 'out', preferred: HuaweiOidDefinition, fallback: HuaweiOidDefinition, preferredColumn: number, fallbackColumn: number, preferredNames: string[], fallbackNames: string[]) => {
+        const [current, bits] = this.counterValue(row, preferred, fallback, preferredColumn, fallbackColumn, preferredNames, fallbackNames, tableOid);
         return { metricId, direction, current, bits };
       };
       const counters: Array<{ metricId: string; direction: 'in' | 'out'; current: bigint | null; bits: 32 | 64 }> = [
-        counter('interface_in_bps', 'in', this.catalog.interfaces.ifHCInOctets, this.catalog.interfaces.ifInOctets, 6, 10, ['ifHCInOctets', 'ifInOctets']),
-        counter('interface_out_bps', 'out', this.catalog.interfaces.ifHCOutOctets, this.catalog.interfaces.ifOutOctets, 10, 16, ['ifHCOutOctets', 'ifOutOctets']),
-        counter('interface_error_rate', 'in', this.catalog.interfaces.ifInErrors, this.catalog.interfaces.ifInErrors, 14, 14, ['ifInErrors']),
-        counter('interface_error_rate', 'out', this.catalog.interfaces.ifOutErrors, this.catalog.interfaces.ifOutErrors, 20, 20, ['ifOutErrors']),
-        counter('interface_drop_rate', 'in', this.catalog.interfaces.ifInDiscards, this.catalog.interfaces.ifInDiscards, 13, 13, ['ifInDiscards']),
-        counter('interface_drop_rate', 'out', this.catalog.interfaces.ifOutDiscards, this.catalog.interfaces.ifOutDiscards, 19, 19, ['ifOutDiscards']),
+        counter('interface_in_bps', 'in', this.catalog.interfaces.ifHCInOctets, this.catalog.interfaces.ifInOctets, 6, 10, ['ifHCInOctets'], ['ifInOctets']),
+        counter('interface_out_bps', 'out', this.catalog.interfaces.ifHCOutOctets, this.catalog.interfaces.ifOutOctets, 10, 16, ['ifHCOutOctets'], ['ifOutOctets']),
+        counter('interface_error_rate', 'in', this.catalog.interfaces.ifInErrors, this.catalog.interfaces.ifInErrors, 14, 14, ['ifInErrors'], ['ifInErrors']),
+        counter('interface_error_rate', 'out', this.catalog.interfaces.ifOutErrors, this.catalog.interfaces.ifOutErrors, 20, 20, ['ifOutErrors'], ['ifOutErrors']),
+        counter('interface_drop_rate', 'in', this.catalog.interfaces.ifInDiscards, this.catalog.interfaces.ifInDiscards, 13, 13, ['ifInDiscards'], ['ifInDiscards']),
+        counter('interface_drop_rate', 'out', this.catalog.interfaces.ifOutDiscards, this.catalog.interfaces.ifOutDiscards, 19, 19, ['ifOutDiscards'], ['ifOutDiscards']),
       ];
       for (const counter of counters) {
         if (requested && !requested.has(counter.metricId)) continue;
@@ -241,10 +254,19 @@ export class HuaweiAdapter {
     return { interfaces, observations: observations.map((observation) => ({ ...observation, source })), observedAt };
   }
 
-  private counterValue(row: SnmpTableRow, preferred: HuaweiOidDefinition, fallback: HuaweiOidDefinition, preferredColumn: number, fallbackColumn: number, names: string[]): [bigint | null, 32 | 64] {
-    const preferredValue = integerValue(rowValue(row, preferred, preferredColumn, names));
+  private counterValue(
+    row: SnmpTableRow,
+    preferred: HuaweiOidDefinition,
+    fallback: HuaweiOidDefinition,
+    preferredColumn: number,
+    fallbackColumn: number,
+    preferredNames: string[],
+    fallbackNames: string[],
+    tableOid: string,
+  ): [bigint | null, 32 | 64] {
+    const preferredValue = integerValue(rowValue(row, preferred, preferredColumn, preferredNames, tableOid));
     if (preferredValue != null) return [preferredValue, 64];
-    return [integerValue(rowValue(row, fallback, fallbackColumn, names)), 32];
+    return [integerValue(rowValue(row, fallback, fallbackColumn, fallbackNames, tableOid)), 32];
   }
 
   private rate(key: string, current: bigint | null, bits: 32 | 64, observedAt: number): { value: number | null; quality: ObservationQuality; reason?: string } {

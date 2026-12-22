@@ -30,6 +30,7 @@ export interface SnmpV3Config {
   timeoutMs?: number;
   retries?: number;
   maxRepetitions?: number;
+  signal?: AbortSignal;
   /** Kept for defensive validation when a caller forwards an untyped payload. */
   version?: 3;
 }
@@ -42,6 +43,7 @@ export interface SnmpV2Config {
   timeoutMs?: number;
   retries?: number;
   maxRepetitions?: number;
+  signal?: AbortSignal;
 }
 
 export type SnmpConfig = SnmpV2Config | SnmpV3Config;

@@ -111,7 +111,9 @@ function deviceIdentityUnchanged(initial: NetworkDevicePublicDto, current: Netwo
     && current.snmp_port === initial.snmp_port
     && current.vendor === initial.vendor
     && (current.model ?? null) === (initial.model ?? null)
-    && (current.os_version ?? null) === (initial.os_version ?? null),
+    && (current.os_version ?? null) === (initial.os_version ?? null)
+    && current.hasSnmpCredential === initial.hasSnmpCredential
+    && (current.snmpVersion ?? null) === (initial.snmpVersion ?? null),
   );
 }
 
@@ -257,8 +259,8 @@ export function createReadNetworkDeviceStatusTool(deps: NetworkDeviceStatusToolD
   const deviceStore: NetworkDeviceReadonlyStoreLike = deps.deviceStore ?? networkDeviceDatabaseService;
   const createAdapter = deps.createAdapter ?? (() => new HuaweiAdapter(new SnmpClient()));
   const authorizeTarget = deps.authorizeTarget ?? authorizeNetworkDeviceTarget;
-  const perCallTimeoutMs = Math.max(MIN_SNMP_TIMEOUT_MS, deps.perCallTimeoutMs ?? DEFAULT_PER_CALL_TIMEOUT_MS);
-  const totalDeadlineMs = Math.max(MIN_SNMP_TIMEOUT_MS * 2, deps.totalDeadlineMs ?? DEFAULT_TOTAL_DEADLINE_MS);
+  const perCallTimeoutMs = Math.max(MIN_SNMP_TIMEOUT_MS, Math.min(30_000, Math.floor(deps.perCallTimeoutMs ?? DEFAULT_PER_CALL_TIMEOUT_MS)));
+  const totalDeadlineMs = Math.max(MIN_SNMP_TIMEOUT_MS * 2, Math.floor(deps.totalDeadlineMs ?? DEFAULT_TOTAL_DEADLINE_MS));
   const now = deps.now ?? Date.now;
 
   return {
@@ -287,7 +289,10 @@ export function createReadNetworkDeviceStatusTool(deps: NetworkDeviceStatusToolD
       if (Object.keys(args).some(key => !ALLOWED_ARGS.has(key))) return denied;
 
       const deviceId = args.networkDeviceId;
-      const includeHealthy = args.include_healthy_interfaces ?? false;
+      if (args.include_healthy_interfaces !== undefined && typeof args.include_healthy_interfaces !== 'boolean') {
+        return denied;
+      }
+      const includeHealthy = args.include_healthy_interfaces === true;
       const actor = context?.actor;
       if (
         !context?.sessionId
@@ -298,7 +303,6 @@ export function createReadNetworkDeviceStatusTool(deps: NetworkDeviceStatusToolD
         || typeof deviceId !== 'number'
         || !Number.isSafeInteger(deviceId)
         || deviceId <= 0
-        || typeof includeHealthy !== 'boolean'
       ) return denied;
 
       if (!actor.resourceBoundary?.networkDeviceIds.includes(deviceId)) return denied;
@@ -375,21 +379,30 @@ export function createReadNetworkDeviceStatusTool(deps: NetworkDeviceStatusToolD
           if (snmpTimedOut) {
             throw Object.assign(new Error('SNMP_TIMEOUT'), { code: 'SNMP_TIMEOUT' });
           }
-          const remaining = deadlineAt - now();
+          const remaining = Math.floor(deadlineAt - now());
           if (remaining < MIN_SNMP_TIMEOUT_MS) {
             snmpTimedOut = true;
             throw Object.assign(new Error('SNMP_TIMEOUT'), { code: 'SNMP_TIMEOUT' });
           }
-          const timeoutMs = Math.max(MIN_SNMP_TIMEOUT_MS, Math.min(perCallTimeoutMs, remaining));
+          const timeoutMs = Math.max(MIN_SNMP_TIMEOUT_MS, Math.min(30_000, Math.min(perCallTimeoutMs, remaining)));
           const retries = remaining >= timeoutMs * 2 + 500 ? 1 : 0;
-          const callConfig: SnmpConfig = { ...baseSnmpConfig, timeoutMs, retries };
+          const outerTimeoutMs = Math.min(timeoutMs * (retries + 1) + 300, remaining + 200);
+          const callAbort = new AbortController();
+          const onParentAbort = () => callAbort.abort(context.signal?.reason ?? new Error('INVESTIGATION_ABORTED'));
+          if (context.signal) {
+            if (context.signal.aborted) onParentAbort();
+            else context.signal.addEventListener('abort', onParentAbort, { once: true });
+          }
+          const timer = setTimeout(() => {
+            callAbort.abort(Object.assign(new Error('SNMP_TIMEOUT'), { code: 'SNMP_TIMEOUT' }));
+          }, outerTimeoutMs);
+          const callConfig: SnmpConfig = { ...baseSnmpConfig, timeoutMs, retries, signal: callAbort.signal };
           const opPromise = fn(callConfig);
           opPromise.catch(() => undefined);
-          const outerTimeoutMs = Math.min(timeoutMs * (retries + 1) + 300, remaining + 200);
           try {
             return await withTimeout(
-              raceWithAbort(opPromise, context.signal),
-              outerTimeoutMs,
+              raceWithAbort(opPromise, callAbort.signal),
+              outerTimeoutMs + 50,
               'SNMP_TIMEOUT',
             );
           } catch (err) {
@@ -397,6 +410,9 @@ export function createReadNetworkDeviceStatusTool(deps: NetworkDeviceStatusToolD
               snmpTimedOut = true;
             }
             throw err;
+          } finally {
+            clearTimeout(timer);
+            context.signal?.removeEventListener('abort', onParentAbort);
           }
         };
 
@@ -405,6 +421,13 @@ export function createReadNetworkDeviceStatusTool(deps: NetworkDeviceStatusToolD
         try {
           probe = await runSnmpCall((cfg) => adapter.probe(cfg));
         } catch (err) {
+          if (context.signal?.aborted) {
+            return {
+              success: false,
+              errorCode: 'INVESTIGATION_ABORTED',
+              error: '网络设备现场调查已取消',
+            };
+          }
           const code = stableSnmpError(err);
           return {
             success: false,

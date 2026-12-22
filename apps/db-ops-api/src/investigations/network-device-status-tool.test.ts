@@ -190,8 +190,12 @@ describe('read_network_device_status tool handler', () => {
           {
             index: '2',
             values: {
-              '1': 2, '2': 'GE1/0/2', '5': 10_000_000_000, '7': 1, '8': 2,
-              '10': 100, '16': 200, '14': 12, '20': 4, '13': 3, '19': 0,
+              '1': 2, '2': 'GE1/0/2', '5': 10_000_000_000,
+              '6': Buffer.from('012345'), // ifPhysAddress (must NOT collide with ifHCInOctets)
+              '7': 1, '8': 2,
+              '10': 100, '16': 200, // ifInOctets=100, ifOutOctets=200 (must NOT collide!)
+              '18': 999, // ifOutNUcastPkts (must NOT become alias)
+              '14': 12, '20': 4, '13': 3, '19': 0,
             },
           },
         ];
@@ -245,8 +249,11 @@ describe('read_network_device_status tool handler', () => {
       interfaces: [{
         if_index: 2,
         name: 'GE1/0/2',
+        alias: null,
         admin_status: 'up',
         oper_status: 'down',
+        in_octets: 100,
+        out_octets: 200,
         in_errors: 12,
         out_errors: 4,
         in_discards: 3,
@@ -324,6 +331,18 @@ describe('read_network_device_status tool handler', () => {
     const authFail = await tool.handler({ networkDeviceId: 501 }, makeContext());
     expect(authFail).toMatchObject({ success: false, errorCode: 'SNMP_AUTH_FAILED' });
     expect(JSON.stringify(authFail)).not.toContain(snmpAuthSecret);
+
+    // Abort during probe with non-'abort' reason triggers callConfig.signal abort and returns INVESTIGATION_ABORTED (review #1249)
+    let capturedSignal: AbortSignal | undefined;
+    (adapter.probe as ReturnType<typeof vi.fn>).mockImplementationOnce((cfg: SnmpConfig) => {
+      capturedSignal = cfg.signal;
+      return new Promise(() => { /* hangs until aborted */ });
+    });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error('cancelled')), 20);
+    const abortFail = await tool.handler({ networkDeviceId: 501 }, makeContext({ signal: controller.signal }));
+    expect(abortFail).toMatchObject({ success: false, errorCode: 'INVESTIGATION_ABORTED' });
+    expect(capturedSignal?.aborted).toBe(true);
   });
 
   it('fails closed on viewer (network_devices:view only), service actor, out-of-boundary ID, unknown args, plaintext creds, SSH-only creds, SSRF, TOCTOU drift, and post-SNMP revocation', async () => {
@@ -354,6 +373,8 @@ describe('read_network_device_status tool handler', () => {
     expect(await tool.handler({ networkDeviceId: 501, command: 'display current-configuration' }, makeContext()))
       .toMatchObject({ success: false, errorCode: 'NETWORK_DEVICE_INVESTIGATION_FORBIDDEN' });
     expect(await tool.handler({ networkDeviceId: 501, include_healthy_interfaces: 'yes' }, makeContext()))
+      .toMatchObject({ success: false, errorCode: 'NETWORK_DEVICE_INVESTIGATION_FORBIDDEN' });
+    expect(await tool.handler({ networkDeviceId: 501, include_healthy_interfaces: null }, makeContext()))
       .toMatchObject({ success: false, errorCode: 'NETWORK_DEVICE_INVESTIGATION_FORBIDDEN' });
 
     // Plaintext credential & credential_ref rejected
