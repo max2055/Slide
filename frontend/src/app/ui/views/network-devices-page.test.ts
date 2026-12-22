@@ -408,4 +408,281 @@ describe('network device port editing', () => {
     const switchedKey = element.querySelector('app-form-field[label="SSH 私钥"] textarea') as HTMLTextAreaElement;
     expect(switchedKey.placeholder).toBe('已切换认证方式，请输入新的 SSH 私钥');
   });
+
+  it('updates SNMPv3 username placeholder when switching from saved SNMPv2c to SNMPv3 during edit', async () => {
+    authFetch.mockResolvedValue(response([]));
+    const element = document.createElement('network-devices-page') as any;
+    document.body.append(element);
+    await settle(element);
+
+    element.openEdit({
+      id: 12,
+      name: 'v2-switch',
+      host: '192.0.2.93',
+      snmp_port: 161,
+      ssh_port: 22,
+      vendor: 'huawei',
+      snmpVersion: 2,
+      collection_enabled: true,
+      hasSnmpCredential: true,
+      hasSshCredential: false,
+    });
+    await settle(element);
+
+    const versionSelect = element.querySelector('app-form-field[label="SNMP 版本"] select') as HTMLSelectElement;
+    versionSelect.value = '3';
+    versionSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle(element);
+
+    const usernameInput = element.querySelector('app-form-field[label="SNMPv3 用户名"] input') as HTMLInputElement;
+    expect(usernameInput.placeholder).toBe('已切换 SNMP 版本，请输入用户名');
+    expect(usernameInput.placeholder).not.toContain('留空沿用');
+
+    await element.saveDevice();
+    expect(element.formError).toMatch(/SNMP/);
+  });
+});
+
+describe('HertzBeat save sync toasts (#1266)', () => {
+  beforeEach(() => {
+    authFetch.mockReset();
+    showToast.mockReset();
+  });
+  afterEach(() => document.body.replaceChildren());
+
+  it.each([
+    {
+      label: 'Cisco SNMPv2c template restriction',
+      vendor: 'cisco' as const,
+      snmpVersion: 2 as const,
+      extraForm: { community: 'readonly' },
+      hertzbeat: { synced: false, syncStatus: 'none', warning: 'SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES' },
+      expectedText: 'snmp_if_mib',
+    },
+    {
+      label: 'Huawei SNMPv3 non-authPriv restriction',
+      vendor: 'huawei' as const,
+      snmpVersion: 3 as const,
+      extraForm: { username: 'monitor', securityLevel: 'authNoPriv' as const, authSecret: 'auth-secret-123' },
+      hertzbeat: { synced: false, syncStatus: 'none', warning: 'HUAWEI_SWITCH_V3_REQUIRES_AUTHPRIV' },
+      expectedText: 'huawei_switch',
+    },
+    {
+      label: 'missing SNMP credential warning',
+      vendor: 'huawei' as const,
+      snmpVersion: 2 as const,
+      extraForm: { community: 'readonly' },
+      hertzbeat: { synced: false, syncStatus: 'none', warning: 'SNMP_CREDENTIAL_REQUIRED' },
+      expectedText: '缺少有效的 SNMP 凭据',
+    },
+    {
+      label: 'monitor host denied warning',
+      vendor: 'huawei' as const,
+      snmpVersion: 2 as const,
+      extraForm: { community: 'readonly' },
+      hertzbeat: { synced: false, syncStatus: 'none', warning: 'MONITOR_HOST_DENIED' },
+      expectedText: '安全策略拒绝',
+    },
+  ])('shows a warning toast on create when API returns $label', async ({ vendor, snmpVersion, extraForm, hertzbeat, expectedText }) => {
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/network-devices' && init?.method === 'POST') {
+        return response({ id: 21, hertzbeat }, true, 201);
+      }
+      if (url === '/api/network-devices') return response([]);
+      return response({});
+    });
+    const element = document.createElement('network-devices-page') as any;
+    document.body.append(element);
+    await settle(element);
+
+    element.openCreate();
+    element.form = {
+      ...element.form,
+      name: 'sw-warn',
+      host: '192.0.2.100',
+      vendor,
+      snmpVersion,
+      ...extraForm,
+    };
+    await element.saveDevice();
+
+    expect(showToast).toHaveBeenCalledTimes(1);
+    const [message, type] = showToast.mock.calls[0];
+    expect(type).toBe('warning');
+    expect(message).toContain('连接信息已保存');
+    expect(message).toContain(expectedText);
+  });
+
+  it('shows warning toast for HERTZBEAT_DISABLED on bound device update', async () => {
+    const boundDevice = {
+      id: 31,
+      name: 'core-sw',
+      host: '192.0.2.101',
+      snmp_port: 161,
+      ssh_port: 22,
+      vendor: 'huawei',
+      snmpVersion: 2,
+      collection_enabled: true,
+      hasSnmpCredential: true,
+      hasSshCredential: false,
+      hertzbeat: {
+        monitorId: 305,
+        app: 'huawei_switch',
+        syncStatus: 'synced',
+        ownership: 'managed',
+        collectionInterval: 60,
+        monitorHost: null,
+        monitorPort: null,
+        lastError: null,
+      },
+    };
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/network-devices/31' && init?.method === 'PUT') {
+        return response({
+          ...boundDevice,
+          hertzbeat: { ...boundDevice.hertzbeat, synced: false, warning: 'HERTZBEAT_DISABLED' },
+        });
+      }
+      if (url === '/api/network-devices') return response([boundDevice]);
+      return response({});
+    });
+    const element = document.createElement('network-devices-page') as any;
+    document.body.append(element);
+    await settle(element);
+
+    element.openEdit(boundDevice);
+    element.monitorInterval = '120';
+    await element.saveDevice();
+
+    expect(showToast).toHaveBeenCalledWith(
+      expect.stringContaining('HertzBeat 集成已禁用'),
+      'warning',
+    );
+  });
+
+  it('shows sync and binding-key rotation feedback when updating monitor target overrides', async () => {
+    const boundDevice = {
+      id: 32,
+      name: 'edge-sw',
+      host: '192.0.2.102',
+      snmp_port: 161,
+      ssh_port: 22,
+      vendor: 'huawei',
+      snmpVersion: 2,
+      collection_enabled: true,
+      hasSnmpCredential: true,
+      hasSshCredential: false,
+      hertzbeat: {
+        monitorId: 306,
+        app: 'huawei_switch',
+        syncStatus: 'synced',
+        ownership: 'managed',
+        collectionInterval: 60,
+        monitorHost: null,
+        monitorPort: null,
+        lastError: null,
+      },
+    };
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/network-devices/32' && init?.method === 'PUT') {
+        return response({
+          ...boundDevice,
+          hertzbeat: {
+            ...boundDevice.hertzbeat,
+            monitorHost: '10.10.0.102',
+            monitorPort: 1161,
+            synced: true,
+            bindingKeyRotated: true,
+          },
+        });
+      }
+      if (url === '/api/network-devices') return response([boundDevice]);
+      return response({});
+    });
+    const element = document.createElement('network-devices-page') as any;
+    document.body.append(element);
+    await settle(element);
+
+    element.openEdit(boundDevice);
+    element.monitorHost = '10.10.0.102';
+    element.monitorPort = '1161';
+    await element.saveDevice();
+
+    expect(showToast).toHaveBeenCalledTimes(1);
+    const [message, type] = showToast.mock.calls[0];
+    expect(type).toBe('success');
+    expect(message).toContain('连接信息已保存');
+    expect(message).toContain('已同步至 HertzBeat');
+    expect(message).toContain('告警绑定键已旋转');
+  });
+
+  it('shows synced success and sync_failed warning consistently with other resource pages', async () => {
+    const baseDevice = {
+      id: 33,
+      name: 'dist-sw',
+      host: '192.0.2.103',
+      snmp_port: 161,
+      ssh_port: 22,
+      vendor: 'huawei',
+      snmpVersion: 2,
+      collection_enabled: true,
+      hasSnmpCredential: true,
+      hasSshCredential: false,
+    };
+
+    // Case 1: synced = true
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/network-devices' && init?.method === 'POST') {
+        return response({
+          ...baseDevice,
+          hertzbeat: { monitorId: 401, app: 'huawei_switch', syncStatus: 'synced', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null, synced: true },
+        }, true, 201);
+      }
+      if (url === '/api/network-devices') return response([baseDevice]);
+      return response({});
+    });
+    const element = document.createElement('network-devices-page') as any;
+    document.body.append(element);
+    await settle(element);
+    element.openCreate();
+    element.form = { ...element.form, name: 'dist-sw', host: '192.0.2.103', vendor: 'huawei', snmpVersion: 2, community: 'readonly' };
+    await element.saveDevice();
+    expect(showToast).toHaveBeenLastCalledWith('连接信息已保存，已同步至 HertzBeat', 'success');
+
+    // Case 2: sync_failed with warning
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/network-devices/33' && init?.method === 'PUT') {
+        return response({
+          ...baseDevice,
+          hertzbeat: { monitorId: 401, app: 'huawei_switch', syncStatus: 'sync_failed', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: 'HERTZBEAT_UPSTREAM_UNAVAILABLE', synced: false, warning: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' },
+        });
+      }
+      if (url === '/api/network-devices') return response([baseDevice]);
+      return response({});
+    });
+    element.openEdit(baseDevice);
+    await element.saveDevice();
+    expect(showToast).toHaveBeenLastCalledWith(
+      '连接信息已保存，但 无法连接 HertzBeat 服务或请求超时，请稍后重试。',
+      'warning',
+    );
+
+    // Case 3: sync_failed fallback to lastError when warning is omitted
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/network-devices/33' && init?.method === 'PUT') {
+        return response({
+          ...baseDevice,
+          hertzbeat: { monitorId: 401, app: 'huawei_switch', syncStatus: 'sync_failed', ownership: 'managed', collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: 'HERTZBEAT_AUTH_FAILED', synced: false },
+        });
+      }
+      if (url === '/api/network-devices') return response([baseDevice]);
+      return response({});
+    });
+    element.openEdit(baseDevice);
+    await element.saveDevice();
+    expect(showToast).toHaveBeenLastCalledWith(
+      '连接信息已保存，但 HertzBeat 认证失败，请在系统设置中核对账号密码或 API Token。',
+      'warning',
+    );
+  });
 });

@@ -545,7 +545,7 @@ export function buildOpenApiDocument() {
       '/api/database/instances': { get: { operationId: 'listDatabaseInstances', security: [{ bearerAuth: [] }], responses: { '200': { description: 'Redacted managed database instances', content: { 'application/json': { schema: refSchema(PublicApiSchemas.DatabaseInstancesResponse) } } } } } },
       '/api/network-devices': {
         get: { operationId: 'listNetworkDevices', security: [{ bearerAuth: [] }], responses: { '200': { description: 'Redacted managed network devices', content: { 'application/json': { schema: refSchema(PublicApiSchemas.NetworkDevicesResponse) } } } } },
-        post: { operationId: 'createNetworkDevice', security: [{ bearerAuth: [] }], responses: { '201': { description: 'Network device created', content: { 'application/json': { schema: refSchema(PublicApiSchemas.NetworkDevice) } } } } },
+        post: { operationId: 'createNetworkDevice', security: [{ bearerAuth: [] }], responses: { '201': { description: 'Network device created with HertzBeat sync receipt when applicable', content: { 'application/json': { schema: refSchema(PublicApiSchemas.NetworkDeviceMutationResponse) } } } } },
       },
       '/api/network-devices/test-connection': {
         post: {
@@ -562,7 +562,7 @@ export function buildOpenApiDocument() {
       },
       '/api/network-devices/{id}': {
         get: { operationId: 'getNetworkDevice', security: [{ bearerAuth: [] }], parameters: [pathId('id')], responses: { '200': { description: 'Redacted network device', content: { 'application/json': { schema: refSchema(PublicApiSchemas.NetworkDevice) } } } } },
-        put: { operationId: 'updateNetworkDevice', security: [{ bearerAuth: [] }], parameters: [pathId('id')], responses: { '200': { description: 'Network device updated', content: { 'application/json': { schema: refSchema(PublicApiSchemas.NetworkDevice) } } } } },
+        put: { operationId: 'updateNetworkDevice', security: [{ bearerAuth: [] }], parameters: [pathId('id')], responses: { '200': { description: 'Network device updated with HertzBeat sync receipt when applicable', content: { 'application/json': { schema: refSchema(PublicApiSchemas.NetworkDeviceMutationResponse) } } } } },
         delete: { operationId: 'deleteNetworkDevice', security: [{ bearerAuth: [] }], parameters: [pathId('id')], responses: { '200': { description: 'Network device deleted', content: { 'application/json': { schema: refSchema(PublicApiSchemas.OkResponse) } } } } },
       },
       '/api/network-devices/{id}/backup-schedule': {
@@ -730,6 +730,8 @@ function buildLegacyClientTypes(): string {
 const NETWORK_CLIENT_TYPES = `export type NetworkDeviceStatus = 'unknown' | 'online' | 'offline' | 'error' | 'unreachable';
 export type NetworkDeviceVendor = 'huawei' | 'cisco';
 export interface NetworkDevice { id: number; name: string; label: string | null; host: string; site: string | null; vendor: NetworkDeviceVendor; model: string | null; os_version: string | null; serial_number: string | null; snmp_port: number; ssh_port: number; status: NetworkDeviceStatus; last_check_at: string | null; collection_enabled: boolean; created_at: string; updated_at: string; snmpVersion?: 2 | 3 | null; hasSnmpCredential: boolean; hasSshCredential: boolean; sshCredentialType?: string | null; sshTrustMode?: string | null; hostKeyFingerprint?: string | null; hertzbeat?: HertzBeatResourceSummary; }
+export interface NetworkDeviceHertzBeatMutation { monitorId?: number | null; app?: string | null; syncStatus: HertzBeatResourceSummary['syncStatus']; ownership?: HertzBeatResourceSummary['ownership']; collectionInterval?: number; monitorHost?: string | null; monitorPort?: number | null; lastError?: string | null; synced?: boolean; warning?: string; bindingKeyRotated?: boolean; }
+export interface NetworkDeviceMutationResponse extends Omit<NetworkDevice, 'hertzbeat'> { hertzbeat?: NetworkDeviceHertzBeatMutation; }
 export type NetworkDevicesResponse = NetworkDevice[];
 export type NetworkDeviceSnmpSecurityLevel = 'noAuthNoPriv' | 'authNoPriv' | 'authPriv';
 export interface NetworkDeviceSnmpCredential { username: string; securityLevel: NetworkDeviceSnmpSecurityLevel; authProtocol?: 'MD5' | 'SHA'; authSecret?: string; privacyProtocol?: 'DES' | 'AES'; privacySecret?: string; }

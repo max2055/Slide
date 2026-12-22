@@ -7,8 +7,12 @@ import {
   HERTZBEAT_OVERRIDE_FIELDS,
   InventoryActionError,
   managedInventoryService,
+  type SyncOutcome,
 } from '../monitoring/hertzbeat/inventory-service.js';
-import { inventoryMutations } from '../monitoring/hertzbeat/inventory-mutations.js';
+import {
+  inventoryMutations,
+  shouldIncludeHertzBeatInHttpReply,
+} from '../monitoring/hertzbeat/inventory-mutations.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { requirePermission } from '../auth/require-permission.js';
 import { strictBody, warnUnknown } from '../utils/strict-body.js';
@@ -28,6 +32,43 @@ import { authorizeNetworkDeviceTarget } from '../security/network-device-target-
 import type { ResourceRelationType } from '../resources/types.js';
 import { backupScheduleStore, parseBackupSchedule, type BackupScheduleStore } from './config-backup-scheduler.js';
 
+const VALID_HERTZBEAT_SYNC_STATUSES = new Set(['none', 'creating', 'synced', 'remote_missing', 'sync_failed']);
+
+function mergeNetworkDeviceHertzBeatReply(
+  dto: Record<string, unknown>,
+  sync: SyncOutcome | undefined,
+  includeRotation: boolean,
+): Record<string, unknown> {
+  if (!shouldIncludeHertzBeatInHttpReply(sync, includeRotation) || !sync) {
+    return dto;
+  }
+  const existing = dto.hertzbeat && typeof dto.hertzbeat === 'object' && !Array.isArray(dto.hertzbeat)
+    ? dto.hertzbeat as Record<string, unknown>
+    : undefined;
+  const syncStatus = VALID_HERTZBEAT_SYNC_STATUSES.has(sync.syncStatus)
+    ? sync.syncStatus
+    : typeof existing?.syncStatus === 'string' && VALID_HERTZBEAT_SYNC_STATUSES.has(existing.syncStatus)
+      ? existing.syncStatus
+      : 'none';
+  const merged: Record<string, unknown> = {
+    ...existing,
+    synced: Boolean(sync.synced),
+    syncStatus,
+  };
+  if (sync.monitorId === null) {
+    merged.monitorId = null;
+  } else if (typeof sync.monitorId === 'number' && Number.isSafeInteger(sync.monitorId) && sync.monitorId > 0) {
+    merged.monitorId = sync.monitorId;
+  }
+  if (typeof sync.warning === 'string' && sync.warning.trim().length > 0) {
+    merged.warning = sync.warning.trim();
+  }
+  if (includeRotation && sync.bindingKeyRotated === true) {
+    merged.bindingKeyRotated = true;
+  }
+  return { ...dto, hertzbeat: merged };
+}
+
 export async function registerNetworkDeviceRoutes(
   fastify: FastifyInstance,
   verifyToken: preHandlerHookHandler,
@@ -40,6 +81,7 @@ export async function registerNetworkDeviceRoutes(
     sshProbe?: typeof verifySshHostKey;
     snmpAdapter?: Pick<HuaweiAdapter, 'probe'>;
     authorizeTarget?: typeof authorizeNetworkDeviceTarget;
+    mutations?: Pick<typeof inventoryMutations, 'createNetworkDevice' | 'updateNetworkDevice'>;
   } = {},
 ): Promise<void> {
   const collector = dependencies.collector ?? networkDeviceCollector;
@@ -48,6 +90,7 @@ export async function registerNetworkDeviceRoutes(
   const sshProbe = dependencies.sshProbe ?? verifySshHostKey;
   const snmpAdapter = dependencies.snmpAdapter ?? new HuaweiAdapter(new SnmpClient());
   const authorizeTarget = dependencies.authorizeTarget ?? authorizeNetworkDeviceTarget;
+  const mutations = dependencies.mutations ?? inventoryMutations;
   const view = [verifyToken, requirePermission('network_devices:view')];
   const manage = [verifyToken, requirePermission('network_devices:manage')];
   const backupRead = [verifyToken, requirePermission('network_devices:view')];
@@ -225,7 +268,7 @@ export async function registerNetworkDeviceRoutes(
     try {
       const check = strictBody(request.body as Record<string, unknown>, ['name', 'label', 'host', 'site', 'vendor', 'model', 'osVersion', 'os_version', 'serialNumber', 'serial_number', 'snmpPort', 'snmp_port', 'sshPort', 'ssh_port', 'collectionEnabled', 'version', 'snmpv3', 'snmpv2c', 'snmpv2', 'snmp', 'ssh', ...HERTZBEAT_OVERRIDE_FIELDS], 'POST /api/network-devices');
       if (check.error) return reply.code(400).send(check.error);
-      const result = await inventoryMutations.createNetworkDevice({
+      const result = await mutations.createNetworkDevice({
         body: check.body as Record<string, unknown>,
         actorUserId: Number((request as any).user?.userId),
       });
@@ -233,7 +276,8 @@ export async function registerNetworkDeviceRoutes(
         return reply.code(result.statusCode ?? (result.error?.includes('已被纳管') ? 409 : 400)).send({ error: result.error });
       }
       const created = await networkDeviceDatabaseService.getDeviceById(result.deviceId!);
-      return reply.code(201).send(publicNetworkDeviceDto(created as any));
+      const dto = publicNetworkDeviceDto(created as any);
+      return reply.code(201).send(mergeNetworkDeviceHertzBeatReply(dto, result.hertzbeat, false));
     } catch (error: any) {
       if (error instanceof InventoryActionError) return reply.code(error.status).send({ error: error.code });
       return reply.code(400).send({ error: error?.message || '网络设备参数无效' });
@@ -246,7 +290,7 @@ export async function registerNetworkDeviceRoutes(
     try {
       const check = strictBody(request.body as Record<string, unknown>, ['name', 'label', 'host', 'site', 'vendor', 'model', 'osVersion', 'os_version', 'serialNumber', 'serial_number', 'snmpPort', 'snmp_port', 'sshPort', 'ssh_port', 'collectionEnabled', 'version', 'snmpv3', 'snmpv2c', 'snmpv2', 'snmp', 'ssh', 'sshTrust', ...HERTZBEAT_OVERRIDE_FIELDS], 'PUT /api/network-devices/:id');
       if (check.error) return reply.code(400).send(check.error);
-      const result = await inventoryMutations.updateNetworkDevice({
+      const result = await mutations.updateNetworkDevice({
         id,
         body: check.body as Record<string, unknown>,
         actorUserId: Number((request as any).user?.userId),
@@ -256,7 +300,8 @@ export async function registerNetworkDeviceRoutes(
         return reply.code(status).send({ error: result.error });
       }
       const updated = await networkDeviceDatabaseService.getDeviceById(id);
-      return reply.send(publicNetworkDeviceDto(updated as any));
+      const dto = publicNetworkDeviceDto(updated as any);
+      return reply.send(mergeNetworkDeviceHertzBeatReply(dto, result.hertzbeat, true));
     } catch (error: any) {
       if (error instanceof InventoryActionError) return reply.code(error.status).send({ error: error.code });
       return reply.code(400).send({ error: error?.message || '网络设备参数无效' });
