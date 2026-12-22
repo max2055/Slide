@@ -1162,7 +1162,7 @@ describe('managed monitor identity lock and database_name normalization (#1254)'
       name: 'app-pg',
       environment: 'production',
       db_type: 'postgresql',
-      host: 'db.internal.example',
+      host: '2001:db8::204',
       port: '5432',
       username: 'pgmon',
       password_encrypted: 'encrypted:secret',
@@ -1176,7 +1176,7 @@ describe('managed monitor identity lock and database_name normalization (#1254)'
 
     const res = await instanceDatabaseService.updateInstance(102, {
       name: 'app-pg-renamed',
-      host: ' DB.INTERNAL.EXAMPLE ',
+      host: ' 2001:DB8::204 ',
       port: ' 5432 ' as unknown as number,
       db_type: ' PostgreSQL ',
       database_name: ' appdb ',
@@ -1184,7 +1184,7 @@ describe('managed monitor identity lock and database_name normalization (#1254)'
     expect(res).toEqual({ success: true });
     expect(rows.get(102)).toMatchObject({
       name: 'app-pg-renamed',
-      host: 'db.internal.example',
+      host: '2001:db8::204',
       port: 5432,
       db_type: 'postgresql',
       database_name: 'appdb',
@@ -1235,8 +1235,8 @@ describe('managed monitor identity lock and database_name normalization (#1254)'
     expect(normalizeDatabaseNameIdentity('  appdb  ')).toBe('appdb');
     expect(normalizeDatabaseNameIdentity('   ')).toBeNull();
     expect(isDatabaseIdentityChanged(
-      { host: '192.0.2.10', port: 3306, db_type: 'mysql', database_name: '' },
-      { host: '192.0.2.10', port: '3306', db_type: 'mysql', database_name: null },
+      { host: 'db.internal.example', port: 3306, db_type: 'mysql', database_name: '' },
+      { host: ' DB.INTERNAL.EXAMPLE ', port: '3306', db_type: ' MYSQL ', database_name: null },
     )).toBe(false);
     expect(isDatabaseIdentityChanged(
       { host: '192.0.2.10', port: 3306, db_type: 'mysql', database_name: 'appdb' },
