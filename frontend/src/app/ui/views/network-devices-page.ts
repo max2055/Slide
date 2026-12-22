@@ -9,7 +9,7 @@ import { LitElement, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { authFetch } from "../../../api/index.js";
 import { icons } from "../../../icons.js";
-import type { NetworkDevice, NetworkDeviceSnmpCredential, NetworkDeviceSnmpV2Credential, NetworkDeviceVendor } from "../../../api/generated/public-api.js";
+import type { NetworkDevice, NetworkDeviceMutationResponse, NetworkDeviceSnmpCredential, NetworkDeviceSnmpV2Credential, NetworkDeviceVendor } from "../../../api/generated/public-api.js";
 import { showToast } from "../components/app-toast-container.js";
 import { sharedResourceToolbarCssText } from "../../styles/shared-resource-toolbar-styles.ts";
 import "../components/app-badge.js";
@@ -23,6 +23,7 @@ import "../components/hertzbeat-adopt-dialog.js";
 import {
   appendMonitorOverrides,
   buildDeleteQuery,
+  describeSyncToast,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
   fetchHertzBeatUnclaimedCounts,
@@ -445,14 +446,11 @@ export class NetworkDevicesPage extends LitElement {
         const body = await responseBody(response);
         throw new Error(formatHertzBeatSyncError(typeof body.error === 'string' ? body.error : undefined, "保存网络设备失败"));
       }
-      const saved = await response.json().catch(() => null) as NetworkDevice | null;
+      const saved = await response.json().catch(() => null) as NetworkDeviceMutationResponse | null;
       await this.finishCloseDialog();
       await this.loadDevices();
-      if (saved?.hertzbeat?.syncStatus === 'sync_failed') {
-        showToast(`连接信息已保存，但 ${formatHertzBeatSyncError(saved.hertzbeat.lastError, 'HertzBeat 监控同步失败')}`, 'warning');
-      } else {
-        showToast('连接信息已保存', 'success');
-      }
+      const toast = describeSyncToast(saved?.hertzbeat, '连接信息已保存');
+      showToast(toast.message, toast.type);
     } catch (error) {
       this.formError = error instanceof Error ? error.message : "保存网络设备失败";
     } finally {
@@ -635,6 +633,13 @@ export class NetworkDevicesPage extends LitElement {
         : snmpVersionChanged
           ? "已切换 SNMP 版本，请输入 Community"
           : "已保存凭据，留空沿用";
+    const snmpV3UsernamePlaceholder = !isEdit
+      ? ""
+      : hasSnmpCredential === false
+        ? "尚未保存，请补录"
+        : snmpVersionChanged
+          ? "已切换 SNMP 版本，请输入用户名"
+          : "留空沿用";
     const snmpV3SecretPlaceholder = !isEdit
       ? ""
       : hasSnmpCredential === false
@@ -693,7 +698,7 @@ export class NetworkDevicesPage extends LitElement {
             <span>${snmpHeadingHint}</span>
           </div>
           <div class="device-form-row"><app-form-field label="SNMP 版本" .inline=${true}><select class="field" .value=${String(this.form.snmpVersion)} @change=${(e: Event) => this.updateForm("snmpVersion", Number((e.target as HTMLSelectElement).value) as 2 | 3)}><option value="2">SNMPv2c</option><option value="3">SNMPv3</option></select></app-form-field>
-          ${this.form.snmpVersion === 2 ? html`<app-form-field label="Community" required .inline=${true}><input class="field" autocomplete="off" type="password" placeholder=${snmpCommunityPlaceholder} .value=${this.form.community} @input=${(e: Event) => this.updateForm("community", (e.target as HTMLInputElement).value)}></app-form-field>` : html`<app-form-field label="SNMPv3 用户名" required .inline=${true}><input class="field" autocomplete="off" placeholder=${isEdit && hasSnmpCredential === false ? "尚未保存，请补录" : isEdit ? "留空沿用" : ""} .value=${this.form.username} @input=${(e: Event) => this.updateForm("username", (e.target as HTMLInputElement).value)}></app-form-field>`}</div>
+          ${this.form.snmpVersion === 2 ? html`<app-form-field label="Community" required .inline=${true}><input class="field" autocomplete="off" type="password" placeholder=${snmpCommunityPlaceholder} .value=${this.form.community} @input=${(e: Event) => this.updateForm("community", (e.target as HTMLInputElement).value)}></app-form-field>` : html`<app-form-field label="SNMPv3 用户名" required .inline=${true}><input class="field" autocomplete="off" placeholder=${snmpV3UsernamePlaceholder} .value=${this.form.username} @input=${(e: Event) => this.updateForm("username", (e.target as HTMLInputElement).value)}></app-form-field>`}</div>
           ${this.form.snmpVersion === 3 ? html`<div class="device-form-row"><app-form-field label="安全级别" .inline=${true}><select class="field" .value=${this.form.securityLevel} @change=${(e: Event) => this.updateForm("securityLevel", (e.target as HTMLSelectElement).value as DeviceForm["securityLevel"])}><option value="authPriv">authPriv</option><option value="authNoPriv">authNoPriv</option><option value="noAuthNoPriv">noAuthNoPriv</option></select></app-form-field>
           <app-form-field label="认证协议" .inline=${true}><select class="field" .value=${this.form.authProtocol} @change=${(e: Event) => this.updateForm("authProtocol", (e.target as HTMLSelectElement).value as DeviceForm["authProtocol"])}><option value="SHA">SHA</option><option value="MD5">MD5</option></select></app-form-field></div>
           <div class="device-form-row"><app-form-field label="隐私协议" .inline=${true}><select class="field" aria-label="隐私协议" .value=${this.form.privacyProtocol} @change=${(e: Event) => this.updateForm("privacyProtocol", (e.target as HTMLSelectElement).value as DeviceForm["privacyProtocol"])}><option value="AES">AES</option><option value="DES">DES</option></select></app-form-field>

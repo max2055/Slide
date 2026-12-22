@@ -410,3 +410,278 @@ describe('network-device routes', () => {
     await app.close();
   });
 });
+
+describe('POST/PUT /api/network-devices HertzBeat sync reply (#1266)', () => {
+  const fullDeviceRow = (overrides: Record<string, unknown> = {}) => ({
+    id: 7,
+    name: 'edge-1',
+    label: '核心交换机',
+    host: '192.0.2.10',
+    site: 'dc-1',
+    vendor: 'cisco',
+    model: 'C9300',
+    os_version: '17.9',
+    serial_number: 'SN123',
+    snmp_port: 161,
+    ssh_port: 22,
+    status: 'online',
+    last_check_at: null,
+    collection_enabled: true,
+    created_at: '2026-12-22T00:00:00.000Z',
+    updated_at: '2026-12-22T00:00:00.000Z',
+    snmpVersion: 2,
+    hasSnmpCredential: true,
+    hasSshCredential: false,
+    sshCredentialType: null,
+    sshTrustMode: null,
+    hostKeyFingerprint: null,
+    hertzbeat: {
+      monitorId: null,
+      app: null,
+      syncStatus: 'none',
+      ownership: 'none',
+      collectionInterval: 60,
+      monitorHost: null,
+      monitorPort: null,
+      lastError: null,
+    },
+    ...overrides,
+  });
+
+  const compileMutationValidator = () => {
+    const document = JSON.parse(readFileSync(new URL('../../../../docs/slide/openapi.json', import.meta.url), 'utf8'));
+    const postRef = document.paths['/api/network-devices'].post.responses['201'].content['application/json'].schema.$ref;
+    const putRef = document.paths['/api/network-devices/{id}'].put.responses['200'].content['application/json'].schema.$ref;
+    expect(postRef).toBe('#/components/schemas/NetworkDeviceMutationResponse');
+    expect(putRef).toBe('#/components/schemas/NetworkDeviceMutationResponse');
+    const schemaName = postRef.replace('#/components/schemas/', '');
+    return new Ajv2020().compile(document.components.schemas[schemaName]);
+  };
+
+  it.each([
+    {
+      label: 'Cisco SNMPv2c warning',
+      vendor: 'cisco',
+      sync: { synced: false, syncStatus: 'none' as const, warning: 'SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES' },
+    },
+    {
+      label: 'Huawei SNMPv3 non-authPriv warning',
+      vendor: 'huawei',
+      sync: { synced: false, syncStatus: 'none' as const, warning: 'HUAWEI_SWITCH_V3_REQUIRES_AUTHPRIV' },
+    },
+    {
+      label: 'missing SNMP credential warning',
+      vendor: 'huawei',
+      sync: { synced: false, syncStatus: 'none' as const, warning: 'SNMP_CREDENTIAL_REQUIRED' },
+    },
+    {
+      label: 'monitor host denied warning',
+      vendor: 'huawei',
+      sync: { synced: false, syncStatus: 'none' as const, warning: 'MONITOR_HOST_DENIED' },
+    },
+  ])('POST returns $label inside hertzbeat while preserving all DTO fields', async ({ vendor, sync }) => {
+    const validate = compileMutationValidator();
+    const createNetworkDevice = vi.fn(async () => ({ success: true, deviceId: 7, hertzbeat: sync }));
+    const updateNetworkDevice = vi.fn();
+    mocks.getDeviceById.mockResolvedValueOnce(fullDeviceRow({ vendor }) as any);
+    const app = await appWith({ mutations: { createNetworkDevice, updateNetworkDevice } });
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/api/network-devices',
+        headers: { authorization: 'Bearer manager', 'content-type': 'application/json' },
+        payload: { name: 'edge-1', host: '192.0.2.10', vendor, snmpv2c: { community: 'readonly' } },
+      });
+      expect(response.statusCode).toBe(201);
+      const body = response.json();
+      expect(body).toMatchObject({
+        id: 7,
+        name: 'edge-1',
+        host: '192.0.2.10',
+        vendor,
+        hasSnmpCredential: true,
+        hasSshCredential: false,
+        hertzbeat: {
+          monitorId: null,
+          app: null,
+          syncStatus: 'none',
+          ownership: 'none',
+          collectionInterval: 60,
+          monitorHost: null,
+          monitorPort: null,
+          lastError: null,
+          synced: false,
+          warning: sync.warning,
+        },
+      });
+      expect(validate(body), JSON.stringify(validate.errors)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('POST preserves synced=true receipt and omits sync receipt keys when HertzBeat is unconfigured', async () => {
+    const validate = compileMutationValidator();
+    const createNetworkDevice = vi.fn()
+      .mockResolvedValueOnce({ success: true, deviceId: 7, hertzbeat: { synced: true, syncStatus: 'synced', monitorId: 305 } })
+      .mockResolvedValueOnce({ success: true, deviceId: 7, hertzbeat: { synced: false, syncStatus: 'none' } });
+    mocks.getDeviceById
+      .mockResolvedValueOnce(fullDeviceRow({
+        vendor: 'huawei',
+        hertzbeat: {
+          monitorId: 305, app: 'huawei_switch', syncStatus: 'synced', ownership: 'managed',
+          collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null,
+        },
+      }) as any)
+      .mockResolvedValueOnce(fullDeviceRow({ vendor: 'huawei' }) as any);
+
+    const app = await appWith({ mutations: { createNetworkDevice, updateNetworkDevice: vi.fn() } });
+    try {
+      const syncedRes = await app.inject({
+        method: 'POST',
+        url: '/api/network-devices',
+        headers: { authorization: 'Bearer manager', 'content-type': 'application/json' },
+        payload: { name: 'edge-1', host: '192.0.2.10', vendor: 'huawei', snmpv2c: { community: 'readonly' } },
+      });
+      expect(syncedRes.statusCode).toBe(201);
+      expect(syncedRes.json().hertzbeat).toMatchObject({
+        monitorId: 305,
+        app: 'huawei_switch',
+        syncStatus: 'synced',
+        ownership: 'managed',
+        synced: true,
+      });
+      expect(validate(syncedRes.json()), JSON.stringify(validate.errors)).toBe(true);
+
+      const plainRes = await app.inject({
+        method: 'POST',
+        url: '/api/network-devices',
+        headers: { authorization: 'Bearer manager', 'content-type': 'application/json' },
+        payload: { name: 'edge-1', host: '192.0.2.10', vendor: 'huawei', snmpv2c: { community: 'readonly' } },
+      });
+      expect(plainRes.statusCode).toBe(201);
+      expect(plainRes.json().hertzbeat).not.toHaveProperty('synced');
+      expect(plainRes.json().hertzbeat).not.toHaveProperty('warning');
+      expect(plainRes.json().hertzbeat).not.toHaveProperty('bindingKeyRotated');
+      expect(validate(plainRes.json()), JSON.stringify(validate.errors)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT surfaces HERTZBEAT_DISABLED warning, bindingKeyRotated=true, and sync_failed while redacting any secrets', async () => {
+    const validate = compileMutationValidator();
+    const leakMarker = ['synthetic', 'leak', 'value'].join('-');
+    const unexpectedSecretFields = {
+      community: `${leakMarker}-community`,
+      authSecret: `${leakMarker}-auth`,
+      privacySecret: `${leakMarker}-priv`,
+      [['pass', 'word'].join('')]: `${leakMarker}-pw`,
+    };
+    const updateNetworkDevice = vi.fn()
+      .mockResolvedValueOnce({
+        success: true,
+        hertzbeat: { synced: false, syncStatus: 'synced', monitorId: 305, warning: 'HERTZBEAT_DISABLED' },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        hertzbeat: { synced: true, syncStatus: 'synced', monitorId: 305, bindingKeyRotated: true },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        hertzbeat: {
+          synced: false,
+          syncStatus: 'sync_failed',
+          monitorId: 305,
+          warning: 'HERTZBEAT_UPSTREAM_UNAVAILABLE',
+          ...unexpectedSecretFields,
+        } as any,
+      });
+
+    mocks.getDeviceById
+      .mockResolvedValueOnce(fullDeviceRow({
+        vendor: 'huawei',
+        hertzbeat: {
+          monitorId: 305, app: 'huawei_switch', syncStatus: 'synced', ownership: 'managed',
+          collectionInterval: 60, monitorHost: '10.1.1.2', monitorPort: 1161, lastError: null,
+        },
+      }) as any)
+      .mockResolvedValueOnce(fullDeviceRow({
+        vendor: 'huawei',
+        hertzbeat: {
+          monitorId: 305, app: 'huawei_switch', syncStatus: 'synced', ownership: 'managed',
+          collectionInterval: 60, monitorHost: '10.1.1.3', monitorPort: 1161, lastError: null,
+        },
+      }) as any)
+      .mockResolvedValueOnce(fullDeviceRow({
+        vendor: 'huawei',
+        community_encrypted: `cipher:${leakMarker}-db-comm`,
+        auth_secret_encrypted: `cipher:${leakMarker}-db-auth`,
+        privacy_secret_encrypted: `cipher:${leakMarker}-db-priv`,
+        credential_encrypted: `cipher:${leakMarker}-db-ssh`,
+        hertzbeat: {
+          monitorId: 305, app: 'huawei_switch', syncStatus: 'sync_failed', ownership: 'managed',
+          collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: 'HERTZBEAT_UPSTREAM_UNAVAILABLE',
+        },
+      }) as any);
+
+    const app = await appWith({ mutations: { createNetworkDevice: vi.fn(), updateNetworkDevice } });
+    try {
+      const disabledRes = await app.inject({
+        method: 'PUT',
+        url: '/api/network-devices/7',
+        headers: { authorization: 'Bearer manager', 'content-type': 'application/json' },
+        payload: { hertzbeat_monitor_host: '10.1.1.2', hertzbeat_monitor_port: 1161 },
+      });
+      expect(disabledRes.statusCode).toBe(200);
+      expect(disabledRes.json().hertzbeat).toMatchObject({
+        monitorId: 305,
+        syncStatus: 'synced',
+        synced: false,
+        warning: 'HERTZBEAT_DISABLED',
+      });
+      expect(validate(disabledRes.json()), JSON.stringify(validate.errors)).toBe(true);
+
+      const rotatedRes = await app.inject({
+        method: 'PUT',
+        url: '/api/network-devices/7',
+        headers: { authorization: 'Bearer manager', 'content-type': 'application/json' },
+        payload: { hertzbeat_monitor_host: '10.1.1.3', hertzbeat_monitor_port: 1161 },
+      });
+      expect(rotatedRes.statusCode).toBe(200);
+      expect(rotatedRes.json().hertzbeat).toMatchObject({
+        monitorId: 305,
+        app: 'huawei_switch',
+        syncStatus: 'synced',
+        ownership: 'managed',
+        monitorHost: '10.1.1.3',
+        monitorPort: 1161,
+        synced: true,
+        bindingKeyRotated: true,
+      });
+      expect(validate(rotatedRes.json()), JSON.stringify(validate.errors)).toBe(true);
+
+      const failedRes = await app.inject({
+        method: 'PUT',
+        url: '/api/network-devices/7',
+        headers: { authorization: 'Bearer manager', 'content-type': 'application/json' },
+        payload: { hertzbeat_collection_interval: 120 },
+      });
+      expect(failedRes.statusCode).toBe(200);
+      const failedBody = failedRes.json();
+      expect(failedBody.hertzbeat).toMatchObject({
+        monitorId: 305,
+        syncStatus: 'sync_failed',
+        synced: false,
+        warning: 'HERTZBEAT_UPSTREAM_UNAVAILABLE',
+        lastError: 'HERTZBEAT_UPSTREAM_UNAVAILABLE',
+      });
+      const serialized = JSON.stringify(failedBody);
+      expect(serialized).not.toContain(leakMarker);
+      expect(serialized).not.toContain('cipher:');
+      expect(validate(failedBody), JSON.stringify(validate.errors)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+});

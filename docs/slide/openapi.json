@@ -20731,6 +20731,124 @@
         ],
         "type": "object"
       },
+      "NetworkDeviceHertzBeatMutation": {
+        "$id": "NetworkDeviceHertzBeatMutation",
+        "additionalProperties": false,
+        "properties": {
+          "app": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bindingKeyRotated": {
+            "type": "boolean"
+          },
+          "collectionInterval": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "lastError": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitorHost": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitorId": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitorPort": {
+            "anyOf": [
+              {
+                "maximum": 65535,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ownership": {
+            "anyOf": [
+              {
+                "const": "managed",
+                "type": "string"
+              },
+              {
+                "const": "adopted",
+                "type": "string"
+              },
+              {
+                "const": "none",
+                "type": "string"
+              }
+            ]
+          },
+          "synced": {
+            "type": "boolean"
+          },
+          "syncStatus": {
+            "anyOf": [
+              {
+                "const": "none",
+                "type": "string"
+              },
+              {
+                "const": "creating",
+                "type": "string"
+              },
+              {
+                "const": "synced",
+                "type": "string"
+              },
+              {
+                "const": "remote_missing",
+                "type": "string"
+              },
+              {
+                "const": "sync_failed",
+                "type": "string"
+              }
+            ]
+          },
+          "warning": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "syncStatus"
+        ],
+        "type": "object"
+      },
       "NetworkDeviceInterface": {
         "$id": "NetworkDeviceInterface",
         "additionalProperties": false,
@@ -21015,6 +21133,331 @@
         "required": [
           "deviceId",
           "metrics"
+        ],
+        "type": "object"
+      },
+      "NetworkDeviceMutationResponse": {
+        "$id": "NetworkDeviceMutationResponse",
+        "additionalProperties": false,
+        "properties": {
+          "collection_enabled": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "hasSnmpCredential": {
+            "type": "boolean"
+          },
+          "hasSshCredential": {
+            "type": "boolean"
+          },
+          "hertzbeat": {
+            "$id": "NetworkDeviceHertzBeatMutation",
+            "additionalProperties": false,
+            "properties": {
+              "app": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "bindingKeyRotated": {
+                "type": "boolean"
+              },
+              "collectionInterval": {
+                "maximum": 86400,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "lastError": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitorHost": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitorId": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "monitorPort": {
+                "anyOf": [
+                  {
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "ownership": {
+                "anyOf": [
+                  {
+                    "const": "managed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "adopted",
+                    "type": "string"
+                  },
+                  {
+                    "const": "none",
+                    "type": "string"
+                  }
+                ]
+              },
+              "synced": {
+                "type": "boolean"
+              },
+              "syncStatus": {
+                "anyOf": [
+                  {
+                    "const": "none",
+                    "type": "string"
+                  },
+                  {
+                    "const": "creating",
+                    "type": "string"
+                  },
+                  {
+                    "const": "synced",
+                    "type": "string"
+                  },
+                  {
+                    "const": "remote_missing",
+                    "type": "string"
+                  },
+                  {
+                    "const": "sync_failed",
+                    "type": "string"
+                  }
+                ]
+              },
+              "warning": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "syncStatus"
+            ],
+            "type": "object"
+          },
+          "host": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "hostKeyFingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_check_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "os_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "serial_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "site": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "snmp_port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "snmpVersion": {
+            "anyOf": [
+              {
+                "const": 2,
+                "type": "number"
+              },
+              {
+                "const": 3,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ssh_port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sshCredentialType": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sshTrustMode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$id": "NetworkDeviceStatus",
+            "anyOf": [
+              {
+                "const": "unknown",
+                "type": "string"
+              },
+              {
+                "const": "online",
+                "type": "string"
+              },
+              {
+                "const": "offline",
+                "type": "string"
+              },
+              {
+                "const": "error",
+                "type": "string"
+              },
+              {
+                "const": "unreachable",
+                "type": "string"
+              }
+            ]
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "vendor": {
+            "anyOf": [
+              {
+                "const": "huawei",
+                "type": "string"
+              },
+              {
+                "const": "cisco",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "label",
+          "host",
+          "site",
+          "vendor",
+          "model",
+          "os_version",
+          "serial_number",
+          "snmp_port",
+          "ssh_port",
+          "status",
+          "last_check_at",
+          "collection_enabled",
+          "created_at",
+          "updated_at",
+          "hasSnmpCredential",
+          "hasSshCredential"
         ],
         "type": "object"
       },
@@ -32924,11 +33367,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NetworkDevice"
+                  "$ref": "#/components/schemas/NetworkDeviceMutationResponse"
                 }
               }
             },
-            "description": "Network device created"
+            "description": "Network device created with HertzBeat sync receipt when applicable"
           }
         },
         "security": [
@@ -33019,11 +33462,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NetworkDevice"
+                  "$ref": "#/components/schemas/NetworkDeviceMutationResponse"
                 }
               }
             },
-            "description": "Network device updated"
+            "description": "Network device updated with HertzBeat sync receipt when applicable"
           }
         },
         "security": [

@@ -24,6 +24,7 @@ export interface HertzBeatSyncOutcomeDto {
   monitorId?: number | null;
   warning?: string;
   bindingKeyRotated?: boolean;
+  lastError?: string | null;
 }
 
 export const EMPTY_HERTZBEAT_CAPABILITIES: HertzBeatCapabilitiesState = {
@@ -166,6 +167,7 @@ const SYNC_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   HERTZBEAT_AUTH_FAILED: 'HertzBeat 认证失败，请在系统设置中核对账号密码或 API Token。',
   HERTZBEAT_UPSTREAM_UNAVAILABLE: '无法连接 HertzBeat 服务或请求超时，请稍后重试。',
   HERTZBEAT_INVENTORY_UNAVAILABLE: '监控纳管服务暂时不可用，请稍后重试。',
+  HERTZBEAT_SYNC_UNAVAILABLE: 'HertzBeat 监控同步服务暂时不可用，请稍后重试。',
   HERTZBEAT_ALERT_RULE_BOUND: '该监控任务仍被告警规则绑定引用（hertzbeat.alert_rule_bindings），请先移除绑定后再删除。',
   HERTZBEAT_ALERT_RULE_CONFIG_INVALID: '告警规则绑定配置 JSON 格式无效，为防止误删已阻止删除，请先修正配置。',
   HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE: '无法读取告警规则绑定配置（数据库暂不可用），为防止误删已阻止删除，请稍后重试。',
@@ -240,14 +242,23 @@ export function describeSyncToast(
 ): { message: string; type: 'success' | 'warning' } {
   if (!sync) return { message: baseMessage, type: 'success' };
   if (sync.syncStatus === 'sync_failed') {
-    const reason = sync.warning ? formatHertzBeatSyncError(sync.warning) : '监控同步失败';
+    const reason = sync.warning
+      ? formatHertzBeatSyncError(sync.warning)
+      : sync.lastError
+        ? formatHertzBeatSyncError(sync.lastError)
+        : '监控同步失败';
     return { message: `${baseMessage}，但 ${reason}`, type: 'warning' };
   }
   if (sync.warning) {
     return { message: `${baseMessage}（${formatHertzBeatSyncError(sync.warning)}）`, type: 'warning' };
   }
   if (sync.bindingKeyRotated) {
-    return { message: `${baseMessage}，已更新采集地址（告警绑定键已旋转）`, type: 'success' };
+    return {
+      message: sync.synced
+        ? `${baseMessage}，已同步至 HertzBeat 并更新采集地址（告警绑定键已旋转）`
+        : `${baseMessage}，已更新采集地址（告警绑定键已旋转）`,
+      type: 'success',
+    };
   }
   if (sync.synced) {
     return { message: `${baseMessage}，已同步至 HertzBeat`, type: 'success' };

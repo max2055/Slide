@@ -18,6 +18,7 @@ import {
   ReplaceInstanceHostsResponseSchema,
   ServerDiagnosticsSchema,
   CollectServerDiagnosticsResponseSchema,
+  NetworkDeviceMutationResponseSchema,
   NetworkDeviceRelationInputSchema,
   NetworkDeviceTestConnectionRequestSchema,
   NetworkDeviceTestConnectionResponseSchema,
@@ -367,6 +368,103 @@ describe('generated public API contract', () => {
     const missingFreshness = structuredClone(response);
     delete (missingFreshness.hosts[0].evidence.systemLogs as any).collectedAt;
     expect(Value.Check(InstanceHostEvidenceResponseSchema, missingFreshness)).toBe(false);
+  });
+
+  it('documents NetworkDeviceMutationResponse for POST/PUT and preserves HertzBeat sync receipt through Fastify serialization (#1266)', async () => {
+    const document = buildOpenApiDocument() as any;
+    expect(document.paths['/api/network-devices'].post.responses['201'].content['application/json'].schema.$ref)
+      .toBe('#/components/schemas/NetworkDeviceMutationResponse');
+    expect(document.paths['/api/network-devices/{id}'].put.responses['200'].content['application/json'].schema.$ref)
+      .toBe('#/components/schemas/NetworkDeviceMutationResponse');
+    expect(document.paths['/api/network-devices/{id}'].get.responses['200'].content['application/json'].schema.$ref)
+      .toBe('#/components/schemas/NetworkDevice');
+    expect(buildClientTypes()).toContain('export interface NetworkDeviceHertzBeatMutation');
+    expect(buildClientTypes()).toContain('export interface NetworkDeviceMutationResponse');
+
+    const baseDevice = {
+      id: 7,
+      name: 'edge-1',
+      label: null,
+      host: '192.0.2.10',
+      site: null,
+      vendor: 'cisco' as const,
+      model: null,
+      os_version: null,
+      serial_number: null,
+      snmp_port: 161,
+      ssh_port: 22,
+      status: 'online' as const,
+      last_check_at: null,
+      collection_enabled: true,
+      created_at: '2026-12-22T00:00:00.000Z',
+      updated_at: '2026-12-22T00:00:00.000Z',
+      hasSnmpCredential: true,
+      hasSshCredential: false,
+    };
+    const withWarning = {
+      ...baseDevice,
+      hertzbeat: {
+        monitorId: null,
+        app: null,
+        syncStatus: 'none' as const,
+        ownership: 'none' as const,
+        collectionInterval: 60,
+        monitorHost: null,
+        monitorPort: null,
+        lastError: null,
+        synced: false,
+        warning: 'SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES',
+      },
+    };
+    const withRotation = {
+      ...baseDevice,
+      vendor: 'huawei' as const,
+      hertzbeat: {
+        monitorId: 305,
+        app: 'huawei_switch',
+        syncStatus: 'synced' as const,
+        ownership: 'managed' as const,
+        collectionInterval: 60,
+        monitorHost: '10.1.1.3',
+        monitorPort: 1161,
+        lastError: null,
+        synced: true,
+        bindingKeyRotated: true,
+      },
+    };
+    expect(Value.Check(NetworkDeviceMutationResponseSchema, withWarning)).toBe(true);
+    expect(Value.Check(NetworkDeviceMutationResponseSchema, withRotation)).toBe(true);
+    expect(Value.Check(NetworkDeviceMutationResponseSchema, {
+      ...withWarning,
+      hertzbeat: { ...withWarning.hertzbeat, community: 'secret' },
+    })).toBe(false);
+
+    const app = Fastify();
+    try {
+      app.post('/net', { schema: { response: { 201: NetworkDeviceMutationResponseSchema } } }, async (_req, reply) =>
+        reply.code(201).send({ ...withWarning, hertzbeat: { ...withWarning.hertzbeat, community: 'should-strip' } }));
+      app.put('/net/:id', { schema: { response: { 200: NetworkDeviceMutationResponseSchema } } }, async () => withRotation);
+
+      const postRes = await app.inject({ method: 'POST', url: '/net' });
+      expect(postRes.statusCode).toBe(201);
+      expect(postRes.json().hertzbeat).toMatchObject({
+        synced: false,
+        syncStatus: 'none',
+        warning: 'SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES',
+      });
+      expect(postRes.json().hertzbeat).not.toHaveProperty('community');
+
+      const putRes = await app.inject({ method: 'PUT', url: '/net/7' });
+      expect(putRes.statusCode).toBe(200);
+      expect(putRes.json().hertzbeat).toMatchObject({
+        monitorId: 305,
+        synced: true,
+        syncStatus: 'synced',
+        bindingKeyRotated: true,
+      });
+    } finally {
+      await app.close();
+    }
   });
 
   it('compiles all response schemas in Fastify', async () => {

@@ -10,7 +10,11 @@ import { InvestigationObservationSchemas } from '../investigations/observation-c
 import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.js';
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
 
-import { HertzBeatResourceSummarySchema, ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
+import {
+  HertzBeatResourceSummarySchema,
+  HertzBeatSyncStatusSchema,
+  ResourceMonitoringOverview,
+} from '../monitoring/hertzbeat/contract.js';
 
 export const InfrastructureReadinessSchema = Type.Object({ ready: Type.Boolean() }, { $id: 'InfrastructureReadiness', additionalProperties: false });
 
@@ -105,6 +109,25 @@ export const NetworkDeviceSchema = Type.Object({
   hostKeyFingerprint: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   hertzbeat: Type.Optional(HertzBeatResourceSummarySchema),
 }, { $id: 'NetworkDevice', additionalProperties: false });
+
+export const NetworkDeviceHertzBeatMutationSchema = Type.Object({
+  monitorId: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), Type.Null()])),
+  app: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+  syncStatus: HertzBeatSyncStatusSchema,
+  ownership: Type.Optional(Type.Union([Type.Literal('managed'), Type.Literal('adopted'), Type.Literal('none')])),
+  collectionInterval: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400 })),
+  monitorHost: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+  monitorPort: Type.Optional(Type.Union([Type.Integer({ minimum: 1, maximum: 65_535 }), Type.Null()])),
+  lastError: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+  synced: Type.Optional(Type.Boolean()),
+  warning: Type.Optional(Type.String()),
+  bindingKeyRotated: Type.Optional(Type.Boolean()),
+}, { $id: 'NetworkDeviceHertzBeatMutation', additionalProperties: false });
+
+export const NetworkDeviceMutationResponseSchema = Type.Object({
+  ...NetworkDeviceSchema.properties,
+  hertzbeat: Type.Optional(NetworkDeviceHertzBeatMutationSchema),
+}, { $id: 'NetworkDeviceMutationResponse', additionalProperties: false });
 
 export const NetworkDevicesResponseSchema = Type.Array(NetworkDeviceSchema, { $id: 'NetworkDevicesResponse' });
 
@@ -783,6 +806,8 @@ export const PublicApiSchemas = {
   AdapterCapabilitiesResponse: AdapterCapabilitiesResponseSchema,
   NetworkDeviceStatus: NetworkDeviceStatusSchema,
   NetworkDevice: NetworkDeviceSchema,
+  NetworkDeviceHertzBeatMutation: NetworkDeviceHertzBeatMutationSchema,
+  NetworkDeviceMutationResponse: NetworkDeviceMutationResponseSchema,
   NetworkDevicesResponse: NetworkDevicesResponseSchema,
   NetworkDeviceMetric: NetworkDeviceMetricSchema,
   NetworkDeviceMetricsResponse: NetworkDeviceMetricsResponseSchema,
@@ -849,6 +874,8 @@ export const PublicApiSchemas = {
 export type HealthResponse = Static<typeof HealthResponseSchema>;
 export type AdapterCapabilitiesResponse = Static<typeof AdapterCapabilitiesResponseSchema>;
 export type NetworkDevice = Static<typeof NetworkDeviceSchema>;
+export type NetworkDeviceHertzBeatMutation = Static<typeof NetworkDeviceHertzBeatMutationSchema>;
+export type NetworkDeviceMutationResponse = Static<typeof NetworkDeviceMutationResponseSchema>;
 export type NetworkDevicesResponse = Static<typeof NetworkDevicesResponseSchema>;
 export type NetworkDeviceMetric = Static<typeof NetworkDeviceMetricSchema>;
 export type NetworkDeviceMetricsResponse = Static<typeof NetworkDeviceMetricsResponseSchema>;
