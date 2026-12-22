@@ -122,7 +122,7 @@ export function selectHertzBeatInvestigationProfileVersion(input: {
   hasManagedPgRule?: boolean;
 }): number {
   const { memberApps, primaryApp, hasManagedPgRule = false } = input;
-  if (memberApps.has('oracle')) return 6;
+  if (memberApps.has('oracle') || memberApps.has('dm')) return 6;
   const hasMysqlMember = memberApps.has('mysql');
   const hasPgMember = memberApps.has('postgresql') && (primaryApp === 'postgresql' || hasManagedPgRule);
   if (hasMysqlMember || hasPgMember) return 5;

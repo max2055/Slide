@@ -163,4 +163,45 @@ describe('analysis-redlines unit tests', () => {
     expect(violatesHardRedlines('实例 201 当前无 INACTIVE 会话。', [oraSnap])).toBe(true);
     expect(violatesHardRedlines('实例 201 存在 1 个被阻塞会话，根阻塞者 SID 101 状态为 inactive。', [oraSnap])).toBe(false);
   });
+
+  it('recognizes Dameng DM8 idle sessions, waiting_trx_id edges, and lock_metadata-only fallback (#1247)', () => {
+    const dmSnap = extractReceiptSnapshot('c_dm_lock', {
+      raw_json: {
+        success: true,
+        data: {
+          instanceId: 301,
+          engine: 'dameng',
+          source: 'database_direct',
+          session_states: [
+            { state: 'idle', session_count: 11 },
+            { state: 'active', session_count: 2 },
+          ],
+          active_transactions: [
+            { trx_id: '9002', trx_state: 'LOCK WAIT', waiting: true },
+          ],
+          lock_wait_chains: {
+            edges: [{ waiting_trx_id: '9002', waiting_session_id: '14001', blocking_trx_id: '9001', blocking_state: 'idle' }],
+            root_blockers: [{ trx_id: '9001', session_id: '14000', state: 'idle', blocked_session_count: 1 }],
+            has_cycle: false,
+            truncated: false,
+            graph_complete: true,
+          },
+          degraded_sections: [{ section: 'lock_metadata', reason: 'DM_5504' }],
+        },
+      },
+    });
+    expect(dmSnap.mysqlActivity).toMatchObject({
+      resourceKey: 'instance:301',
+      sessionsTotal: 13,
+      sleepCount: 11,
+      queryCount: 2,
+      waitersCount: 1,
+      waitEdgesCount: 1,
+      hasActiveLockWait: true,
+      lockGraphDegraded: false,
+    });
+    expect(violatesHardRedlines('实例 301 当前无锁等待。', [dmSnap])).toBe(true);
+    expect(violatesHardRedlines('实例 301 当前 0 个空闲会话。', [dmSnap])).toBe(true);
+    expect(violatesHardRedlines('实例 301 存在 1 个被阻塞事务 9002，根阻塞事务 9001（会话 14000）处于 idle 状态。', [dmSnap])).toBe(false);
+  });
 });

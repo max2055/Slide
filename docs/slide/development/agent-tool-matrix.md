@@ -8,10 +8,10 @@
 
 | 集合 | 数量 | 位置 | 说明 |
 |---|---:|---|---|
-| `TOOL_SECURITY_CATALOG` | **62** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
+| `TOOL_SECURITY_CATALOG` | **63** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
 | `toolCatalog`（`loadPlatformTools()` 后） | **58** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 56 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
 | Actor 可见 `ToolRegistry` | **56** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
-| 后台调查专用工具（不在 `toolCatalog`） | **4** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity`、`read_oracle_activity` |
+| 后台调查专用工具（不在 `toolCatalog`） | **5** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity`、`read_oracle_activity`、`read_dameng_activity` |
 
 > 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1186` PR 4 抽离共享 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`），新增 6 个受控只读 SQL/数据库诊断/白名单 SSH 工具并启用摘要型直连审计；`#1186` PR 5 落地前端 Chat 内联审批与安全 `credential_ref` 签发弹框；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`（OR 权限 `metric:view`/`config:view`/`admin:*`，拒绝服务主体与 `resourceBoundary`）。
 
@@ -76,10 +76,10 @@
 | `execute_code` | `execute` | `none` | `ai:execute` | `always` | `none` / `none` | `false` |
 | `discover_database_endpoints` | `execute` | `network-scan` | `network:discover` | `always` | `restricted` / `none` | `false` |
 
-### 1.2 内部完成与调查专用工具（6 项）
+### 1.2 内部完成与调查专用工具（7 项）
 
 - **活跃内部完成工具（2 项，不在 Actor `ToolRegistry`）**：`slide_complete_analysis`、`slide_complete_cron`。
-- **后台调查动态注册工具（4 项，不在 `toolCatalog`）**：`search_case_references`、`read_mysql_activity`、`read_postgres_activity`、`read_oracle_activity`。
+- **后台调查动态注册工具（5 项，不在 `toolCatalog`）**：`search_case_references`、`read_mysql_activity`、`read_postgres_activity`、`read_oracle_activity`、`read_dameng_activity`。
 
 ---
 

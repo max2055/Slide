@@ -333,7 +333,7 @@ export function extractReceiptSnapshot(callId: string, row: any): ReceiptSnapsho
         const sec = (typeof d === 'string' ? d : (d && typeof d === 'object' ? String((d as Record<string, unknown>).section ?? '') : '')).toLowerCase();
         if (sec.includes('session')) degradedSections.add('sessions');
         if (sec.includes('transaction') || sec.includes('trx')) degradedSections.add('active_transactions');
-        if (sec.includes('lock') || sec.includes('wait')) degradedSections.add('lock_wait_chains');
+        if (sec !== 'lock_metadata' && (sec.includes('lock') || sec.includes('wait'))) degradedSections.add('lock_wait_chains');
       }
     }
 
