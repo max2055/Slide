@@ -240,6 +240,7 @@ export function extractToolCards(message: unknown, prefix = "tool"): ToolCard[] 
     const name =
       (typeof m.toolName === "string" && m.toolName) ||
       (typeof m.tool_name === "string" && m.tool_name) ||
+      (typeof m.name === "string" && m.name) ||
       "tool";
     const text = extractTextCached(message) ?? undefined;
     cards.push({
@@ -470,7 +471,7 @@ function renderCollapsedToolSummary(params: {
     >
       <span class="dsh-row-leading" aria-hidden="true">
         <span class="dsh-row-leading__icon chat-tool-msg-summary__icon">${icons[resolveChatToolIcon(name, state === "approval")]}</span>
-        <span class="dsh-row-leading__chevron">${icons['dsh-chevron']}</span>
+        <span class="dsh-row-leading__chevron" data-expanded=${String(expanded)}>${icons['dsh-chevron']}</span>
       </span>
       <span class="chat-tool-msg-summary__names">${name}</span>
       <span class="dsh-row-sep" aria-hidden="true"></span>
@@ -785,7 +786,10 @@ export function renderToolCard(
 ) {
   const hasOutput = Boolean(card.outputText?.trim());
   const approvalSummaryLabel = resolveApprovalSummaryLabel(card, opts.approvalContext);
-  const previewLabel = approvalSummaryLabel ?? toolLifecycleLabel(card) ?? (hasOutput ? "返回结果" : "调用参数");
+  const previewLabel =
+    approvalSummaryLabel ??
+    toolLifecycleLabel(card) ??
+    (card.kind === "result" || hasOutput ? "返回结果" : "调用参数");
   const display = resolveToolDisplay({ name: card.name, args: card.args });
   const inlineDetail = formatToolDetail(display) || undefined;
   const isRunning = card.phase === "planned" || card.phase === "queued" || card.phase === "running";
@@ -905,6 +909,14 @@ export function renderExpandedToolCardContent(
               text: card.outputText!,
               expanded: true,
             })
+        : nothing}
+      ${!hasInput && !hasOutput
+        ? renderToolDataBlock({
+            label: card.kind === "call" ? "调用参数" : "返回结果",
+            text: card.kind === "call" ? "无调用参数" : "无返回正文",
+            expanded: true,
+            empty: true,
+          })
         : nothing}
     </div>
   `;
