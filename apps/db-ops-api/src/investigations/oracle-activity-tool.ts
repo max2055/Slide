@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import oracledb from 'oracledb';
 import { actorContextService } from '../auth/actor-context.js';
 import { hasInstanceAccess } from '../auth/require-instance-access.js';
@@ -12,7 +13,7 @@ import {
   supportsOracleCallTimeout,
 } from '../oracle-client.js';
 import { withTimeout } from '../promise-timeout.js';
-import { instanceAccessLifecycle } from '../resources/instance-access-lifecycle.js';
+import { cleanupDeadline, instanceAccessLifecycle } from '../resources/instance-access-lifecycle.js';
 import { authorizeDatabaseTarget } from '../security/database-target-policy.js';
 import { rejectPlaintextCredentialArgs } from '../tools/credential-guard.js';
 import type { AnyAgentTool } from '../tools/types.js';
@@ -141,6 +142,7 @@ export interface OracleConnectionLike {
     bindParams?: unknown[],
     options?: Record<string, unknown>,
   ): Promise<{ rows?: unknown[]; metaData?: Array<{ name?: string }> }>;
+  breakExecution?(): Promise<void>;
   break?(): Promise<void>;
   close(): Promise<void>;
 }
@@ -160,6 +162,8 @@ export interface OracleDriverLike {
 export interface OracleActivityToolDependencies {
   driver?: OracleDriverLike;
   ensureClientReady?: () => void;
+  queryTimeoutMs?: number;
+  cleanupGraceMs?: number;
 }
 
 function toFiniteNumber(value: unknown): number | null {
@@ -221,7 +225,8 @@ export function buildOracleInvestigationConnectString(
   serviceName: string | null | undefined,
 ): string {
   const cleanHost = typeof host === 'string' ? host.trim() : '';
-  if (!cleanHost || /[()\\\s\u0000-\u001f\u007f]/.test(cleanHost)) {
+  const validHost = Boolean(cleanHost) && (isIP(cleanHost) !== 0 || /^[A-Za-z0-9.-]{1,253}$/.test(cleanHost));
+  if (!validHost) {
     throw Object.assign(new Error('ORACLE_TARGET_INVALID'), { code: 'ORACLE_TARGET_INVALID' });
   }
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -233,7 +238,8 @@ export function buildOracleInvestigationConnectString(
   if (!SERVICE_NAME_PATTERN.test(resolvedService)) {
     throw Object.assign(new Error('ORACLE_SERVICE_NAME_INVALID'), { code: 'ORACLE_SERVICE_NAME_INVALID' });
   }
-  return `(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=${cleanHost})(PORT=${port}))(CONNECT_DATA=(SERVICE_NAME=${resolvedService})))`;
+  // Include TNS CONNECT_TIMEOUT / TRANSPORT_CONNECT_TIMEOUT so Thick mode also enforces native connect bounds.
+  return `(DESCRIPTION=(CONNECT_TIMEOUT=3)(TRANSPORT_CONNECT_TIMEOUT=3)(ADDRESS=(PROTOCOL=TCP)(HOST=${cleanHost})(PORT=${port}))(CONNECT_DATA=(SERVICE_NAME=${resolvedService})))`;
 }
 
 function sanitizeOracleErrorReason(err: unknown): string {
@@ -384,6 +390,8 @@ export function summarizeOracleLockWaitChains(
     .sort((a, b) =>
       a.waiting_session_id - b.waiting_session_id
       || a.blocking_session_id - b.blocking_session_id
+      || compareNullableNumberDesc(a.blocking_serial_num, b.blocking_serial_num)
+      || compareNullableNumberDesc(a.waiting_serial_num, b.waiting_serial_num)
       || compareNullableString(a.lock_type, b.lock_type)
       || compareNullableString(a.lock_mode, b.lock_mode)
       || compareNullableString(a.blocking_state, b.blocking_state)
@@ -543,6 +551,8 @@ export function summarizeOracleLockWaitChains(
 export function createReadOracleActivityTool(deps: OracleActivityToolDependencies = {}): AnyAgentTool {
   const driver: OracleDriverLike = deps.driver ?? (oracledb as unknown as OracleDriverLike);
   const ensureClient = deps.ensureClientReady ?? (() => ensureOracleClientReady());
+  const queryTimeoutMs = deps.queryTimeoutMs ?? QUERY_TIMEOUT_MS;
+  const cleanupGraceMs = deps.cleanupGraceMs ?? 1_500;
 
   return {
     name: 'read_oracle_activity',
@@ -668,38 +678,74 @@ export function createReadOracleActivityTool(deps: OracleActivityToolDependencie
             throw err;
           }
 
+          let activeExecuteSettled = true;
+          let activeExecuteFinished: Promise<void> = Promise.resolve();
+          let connectionTimedOut = false;
+          let connectionClosed = false;
+
+          const breakOracleExecution = () => {
+            const breakFn = connection?.breakExecution ?? connection?.break;
+            if (!breakFn || !connection) return Promise.resolve();
+            return Promise.resolve().then(() => breakFn.call(connection)).catch(() => undefined);
+          };
+
+          // Ordered Oracle teardown (break -> wait in-flight execute -> close) prevents
+          // node-oracledb's per-connection serialized close() lock from deadlocking when
+          // a query exceeds QUERY_TIMEOUT_MS or instance deletion drains temporary handles.
           releaseTemp = instanceAccessLifecycle.ownTemporary(id, async () => {
-            await connection?.close().catch(() => undefined);
+            if (!activeExecuteSettled) {
+              await breakOracleExecution();
+              await activeExecuteFinished;
+            }
+            if (connection && !connectionClosed) {
+              connectionClosed = true;
+              await connection.close().catch(() => undefined);
+            }
           });
           if (supportsOracleCallTimeout(driver)) {
-            connection.callTimeout = QUERY_TIMEOUT_MS;
+            connection.callTimeout = queryTimeoutMs;
           }
 
           const cancel = () => {
-            void connection?.break?.().catch(() => undefined);
-            void releaseTemp?.().catch(() => undefined);
+            connectionTimedOut = true;
+            void breakOracleExecution().finally(() => {
+              void releaseTemp?.().catch(() => undefined);
+            });
           };
           context.signal?.addEventListener('abort', cancel, { once: true });
 
-          const executeQuery = async (sql: string, maxRows: number) => {
+          const executeBound = async (
+            sql: string,
+            options?: Record<string, unknown>,
+            timeoutMessage = 'ORACLE_QUERY_TIMEOUT',
+          ) => {
             context.signal?.throwIfAborted();
-            return withTimeout(
-              connection!.execute(sql, [], {
-                outFormat: driver.OUT_FORMAT_OBJECT,
-                maxRows,
-              }),
-              QUERY_TIMEOUT_MS,
-              'ORACLE_QUERY_TIMEOUT',
+            if (connectionTimedOut) {
+              throw Object.assign(new Error(timeoutMessage), { code: 'QUERY_TIMEOUT' });
+            }
+            const queryPromise = options ? connection!.execute(sql, [], options) : connection!.execute(sql);
+            activeExecuteSettled = false;
+            activeExecuteFinished = queryPromise.then(
+              () => { activeExecuteSettled = true; },
+              () => { activeExecuteSettled = true; },
             );
+            try {
+              return await withTimeout(queryPromise, queryTimeoutMs, timeoutMessage);
+            } catch (err) {
+              if (!activeExecuteSettled || (err instanceof Error && err.message === timeoutMessage)) {
+                connectionTimedOut = true;
+                void breakOracleExecution();
+              }
+              throw err;
+            }
           };
+
+          const executeQuery = (sql: string, maxRows: number) =>
+            executeBound(sql, { outFormat: driver.OUT_FORMAT_OBJECT, maxRows }, 'ORACLE_QUERY_TIMEOUT');
 
           try {
             context.signal?.throwIfAborted();
-            await withTimeout(
-              connection.execute('SET TRANSACTION READ ONLY'),
-              QUERY_TIMEOUT_MS,
-              'ORACLE_READONLY_TX_TIMEOUT',
-            );
+            await executeBound('SET TRANSACTION READ ONLY', undefined, 'ORACLE_READONLY_TX_TIMEOUT');
 
             // 1. Active user sessions (Oracle 11g ROWNUM syntax, zero SQL_TEXT)
             const activeResult = await executeQuery(
@@ -867,6 +913,8 @@ export function createReadOracleActivityTool(deps: OracleActivityToolDependencie
                     ) wl ON wl.SID = w.SID
                    WHERE w.TYPE = 'USER'
                      AND w.BLOCKING_SESSION IS NOT NULL
+                     AND w.BLOCKING_SESSION_STATUS = 'VALID'
+                     AND (w.BLOCKING_INSTANCE IS NULL OR w.BLOCKING_INSTANCE = TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE')))
                      AND w.SID <> TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'))
                    ORDER BY w.SECONDS_IN_WAIT DESC NULLS LAST, w.SID ASC, b.SID ASC
                 ) WHERE ROWNUM <= ${LOCK_EDGE_LIMIT + 1}`,
@@ -926,7 +974,14 @@ export function createReadOracleActivityTool(deps: OracleActivityToolDependencie
             };
           } finally {
             context.signal?.removeEventListener('abort', cancel);
-            await releaseTemp().catch(() => undefined);
+            if (connectionTimedOut || !activeExecuteSettled) {
+              // Detach tracked cleanup if OCI execute() is still unwinding so the caller
+              // stays strictly bounded instead of deadlocking behind node-oracledb's close lock.
+              const cleanup = instanceAccessLifecycle.track(id, () => releaseTemp!()).catch(() => undefined);
+              await cleanupDeadline(cleanup, cleanupGraceMs).catch(() => undefined);
+            } else {
+              await releaseTemp().catch(() => undefined);
+            }
           }
         });
       } catch (err) {

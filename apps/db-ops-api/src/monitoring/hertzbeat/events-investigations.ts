@@ -120,7 +120,6 @@ export function selectHertzBeatInvestigationProfileVersion(input: {
   memberApps: ReadonlySet<string>;
   primaryApp?: string;
   hasManagedPgRule?: boolean;
-  resources?: ReadonlyArray<{ type: string; id: number }>;
 }): number {
   const { memberApps, primaryApp, hasManagedPgRule = false } = input;
   if (memberApps.has('oracle')) return 6;
@@ -245,7 +244,6 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
         memberApps,
         primaryApp,
         hasManagedPgRule,
-        resources,
       });
       const result = await bridge.createOnConnection(actor, connection, append, {
         title: `HertzBeat ${profile.item.kind === 'alert' ? '告警' : '聚合告警'}调查 #${profile.item.id}`,

@@ -159,6 +159,8 @@ describe('analysis-redlines unit tests', () => {
     });
     expect(violatesHardRedlines('实例 201 当前无锁等待。', [oraSnap])).toBe(true);
     expect(violatesHardRedlines('实例 201 当前 0 个空闲会话。', [oraSnap])).toBe(true);
+    expect(violatesHardRedlines('实例 201 当前 0 个 INACTIVE 会话。', [oraSnap])).toBe(true);
+    expect(violatesHardRedlines('实例 201 当前无 INACTIVE 会话。', [oraSnap])).toBe(true);
     expect(violatesHardRedlines('实例 201 存在 1 个被阻塞会话，根阻塞者 SID 101 状态为 inactive。', [oraSnap])).toBe(false);
   });
 });

@@ -581,7 +581,7 @@ export function violatesHardRedlines(text: string, allRunReceipts: readonly Rece
         }
 
         // Sessions zero/empty masking
-        const sessZeroRe = /(?:(?:无|没有|暂无)(?:任何)?(Sleep|Query|空闲|活跃)?\s*会话(?!\s*(?:\/|历史|快照|记录|指标|状态|数据|信息|证据|监控|采样|日志|配置|详情|明细|或|、|和|与))|\bsession_states\s*(?:为空|=\s*\[\s*\])|(Sleep|Query|空闲|活跃)?\s*会话(?:总数|总计|数|数量)\s*(?:为|是|:|：|=|共(?:有)?)?\s*(?<![\d.:-])0(?:\s*个)?(?!\d|[:/-])|\b(queryCount|sleepCount|sessionsTotal)\s*(?:=|为|是|:|：)\s*0\b|(?:共(?:有)?|仅(?:有)?|当前|现场)\s*(?<![\d.:-])0\s*个\s*(Sleep|Query|空闲|活跃)?\s*会话)/i;
+        const sessZeroRe = /(?:(?:无|没有|暂无)(?:任何)?\s*(Sleep|Query|INACTIVE|ACTIVE|idle|空闲|活跃)?\s*会话(?!\s*(?:\/|历史|快照|记录|指标|状态|数据|信息|证据|监控|采样|日志|配置|详情|明细|或|、|和|与))|\bsession_states\s*(?:为空|=\s*\[\s*\])|(Sleep|Query|INACTIVE|ACTIVE|idle|空闲|活跃)?\s*会话(?:总数|总计|数|数量)\s*(?:为|是|:|：|=|共(?:有)?)?\s*(?<![\d.:-])0(?:\s*个)?(?!\d|[:/-])|\b(queryCount|sleepCount|sessionsTotal)\s*(?:=|为|是|:|：)\s*0\b|(?:共(?:有)?|仅(?:有)?|当前|现场)\s*(?<![\d.:-])0\s*个\s*(Sleep|Query|INACTIVE|ACTIVE|idle|空闲|活跃)?\s*会话)/i;
         const sm = sessZeroRe.exec(sub);
         if (sm) {
           const before = sub.slice(0, sm.index);
@@ -589,8 +589,8 @@ export function violatesHardRedlines(text: string, allRunReceipts: readonly Rece
             const { snapshots, missingRef } = selectActivityForClause(clause, subOff + sm.index, allRunReceipts, sentenceRes, clauseOffset);
             if (missingRef || snapshots.length === 0 || snapshots.some(s => s.sessionsDegraded)) return true;
             const rawCmd = (sm[1] ?? sm[2] ?? sm[3] ?? sm[4] ?? '').toLowerCase();
-            const isSleep = rawCmd === 'sleep' || rawCmd === '空闲' || rawCmd === 'sleepcount';
-            const isQuery = rawCmd === 'query' || rawCmd === '活跃' || rawCmd === 'querycount';
+            const isSleep = rawCmd === 'sleep' || rawCmd === 'idle' || rawCmd === 'inactive' || rawCmd === '空闲' || rawCmd === 'sleepcount';
+            const isQuery = rawCmd === 'query' || rawCmd === 'active' || rawCmd === '活跃' || rawCmd === 'querycount';
             if (snapshots.some(s => isSleep ? s.sleepCount !== 0 : (isQuery ? s.queryCount !== 0 : s.sessionsTotal !== 0))) return true;
           }
         }

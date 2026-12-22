@@ -134,6 +134,29 @@ describe('manual investigation default profile resolution', () => {
       offSpy.mockRestore();
     }
   });
+
+  it('accepts explicit profileVersion 6 in InvestigationCreateRequestSchema and enforces case-reference egress on ops v2/v5/v6 (review #1246)', async () => {
+    const { Value } = await import('@sinclair/typebox/value');
+    const { InvestigationCreateRequestSchema } = await import('./http-contracts.js');
+    const { profileSupportsCaseReferences } = await import('./executor.js');
+    const baseReq = {
+      title: 'Oracle 现场调查',
+      goal: '核对锁等待链',
+      profileId: 'ops',
+      subject: { kind: 'resource', resource: { type: 'instance', id: 201 } },
+      resourceRefs: [{ type: 'instance', id: 201, role: 'primary' }],
+    };
+    expect(Value.Check(InvestigationCreateRequestSchema, { ...baseReq, profileVersion: 6 })).toBe(true);
+    expect(Value.Check(InvestigationCreateRequestSchema, { ...baseReq, profileVersion: 7 })).toBe(false);
+
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 1 })).toBe(false);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 2 })).toBe(true);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 3 })).toBe(false);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 4 })).toBe(false);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 5 })).toBe(true);
+    expect(profileSupportsCaseReferences({ id: 'ops', version: 6 })).toBe(true);
+    expect(profileSupportsCaseReferences({ id: 'system', version: 1 })).toBe(false);
+  });
 });
 
 describe('investigation execution authority watcher', () => {

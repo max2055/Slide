@@ -55,6 +55,10 @@ import { investigationStop, type InvestigationStop } from './execution-summary.j
 import { watchExecutionAuthority } from './execution-wake.js';
 import { analysisProviderIdentity } from '../analysis/analysis-execution.js';
 
+export function profileSupportsCaseReferences(profile: Pick<InvestigationProfile, 'id' | 'version'>): boolean {
+  return profile.id === 'ops' && (profile.version === 2 || profile.version >= 5);
+}
+
 const decode = (v: any) => (typeof v === 'string' ? JSON.parse(v) : v);
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -1231,7 +1235,7 @@ export class InvestigationExecutor {
         try {
           const egress = await this.transaction(async c => {
             await this.canonical.lockInvestigationExecution(c, actor, binding);
-            if (profile.id !== 'ops' || profile.version !== 2) return { actor, refs: [] };
+            if (!profileSupportsCaseReferences(profile)) return { actor, refs: [] };
             const live = await this.authorization.authorize(c, actor, await this.authorization.load(c, investigationId), 'continue', [], frozen);
             return { actor: live.actor, refs: await this.cases.load(c, investigationId) };
           });
@@ -1308,7 +1312,7 @@ export class InvestigationExecutor {
         if (profile.id === 'system') return this.options.systemToolsForInvestigation?.(actor, snapshot) ?? new ToolRegistry();
         const base = runtime.toolsForActor(actor), registry = new ToolRegistry();
         for (const name of base.toolNames) registry.register(base.get(name)!);
-        if (profile.version === 2 || profile.version >= 5) this.cases.register(registry, actor);
+        if (profileSupportsCaseReferences(profile)) this.cases.register(registry, actor);
         const registerDirectActivity = (activityTool: Pick<typeof readPostgresActivityTool, 'name' | 'description' | 'parameters' | 'handler' | 'readOnly'>) => {
           registry.register({
             name: activityTool.name, description: activityTool.description,

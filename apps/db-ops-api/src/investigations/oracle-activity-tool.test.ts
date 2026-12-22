@@ -32,7 +32,7 @@ function makeEdge(
     waiting_wait_class: 'Application',
     waiting_event: 'enq: TX - row lock contention',
     waiting_seconds: 18,
-    waiting_sql_id: 'abc123def4567',
+    waiting_sql_id: 'abc123dfg4567',
     waiting_module: 'orders-app',
     blocking_session_id: blockingSid,
     blocking_serial_num: 200 + blockingSid,
@@ -80,11 +80,11 @@ function makeContext(overrides: Partial<ToolExecutionContext> = {}): ToolExecuti
 }
 
 describe('buildOracleInvestigationConnectString', () => {
-  it('builds a safe TNS descriptor and defaults empty service name to ORCL', () => {
+  it('builds a safe TNS descriptor with native timeouts and defaults empty service name to ORCL', () => {
     expect(buildOracleInvestigationConnectString('10.10.0.5', 1521, 'PRODDB'))
-      .toBe('(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=10.10.0.5)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=PRODDB)))');
+      .toBe('(DESCRIPTION=(CONNECT_TIMEOUT=3)(TRANSPORT_CONNECT_TIMEOUT=3)(ADDRESS=(PROTOCOL=TCP)(HOST=10.10.0.5)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=PRODDB)))');
     expect(buildOracleInvestigationConnectString('10.10.0.5', 1521, ''))
-      .toBe('(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=10.10.0.5)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=ORCL)))');
+      .toBe('(DESCRIPTION=(CONNECT_TIMEOUT=3)(TRANSPORT_CONNECT_TIMEOUT=3)(ADDRESS=(PROTOCOL=TCP)(HOST=10.10.0.5)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=ORCL)))');
   });
 
   it.each([
@@ -98,33 +98,51 @@ describe('buildOracleInvestigationConnectString', () => {
       .toThrow('ORACLE_SERVICE_NAME_INVALID');
   });
 
-  it('rejects malformed host or port', () => {
-    expect(() => buildOracleInvestigationConnectString('10.0.0.1)(HOST=evil', 1521, 'ORCL'))
-      .toThrow('ORACLE_TARGET_INVALID');
+  it('rejects malformed host or port (deny-by-default allowlist)', () => {
+    for (const badHost of ['10.0.0.1)(HOST=evil', '10.0.0.1=evil', '10.0.0.1;evil', "10.0.0.1'evil", '']) {
+      expect(() => buildOracleInvestigationConnectString(badHost, 1521, 'ORCL'), badHost)
+        .toThrow('ORACLE_TARGET_INVALID');
+    }
     expect(() => buildOracleInvestigationConnectString('10.0.0.1', 0, 'ORCL'))
       .toThrow('ORACLE_TARGET_INVALID');
   });
 });
 
 describe('sanitizeOracleMetadata & mapOracleLockMode', () => {
-  it('redacts adversarial credential formats in Oracle MODULE/PROGRAM/ACTION metadata', () => {
+  it('redacts adversarial credential formats in Oracle MODULE/PROGRAM/ACTION metadata (review #1246)', () => {
     const secret = `ora_${randomBytes(6).toString('hex')}`;
     const samples = [
       ['jdbc:oracle:thin:sys/', secret, '@10.0.0.8:1521/ORCL'].join(''),
       ['jdbc:oracle:thin:app/p@', secret, '@10.0.0.8:1521:ORCL'].join(''),
+      ['sqlplus system/', secret, '@10.0.0.8:1521/ORCL'].join(''),
+      ['app/', secret, '@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=10.0.0.8)(PORT=1521)))'].join(''),
+      ['oracle:', secret, '@10.0.0.8:1521'].join(''),
+      ['dm:', secret, '@10.0.0.8:5236'].join(''),
       ['https://', 'ops', ':', secret, '@db.internal/status?token=', secret].join(''),
       ['Bearer ', secret].join(''),
       ['Basic ', Buffer.from(['ops', ':', secret].join('')).toString('base64')].join(''),
+      ['Basic dXNlcj%2F', secret].join(''),
       ['eyJhbGciOiJIUzI1NiJ9.', secret, '.sig1234'].join(''),
       JSON.stringify({ clientSecret: secret, app: 'erp' }),
+      ['{\\"client', 'Secret\\":\\"', secret, '\\",\\"app\\":\\"erp\\"}'].join(''),
       ['DSN=orcl;Pass', 'word=', secret, ';User=app'].join(''),
+      ['ora-worker p', 'wd=my ', secret, ' tail;User=app'].join(''),
+      ['ora-worker client', 'Secret=part1 ', secret, ';User=app'].join(''),
       ['worker pass', 'word%3D', secret].join(''),
+      ['worker a=1%26pass', 'word%3D', secret].join(''),
+      ['worker a=1%26client', 'Secret%3D', secret].join(''),
+      ['worker a=1#client', 'Secret=', secret].join(''),
+      ['svc/client', 'Secret=', secret].join(''),
+      ['svc|client', 'Secret=', secret].join(''),
+      ['worker x%2Da', 'pi%2Dkey%3D', secret].join(''),
     ];
     for (const sample of samples) {
-      const cleaned = sanitizeOracleMetadata(sample, 128);
+      const cleaned = sanitizeOracleMetadata(sample, 160);
       expect(cleaned, sample).not.toContain(secret);
     }
     expect(sanitizeOracleMetadata('JDBC Thin Client', 64)).toBe('JDBC Thin Client');
+    expect(sanitizeOracleMetadata('/usr/local/bin/app', 64)).toBe('/usr/local/bin/app');
+    expect(sanitizeOracleMetadata('x'.repeat(100), Number.NaN)).toHaveLength(64);
     expect(sanitizeOracleMetadata('   \x00\x1f  ', 64)).toBeNull();
   });
 
@@ -436,9 +454,32 @@ describe('read_oracle_activity tool handler', () => {
     expect(await tool.handler({ instance_id: 201, sql: 'SELECT 1' }, makeContext()))
       .toMatchObject({ success: false, errorCode: 'ORACLE_INVESTIGATION_FORBIDDEN' });
 
-    // Plaintext credential argument rejected
+    // Plaintext credential argument & credential_ref rejected
     expect(await tool.handler({ instance_id: 201, password: secretPw }, makeContext()))
       .toMatchObject({ success: false, errorCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
+    expect(await tool.handler({ instance_id: 201, credential_ref: 'cred-ref-1' }, makeContext()))
+      .toMatchObject({ success: false, errorCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
+
+    // Missing password returns INVESTIGATION_CREDENTIAL_UNAVAILABLE
+    vi.spyOn(instanceDatabaseService, 'getInstancePassword').mockResolvedValueOnce(null);
+    expect(await tool.handler({ instance_id: 201 }, makeContext()))
+      .toMatchObject({ success: false, errorCode: 'INVESTIGATION_CREDENTIAL_UNAVAILABLE' });
+
+    // SSRF / target policy rejection fails closed
+    vi.spyOn(targetPolicy, 'authorizeDatabaseTarget').mockRejectedValueOnce(new Error('DB_TARGET_ADDRESS_DENIED'));
+    expect(await tool.handler({ instance_id: 201 }, makeContext()))
+      .toMatchObject({ success: false, errorCode: 'ORACLE_INVESTIGATION_UNAVAILABLE' });
+
+    // TOCTOU metadata drift between first and second lookup fails closed
+    vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata')
+      .mockResolvedValueOnce({
+        id: 201, name: 'oracle-prod', db_type: 'oracle', host: '10.20.0.11', port: 1521, database_name: 'ORCL', username: 'slide_ro',
+      } as any)
+      .mockResolvedValueOnce({
+        id: 201, name: 'oracle-prod', db_type: 'oracle', host: '10.20.0.99', port: 1521, database_name: 'ORCL', username: 'slide_ro',
+      } as any);
+    expect(await tool.handler({ instance_id: 201 }, makeContext()))
+      .toMatchObject({ success: false, errorCode: 'ORACLE_INVESTIGATION_FORBIDDEN' });
 
     // Wrong db_type denied
     vi.spyOn(instanceDatabaseService, 'getPublicConnectionMetadata').mockResolvedValueOnce({
@@ -455,6 +496,61 @@ describe('read_oracle_activity tool handler', () => {
       .mockResolvedValueOnce({ ...revokingActor, permissions: ['instance:view'] });
     expect(await tool.handler({ instance_id: 201 }, makeContext()))
       .toMatchObject({ success: false, errorCode: 'ORACLE_INVESTIGATION_FORBIDDEN' });
+  });
+
+  it('invokes breakExecution on query timeout, skips queueing subsequent sections, and avoids close() deadlock (review #1246)', async () => {
+    let releaseHungExecute!: () => void;
+    const hungExecute = new Promise<{ rows: unknown[] }>((resolve) => {
+      releaseHungExecute = () => resolve({ rows: [] });
+    });
+    const executedSql: string[] = [];
+    const breakExecution = vi.fn(async () => undefined);
+    const close = vi.fn(async () => undefined);
+    const conn: OracleConnectionLike = {
+      execute: vi.fn(async (sql: string) => {
+        executedSql.push(sql);
+        if (sql === 'SET TRANSACTION READ ONLY') return {};
+        if (sql.includes("s.STATUS = 'ACTIVE'")) return { rows: [] };
+        // Query 2 (session_states) hangs until released
+        return hungExecute;
+      }),
+      breakExecution,
+      close,
+    };
+    const driver: OracleDriverLike = {
+      thin: false,
+      oracleClientVersion: 1202000100, // Pre-18.1 Thick client: no callTimeout
+      OUT_FORMAT_OBJECT: 4002,
+      getConnection: vi.fn(async () => conn),
+    };
+
+    const tool = createReadOracleActivityTool({
+      driver,
+      ensureClientReady: () => undefined,
+      queryTimeoutMs: 30,
+      cleanupGraceMs: 40,
+    });
+    const started = Date.now();
+    const res = await tool.handler({ instance_id: 201 }, makeContext());
+    const elapsed = Date.now() - started;
+
+    expect(res.success).toBe(true);
+    expect(elapsed).toBeLessThan(500);
+    expect(breakExecution).toHaveBeenCalled();
+    // Subsequent sections (V$TRANSACTION & lock wait chains) must NOT queue behind hung OCI call
+    expect(executedSql).toHaveLength(3);
+    expect(res.data).toMatchObject({
+      lock_wait_chains: null,
+      degraded_sections: [
+        { section: 'session_states', reason: 'QUERY_TIMEOUT' },
+        { section: 'active_transactions', reason: 'QUERY_TIMEOUT' },
+        { section: 'lock_wait_chains', reason: 'QUERY_TIMEOUT' },
+      ],
+    });
+    // Release the hung execute so background ordered cleanup finishes close() cleanly
+    releaseHungExecute();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(close).toHaveBeenCalledTimes(1);
   });
 });
 
