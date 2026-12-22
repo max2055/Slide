@@ -997,4 +997,353 @@ describe('investigation-detail audit fixes', () => {
     expect(submitBtn).toBeTruthy();
     expect(submitBtn.disabled).toBe(true);
   });
+
+  it('toggles tool call arguments, tool results, and inline tool cards independently in the process tab with synced aria-expanded and chevron state (#1258)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const runId = 'run-1258';
+    const sensitiveKey = ['pass', 'word'].join('');
+    const syntheticSensitiveValue = ['sample', 'redacted', 'val'].join('-');
+    const toolCallDoc = {
+      version: 1 as const,
+      id: 'msg-call-1',
+      role: 'assistant' as const,
+      runId,
+      source: 'fact' as const,
+      status: 'completed' as const,
+      durable: { kind: 'checkpoint' as const, reference: 'msg-call-1' },
+      projectionMessageId: 'msg-call-1',
+      parts: [{
+        id: 'msg-call-1/part/0',
+        type: 'tool_call' as const,
+        source: 'fact' as const,
+        status: 'completed' as const,
+        durable: { kind: 'checkpoint' as const, reference: 'msg-call-1' },
+        generation: 'ended' as const,
+        call: {
+          id: 'call_summary_1',
+          type: 'function' as const,
+          function: {
+            name: 'get_instance_summary',
+            arguments: JSON.stringify({ instance_id: 1, [sensitiveKey]: syntheticSensitiveValue }),
+          },
+        },
+      }],
+      legacy: { id: 'msg-call-1', role: 'assistant', runId, content: '' },
+    };
+    const toolResultDoc = {
+      version: 1 as const,
+      id: 'msg-result-1',
+      role: 'tool' as const,
+      runId,
+      source: 'fact' as const,
+      status: 'completed' as const,
+      durable: { kind: 'checkpoint' as const, reference: 'msg-result-1' },
+      projectionMessageId: 'msg-result-1',
+      parts: [{
+        id: 'msg-result-1/part/0',
+        type: 'tool_result' as const,
+        source: 'fact' as const,
+        status: 'completed' as const,
+        durable: { kind: 'checkpoint' as const, reference: 'msg-result-1' },
+        generation: 'ended' as const,
+        toolCallId: 'call_metrics_1',
+        name: 'query_metrics',
+        content: '{"status":"ok","cpu":73.5,"note":"<img src=x onerror=alert(1)>"}',
+      }],
+      legacy: { id: 'msg-result-1', role: 'tool', runId, name: 'query_metrics', tool_call_id: 'call_metrics_1', content: '{"status":"ok","cpu":73.5,"note":"<img src=x onerror=alert(1)>"}' },
+    };
+    const inlineAssistantMsg = {
+      id: 'msg-inline-1',
+      role: 'assistant',
+      runId,
+      content: [
+        { type: 'text', text: '并行只读检查' },
+        { type: 'toolcall', id: 'inline-call-1', name: 'read_host_metrics', arguments: '{"serverId":3}' },
+        { type: 'toolresult', toolCallId: 'inline-result-2', name: 'list_active_alerts', text: 'active_alerts: 2' },
+      ],
+    };
+
+    const controller = makeController({
+      results: {
+        items: [{
+          id: 'res-1258',
+          version: 1,
+          runId,
+          result: {
+            summary: '调查完成',
+            facts: [],
+            unresolvedQuestions: [],
+            recommendations: [],
+            execution: { state: 'completed', reasonCode: 'RUNTIME_RESPONSE_READY' },
+            provenance: { modelVersion: 'm1', promptVersion: 'ops@1', usageStatus: 'available' },
+            createdAt: '2026-12-01T10:00:00.000Z',
+          },
+        }],
+        nextBefore: null,
+      },
+      history: [
+        { ...toolCallDoc.legacy, messageParts: toolCallDoc },
+        { ...toolResultDoc.legacy, messageParts: toolResultDoc },
+        inlineAssistantMsg,
+      ],
+    });
+
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']),
+      draft: '',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      detailTab: 'process',
+    }), container);
+
+    const findCollapseByTool = (toolName: string) =>
+      [...container.querySelectorAll<HTMLElement>('.chat-tool-msg-collapse')]
+        .find(el => el.querySelector('.chat-tool-msg-summary__names')?.textContent?.trim() === toolName)!;
+
+    const assertState = (toolName: string, expanded: boolean) => {
+      const collapse = findCollapseByTool(toolName);
+      expect(collapse).toBeTruthy();
+      const button = collapse.querySelector<HTMLButtonElement>(':scope > .chat-tool-msg-summary')!;
+      const chevron = button.querySelector<HTMLElement>('.dsh-row-leading__chevron')!;
+      const body = collapse.querySelector<HTMLElement>(':scope > .chat-tool-msg-body');
+      expect(button.getAttribute('aria-expanded')).toBe(String(expanded));
+      expect(collapse.classList.contains('is-open')).toBe(expanded);
+      expect(chevron.getAttribute('data-expanded')).toBe(String(expanded));
+      if (expanded) expect(body).not.toBeNull();
+      else expect(body).toBeNull();
+      return { collapse, button, body };
+    };
+
+    // Initial state: all tool call / result rows and inline cards start collapsed
+    const callSummary = assertState('get_instance_summary', false);
+    expect(callSummary.button.textContent).toContain('调用参数');
+    const resultSummary = assertState('query_metrics', false);
+    expect(resultSummary.button.textContent).toContain('返回结果');
+    assertState('read_host_metrics', false);
+    assertState('list_active_alerts', false);
+
+    // Clicking 调用参数 expands only that row with sanitized arguments
+    callSummary.button.click();
+    const expandedCall = assertState('get_instance_summary', true);
+    expect(expandedCall.body!.textContent).toContain('"instance_id": 1');
+    expect(expandedCall.body!.textContent).not.toContain(syntheticSensitiveValue);
+    assertState('query_metrics', false);
+
+    // Clicking 返回结果 expands independently and escapes HTML safely
+    resultSummary.button.click();
+    const expandedResult = assertState('query_metrics', true);
+    expect(expandedResult.body!.textContent).toContain('"cpu":73.5');
+    expect(expandedResult.body!.textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(expandedResult.body!.querySelector('img')).toBeNull();
+    assertState('get_instance_summary', true);
+
+    // Inline tool cards inside an assistant message also toggle independently
+    const inlineCall = assertState('read_host_metrics', false);
+    inlineCall.button.click();
+    const expandedInlineCall = assertState('read_host_metrics', true);
+    expect(expandedInlineCall.body!.textContent).toContain('"serverId": 3');
+    assertState('list_active_alerts', false);
+
+    const inlineResult = assertState('list_active_alerts', false);
+    inlineResult.button.click();
+    const expandedInlineResult = assertState('list_active_alerts', true);
+    expect(expandedInlineResult.body!.textContent).toContain('active_alerts: 2');
+
+    // Second click collapses the target row without collapsing sibling rows
+    expandedCall.button.click();
+    assertState('get_instance_summary', false);
+    assertState('query_metrics', true);
+    assertState('read_host_metrics', true);
+    assertState('list_active_alerts', true);
+  });
+
+  it('renders explicit empty-state hints instead of silent blank space for empty tool args and outputs (#1258)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const runId = 'run-empty-1258';
+    const emptyCallDoc = {
+      version: 1 as const,
+      id: 'msg-empty-call',
+      role: 'assistant' as const,
+      runId,
+      source: 'fact' as const,
+      status: 'completed' as const,
+      durable: { kind: 'checkpoint' as const, reference: 'msg-empty-call' },
+      projectionMessageId: 'msg-empty-call',
+      parts: [{
+        id: 'msg-empty-call/part/0',
+        type: 'tool_call' as const,
+        source: 'fact' as const,
+        status: 'completed' as const,
+        durable: { kind: 'checkpoint' as const, reference: 'msg-empty-call' },
+        generation: 'ended' as const,
+        call: {
+          id: 'call_empty_args',
+          type: 'function' as const,
+          function: { name: 'list_active_alerts', arguments: '' },
+        },
+      }],
+      legacy: { id: 'msg-empty-call', role: 'assistant', runId, content: '' },
+    };
+    const emptyResultDoc = {
+      version: 1 as const,
+      id: 'msg-empty-result',
+      role: 'tool' as const,
+      runId,
+      source: 'fact' as const,
+      status: 'completed' as const,
+      durable: { kind: 'checkpoint' as const, reference: 'msg-empty-result' },
+      projectionMessageId: 'msg-empty-result',
+      parts: [{
+        id: 'msg-empty-result/part/0',
+        type: 'tool_result' as const,
+        source: 'fact' as const,
+        status: 'completed' as const,
+        durable: { kind: 'checkpoint' as const, reference: 'msg-empty-result' },
+        generation: 'ended' as const,
+        toolCallId: 'call_empty_result',
+        name: 'query_metrics',
+        content: '   ',
+      }],
+      legacy: { id: 'msg-empty-result', role: 'tool', runId, name: 'query_metrics', tool_call_id: 'call_empty_result', content: '   ' },
+    };
+    const controller = makeController({
+      results: {
+        items: [{
+          id: 'res-empty-1258',
+          version: 1,
+          runId,
+          result: {
+            summary: '完成',
+            facts: [],
+            unresolvedQuestions: [],
+            recommendations: [],
+            execution: { state: 'completed', reasonCode: 'RUNTIME_RESPONSE_READY' },
+            provenance: { modelVersion: 'm1', promptVersion: 'ops@1', usageStatus: 'available' },
+            createdAt: '2026-12-01T10:00:00.000Z',
+          },
+        }],
+        nextBefore: null,
+      },
+      history: [
+        { ...emptyCallDoc.legacy, messageParts: emptyCallDoc },
+        { ...emptyResultDoc.legacy, messageParts: emptyResultDoc },
+      ],
+    });
+
+    render(renderInvestigationDetail(controller, {
+      permissions: new Set(['*']),
+      draft: '',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      detailTab: 'process',
+    }), container);
+
+    const collapses = [...container.querySelectorAll<HTMLElement>('.chat-tool-msg-collapse')];
+    expect(collapses).toHaveLength(2);
+    const [callCollapse, resultCollapse] = collapses;
+    const callBtn = callCollapse.querySelector<HTMLButtonElement>(':scope > .chat-tool-msg-summary')!;
+    const resultBtn = resultCollapse.querySelector<HTMLButtonElement>(':scope > .chat-tool-msg-summary')!;
+
+    expect(callBtn.textContent).toContain('list_active_alerts');
+    expect(callBtn.textContent).toContain('调用参数');
+    expect(resultBtn.textContent).toContain('query_metrics');
+    expect(resultBtn.textContent).toContain('返回结果');
+
+    callBtn.click();
+    expect(callCollapse.querySelector('.chat-tool-msg-body .chat-tool-card__block-empty')?.textContent?.trim()).toBe('无调用参数');
+
+    resultBtn.click();
+    expect(resultCollapse.querySelector('.chat-tool-msg-body .chat-tool-card__block-empty')?.textContent?.trim()).toBe('无返回正文');
+  });
+
+  it('preserves expanded tool state across live updates of the same investigation and resets cleanly when switching investigationId (#1258)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const buildController = (investigationId: string, outputText: string) => {
+      const doc = {
+        version: 1 as const,
+        id: 'shared-msg-id',
+        role: 'tool' as const,
+        runId: 'shared-run-id',
+        source: 'fact' as const,
+        status: 'completed' as const,
+        durable: { kind: 'checkpoint' as const, reference: 'shared-msg-id' },
+        projectionMessageId: 'shared-msg-id',
+        parts: [{
+          id: 'shared-part-id',
+          type: 'tool_result' as const,
+          source: 'fact' as const,
+          status: 'completed' as const,
+          durable: { kind: 'checkpoint' as const, reference: 'shared-msg-id' },
+          generation: 'ended' as const,
+          toolCallId: 'shared-call-id',
+          name: 'get_instance_summary',
+          content: outputText,
+        }],
+        legacy: { id: 'shared-msg-id', role: 'tool', runId: 'shared-run-id', name: 'get_instance_summary', tool_call_id: 'shared-call-id', content: outputText },
+      };
+      const controller = makeController({
+        results: {
+          items: [{
+            id: `res-${investigationId}`,
+            version: 1,
+            runId: 'shared-run-id',
+            result: {
+              summary: `summary-${investigationId}`,
+              facts: [],
+              unresolvedQuestions: [],
+              recommendations: [],
+              execution: { state: 'completed', reasonCode: 'RUNTIME_RESPONSE_READY' },
+              provenance: { modelVersion: 'm1', promptVersion: 'ops@1', usageStatus: 'available' },
+              createdAt: '2026-12-01T10:00:00.000Z',
+            },
+          }],
+          nextBefore: null,
+        },
+        history: [{ ...doc.legacy, messageParts: doc }],
+      });
+      controller.detail.id = investigationId;
+      return controller;
+    };
+
+    const renderWith = (controller: ReturnType<typeof buildController>) =>
+      render(renderInvestigationDetail(controller, {
+        permissions: new Set(['*']),
+        draft: '',
+        onDraft: () => {},
+        onContinue: () => {},
+        onEvidence: () => {},
+        detailTab: 'process',
+      }), container);
+
+    // 1. Expand tool row in inv-A
+    renderWith(buildController('inv-A', '{"instance":"mysql-a"}'));
+    const btnA = container.querySelector<HTMLButtonElement>('.chat-tool-msg-summary')!;
+    expect(btnA.getAttribute('aria-expanded')).toBe('false');
+    btnA.click();
+    expect(btnA.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('.chat-tool-msg-body')?.textContent).toContain('mysql-a');
+
+    // 2. Live re-render of the SAME investigationId preserves expanded state
+    renderWith(buildController('inv-A', '{"instance":"mysql-a-updated"}'));
+    const btnAUpdated = container.querySelector<HTMLButtonElement>('.chat-tool-msg-summary')!;
+    expect(btnAUpdated.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('.chat-tool-msg-body')?.textContent).toContain('mysql-a-updated');
+
+    // 3. Switching to a DIFFERENT investigationId resets expansion even if part/message IDs collide
+    renderWith(buildController('inv-B', '{"instance":"mysql-b"}'));
+    const collapseB = container.querySelector<HTMLElement>('.chat-tool-msg-collapse')!;
+    const btnB = collapseB.querySelector<HTMLButtonElement>(':scope > .chat-tool-msg-summary')!;
+    expect(btnB.getAttribute('aria-expanded')).toBe('false');
+    expect(collapseB.classList.contains('is-open')).toBe(false);
+    expect(btnB.querySelector('.dsh-row-leading__chevron')?.getAttribute('data-expanded')).toBe('false');
+    expect(collapseB.querySelector('.chat-tool-msg-body')).toBeNull();
+
+    // 4. Expanding in inv-B works cleanly after reset
+    btnB.click();
+    expect(btnB.getAttribute('aria-expanded')).toBe('true');
+    expect(collapseB.classList.contains('is-open')).toBe(true);
+    expect(collapseB.querySelector('.chat-tool-msg-body')?.textContent).toContain('mysql-b');
+  });
 });

@@ -225,4 +225,92 @@ describe("assistant reply directives in rendered Markdown", () => {
     );
     expect(streamingHost.querySelector(".chat-link-row")).toBeNull();
   });
+
+  it("keeps tool disclosure state, labels, chevron attribute, and empty-body hints aligned (#1258)", () => {
+    const host = document.createElement("div");
+    const expanded = new Set<string>();
+    const renderView = () => {
+      render(
+        renderMessageGroup(
+          {
+            kind: "group",
+            key: "tool-empty-group",
+            role: "tool",
+            timestamp: Date.now(),
+            isStreaming: false,
+            messages: [
+              {
+                key: "empty-call",
+                message: {
+                  role: "tool",
+                  toolCallId: "tc-empty-call",
+                  content: [{ type: "toolcall", id: "tc-empty-call", name: "list_active_alerts", arguments: "" }],
+                },
+              },
+              {
+                key: "empty-result",
+                message: {
+                  role: "tool",
+                  name: "query_metrics",
+                  toolCallId: "tc-empty-result",
+                  content: "",
+                },
+              },
+            ],
+          },
+          {
+            showReasoning: false,
+            showToolCalls: true,
+            isToolMessageExpanded: (id) => expanded.has(id),
+            onToggleToolMessageExpanded: (id) => {
+              if (expanded.has(id)) expanded.delete(id);
+              else expanded.add(id);
+              renderView();
+            },
+            isToolExpanded: (id) => expanded.has(id),
+            onToggleToolExpanded: (id) => {
+              if (expanded.has(id)) expanded.delete(id);
+              else expanded.add(id);
+              renderView();
+            },
+          },
+        ),
+        host,
+      );
+    };
+
+    renderView();
+    const collapses = [...host.querySelectorAll<HTMLElement>(".chat-tool-msg-collapse")];
+    expect(collapses).toHaveLength(2);
+
+    const [callCollapse, resultCollapse] = collapses;
+    const callBtn = callCollapse.querySelector<HTMLButtonElement>(":scope > .chat-tool-msg-summary")!;
+    const resultBtn = resultCollapse.querySelector<HTMLButtonElement>(":scope > .chat-tool-msg-summary")!;
+
+    expect(callBtn.textContent).toContain("list_active_alerts");
+    expect(callBtn.textContent).toContain("调用参数");
+    expect(resultBtn.textContent).toContain("query_metrics");
+    expect(resultBtn.textContent).toContain("返回结果");
+    expect(callBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(callBtn.querySelector(".dsh-row-leading__chevron")?.getAttribute("data-expanded")).toBe("false");
+
+    callBtn.click();
+    expect(callBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(callCollapse.classList.contains("is-open")).toBe(true);
+    expect(callBtn.querySelector(".dsh-row-leading__chevron")?.getAttribute("data-expanded")).toBe("true");
+    expect(callCollapse.querySelector(".chat-tool-msg-body .chat-tool-card__block-empty")?.textContent?.trim()).toBe("无调用参数");
+    expect(resultBtn.getAttribute("aria-expanded")).toBe("false");
+
+    resultBtn.click();
+    expect(resultBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(resultCollapse.classList.contains("is-open")).toBe(true);
+    expect(resultBtn.querySelector(".dsh-row-leading__chevron")?.getAttribute("data-expanded")).toBe("true");
+    expect(resultCollapse.querySelector(".chat-tool-msg-body .chat-tool-card__block-empty")?.textContent?.trim()).toBe("无返回正文");
+
+    callBtn.click();
+    expect(callBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(callCollapse.classList.contains("is-open")).toBe(false);
+    expect(callBtn.querySelector(".dsh-row-leading__chevron")?.getAttribute("data-expanded")).toBe("false");
+    expect(callCollapse.querySelector(".chat-tool-msg-body")).toBeNull();
+  });
 });

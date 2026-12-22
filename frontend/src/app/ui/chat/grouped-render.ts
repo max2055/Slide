@@ -1131,7 +1131,7 @@ function renderGroupedMessage(
     firstApprovalLabel
     ?? (singleToolCard ? toolLifecycleLabel(singleToolCard) : null)
     ?? (singleToolCard && !markdown && !hasImages
-      ? singleToolCard.outputText?.trim()
+      ? singleToolCard.kind === "result" || singleToolCard.outputText?.trim()
         ? "返回结果"
         : "调用参数"
       : "返回结果");
@@ -1180,7 +1180,7 @@ function renderGroupedMessage(
               >
                 <span class="dsh-row-leading" aria-hidden="true">
                   <span class="dsh-row-leading__icon chat-tool-msg-summary__icon">${icons[resolveChatToolIcon(singleToolCard?.name ?? toolNames[0], singleToolApproval)]}</span>
-                  <span class="dsh-row-leading__chevron">${icons['dsh-chevron']}</span>
+                  <span class="dsh-row-leading__chevron" data-expanded=${String(toolMessageExpanded)}>${icons['dsh-chevron']}</span>
                 </span>
                 ${toolSummaryLabel
                   ? html`<span class="chat-tool-msg-summary__names">${toolSummaryLabel}</span>`
@@ -1255,6 +1255,14 @@ function renderGroupedMessage(
                               allowExternalEmbedUrls: opts.allowExternalEmbedUrls ?? false,
                               approvalContext: undefined,
                             })
+                        : nothing}
+                      ${!hasImages &&
+                      assistantAttachments.length === 0 &&
+                      !thinkingDisclosureText &&
+                      !jsonResult &&
+                      !markdown &&
+                      !hasToolCards
+                        ? html`<div class="chat-tool-card__block-empty muted">无返回正文</div>`
                         : nothing}
                     </div>
                   `

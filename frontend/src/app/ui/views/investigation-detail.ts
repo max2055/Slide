@@ -5,7 +5,9 @@ import { resourceDetailUrl } from '../components/resource-investigation-links.ts
 import { navigateWorkbenchLink, openWorkbenchRecord, returnToWorkbench } from '../workbench-position.ts';
 import { workspaceReturnTo } from '../workbench-routing.ts';
 import { html, nothing, type TemplateResult } from 'lit';
+import { AsyncDirective, directive } from 'lit/async-directive.js';
 import { investigationSubject, recordExcerpt } from './record-summary.ts';
+import type { InvestigationMessage } from '../controllers/investigation-api.ts';
 import { friendlyResourceName, investigationMessages, investigationRunMessages, resultEvidenceIdsOf, type InvestigationsController } from '../controllers/investigations.ts';
 import { tabKeydown } from './workspace-ui.ts';
 import type { MessageProjection } from '../../../../../packages/agent-core/src/message-projection.ts';
@@ -185,6 +187,102 @@ function executionBadgeVariant(execution?: string | null): 'ok' | 'danger' | 'wa
   if (execution === 'running' || execution === 'queued') return 'info';
   return 'muted';
 }
+
+interface ProcessMessagesRenderParams {
+  investigationId: string;
+  runKey: string;
+  messages: InvestigationMessage[];
+  filteredTools: Set<string>;
+  fallbackTimestampIso?: string;
+  authToken: string | null;
+}
+
+class InvestigationProcessMessagesDirective extends AsyncDirective {
+  private investigationId = '';
+  private readonly expandedToolMessages = new Set<string>();
+  private readonly expandedToolCards = new Set<string>();
+  private latestParams: ProcessMessagesRenderParams | null = null;
+
+  private readonly isToolMessageExpanded = (messageId: string): boolean =>
+    this.expandedToolMessages.has(messageId);
+
+  private readonly onToggleToolMessageExpanded = (messageId: string): void => {
+    if (this.expandedToolMessages.has(messageId)) this.expandedToolMessages.delete(messageId);
+    else this.expandedToolMessages.add(messageId);
+    this.rerender();
+  };
+
+  private readonly isToolExpanded = (toolCardId: string): boolean =>
+    this.expandedToolCards.has(toolCardId);
+
+  private readonly onToggleToolExpanded = (toolCardId: string): void => {
+    if (this.expandedToolCards.has(toolCardId)) this.expandedToolCards.delete(toolCardId);
+    else this.expandedToolCards.add(toolCardId);
+    this.rerender();
+  };
+
+  private readonly onRequestUpdate = (): void => {
+    this.rerender();
+  };
+
+  private rerender(): void {
+    if (!this.isConnected || !this.latestParams) return;
+    this.setValue(this.renderMessages(this.latestParams));
+  }
+
+  private renderMessages(params: ProcessMessagesRenderParams): TemplateResult {
+    const { runKey, messages, filteredTools, fallbackTimestampIso, authToken } = params;
+    return html`
+      <div class="investigation-messages" aria-label="调查消息">
+        ${messages.length
+          ? messages.flatMap((message, i) =>
+              (messagePartsRenderRows(message, filteredTools) ?? [{ partId: null, message }]).map((row, rowIndex) => {
+                const rowKey = row.partId || message.id || `msg-${runKey}-${i}-${rowIndex}`;
+                return renderMessageGroup(
+                  {
+                    kind: 'group',
+                    role: String(row.message.role ?? 'assistant'),
+                    key: rowKey,
+                    messages: [{ message: row.message, key: rowKey }],
+                    timestamp: messageTimestampMs(row.message, fallbackTimestampIso),
+                    isStreaming: false,
+                  },
+                  {
+                    showReasoning: false,
+                    showToolCalls: true,
+                    autoExpandToolCalls: false,
+                    isToolMessageExpanded: this.isToolMessageExpanded,
+                    onToggleToolMessageExpanded: this.onToggleToolMessageExpanded,
+                    isToolExpanded: this.isToolExpanded,
+                    onToggleToolExpanded: this.onToggleToolExpanded,
+                    onRequestUpdate: this.onRequestUpdate,
+                    assistantAttachmentAuthToken: authToken,
+                  },
+                );
+              }),
+            )
+          : html`<app-empty-state title="暂无过程消息"></app-empty-state>`}
+      </div>
+    `;
+  }
+
+  render(params: ProcessMessagesRenderParams): TemplateResult {
+    if (params.investigationId !== this.investigationId) {
+      this.investigationId = params.investigationId;
+      this.expandedToolMessages.clear();
+      this.expandedToolCards.clear();
+    }
+    this.latestParams = params;
+    return this.renderMessages(params);
+  }
+
+  protected override disconnected(): void {
+    this.expandedToolMessages.clear();
+    this.expandedToolCards.clear();
+  }
+}
+
+const renderInvestigationProcessMessages = directive(InvestigationProcessMessagesDirective);
 
 export function renderInvestigationDetail(controller: InvestigationsController, options: {
   permissions?: Set<string> | null;
@@ -822,15 +920,14 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                 : nothing;
               return html`
                 ${scopedNote}
-                ${missingScopedRun ? html`<app-empty-state title=${`尚未加载第 ${result!.version} 版过程消息`} description=${controller.historyBefore ? `已加载的会话消息中没有此执行轮次的记录，点击「加载更早消息」以定位 Run ${result!.runId}。` : `未在已保留的会话历史中找到 Run ${result!.runId} 的执行消息。`}></app-empty-state>` : html`
-                  <div class="investigation-messages" aria-label="调查消息">
-                    ${filteredMessages.length ? filteredMessages.flatMap((message, i) => (messagePartsRenderRows(message, filteredTools) ?? [{ partId: null, message }]).map(row =>
-                      renderMessageGroup({ kind: 'group', role: String(row.message.role ?? 'assistant'), key: row.partId ?? message.id ?? String(i),
-                        messages: [{ message: row.message, key: row.partId ?? message.id }], timestamp: messageTimestampMs(row.message, result?.result.createdAt ?? detail.createdAt), isStreaming: false },
-                      { showReasoning: false, showToolCalls: true, autoExpandToolCalls: false, assistantAttachmentAuthToken: apiClient.getToken() })))
-                      : html`<app-empty-state title="暂无过程消息"></app-empty-state>`}
-                  </div>
-                `}
+                ${missingScopedRun ? html`<app-empty-state title=${`尚未加载第 ${result!.version} 版过程消息`} description=${controller.historyBefore ? `已加载的会话消息中没有此执行轮次的记录，点击「加载更早消息」以定位 Run ${result!.runId}。` : `未在已保留的会话历史中找到 Run ${result!.runId} 的执行消息。`}></app-empty-state>` : renderInvestigationProcessMessages({
+                  investigationId: detail.id,
+                  runKey: result?.runId ?? 'all',
+                  messages: filteredMessages,
+                  filteredTools,
+                  fallbackTimestampIso: result?.result.createdAt ?? detail.createdAt,
+                  authToken: apiClient.getToken(),
+                })}
               `;
             })()}
           </div>
