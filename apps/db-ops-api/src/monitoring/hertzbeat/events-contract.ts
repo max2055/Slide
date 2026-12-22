@@ -63,8 +63,81 @@ export const HertzBeatInvestigationLaunch = Type.Object({
   id: uuid, investigationId: uuid, requestId: uuid, status: Type.String(),
 }, { ...strict, $id: 'HertzBeatInvestigationLaunch' });
 
+export const hertzBeatIntegrationIncidentKinds = [
+  'upstream_unavailable',
+  'auth_failed',
+  'sync_stale',
+  'sync_incomplete',
+  'warehouse_unavailable',
+] as const;
+export type HertzBeatIntegrationIncidentKind = typeof hertzBeatIntegrationIncidentKinds[number];
+
+export const hertzBeatIntegrationIncidentStatuses = ['active', 'resolved'] as const;
+export type HertzBeatIntegrationIncidentStatus = typeof hertzBeatIntegrationIncidentStatuses[number];
+
+export const hertzBeatIntegrationIncidentStatusFilters = ['active', 'resolved', 'all'] as const;
+export type HertzBeatIntegrationIncidentStatusFilter = typeof hertzBeatIntegrationIncidentStatusFilters[number];
+
+export const hertzBeatIntegrationIncidentSeverities = ['critical', 'warning'] as const;
+export type HertzBeatIntegrationIncidentSeverity = typeof hertzBeatIntegrationIncidentSeverities[number];
+
+export const hertzBeatIntegrationResolutionCodes = [
+  'RECOVERED',
+  'INTEGRATION_DISABLED',
+  'SOURCE_CHANGED',
+] as const;
+export type HertzBeatIntegrationResolutionCode = typeof hertzBeatIntegrationResolutionCodes[number];
+
+const integrationIncidentItemProps = {
+  id,
+  sourceId: Type.String({ minLength: 1, maxLength: 64 }),
+  incidentKind: Type.Union(hertzBeatIntegrationIncidentKinds.map((value) => Type.Literal(value))),
+  status: Type.Union(hertzBeatIntegrationIncidentStatuses.map((value) => Type.Literal(value))),
+  severity: Type.Union(hertzBeatIntegrationIncidentSeverities.map((value) => Type.Literal(value))),
+  reasonCode: Type.String({ minLength: 1, maxLength: 64 }),
+  summary: Type.String({ minLength: 1, maxLength: 255 }),
+  firstSeenAt: id,
+  lastSeenAt: id,
+  resolvedAt: instant,
+  resolutionCode: Type.Union([
+    ...hertzBeatIntegrationResolutionCodes.map((value) => Type.Literal(value)),
+    Type.Null(),
+  ]),
+  occurrenceCount: Type.Integer({ minimum: 1, maximum: 4_294_967_295 }),
+  consecutiveFailures: Type.Integer({ minimum: 1, maximum: 4_294_967_295 }),
+};
+
+export const HertzBeatIntegrationIncidentItem = Type.Object(integrationIncidentItemProps, {
+  ...strict,
+  $id: 'HertzBeatIntegrationIncidentItem',
+});
+
+export const HertzBeatIntegrationIncidentListQuery = Type.Object({
+  status: Type.Optional(Type.Union(hertzBeatIntegrationIncidentStatusFilters.map((value) => Type.Literal(value)))),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+  offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 100_000 })),
+}, { ...strict, $id: 'HertzBeatIntegrationIncidentListQuery' });
+
+export const HertzBeatIntegrationIncidentList = Type.Object({
+  enabled: Type.Boolean(),
+  sourceId: Type.Union([Type.String({ minLength: 1, maxLength: 64 }), Type.Null()]),
+  activeCount: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+  resolvedCount: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+  total: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+  items: Type.Array(Type.Object(integrationIncidentItemProps, strict), { maxItems: 50 }),
+  nextOffset: instant,
+}, { ...strict, $id: 'HertzBeatIntegrationIncidentList' });
+
 export const HertzBeatEventSchemas = {
-  HertzBeatEventListQuery, HertzBeatEventList, HertzBeatEventItem, HertzBeatInvestigationLaunch,
+  HertzBeatEventListQuery,
+  HertzBeatEventList,
+  HertzBeatEventItem,
+  HertzBeatInvestigationLaunch,
+  HertzBeatIntegrationIncidentItem,
+  HertzBeatIntegrationIncidentListQuery,
+  HertzBeatIntegrationIncidentList,
 };
 export type HertzBeatEventItem = Static<typeof HertzBeatEventItem>;
 export type HertzBeatInvestigationLaunch = Static<typeof HertzBeatInvestigationLaunch>;
+export type HertzBeatIntegrationIncidentItem = Static<typeof HertzBeatIntegrationIncidentItem>;
+export type HertzBeatIntegrationIncidentList = Static<typeof HertzBeatIntegrationIncidentList>;

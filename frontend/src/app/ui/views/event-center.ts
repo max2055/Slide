@@ -7,6 +7,7 @@ import { hasSlidePermission } from '../app-settings.ts';
 import '../components/archived-event-detail.js';
 import '../components/hertzbeat-event-list.js';
 import '../components/hertzbeat-delivery-receipts.js';
+import '../components/hertzbeat-integration-incidents.js';
 import { readEventId } from '../controllers/event-investigation-api.js';
 import type { EventListStatus, EventSourceMode } from '../controllers/monitoring-events-api.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
@@ -146,6 +147,12 @@ export class EventCenterPage extends LitElement {
     return hasSlidePermission(permissions, 'alert:view');
   }
 
+  private canViewIncidents(permissions: Set<string>) {
+    return hasSlidePermission(permissions, 'alert:view')
+      || hasSlidePermission(permissions, 'config:view')
+      || hasSlidePermission(permissions, 'admin:*');
+  }
+
   override render() {
     const permissions = this.permissions;
     if (!permissions) return html`<p role="status">正在确认访问权限</p>`;
@@ -155,6 +162,17 @@ export class EventCenterPage extends LitElement {
         : html`<app-empty-state title="无访问权限"></app-empty-state>`;
     }
     const views = EVENT_VIEWS.filter(view => this.canView(view.id, permissions));
+    const canIncidents = this.canViewIncidents(permissions);
+    if (!views.length && canIncidents) {
+      return keyed(`incidents:${this.authorityEpoch}`, html`
+        <hertzbeat-integration-incidents></hertzbeat-integration-incidents>
+      `);
+    }
+    const showIncidentsBanner = canIncidents
+      && this.activeView !== 'notifications'
+      && !this.eventId
+      && !this.alertId
+      && !this.hertzBeatId;
     return html`
       <div class="tabs" role="tablist" aria-label="事件中心">
         ${views.map((view) => html`
@@ -167,6 +185,9 @@ export class EventCenterPage extends LitElement {
           >${view.label}</button>
         `)}
       </div>
+      ${showIncidentsBanner
+        ? keyed(`incidents:${this.authorityEpoch}`, html`<hertzbeat-integration-incidents></hertzbeat-integration-incidents>`)
+        : ''}
       ${this.canView(this.activeView, permissions)
         ? keyed(`${this.authorityEpoch}:${this.activeView}`, this.renderView())
         : html`<app-empty-state title="无访问权限"></app-empty-state>`}
@@ -200,9 +221,9 @@ export class EventCenterPage extends LitElement {
   }
 
   async refreshReadData(): Promise<void> {
-    const target = this.shadowRoot?.querySelector('hertzbeat-event-list, hertzbeat-delivery-receipts') as
-      (Element & { refreshReadData?: () => Promise<void> }) | null;
-    await target?.refreshReadData?.();
+    const targets = [...(this.shadowRoot?.querySelectorAll('hertzbeat-integration-incidents, hertzbeat-event-list, hertzbeat-delivery-receipts') ?? [])] as
+      Array<Element & { refreshReadData?: () => Promise<void> }>;
+    await Promise.all(targets.map((target) => target.refreshReadData?.()));
   }
 
   private renderView() {

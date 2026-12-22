@@ -302,6 +302,9 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
     await openPage(page, '/events', {
       '/api/monitoring/hertzbeat/capabilities': { configured: false, managedInventory: false },
       '/api/monitoring/hertzbeat/events': { enabled: true, upstreamStatus: 'fresh', items: [], nextOffset: null },
+      '/api/monitoring/hertzbeat/integration-incidents': {
+        enabled: true, sourceId: 'hb-main', activeCount: 0, resolvedCount: 0, total: 0, items: [], nextOffset: null,
+      },
       '/api/servers': [{ id: 7, host: 'server-test' }],
     });
     const center = page.locator('event-center-page');
@@ -318,6 +321,115 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
     await expect(aggregateTab).toHaveAttribute('aria-selected', 'true');
     await expect(center.locator('hertzbeat-event-list').getByRole('group', { name: '事件状态筛选', exact: true })).toBeVisible();
   });
+
+  for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
+    test(`#1238 event center renders HertzBeat integration incidents across desktop states at ${width}×${height}`, async ({ page }, info) => {
+      await page.setViewportSize({ width, height });
+      const activeIncident = {
+        id: 201,
+        sourceId: 'hb-prod',
+        incidentKind: 'auth_failed',
+        status: 'active',
+        severity: 'critical',
+        reasonCode: 'HERTZBEAT_AUTH_FAILED',
+        summary: 'HertzBeat 认证失败，请核对监控集成凭据或令牌配置。',
+        firstSeenAt: 1_700_000_000_000,
+        lastSeenAt: 1_700_000_300_000,
+        resolvedAt: null,
+        resolutionCode: null,
+        occurrenceCount: 5,
+        consecutiveFailures: 5,
+      };
+      const resolvedIncident = {
+        id: 200,
+        sourceId: 'hb-prod',
+        incidentKind: 'warehouse_unavailable',
+        status: 'resolved',
+        severity: 'warning',
+        reasonCode: 'HERTZBEAT_WAREHOUSE_UNAVAILABLE',
+        summary: 'HertzBeat 时序仓库状态不可用，历史指标查询可能受影响。',
+        firstSeenAt: 1_699_990_000_000,
+        lastSeenAt: 1_699_990_600_000,
+        resolvedAt: 1_699_991_200_000,
+        resolutionCode: 'RECOVERED',
+        occurrenceCount: 3,
+        consecutiveFailures: 3,
+      };
+      let incidentMode: 'active' | 'empty' | 'error' = 'active';
+      await openPage(page, '/events', {
+        '/api/monitoring/hertzbeat/capabilities': { configured: true, managedInventory: true },
+        '/api/monitoring/hertzbeat/events': { enabled: true, upstreamStatus: 'fresh', items: [], nextOffset: null },
+        '/api/servers': [{ id: 7, host: 'server-test' }],
+      });
+      await page.route('**/api/monitoring/hertzbeat/integration-incidents*', (route) => {
+        if (incidentMode === 'error') {
+          return route.fulfill({ status: 503, json: { error: 'HERTZBEAT_INCIDENT_UNAVAILABLE' } });
+        }
+        const status = new URL(route.request().url()).searchParams.get('status') ?? 'active';
+        if (incidentMode === 'empty') {
+          return route.fulfill({
+            json: {
+              enabled: true,
+              sourceId: 'hb-prod',
+              activeCount: 0,
+              resolvedCount: 1,
+              total: status === 'resolved' ? 1 : 0,
+              items: status === 'resolved' ? [resolvedIncident] : [],
+              nextOffset: null,
+            },
+          });
+        }
+        return route.fulfill({
+          json: {
+            enabled: true,
+            sourceId: 'hb-prod',
+            activeCount: 1,
+            resolvedCount: 1,
+            total: status === 'all' ? 2 : 1,
+            items: status === 'resolved' ? [resolvedIncident] : status === 'all' ? [activeIncident, resolvedIncident] : [activeIncident],
+            nextOffset: null,
+          },
+        });
+      });
+
+      await page.goto('/events?view=active');
+      const panel = page.locator('event-center-page hertzbeat-integration-incidents');
+      await expect(panel.getByRole('heading', { name: '平台集成异常', exact: true })).toBeVisible();
+      await expect(panel.getByText('活跃异常 1 项', { exact: true })).toBeVisible();
+      await expect(panel.getByText('认证失效', { exact: true })).toBeVisible();
+      await expect(panel.getByText('HERTZBEAT_AUTH_FAILED', { exact: true })).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.screenshot({ path: info.outputPath(`incidents-active-${width}x${height}.png`), animations: 'disabled' });
+
+      // Resolved records
+      await panel.getByRole('button', { name: /^已恢复/ }).click();
+      await expect(panel.getByText('时序仓库不可用', { exact: true })).toBeVisible();
+      await expect(panel.getByText('自动恢复', { exact: true })).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      if (width === 1440) {
+        await page.screenshot({ path: info.outputPath(`incidents-resolved-${width}x${height}.png`), animations: 'disabled' });
+      }
+
+      // Empty healthy state
+      incidentMode = 'empty';
+      await panel.getByRole('button', { name: /^活跃异常/ }).click();
+      await expect(panel.getByText('集成正常', { exact: true })).toBeVisible();
+      await expect(panel.getByText('暂无活跃集成异常', { exact: false })).toBeVisible();
+      if (width === 1440) {
+        await page.screenshot({ path: info.outputPath(`incidents-empty-${width}x${height}.png`), animations: 'disabled' });
+      }
+
+      // Error 503 state (honest failure, never claims healthy)
+      incidentMode = 'error';
+      await panel.getByRole('button', { name: '刷新', exact: true }).click();
+      await expect(panel.getByRole('alert')).toContainText('503');
+      await expect(panel.getByText('状态未知', { exact: true })).toBeVisible();
+      await expect(panel.getByText('集成正常', { exact: true })).toHaveCount(0);
+      if (width === 1440) {
+        await page.screenshot({ path: info.outputPath(`incidents-error-${width}x${height}.png`), animations: 'disabled' });
+      }
+    });
+  }
 
   for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     test(`cron task switches and MySQL script fields are keyboard accessible at ${width}×${height}`, async ({ page }, info) => {

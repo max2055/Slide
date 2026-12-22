@@ -507,13 +507,49 @@ function staticCatalog(
   return { groups, revision: computeCatalogRevision(app, groups) };
 }
 
+export type HertzBeatReadFailureKind = 'auth_failed' | 'upstream_unavailable';
+
+function classifyUpstreamReasonCode(reason: string | undefined): string {
+  if (!reason) return 'HERTZBEAT_UPSTREAM_UNAVAILABLE';
+  if (reason === 'HERTZBEAT_ORIGIN_DENIED' || reason === 'HERTZBEAT_ORIGIN_INVALID') {
+    return 'HERTZBEAT_ORIGIN_POLICY_DENIED';
+  }
+  if (reason === 'HERTZBEAT_ORIGIN_DNS_FAILED') {
+    return 'HERTZBEAT_ORIGIN_DNS_FAILED';
+  }
+  if (/^HTTP_5\d\d$/u.test(reason)) return 'HERTZBEAT_UPSTREAM_HTTP_5XX';
+  if (/^HTTP_4\d\d$/u.test(reason)) return 'HERTZBEAT_UPSTREAM_HTTP_4XX';
+  if (
+    reason === 'BODY_UNREADABLE'
+    || reason === 'LOGIN_PAYLOAD_INVALID'
+    || reason.endsWith('_INVALID')
+    || reason.startsWith('UPSTREAM_CODE_')
+  ) {
+    return 'HERTZBEAT_UPSTREAM_RESPONSE_INVALID';
+  }
+  return 'HERTZBEAT_UPSTREAM_UNAVAILABLE';
+}
+
+export class HertzBeatReadError extends Error {
+  constructor(
+    readonly failureKind: HertzBeatReadFailureKind,
+    readonly reasonCode: string,
+  ) {
+    super('HERTZBEAT_READ_UNAVAILABLE');
+    this.name = 'HertzBeatReadError';
+  }
+}
+
 function unwrap<T>(result: HertzBeatResult<T>, onNotFound?: () => void): T {
   if (result.kind === 'found') return result.data;
   if (result.kind === 'not_found') {
     onNotFound?.();
     throw new Error('HERTZBEAT_MONITOR_NOT_FOUND');
   }
-  throw new Error('HERTZBEAT_READ_UNAVAILABLE');
+  if (result.kind === 'auth_failed') {
+    throw new HertzBeatReadError('auth_failed', 'HERTZBEAT_AUTH_FAILED');
+  }
+  throw new HertzBeatReadError('upstream_unavailable', classifyUpstreamReasonCode(result.reason));
 }
 
 export interface DirectHertzBeatReaderOptions {
@@ -1077,7 +1113,11 @@ export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOption
             throw new Error('HERTZBEAT_READ_INVALID');
         }
       } catch (error) {
+        if (error instanceof HertzBeatReadError) throw error;
         if (error instanceof Error && error.message === 'HERTZBEAT_MONITOR_NOT_FOUND') throw error;
+        if (error instanceof Error && error.message === 'HERTZBEAT_RESPONSE_INVALID') {
+          throw new HertzBeatReadError('upstream_unavailable', 'HERTZBEAT_UPSTREAM_RESPONSE_INVALID');
+        }
         throw new Error('HERTZBEAT_READ_UNAVAILABLE');
       }
     },

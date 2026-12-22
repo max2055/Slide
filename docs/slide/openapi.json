@@ -5244,6 +5244,382 @@
         },
         "type": "object"
       },
+      "HertzBeatIntegrationIncidentItem": {
+        "$id": "HertzBeatIntegrationIncidentItem",
+        "additionalProperties": false,
+        "properties": {
+          "consecutiveFailures": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "firstSeenAt": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "id": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "incidentKind": {
+            "anyOf": [
+              {
+                "const": "upstream_unavailable",
+                "type": "string"
+              },
+              {
+                "const": "auth_failed",
+                "type": "string"
+              },
+              {
+                "const": "sync_stale",
+                "type": "string"
+              },
+              {
+                "const": "sync_incomplete",
+                "type": "string"
+              },
+              {
+                "const": "warehouse_unavailable",
+                "type": "string"
+              }
+            ]
+          },
+          "lastSeenAt": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "occurrenceCount": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "reasonCode": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resolutionCode": {
+            "anyOf": [
+              {
+                "const": "RECOVERED",
+                "type": "string"
+              },
+              {
+                "const": "INTEGRATION_DISABLED",
+                "type": "string"
+              },
+              {
+                "const": "SOURCE_CHANGED",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolvedAt": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "const": "critical",
+                "type": "string"
+              },
+              {
+                "const": "warning",
+                "type": "string"
+              }
+            ]
+          },
+          "sourceId": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "const": "active",
+                "type": "string"
+              },
+              {
+                "const": "resolved",
+                "type": "string"
+              }
+            ]
+          },
+          "summary": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "sourceId",
+          "incidentKind",
+          "status",
+          "severity",
+          "reasonCode",
+          "summary",
+          "firstSeenAt",
+          "lastSeenAt",
+          "resolvedAt",
+          "resolutionCode",
+          "occurrenceCount",
+          "consecutiveFailures"
+        ],
+        "type": "object"
+      },
+      "HertzBeatIntegrationIncidentList": {
+        "$id": "HertzBeatIntegrationIncidentList",
+        "additionalProperties": false,
+        "properties": {
+          "activeCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "consecutiveFailures": {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "firstSeenAt": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "id": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "incidentKind": {
+                  "anyOf": [
+                    {
+                      "const": "upstream_unavailable",
+                      "type": "string"
+                    },
+                    {
+                      "const": "auth_failed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "sync_stale",
+                      "type": "string"
+                    },
+                    {
+                      "const": "sync_incomplete",
+                      "type": "string"
+                    },
+                    {
+                      "const": "warehouse_unavailable",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "lastSeenAt": {
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "occurrenceCount": {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "reasonCode": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "resolutionCode": {
+                  "anyOf": [
+                    {
+                      "const": "RECOVERED",
+                      "type": "string"
+                    },
+                    {
+                      "const": "INTEGRATION_DISABLED",
+                      "type": "string"
+                    },
+                    {
+                      "const": "SOURCE_CHANGED",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "resolvedAt": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "severity": {
+                  "anyOf": [
+                    {
+                      "const": "critical",
+                      "type": "string"
+                    },
+                    {
+                      "const": "warning",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "sourceId": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "const": "active",
+                      "type": "string"
+                    },
+                    {
+                      "const": "resolved",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "summary": {
+                  "maxLength": 255,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "sourceId",
+                "incidentKind",
+                "status",
+                "severity",
+                "reasonCode",
+                "summary",
+                "firstSeenAt",
+                "lastSeenAt",
+                "resolvedAt",
+                "resolutionCode",
+                "occurrenceCount",
+                "consecutiveFailures"
+              ],
+              "type": "object"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "nextOffset": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolvedCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sourceId": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "sourceId",
+          "activeCount",
+          "resolvedCount",
+          "total",
+          "items",
+          "nextOffset"
+        ],
+        "type": "object"
+      },
+      "HertzBeatIntegrationIncidentListQuery": {
+        "$id": "HertzBeatIntegrationIncidentListQuery",
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "const": "active",
+                "type": "string"
+              },
+              {
+                "const": "resolved",
+                "type": "string"
+              },
+              {
+                "const": "all",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "HertzBeatInvestigationLaunch": {
         "$id": "HertzBeatInvestigationLaunch",
         "additionalProperties": false,
@@ -32112,6 +32488,76 @@
           },
           "503": {
             "description": "Integration unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/monitoring/hertzbeat/integration-incidents": {
+      "get": {
+        "description": "Read-only deduplicated HertzBeat integration anomaly incidents (upstream unavailability, auth failure, sync lag/incomplete coverage, warehouse unavailability) and their automatic recovery lifecycle. Requires live config:view, alert:view, or admin:*; denies service and resource-bounded actors. Responses carry Cache-Control: private, no-store and contain only allowlisted sanitized reason codes and summaries.",
+        "operationId": "listHertzBeatIntegrationIncidents",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "default": "active",
+              "enum": [
+                "active",
+                "resolved",
+                "all"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HertzBeatIntegrationIncidentList"
+                }
+              }
+            },
+            "description": "Deduplicated HertzBeat integration incidents with active/resolved counts and pagination"
+          },
+          "400": {
+            "description": "Invalid query parameters"
+          },
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Current human config:view, alert:view, or admin:* permission required"
+          },
+          "503": {
+            "description": "Integration incident store unavailable"
           }
         },
         "security": [

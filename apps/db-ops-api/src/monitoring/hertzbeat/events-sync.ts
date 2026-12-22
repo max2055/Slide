@@ -2,8 +2,12 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { alertRuleBindingsService } from './alert-rule-bindings-service.js';
 import { ALLOWED_HERTZBEAT_APP_SET } from './app-profiles.js';
 import type { HertzBeatBinding } from './bindings.js';
-import { isSafeHertzBeatAppName } from './client.js';
+import { isSafeHertzBeatAppName, type HertzBeatResult } from './client.js';
 import type { HertzBeatConfigExecutor } from './config-service.js';
+import type {
+  HertzBeatIntegrationIncidentTracker,
+  SyncLaneOutcome,
+} from './integration-incidents.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import type { Tier2AlertTarget, Tier2AlertTargetInput } from './tier2-alert-resolver.js';
 import type { HertzBeatReader } from './transport.js';
@@ -30,6 +34,8 @@ export interface HertzBeatEventOptions {
     alert: Tier2AlertTargetInput,
     excludedMonitorIds: ReadonlySet<number>,
   ) => Promise<Tier2AlertTarget | null>;
+  probeWarehouse?: (signal?: AbortSignal) => Promise<HertzBeatResult<{ available: boolean }>>;
+  incidentTracker?: HertzBeatIntegrationIncidentTracker;
 }
 export interface HertzBeatEventSyncStatus {
   upstreamStatus: 'fresh' | 'stale' | 'unavailable';
@@ -508,20 +514,45 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
       await persist(lane, cursor, reset(cursor), next, 'complete');
     }
 
+    const laneOutcomes: SyncLaneOutcome[] = [];
     for (const lane of lanes) {
       signal?.throwIfAborted();
       try {
         await pool.execute('INSERT IGNORE INTO hertzbeat_alert_sync (source_id, lane) VALUES (?, ?)', [sourceId, lane]);
         const [[checkpoint]] = await pool.execute<Checkpoint[]>('SELECT * FROM hertzbeat_alert_sync WHERE source_id = ? AND lane = ?', [sourceId, lane]);
         await sweep(lane, checkpoint);
-      } catch {
+        laneOutcomes.push({ lane, ok: true });
+      } catch (error) {
         signal?.throwIfAborted();
+        laneOutcomes.push({ lane, ok: false, error });
         // Checkpoints and the last successful observation survive read failures.
         await pool.execute('UPDATE hertzbeat_alert_sync SET last_failure_ms = ? WHERE source_id = ? AND lane = ?', [now(), sourceId, lane]);
       }
     }
     signal?.throwIfAborted();
-    return readHertzBeatEventStatus(pool, sourceId, now());
+    const observation = await readHertzBeatSyncObservation(pool, sourceId, now());
+    if (options.incidentTracker) {
+      try {
+        await options.incidentTracker.recordSyncTick(pool, {
+          sourceId,
+          sourceKey: options.sourceKey,
+          observedAt: observation.observedAt,
+          lanes: laneOutcomes,
+          observation,
+          probeWarehouse: options.probeWarehouse,
+          signal,
+        });
+      } catch {
+        signal?.throwIfAborted();
+        console.warn('[HertzBeat] HERTZBEAT_INCIDENT_RECORD_FAILED');
+      }
+    }
+    return {
+      upstreamStatus: observation.upstreamStatus,
+      lastSuccessAt: observation.lastSuccessAt,
+      lastCompleteAt: observation.lastCompleteAt,
+      scanStatus: observation.scanStatus,
+    };
   }
   return {
     run(): Promise<HertzBeatEventSyncStatus> {
@@ -529,6 +560,14 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
       return running;
     },
   };
+}
+
+export interface DynamicHertzBeatEventSyncLifecycle {
+  incidentTracker?: HertzBeatIntegrationIncidentTracker;
+  pool?: () => Pool | null;
+  inspectConfigState?: () => Promise<'enabled' | 'disabled' | 'unusable' | 'absent' | 'error'>;
+  readUnusableSourceId?: () => Promise<string | null>;
+  now?: () => number;
 }
 
 /**
@@ -539,6 +578,7 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
 export function createDynamicHertzBeatEventSync(
   resolveOptions: () => Promise<HertzBeatEventOptions | undefined>,
   signal?: AbortSignal,
+  lifecycle?: DynamicHertzBeatEventSyncLifecycle,
 ) {
   let activeSourceKey: string | null = null;
   const tailProgressPage = new Map<EventKind, number>();
@@ -550,6 +590,26 @@ export function createDynamicHertzBeatEventSync(
     if (!resolved) {
       activeSourceKey = null;
       tailProgressPage.clear();
+      if (lifecycle?.incidentTracker && lifecycle.pool) {
+        const pool = lifecycle.pool();
+        if (pool) {
+          try {
+            const configState = lifecycle.inspectConfigState
+              ? await lifecycle.inspectConfigState()
+              : 'disabled';
+            const observedAt = (lifecycle.now ?? Date.now)();
+            if (configState === 'disabled' || configState === 'absent') {
+              await lifecycle.incidentTracker.reconcileLifecycle(pool, { kind: 'disabled' }, observedAt);
+            } else if (configState === 'unusable') {
+              const sourceId = (await lifecycle.readUnusableSourceId?.()) ?? 'default';
+              await lifecycle.incidentTracker.reconcileLifecycle(pool, { kind: 'unusable', sourceId }, observedAt);
+            }
+          } catch {
+            signal?.throwIfAborted();
+            console.warn('[HertzBeat] HERTZBEAT_INCIDENT_LIFECYCLE_FAILED');
+          }
+        }
+      }
       return null;
     }
     const nextKey = resolved.sourceKey ?? resolved.sourceId;
@@ -563,6 +623,7 @@ export function createDynamicHertzBeatEventSync(
       ...resolved,
       signal: resolved.signal ?? signal,
       tailProgressPage,
+      incidentTracker: resolved.incidentTracker ?? lifecycle?.incidentTracker,
     });
     return sync.run();
   }

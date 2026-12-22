@@ -4,7 +4,69 @@ import { workspaceReturnTo } from '../workbench-routing.ts';
 import { eventDetailUrl, eventDisplayTitle, eventStatusLabels, readEventId, type QueueEvent } from './event-investigation-api.js';
 
 export const hertzBeatEventsPath = '/api/monitoring/hertzbeat/events';
+export const hertzBeatIntegrationIncidentsPath = '/api/monitoring/hertzbeat/integration-incidents';
 export type EventKind = 'alert' | 'group';
+export type IntegrationIncidentKind =
+  | 'upstream_unavailable'
+  | 'auth_failed'
+  | 'sync_stale'
+  | 'sync_incomplete'
+  | 'warehouse_unavailable';
+export type IntegrationIncidentStatus = 'active' | 'resolved';
+export type IntegrationIncidentStatusFilter = 'active' | 'resolved' | 'all';
+export type IntegrationIncidentSeverity = 'critical' | 'warning';
+export type IntegrationResolutionCode = 'RECOVERED' | 'INTEGRATION_DISABLED' | 'SOURCE_CHANGED';
+
+export interface HertzBeatIntegrationIncident {
+  id: number;
+  sourceId: string;
+  incidentKind: IntegrationIncidentKind;
+  status: IntegrationIncidentStatus;
+  severity: IntegrationIncidentSeverity;
+  reasonCode: string;
+  summary: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  resolvedAt: number | null;
+  resolutionCode: IntegrationResolutionCode | null;
+  occurrenceCount: number;
+  consecutiveFailures: number;
+}
+
+export interface HertzBeatIntegrationIncidentPage {
+  enabled: boolean;
+  sourceId: string | null;
+  activeCount: number;
+  resolvedCount: number;
+  total: number;
+  items: HertzBeatIntegrationIncident[];
+  nextOffset: number | null;
+}
+
+export const integrationIncidentKindLabels: Record<IntegrationIncidentKind, string> = {
+  auth_failed: '认证失效',
+  upstream_unavailable: '读取入口不可用',
+  sync_stale: '告警同步滞后',
+  sync_incomplete: '分页扫描未完整',
+  warehouse_unavailable: '时序仓库不可用',
+};
+
+export const integrationResolutionLabels: Record<IntegrationResolutionCode, string> = {
+  RECOVERED: '自动恢复',
+  INTEGRATION_DISABLED: '集成已停用',
+  SOURCE_CHANGED: '数据源已切换',
+};
+
+export class IntegrationIncidentReadError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly accessDenied: boolean,
+  ) {
+    super(message);
+    this.name = 'IntegrationIncidentReadError';
+  }
+}
 export type AlertListStatus = 'open' | 'resolved';
 export type EventListStatus = AlertListStatus | 'other';
 export type EventSourceMode = 'hertzbeat' | 'archive';
@@ -195,6 +257,68 @@ export async function readHertzBeatEventPage(options: Omit<FeedOptions, 'kind'> 
 
 function validTotal(total: unknown): total is number {
   return typeof total === 'number' && Number.isSafeInteger(total) && total >= 0;
+}
+
+function validPositiveCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function validIntegrationIncident(raw: unknown): raw is HertzBeatIntegrationIncident {
+  if (!raw || typeof raw !== 'object') return false;
+  const item = raw as HertzBeatIntegrationIncident;
+  return Boolean(readEventId(item.id))
+    && typeof item.sourceId === 'string' && item.sourceId.length > 0
+    && Object.hasOwn(integrationIncidentKindLabels, item.incidentKind)
+    && (item.status === 'active' || item.status === 'resolved')
+    && (item.severity === 'critical' || item.severity === 'warning')
+    && typeof item.reasonCode === 'string' && item.reasonCode.length > 0
+    && typeof item.summary === 'string' && item.summary.length > 0
+    && validPositiveCount(item.firstSeenAt)
+    && validPositiveCount(item.lastSeenAt)
+    && (item.resolvedAt === null || validPositiveCount(item.resolvedAt))
+    && (item.resolutionCode === null || Object.hasOwn(integrationResolutionLabels, item.resolutionCode))
+    && validPositiveCount(item.occurrenceCount)
+    && validPositiveCount(item.consecutiveFailures);
+}
+
+export async function readHertzBeatIntegrationIncidents(
+  status: IntegrationIncidentStatusFilter,
+  limit: number,
+  offset: number,
+  signal: AbortSignal,
+): Promise<HertzBeatIntegrationIncidentPage> {
+  const query = new URLSearchParams({
+    status,
+    limit: String(limit),
+    offset: String(offset),
+  });
+  const response = await authFetch(`${hertzBeatIntegrationIncidentsPath}?${query}`, { signal, cache: 'no-store' });
+  if (response.status === 401 || response.status === 403) {
+    throw new IntegrationIncidentReadError(response.status, '无权读取平台集成异常或访问权限已变更。', true);
+  }
+  if (!response.ok) {
+    throw new IntegrationIncidentReadError(response.status, `平台集成异常读取失败（${response.status}）。`, false);
+  }
+  let page: HertzBeatIntegrationIncidentPage;
+  try {
+    page = await response.json() as HertzBeatIntegrationIncidentPage;
+  } catch {
+    throw new IntegrationIncidentReadError(response.status, '平台集成异常响应格式无效。', false);
+  }
+  if (
+    !page
+    || typeof page.enabled !== 'boolean'
+    || (page.sourceId !== null && typeof page.sourceId !== 'string')
+    || !validTotal(page.activeCount)
+    || !validTotal(page.resolvedCount)
+    || !validTotal(page.total)
+    || !Array.isArray(page.items)
+    || (page.nextOffset !== null && !validTotal(page.nextOffset))
+    || !page.items.every(validIntegrationIncident)
+  ) {
+    throw new IntegrationIncidentReadError(response.status, '平台集成异常响应格式无效。', false);
+  }
+  return page;
 }
 
 async function readSlidePage({ kind, status, window, source }: FeedOptions, limit: number, offset: number, signal: AbortSignal) {

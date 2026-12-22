@@ -29,7 +29,11 @@ import {
   HertzBeatTier2SummarySchema,
   Tier2MonitorItemSchema,
 } from '../monitoring/hertzbeat/contract.js';
-import { hertzBeatAlertListStatuses, HertzBeatEventSchemas } from '../monitoring/hertzbeat/events-contract.js';
+import {
+  hertzBeatAlertListStatuses,
+  hertzBeatIntegrationIncidentStatusFilters,
+  HertzBeatEventSchemas,
+} from '../monitoring/hertzbeat/events-contract.js';
 
 const DatabaseLogAvailability = Type.Object({
   hasHistory: Type.Boolean(),
@@ -143,6 +147,22 @@ export function buildOpenApiDocument() {
         operationId: 'openHertzBeatInvestigation', security: [{ bearerAuth: [] }], parameters: eventParams,
         responses: { '202': { description: 'Accepted or already linked authorized investigation', content: schemaContent(HertzBeatEventSchemas.HertzBeatInvestigationLaunch) },
           '409': { description: 'The event evidence changed during admission' }, ...hertzBeatAccessErrors },
+      } },
+      '/api/monitoring/hertzbeat/integration-incidents': { get: {
+        operationId: 'listHertzBeatIntegrationIncidents', security: [{ bearerAuth: [] }],
+        description: 'Read-only deduplicated HertzBeat integration anomaly incidents (upstream unavailability, auth failure, sync lag/incomplete coverage, warehouse unavailability) and their automatic recovery lifecycle. Requires live config:view, alert:view, or admin:*; denies service and resource-bounded actors. Responses carry Cache-Control: private, no-store and contain only allowlisted sanitized reason codes and summaries.',
+        parameters: [
+          { name: 'status', in: 'query', schema: { type: 'string', enum: hertzBeatIntegrationIncidentStatusFilters, default: 'active' } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 20 } },
+          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, maximum: 100000, default: 0 } },
+        ],
+        responses: {
+          '200': { description: 'Deduplicated HertzBeat integration incidents with active/resolved counts and pagination', content: schemaContent(HertzBeatEventSchemas.HertzBeatIntegrationIncidentList) },
+          '400': { description: 'Invalid query parameters' },
+          '401': { description: 'Authentication required or session revoked' },
+          '403': { description: 'Current human config:view, alert:view, or admin:* permission required' },
+          '503': { description: 'Integration incident store unavailable' },
+        },
       } },
       '/api/monitoring/hertzbeat/tier2/summary': { get: {
         operationId: 'getHertzBeatTier2Summary', security: [{ bearerAuth: [] }],
