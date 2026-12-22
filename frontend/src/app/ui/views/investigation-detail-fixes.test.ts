@@ -941,4 +941,60 @@ describe('investigation-detail audit fixes', () => {
       .find(btn => btn.textContent?.includes('提交新一轮分析'))!;
     expect(unlockedBtn.disabled).toBe(false);
   });
+
+  it('preserves fail-closed warning banner, ledger link, and submit lock for cancelled-retry orphan running state when activeRequestId is null (#1257)', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const orphanController = makeController({
+      snapshot: {
+        investigationId: 'inv-1',
+        watermark: 2,
+        documents: [],
+        metadata: { version: 3, lifecycle: 'open', problemStatus: 'unconfirmed' },
+        runs: [{ requestId: '66666666-6666-4666-8666-666666666666', runId: 'run-orphan-1', state: 'running', resolution: 'known' }],
+        projection: { runs: {}, documents: [] },
+        evidenceIds: [],
+        truncated: false,
+        nextBefore: null,
+      },
+    });
+    orphanController.detail.activeRequestId = null;
+    orphanController.detail.derivedRunState = 'running';
+    orphanController.detail.lastRequestReconciliation = {
+      requestId: '66666666-6666-4666-8666-666666666666',
+      runId: 'run-orphan-1',
+      state: 'running',
+      resolution: 'outcome_unknown',
+      pendingOperationId: 'prov-orphan-1',
+      usageStatus: 'unavailable',
+      knownUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      reasonCode: null,
+    };
+
+    render(renderInvestigationDetail(orphanController, {
+      permissions: new Set(['*']),
+      draft: '尝试在取消重试孤儿态继续提交',
+      onDraft: () => {},
+      onContinue: () => {},
+      onEvidence: () => {},
+      detailTab: 'notes',
+    }), container);
+
+    expect(container.querySelector('[aria-label="运行中进度"]')).toBeNull();
+    expect(container.textContent).toContain('上一次模型请求回执状态未知，系统已锁定继续提交（不会自动重放以免重复扣费）。');
+    expect(container.textContent).toContain('66666666-6666-4666-8666-666666666666');
+    expect(container.textContent).toContain('prov-orphan-1');
+    expect(container.textContent).toContain('存在未决模型请求回执');
+    const usageLink = container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/usage?requestId="]');
+    expect(usageLink?.getAttribute('href')).toContain('66666666-6666-4666-8666-666666666666');
+
+    const startBtn = [...container.querySelectorAll<HTMLButtonElement>('.inv-hero-actions button')]
+      .find(btn => btn.textContent?.trim() === '开始分析')!;
+    expect(startBtn).toBeTruthy();
+    expect(startBtn.disabled).toBe(true);
+
+    const submitBtn = [...container.querySelectorAll<HTMLButtonElement>('.inv-continue-actions button')]
+      .find(btn => btn.textContent?.includes('提交新一轮分析'))!;
+    expect(submitBtn).toBeTruthy();
+    expect(submitBtn.disabled).toBe(true);
+  });
 });

@@ -66,6 +66,7 @@ export interface LastRequestReconciliation {
 export function buildLastRequestReconciliation(
   requestId: string,
   ar: { id: unknown; state: unknown; result_json: unknown },
+  options: { activeRequestId?: string | null } = {},
 ): LastRequestReconciliation {
   const decoded = typeof ar.result_json === 'string' ? JSON.parse(ar.result_json) : ar.result_json;
   const exec = decoded?.investigationExecution;
@@ -75,7 +76,8 @@ export function buildLastRequestReconciliation(
   const usageStatus: 'available' | 'partial' | 'unavailable' = exec && !exec.usageUnknown && !pending
     ? 'available' : hasSubtotal ? 'partial' : 'unavailable';
   const state = String(ar.state);
-  const isActiveRun = state === 'running' || state === 'queued';
+  const isActivePointer = Boolean(options.activeRequestId && requestId && options.activeRequestId === requestId);
+  const isActiveRun = isActivePointer && (state === 'running' || state === 'queued');
   const explicitResolution = typeof decoded?.resolution?.kind === 'string' ? decoded.resolution.kind : null;
   const reasonCode = decoded?.resolution?.reasonCode ?? exec?.terminal?.reasonCode ?? null;
   const unknownTerminalReason = state === 'partial' && typeof reasonCode === 'string' && /UNKNOWN/.test(reasonCode);
@@ -226,7 +228,9 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
         );
         const ar = runRows[0];
         if (ar) {
-          lastRequestReconciliation = buildLastRequestReconciliation(targetRequestId, ar);
+          lastRequestReconciliation = buildLastRequestReconciliation(targetRequestId, ar, {
+            activeRequestId: record.activeRequestId,
+          });
         }
       }
     }

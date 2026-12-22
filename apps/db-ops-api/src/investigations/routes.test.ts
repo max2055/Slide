@@ -497,8 +497,68 @@ describe('GET /api/investigations/:id lastRequestReconciliation (#1257)', () => 
           tools: { tc1: { status: 'running' } },
         },
       },
-    });
+    }, { activeRequestId: reqId });
     expect(queuedRec.resolution).toBeNull();
+
+    const defaultFailClosedRec = buildLastRequestReconciliation(reqId, {
+      id: 'run-queued-1',
+      state: 'running',
+      result_json: {
+        investigationExecution: {
+          usageUnknown: false,
+          provider: { id: 'prov-q', status: 'sent' },
+          tools: {},
+        },
+      },
+    });
+    expect(defaultFailClosedRec.resolution).toBe('outcome_unknown');
+  });
+
+  it('returns fail-closed outcome_unknown for cancelled-retry orphan running run when activeRequestId is null (#1257)', async () => {
+    const reqId = '66666666-6666-4666-8666-666666666666';
+    const { response } = await readDetail({
+      activeRequestId: null,
+      runs: [{ requestId: reqId, runId: 'run-orphan-1', state: 'running', resolution: 'known' }],
+      agentRunsByKey: {
+        [`investigation:${reqId}`]: {
+          id: 'run-orphan-1',
+          state: 'running',
+          result_json: {
+            investigationExecution: {
+              usageUnknown: false,
+              provider: { id: 'prov-orphan', sourceRequestId: 'src-orphan-1', status: 'sent' },
+              usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+              tools: {},
+            },
+          },
+        },
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body.activeRequestId).toBeNull();
+    expect(body.derivedRunState).toBe('running');
+    expect(body.lastRequestReconciliation).toMatchObject({
+      requestId: reqId,
+      runId: 'run-orphan-1',
+      state: 'running',
+      resolution: 'outcome_unknown',
+      pendingOperationId: 'src-orphan-1',
+      usageStatus: 'unavailable',
+    });
+
+    const mismatchedPointer = buildLastRequestReconciliation(reqId, {
+      id: 'run-orphan-1',
+      state: 'running',
+      result_json: {
+        investigationExecution: {
+          usageUnknown: false,
+          provider: { id: 'prov-orphan', status: 'sent' },
+          tools: {},
+        },
+      },
+    }, { activeRequestId: '77777777-7777-4777-8777-777777777777' });
+    expect(mismatchedPointer.resolution).toBe('outcome_unknown');
   });
 
   it('targets activeRequestId on queued follow-up without leaking prior run reconciliation', async () => {

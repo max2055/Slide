@@ -398,9 +398,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const reconciliation = detail.lastRequestReconciliation;
   const canViewGovernanceUsage = hasSlidePermission(options.permissions ?? null, 'ai:view')
     && hasSlidePermission(options.permissions ?? null, 'config:manage');
-  const activeExecution = execution === 'running'
-    || execution === 'queued'
-    || (active && (!execution || reconciliation?.state === 'running' || reconciliation?.state === 'queued'));
+  const activeExecution = active && (execution === 'running' || execution === 'queued' || !execution);
   const unknownBlocker = execution === 'unknown'
     || (!activeExecution && reconciliation?.resolution === 'outcome_unknown');
   const showReconciliationBanner = unknownBlocker
