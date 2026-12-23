@@ -15,7 +15,7 @@ const root = resolve(import.meta.dirname, '../..');
 const output = resolve(process.env.T12_OUTPUT_DIR ?? resolve(root, '.qualification/t12'));
 const args = process.argv.slice(2);
 assert(args.length === 0 || (args.length === 1 && args[0] === '--standard'), 'Expected no option or --standard');
-const capacityMode = args[0] === '--standard' && process.env.CI_SCOPE_BASELINE !== '1' ? 'standard' : 'full';
+const capacityMode = args[0] === '--standard' ? 'standard' : 'full';
 const capacityCheck = '10000 investigations / 100000 events capacity and list latency';
 const report: any = { schemaVersion: 2, scopeVersion: 'v1.2.31', startedAt: new Date().toISOString(),
   sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
@@ -212,7 +212,7 @@ try {
       unknownUsageCount: runs.filter((r: any) => r.billingState === 'unknown' && !r.usageSnapshot).length };
   });
 
-  if (process.env.CI_SCOPE_BASELINE !== '1') await check('authenticated pagination counts only visible investigations and rechecks resource access', async () => {
+  await check('authenticated pagination counts only visible investigations and rechecks resource access', async () => {
     const { owner, viewer, bridge, pool, apiUrl, token } = env!;
     const title = `T12 pagination ${randomUUID()}`;
     const ids: string[] = [];

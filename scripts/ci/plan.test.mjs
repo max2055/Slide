@@ -18,7 +18,7 @@ test('main, nightly and manual candidates retain every qualification', () => {
 test('documentation keeps basic checks without heavy qualification', () => {
   const plan = planChecks('pull_request', ['docs/guide.md', 'README.md', 'AGENTS.md']);
   assert.deepEqual(selected(plan), []);
-  for (const job of ['backend', 'frontend', 'agent-core', 'sandbox-controller']) assert.equal(requiredJobs(plan)[job], false, job);
+  for (const job of ['backend', 'frontend', 'frontend-early', 'browser', 'browser-audit-early']) assert.equal(requiredJobs(plan)[job], false, job);
   assert.equal(requiredJobs(plan).security, true);
 });
 
@@ -124,61 +124,29 @@ test('the gate accepts only intentional skips and successful selected checks', (
   }
 });
 
-test('packed Agent Core and controller checks require the combined security job to succeed', () => {
-  const plan = { ...planChecks('push'), packedCode: true };
+test('combined security job gates Agent Core and controller checks on code runs', () => {
+  const plan = planChecks('push');
   const needs = results(plan);
-  assert.equal(needs['agent-core'].result, 'skipped');
-  assert.equal(needs['sandbox-controller'].result, 'skipped');
+  assert.equal(requiredJobs(plan).security, true);
   assert.doesNotThrow(() => validateResults(plan, needs));
   assert.throws(() => validateResults(plan, { ...needs, security: { result: 'failure' } }), /security: expected success/);
-  assert.throws(() => validateResults({ ...plan, packedCode: false }, needs), /agent-core: expected success/);
 });
 
-test('API priority keeps exactly one browser qualification required for each full schedule', () => {
-  const schedules = [
-    { prioritizeApi: false, latencyFast: false, selected: 'browser-qualification-baseline' },
-    { prioritizeApi: true, latencyFast: false, selected: 'browser-qualification' },
-    { prioritizeApi: true, latencyFast: true, selected: 'browser-qualification-early' },
-  ];
-  for (const { prioritizeApi, latencyFast, selected } of schedules) {
-    const plan = { ...planChecks('workflow_dispatch'), prioritizeApi, latencyFast };
-    const needs = results(plan);
-    assert.equal(needs[selected].result, 'success');
-    for (const { selected: unselected } of schedules.filter(schedule => schedule.selected !== selected)) {
-      assert.equal(needs[unselected].result, 'skipped');
-      assert.throws(() => validateResults(plan, { ...needs, [unselected]: { result: 'success' } }), /browser-qualification/);
-    }
-    assert.doesNotThrow(() => validateResults(plan, needs));
-    assert.equal(needs['rootless-sandbox-qualification'].result, 'success');
-    assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'failure' } }), /browser-qualification/);
-    assert.throws(() => validateResults(plan, { ...needs, [selected]: { result: 'skipped' } }), /browser-qualification/);
-    assert.throws(() => validateResults(plan, { ...needs, 'rootless-sandbox-qualification': { result: 'failure' } }), /rootless-sandbox-qualification/);
-  }
-  const frontend = { ...planChecks('pull_request', ['frontend/src/app.ts']), prioritizeApi: true };
-  assert.equal(results(frontend)['browser-qualification'].result, 'success');
-  assert.equal(results(frontend)['rootless-sandbox-qualification'].result, 'skipped');
-  assert.throws(() => requiredJobs({ ...frontend, prioritizeApi: 'true' }), /Invalid priority/);
-  assert.throws(() => requiredJobs({ ...frontend, prioritizeApi: false, latencyFast: true }), /Invalid CI latency schedule/);
-});
-
-test('first-wave API execution is required instead of the planned matrix for full latency runs', () => {
-  const plan = { ...planChecks('push'), prioritizeApi: true, latencyFast: true, apiEarly: true };
-  const needs = results(plan);
-  assert.equal(needs['investigation-api-early'].result, 'success');
-  assert.equal(needs['investigation-api-qualification'].result, 'skipped');
-  assert.doesNotThrow(() => validateResults(plan, needs));
-  assert.throws(() => validateResults(plan, { ...needs, 'investigation-api-early': { result: 'failure' } }), /investigation-api-early/);
-  assert.throws(() => requiredJobs({ ...plan, latencyFast: false }), /Invalid first-wave/);
-});
-
-test('first-wave frontend and browsers replace their planned jobs without removing a release requirement', () => {
-  const full = { ...planChecks('workflow_dispatch'), prioritizeApi: true, latencyFast: true, apiEarly: true };
+test('first-wave execution replaces planned jobs on non-PR runs without dropping any gate', () => {
+  const full = planChecks('workflow_dispatch');
   for (const firstWave of [false, true]) {
-    const plan = { ...full, fixtureReuse: firstWave, firstWave };
+    const plan = { ...full, firstWave };
     const needs = results(plan);
-    assert.doesNotThrow(() => validateResults(plan, needs, false));
-    for (const pair of [['frontend', 'frontend-early'], ['browser', 'browser-audit-early'],
-      ['investigation-workspace-qualification', 'investigation-workspace-early']]) {
+    assert.doesNotThrow(() => validateResults(plan, needs));
+    assert.equal(needs.browser.result, 'success');
+    assert.equal(needs['browser-qualification-early'].result, 'success');
+    assert.equal(needs['browser-audit-early'].result, firstWave ? 'success' : 'skipped');
+    assert.equal(needs['browser-runtime-upgrade'].result, firstWave ? 'success' : 'skipped');
+    for (const pair of [
+      ['frontend', 'frontend-early'],
+      ['investigation-workspace-qualification', 'investigation-workspace-early'],
+      ['investigation-api-qualification', 'investigation-api-early'],
+    ]) {
       const [selected, skipped] = firstWave ? pair.slice().reverse() : pair;
       assert.equal(needs[selected].result, 'success');
       assert.equal(needs[skipped].result, 'skipped');
@@ -186,64 +154,30 @@ test('first-wave frontend and browsers replace their planned jobs without removi
       assert.throws(() => validateResults(plan, { ...needs, [skipped]: { result: 'success' } }, false), /expected skipped/);
     }
   }
-  assert.throws(() => requiredJobs({ ...full, firstWave: true }), /Invalid first-wave frontend/);
+  assert.throws(() => requiredJobs({ ...planChecks('pull_request', ['frontend/src/app.ts']), firstWave: true }), /Invalid first-wave schedule/);
 });
 
-test('schema and browser setup comparison preserves the full first-wave gate selection', () => {
-  const measure = (enabled, reuse = true) => {
-    const output = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], {
-      env: {
-        ...process.env, GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '',
-        CI_PACK_CODE: 'true', CI_PRIORITIZE_API: 'true', CI_LATENCY_FAST: 'true',
-        CI_FIXTURE_REUSE: String(reuse), CI_SCHEMA_EFFICIENCY: String(enabled),
-      },
-      encoding: 'utf8',
-    });
-    return JSON.parse(output.split('\n').find(line => line.startsWith('selection=')).slice('selection='.length));
-  };
-  const baseline = measure(false);
-  const optimized = measure(true);
-  assert.equal(baseline.schemaEfficiency, false);
-  assert.equal(optimized.schemaEfficiency, true);
-  assert.equal(optimized.firstWave, true);
-  assert.deepEqual(requiredJobs(optimized), requiredJobs(baseline));
-  assert.doesNotThrow(() => validateResults(optimized, results(optimized)));
-  for (const job of ['browser-edge-qualification', 'investigation-workspace-early', 'recovery-qualification']) {
-    assert.throws(() => validateResults(optimized, { ...results(optimized), [job]: { result: 'skipped' } }), /expected success/);
+test('CLI selects full first-wave schedule for workflow_dispatch and preserves every release gate', () => {
+  const output = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], {
+    env: {
+      GITHUB_EVENT_NAME: 'workflow_dispatch',
+      GITHUB_REF: 'refs/heads/candidate',
+    },
+    encoding: 'utf8',
+  });
+  const plan = JSON.parse(output.split('\n')[0].slice('selection='.length));
+  for (const key of ['firstWave', 'rolloutCapacity', 'reuseApiQualification', 'artifact']) {
+    assert.equal(plan[key], true, key);
   }
-  assert.equal(measure(true, false).schemaEfficiency, false);
-  assert.throws(() => requiredJobs({ ...optimized, fixtureReuse: false }), /Invalid CI schema and browser setup/);
-});
-
-test('full release schedules keep every gate when runtime and the short Audit leg trade places', () => {
-  const measure = early => {
-    const output = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], {
-      env: {
-        GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/candidate',
-        CI_PACK_CODE: 'true', CI_PRIORITIZE_API: 'true', CI_LATENCY_FAST: 'true',
-        CI_FIXTURE_REUSE: 'true', CI_SCHEMA_EFFICIENCY: 'true', CI_RUNTIME_UPGRADE_EARLY: String(early),
-      },
-      encoding: 'utf8',
-    });
-    return JSON.parse(output.split('\n')[0].slice('selection='.length));
-  };
-  const baseline = measure(false);
-  const optimized = measure(true);
-  assert.equal(baseline.runtimeUpgradeEarly, false);
-  assert.deepEqual(optimized, { ...baseline, runtimeUpgradeEarly: true });
-  for (const key of ['firstWave', 'rolloutCapacity', 'reuseApiQualification', 'artifact']) assert.equal(optimized[key], true, key);
-  const expected = requiredJobs(baseline);
-  assert.equal(expected.browser, false);
-  assert.equal(expected['browser-runtime-upgrade'], false);
-  assert.deepEqual(requiredJobs(optimized), { ...expected, browser: true, 'browser-runtime-upgrade': true });
-  for (const job of ['browser-runtime-upgrade', 'browser', 'browser-audit-early', 'browser-qualification-early']) {
+  const jobs = requiredJobs(plan);
+  for (const job of ['browser-runtime-upgrade', 'browser', 'browser-audit-early', 'browser-qualification-early', 'browser-edge-qualification', 'investigation-workspace-early', 'investigation-api-early', 'recovery-qualification']) {
+    assert.equal(jobs[job], true, job);
     for (const includeRelease of [true, false]) {
       for (const result of ['skipped', 'failure', 'cancelled']) {
-        assert.throws(() => validateResults(optimized, { ...results(optimized), [job]: { result } }, includeRelease), /expected success/);
+        assert.throws(() => validateResults(plan, { ...results(plan), [job]: { result } }, includeRelease), /expected success/);
       }
     }
   }
-  assert.throws(() => requiredJobs({ ...optimized, firstWave: false }), /Invalid first-wave runtime/);
 });
 
 test('the gate rejects a skipped recovery qualification the selector requires', () => {
@@ -325,7 +259,7 @@ test('only a declaration-only chat stylesheet PR selects the three desktop brows
     writeFileSync(resolve(cwd, css), original);
     git('add', '.'); git('commit', '-qm', 'base');
     const base = git('rev-parse', 'HEAD');
-    function select(content, { baseline = false, extra } = {}) {
+    function select(content, { extra } = {}) {
       git('reset', '--hard', base);
       writeFileSync(resolve(cwd, css), content);
       if (extra) writeFileSync(resolve(cwd, extra), '');
@@ -334,7 +268,7 @@ test('only a declaration-only chat stylesheet PR selects the three desktop brows
       writeFileSync(event, JSON.stringify({ pull_request: { base: { sha: base }, head: { sha: git('rev-parse', 'HEAD') } } }));
       const out = execFileSync(process.execPath, [resolve('scripts/ci/plan.mjs')], { cwd, encoding: 'utf8',
         env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_EVENT_PATH: event,
-          GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '', CI_SCOPE_BASELINE: baseline ? '1' : '', CI_PACK_CODE: 'true' } });
+          GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '' } });
       return JSON.parse(out.split('\n')[0].slice('selection='.length));
     }
     const change = original.replace('1.5', '1.6');
@@ -343,7 +277,7 @@ test('only a declaration-only chat stylesheet PR selects the three desktop brows
     assert.deepEqual(Object.entries(requiredJobs(page)).filter(([, enabled]) => enabled).map(([job]) => job), ['frontend', 'security']);
     assert.doesNotThrow(() => validateResults(page, results(page)));
     assert.throws(() => validateResults(page, { ...results(page), frontend: { result: 'skipped' } }), /frontend/);
-    for (const plan of [select(change, { baseline: true }), select(change.replace('.chat-text', 'body')), select(change.replace('}', '  display: none;\n}')),
+    for (const plan of [select(change.replace('.chat-text', 'body')), select(change.replace('}', '  display: none;\n}')),
       select(original + '@import "layout.css";\n'), select(change, { extra: 'pnpm-lock.yaml' })]) {
       assert.ok(!plan.pageStyleOnly);
       assert.equal(plan.browser, true);

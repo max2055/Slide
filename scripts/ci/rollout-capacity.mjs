@@ -25,8 +25,8 @@ function isPresentationOrDocumentation(path) {
     ['AGENTS.md', 'README.md', 'CLAUDE.md', 'LICENSE'].includes(path);
 }
 
-export function requiresRolloutCapacity({ eventName, paths, baseline = false, releaseCandidate = false, benchmark = false, ref = '' } = {}) {
-  if (baseline || releaseCandidate || typeof ref !== 'string' || ref.startsWith('refs/tags/')) return true;
+export function requiresRolloutCapacity({ eventName, paths, releaseCandidate = false, benchmark = false, ref = '' } = {}) {
+  if (releaseCandidate || typeof ref !== 'string' || ref.startsWith('refs/tags/')) return true;
   if (eventName === 'workflow_dispatch') return benchmark !== true;
   if (eventName !== 'pull_request' && eventName !== 'push') return true;
   if (!Array.isArray(paths) || paths.length === 0) return true;

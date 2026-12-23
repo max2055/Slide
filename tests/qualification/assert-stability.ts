@@ -115,7 +115,7 @@ try {
   }));
 
   if (!baseline) {
-    if (process.argv.includes('--reuse-api-bounded-queue') && process.env.CI_SCOPE_BASELINE !== '1') {
+    if (process.argv.includes('--reuse-api-bounded-queue')) {
       console.log('Full API qualification owns the bounded queue fixture');
     } else {
       await qualifyBoundedQueue(pool);

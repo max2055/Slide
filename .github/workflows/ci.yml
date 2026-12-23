@@ -1,5 +1,5 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.baseline == true && 'baseline' || inputs.fixture_baseline == true && 'fixture baseline' || inputs.api_schedule_baseline == true && 'API schedule baseline' || inputs.latency_baseline == true && 'latency baseline' || inputs.fixture_reuse_baseline == true && 'fixture reuse baseline' || inputs.schema_efficiency_baseline == true && 'schema and browser baseline' || inputs.runner_schedule_baseline == true && 'runner schedule baseline' || inputs.scope_profile == 'previous' && 'scope baseline' || inputs.scope_profile == 'routine' && 'routine scope' || inputs.scope_profile == 'layout' && 'layout matrix' || 'optimized') || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI ({0})', inputs.scope_profile == 'routine' && 'routine scope' || inputs.scope_profile == 'layout' && 'layout matrix' || 'release') || '' }}
 
 on:
   pull_request:
@@ -8,44 +8,15 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      baseline:
-        description: Run the original scheduling on this same commit for comparison
-        type: boolean
-        default: false
-      fixture_baseline:
-        description: Use the previous fixtures and browser shard weights
-        type: boolean
-        default: false
-      api_schedule_baseline:
-        description: Use the previous API queue and image preparation schedule
-        type: boolean
-        default: false
-      latency_baseline:
-        description: Use the pre-latency schedule on this same commit for comparison
-        type: boolean
-        default: false
-      fixture_reuse_baseline:
-        description: Use the prior ten-leg schedule and fixtures on this commit for comparison
-        type: boolean
-        default: false
-      schema_efficiency_baseline:
-        description: Use the previous schema, Edge, and Workspace setup on this commit for comparison
-        type: boolean
-        default: false
-      runner_schedule_baseline:
-        description: Use the previous runner schedule and API worker assignments on this commit
-        type: boolean
-        default: false
       scope_profile:
         description: Qualification scope on this commit
         type: choice
         default: release
-        options: [release, previous, routine, layout]
+        options: [release, routine, layout]
   schedule:
     - cron: '23 18 * * *' # Daily 02:23 Asia/Shanghai
 
 env:
-  CI_SCOPE_BASELINE: ${{ (inputs.scope_profile == 'previous' || inputs.baseline == true || inputs.fixture_baseline == true || inputs.api_schedule_baseline == true || inputs.latency_baseline == true || inputs.fixture_reuse_baseline == true || inputs.schema_efficiency_baseline == true) && '1' || '' }}
   CI_LAYOUT_MATRIX: ${{ inputs.scope_profile == 'layout' && '1' || '' }}
   CI_VISUAL_COMPAT: ${{ inputs.scope_profile == 'layout' && '1' || '' }}
 
@@ -73,13 +44,7 @@ jobs:
       rollout: ${{ steps.select.outputs.rollout }}
       artifact: ${{ steps.select.outputs.artifact }}
       code: ${{ steps.select.outputs.code }}
-      prioritizeApi: ${{ steps.select.outputs.prioritizeApi }}
-      latencyFast: ${{ steps.select.outputs.latencyFast }}
-      apiEarly: ${{ steps.select.outputs.apiEarly }}
-      fixtureReuse: ${{ steps.select.outputs.fixtureReuse }}
-      schemaEfficiency: ${{ steps.select.outputs.schemaEfficiency }}
       firstWave: ${{ steps.select.outputs.firstWave }}
-      runtimeUpgradeEarly: ${{ steps.select.outputs.runtimeUpgradeEarly }}
       pageStyleOnly: ${{ steps.select.outputs.pageStyleOnly }}
       layoutMatrix: ${{ steps.select.outputs.layoutMatrix }}
       rolloutCapacity: ${{ steps.select.outputs.rolloutCapacity }}
@@ -91,32 +56,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-      - name: Test selection and failure propagation
-        if: inputs.baseline == true
-        run: node --test scripts/ci/*.test.mjs
-      - name: Reject non-portable source and focused tests
-        if: inputs.baseline == true
-        env:
-          POLICY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          POLICY_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-          POLICY_PR: ${{ github.event_name == 'pull_request' }}
-        run: |
-          base="${POLICY_BASE:-HEAD^}"
-          if [[ "$POLICY_PR" == true ]]; then base="$(git merge-base "$base" "$POLICY_HEAD")"; fi
-          node scripts/ci/check-source-policy.mjs "$base" "$POLICY_HEAD"
-      - name: Reject newly introduced secrets in all text files
-        if: inputs.baseline == true
-        env:
-          POLICY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          POLICY_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-          POLICY_PR: ${{ github.event_name == 'pull_request' }}
-          CI_BENCHMARK_LEGACY: ${{ inputs.baseline == true }}
-        run: |
-          base="${POLICY_BASE:-HEAD^}"
-          if [[ "$POLICY_PR" == true ]]; then base="$(git merge-base "$base" "$POLICY_HEAD")"; fi
-          node scripts/ci/check-secrets.mjs --base "$base" --head "$POLICY_HEAD"
       - name: Run policy checks and CI self-tests in parallel
-        if: inputs.baseline != true
         env:
           POLICY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           POLICY_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -139,14 +79,7 @@ jobs:
       - name: Select required qualification
         id: select
         env:
-          # Only events with unconditional full qualification can start runtime before planning.
-          CI_RUNTIME_UPGRADE_EARLY: &runtime-upgrade-early ${{ github.event_name != 'pull_request' && inputs.runner_schedule_baseline != true && inputs.scope_profile != 'previous' && inputs.schema_efficiency_baseline != true && inputs.fixture_reuse_baseline != true && inputs.latency_baseline != true && inputs.api_schedule_baseline != true && inputs.fixture_baseline != true && inputs.baseline != true }}
           CI_ROUTINE_DISPATCH: ${{ inputs.scope_profile == 'routine' && '1' || '' }}
-          CI_PACK_CODE: ${{ inputs.baseline != true }}
-          CI_PRIORITIZE_API: ${{ inputs.baseline != true && inputs.api_schedule_baseline != true }}
-          CI_LATENCY_FAST: ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true }}
-          CI_FIXTURE_REUSE: ${{ inputs.fixture_reuse_baseline != true }}
-          CI_SCHEMA_EFFICIENCY: ${{ inputs.schema_efficiency_baseline != true }}
         run: node scripts/ci/plan.mjs
 
   security:
@@ -168,7 +101,7 @@ jobs:
       - name: Scan production source for committed secrets
         run: pnpm security:scan
       - name: Run Agent Core and controller checks in parallel on this runner
-        if: fromJSON(needs.plan.outputs.selection).packedCode == true
+        if: needs.plan.outputs.code == 'true' && needs.plan.outputs.pageStyleOnly != 'true'
         run: |
           (
             set -e
@@ -234,7 +167,6 @@ jobs:
     timeout-minutes: 15
     env:
       CI_PAGE_STYLE_ONLY: ${{ needs.plan.outputs.pageStyleOnly }}
-      CI_FRONTEND_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast }}
       CI_BUILD_RELEASE_FRONTEND: ${{ needs.plan.outputs.artifact }}
     steps: &frontend-steps
       - uses: actions/checkout@v4
@@ -246,30 +178,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Typecheck
-        if: env.CI_FRONTEND_LATENCY_FAST != 'true'
-        run: pnpm --filter slide-frontend typecheck
-      - name: Run tests
-        if: env.CI_FRONTEND_LATENCY_FAST != 'true'
-        run: pnpm --filter slide-frontend test
-      - name: Fixture cleanup contract (controlled fake Docker)
-        if: env.CI_FRONTEND_LATENCY_FAST != 'true'
-        run: bash frontend/e2e/max238-fixture-cleanup.test.sh
-      - name: Build
-        if: env.CI_FRONTEND_LATENCY_FAST != 'true' && (inputs.baseline == true || env.CI_BUILD_RELEASE_FRONTEND != 'true')
-        run: pnpm --filter slide-frontend build
-      - name: Build the release frontend once for this commit
-        if: env.CI_FRONTEND_LATENCY_FAST != 'true' && inputs.baseline != true && env.CI_BUILD_RELEASE_FRONTEND == 'true'
-        env:
-          VITE_SLIDE_BUILD_ID: ${{ github.sha }}
-        run: |
-          pnpm --filter slide-frontend build
-          staging="$RUNNER_TEMP/slide-frontend"
-          mkdir -p "$staging"
-          cp -R frontend/dist "$staging/dist"
-          printf '%s\n' "$VITE_SLIDE_BUILD_ID" > "$staging/commit"
       - name: Run frontend tests alongside typecheck and build
-        if: env.CI_FRONTEND_LATENCY_FAST == 'true'
         env:
           VITE_SLIDE_BUILD_ID: ${{ github.sha }}
         run: |
@@ -300,7 +209,7 @@ jobs:
           bash scripts/qualification/install-ci-chromium.sh
           pnpm --filter slide-frontend exec playwright test --config playwright.audit.config.ts chat-text-presentation.spec.ts
       - uses: actions/upload-artifact@v4
-        if: inputs.baseline != true && env.CI_BUILD_RELEASE_FRONTEND == 'true'
+        if: env.CI_BUILD_RELEASE_FRONTEND == 'true'
         with:
           name: prepared-frontend-${{ github.sha }}
           path: ${{ runner.temp }}/slide-frontend/
@@ -313,63 +222,24 @@ jobs:
   # Let it obtain a runner alongside the early API matrix.
   frontend-early:
     runs-on: ubuntu-latest
-    if: &fixture-reuse-first-wave github.event_name != 'pull_request' && inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && inputs.fixture_reuse_baseline != true
+    if: &first-wave github.event_name != 'pull_request'
     timeout-minutes: 15
     env:
-      CI_FRONTEND_LATENCY_FAST: 'true'
       CI_BUILD_RELEASE_FRONTEND: 'true'
     steps: *frontend-steps
-
-  agent-core:
-    runs-on: ubuntu-latest
-    needs: plan
-    if: needs.plan.outputs.code == 'true' && needs.plan.outputs.pageStyleOnly != 'true' && fromJSON(needs.plan.outputs.selection).packedCode != true
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.19.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter agent-core typecheck
-      - run: pnpm --filter agent-core test
-      - name: Runtime deterministic qualification
-        run: bash scripts/qualification/run-agent-runtime.sh --mode deterministic
-
-  sandbox-controller:
-    runs-on: ubuntu-latest
-    needs: plan
-    if: needs.plan.outputs.code == 'true' && needs.plan.outputs.pageStyleOnly != 'true' && fromJSON(needs.plan.outputs.selection).packedCode != true
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.19.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter slide-sandbox-controller typecheck
-      - run: pnpm --filter slide-sandbox-controller test
 
   browser:
     # Keep Playwright 1.60 browser jobs on its supported Ubuntu release (MAX-579).
     runs-on: ubuntu-24.04
     needs: plan
-    if: needs.plan.outputs.browser == 'true' && (needs.plan.outputs.firstWave != 'true' || needs.plan.outputs.runtimeUpgradeEarly == 'true')
+    if: needs.plan.outputs.browser == 'true'
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.runtimeUpgradeEarly == 'true' && '[3]' || needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4]' || '[1,2]') }}
+        shard: ${{ fromJSON(needs.plan.outputs.firstWave == 'true' && '[3]' || '[1,2,3,4]') }}
     env:
-      SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+      SLIDE_CI_LATENCY_FAST: '1'
       PLANNED_LAYOUT: ${{ needs.plan.outputs.layoutMatrix }}
     steps: &browser-audit-steps
       - uses: actions/checkout@v4
@@ -397,11 +267,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Install Chromium on the baseline runner
-        if: inputs.baseline == true
-        run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
       - name: Verify the hosted Chromium environment
-        if: inputs.baseline != true
         run: bash scripts/qualification/install-ci-chromium.sh
       # node:test stays outside Vitest's src/**/*.test.ts collection.
       # Run from frontend so Vite's root matches the config directory. Node 24
@@ -414,18 +280,12 @@ jobs:
         if: matrix.shard == 1
         working-directory: frontend
         run: node --experimental-strip-types --test playwright.parts-output-isolation.test.mjs
-      - name: Run the original audit shard
-        if: inputs.baseline == true
-        env:
-          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ github.workspace }}/frontend/test-results-audit/shard-${{ matrix.shard }}/results.json
-        run: pnpm --filter slide-frontend test:browser --shard=${{ matrix.shard }}/2 --reporter=list,json
       - name: Run isolated audit shards on this runner
-        if: inputs.baseline != true
         env:
           BROWSER_LEG: ${{ matrix.shard }}
-          SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
+          SLIDE_CI_FIXTURE_FAST: '1'
         run: |
-          if [[ "$SLIDE_CI_LATENCY_FAST" != 1 || "$BROWSER_LEG" != 1 ]]; then
+          if [[ "$BROWSER_LEG" != 1 ]]; then
             bash scripts/qualification/run-browser-shards.sh audit "$BROWSER_LEG"
             exit
           fi
@@ -445,70 +305,35 @@ jobs:
           path: frontend/test-results-audit/shard-*/results.json
           if-no-files-found: error
           retention-days: 30
-      - name: Streaming reading and phase regression
-        if: matrix.shard == 1 && env.SLIDE_CI_LATENCY_FAST != '1'
-        run: pnpm --filter slide-frontend exec playwright test streaming-render.spec.ts --config playwright.streaming.config.ts --grep 'real phases'
 
   browser-audit-early:
     runs-on: ubuntu-24.04
-    if: *fixture-reuse-first-wave
+    if: *first-wave
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         # Audit leg 3 takes the planned browser slot so runtime-upgrade fits in the first 20 jobs.
-        shard: ${{ fromJSON((inputs.runner_schedule_baseline == true || inputs.schema_efficiency_baseline == true || inputs.scope_profile == 'previous') && '[1,2,3,4]' || '[1,2,4]') }}
+        shard: [1, 2, 4]
     env:
       SLIDE_CI_LATENCY_FAST: '1'
     steps: *browser-audit-steps
 
-  browser-qualification:
-    name: browser-qualification (${{ matrix.group }})
+  browser-qualification-early:
+    name: browser-qualification-early (${{ matrix.group }})
     runs-on: ubuntu-24.04
-    # Hold these six legs until a first-wave runner is free. The sandbox result
-    # is checked separately by the release precheck and the final gate.
-    needs: [plan, rootless-sandbox-qualification]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.integration == 'true' && needs.plan.outputs.prioritizeApi == 'true' && needs.plan.outputs.latencyFast != 'true' }}
+    needs: plan
+    if: needs.plan.outputs.integration == 'true'
     timeout-minutes: 25
-    strategy: &browser-qualification-strategy
+    strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(inputs.baseline == true && '["legacy"]' || '["tls-auth","sql-cron","runtime","feedback-streaming","bootstrap","bootstrap-upgrade"]') }}
-        # Pass the selected mode to each group. The unconditional runtime group
-        # uses the same steps with its known full-candidate settings.
-        include: &planned-browser-mode
-          - latencyFast: ${{ needs.plan.outputs.latencyFast }}
-            fixtureReuse: ${{ needs.plan.outputs.fixtureReuse }}
-            fullApi: ${{ needs.plan.outputs.api }}
-    services: &browser-qualification-services
-      mysql:
-        image: ${{ needs.plan.outputs.latencyFast != 'true' && 'mysql:8.4' || '' }}
-        env:
-          MYSQL_ROOT_PASSWORD: qualification-test-password
-        ports: ['3306:3306']
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
-          --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
-      second-mysql:
-        image: ${{ needs.plan.outputs.latencyFast != 'true' && (matrix.group == 'bootstrap-upgrade' || matrix.group == 'sql-cron') && 'mysql:8.4' || '' }}
-        env:
-          MYSQL_ROOT_PASSWORD: qualification-test-password
-        ports: ['13306:3306']
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
-          --health-interval=2s --health-timeout=5s --health-retries=50
-      postgres:
-        image: ${{ needs.plan.outputs.latencyFast != 'true' && (matrix.group == 'legacy' || matrix.group == 'sql-cron') && 'postgres:16' || '' }}
-        env:
-          POSTGRES_PASSWORD: qualification-test-password
-          POSTGRES_DB: slide_qualification_pg
-        ports: ['15432:5432']
-        options: >-
-          --health-cmd="pg_isready -U postgres -d slide_qualification_pg"
-          --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
+        include:
+          - fullApi: ${{ needs.plan.outputs.api }}
+        group: ${{ fromJSON(needs.plan.outputs.firstWave == 'true' && '["bootstrap","tls-auth","sql-cron-feedback"]' || '["bootstrap","tls-auth","runtime-upgrade","sql-cron-feedback"]') }}
     env: &browser-qualification-env
-      SLIDE_CI_LATENCY_FAST: ${{ matrix.latencyFast == 'true' && '1' || '' }}
-      SLIDE_CI_FIXTURE_REUSE: ${{ matrix.fixtureReuse == 'true' && '1' || '' }}
+      SLIDE_CI_LATENCY_FAST: '1'
+      SLIDE_CI_FIXTURE_REUSE: '1'
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
       DB_USER: root
@@ -534,25 +359,11 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-        if: env.SLIDE_CI_LATENCY_FAST != '1'
       - name: Prepare browser databases and dependencies in parallel
-        if: env.SLIDE_CI_LATENCY_FAST == '1'
         env:
           CI_BROWSER_GROUP: ${{ matrix.group }}
         run: bash scripts/ci/prepare-browser-databases.sh "$CI_BROWSER_GROUP"
-      - name: Verify the browser and NSS tooling for this group
-        if: env.SLIDE_CI_LATENCY_FAST != '1' && matrix.group != 'legacy' && matrix.group != 'bootstrap' && matrix.group != 'bootstrap-upgrade'
-        env:
-          CI_BROWSER_GROUP: ${{ matrix.group }}
-        run: |
-          if [[ "$CI_BROWSER_GROUP" == 'tls-auth' ]] && ! command -v certutil >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y libnss3-tools
-          fi
-          bash scripts/qualification/install-ci-chromium.sh
       - name: Run the isolated browser qualification group
-        if: matrix.group != 'legacy'
         env:
           CI_BROWSER_GROUP: ${{ matrix.group }}
           CI_FULL_API: ${{ matrix.fullApi }}
@@ -569,143 +380,33 @@ jobs:
           ingress=$(node -e 'const ips = Object.values(require("node:os").networkInterfaces()).flat(); const addr = ips.find(ip => ip.family === "IPv4" && !ip.internal); if (!addr) process.exit(1); console.log(addr.address)')
           export QUALIFICATION_MYSQL_HOST="$ingress" QUALIFICATION_PG_HOST="$ingress"
           bash scripts/qualification/run-browser-qualification.sh "$CI_BROWSER_GROUP"
-      - name: Install isolated trusted TLS browser prerequisites
-        if: matrix.group == 'legacy'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libnss3-tools
-          pnpm --filter slide-frontend exec playwright install --with-deps chromium
-      - name: Trusted HTTPS same-origin WSS, messages, reconnect and revocation
-        if: matrix.group == 'legacy'
-        env:
-          T06_TEST_MYSQL_PORT: '3306'
-          T06_TEST_MYSQL_PASSWORD: qualification-test-password
-        run: pnpm --filter slide-frontend exec playwright test --config playwright.investigation-tls.config.ts
-      - name: Bind database targets to the runner-owned service ingress
-        if: matrix.group == 'legacy'
-        # New managed targets reject loopback. Both database services publish
-        # their test ports on this disposable runner.
-        run: |
-          node --input-type=module <<'NODE'
-          import { networkInterfaces } from 'node:os';
-          import { appendFileSync } from 'node:fs';
-          const ingress = Object.values(networkInterfaces()).flat().find(
-            address => address.family === 'IPv4' && !address.internal,
-          );
-          if (!ingress) throw new Error('owned database service ingress unavailable');
-          appendFileSync(process.env.GITHUB_ENV, `QUALIFICATION_MYSQL_HOST=${ingress.address}\n`);
-          appendFileSync(process.env.GITHUB_ENV, `QUALIFICATION_PG_HOST=${ingress.address}\n`);
-          NODE
-      - name: Login, authorization and persistent Agent cancellation
-        if: matrix.group == 'legacy'
-        run: >-
-          pnpm --filter slide-frontend exec playwright test
-          release-critical-paths.spec.ts release-security.spec.ts agent-cancellation.spec.ts
-          --grep 'qualification login|qualification security boundary|viewer cannot|Stop cancels'
-          --workers=1
-
-      # Each invocation owns a fresh managed API and its login rate-limit store.
-      # Keep all R4 scenarios without sharing the earlier login burst or weakening auth.
-      - name: SQL editor, boundary and approval browser qualification
-        if: matrix.group == 'legacy'
-        run: >-
-          pnpm --filter slide-frontend exec playwright test release-security.spec.ts sql-console-entry.spec.ts
-          --grep 'direct SQL execution|concurrent approval reviews|approval cancellation and retry|SQL workbench editor'
-          --workers=1
-
-      - name: Production administrator bootstrap and upgrade regression
-        if: matrix.group == 'legacy'
-        env:
-          BOOTSTRAP_TEST_MYSQL_PORT: '3306'
-          BOOTSTRAP_TEST_MYSQL_PASSWORD: qualification-test-password
-        run: |
-          pnpm --filter slide-api exec vitest run src/config/security-config.test.ts src/migrations/production-bootstrap.mysql.test.ts
-          pnpm --filter slide-api exec tsx tests/bootstrap-http.acceptance.ts
-
-      - name: Runtime MySQL transaction and WebSocket qualification
-        if: matrix.group == 'legacy'
-        run: bash scripts/qualification/run-agent-runtime.sh --mode mysql --runtime-only
-      - name: Cron browser, real authenticated routes and durable completion
-        if: matrix.group == 'legacy'
-        run: pnpm --filter slide-frontend exec playwright test cron-live.spec.ts --workers=1
-      - name: Runtime candidate isolation and history
-        if: matrix.group == 'legacy'
-        run: |
-          node --experimental-vm-modules --test frontend/playwright.agent-runtime.config.test.mjs
-          pnpm --filter slide-frontend exec playwright test agent-runtime.spec.ts --config playwright.agent-runtime.config.ts --workers=1
-      - name: Feedback evaluation and runtime qualification
-        if: matrix.group == 'legacy'
-        env:
-          T11_TEST_MYSQL_PORT: '3306'
-          T11_TEST_MYSQL_PASSWORD: qualification-test-password
-          T06_TEST_MYSQL_PORT: '3306'
-          T06_TEST_MYSQL_PASSWORD: qualification-test-password
-        run: |
-          pnpm --filter slide-api exec tsx --test ../../tests/qualification/investigation-eval.test.ts ../../tests/qualification/investigation-real-eval.test.ts ../../tests/qualification/investigation-quality.test.ts ../../tests/qualification/investigation-runtime.mysql.test.ts
-      - name: Feedback SQL when not covered by the full MySQL candidate
-        if: matrix.group == 'legacy' && matrix.fullApi != 'true'
-        env:
-          T11_TEST_MYSQL_PORT: '3306'
-          T11_TEST_MYSQL_PASSWORD: qualification-test-password
-        run: pnpm --filter slide-api exec vitest run src/investigations/feedback.mysql.test.ts src/investigations/feedback.production.mysql.test.ts
       - uses: actions/upload-artifact@v4
-        if: always() && (matrix.group == 'legacy' || matrix.group == 'tls-auth')
+        if: always() && matrix.group == 'tls-auth'
         with:
           name: investigation-qualification-${{ github.sha }}
           path: frontend/test-results-investigation-tls/
           include-hidden-files: true
           retention-days: 30
-      - name: Streaming real MySQL, WebSocket, Gateway, UI and refresh
-        if: matrix.group == 'legacy'
-        run: pnpm --filter slide-frontend exec playwright test --config playwright.streaming-live.config.ts
       - uses: actions/upload-artifact@v4
-        if: always() && (matrix.group == 'legacy' || matrix.group == 'feedback-streaming' || matrix.group == 'sql-cron-feedback')
+        if: always() && matrix.group == 'sql-cron-feedback'
         with:
           name: streaming-qualification-${{ github.sha }}
           path: frontend/test-results-streaming-live/
           include-hidden-files: true
           retention-days: 30
       - name: Remove the temporary browser databases
-        if: always() && env.SLIDE_CI_LATENCY_FAST == '1'
+        if: always()
         run: bash scripts/ci/prepare-browser-databases.sh cleanup
-
-  browser-qualification-baseline:
-    name: browser-qualification-baseline (${{ matrix.group }})
-    runs-on: ubuntu-24.04
-    needs: plan
-    if: needs.plan.outputs.integration == 'true' && needs.plan.outputs.prioritizeApi == 'false'
-    timeout-minutes: 25
-    strategy: *browser-qualification-strategy
-    services: *browser-qualification-services
-    env: *browser-qualification-env
-    steps: *browser-qualification-steps
-
-  browser-qualification-early:
-    name: browser-qualification-early (${{ matrix.group }})
-    runs-on: ubuntu-24.04
-    needs: plan
-    if: needs.plan.outputs.integration == 'true' && needs.plan.outputs.latencyFast == 'true'
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include: *planned-browser-mode
-        group: ${{ fromJSON(needs.plan.outputs.runtimeUpgradeEarly == 'true' && '["bootstrap","tls-auth","sql-cron-feedback"]' || needs.plan.outputs.fixtureReuse == 'true' && '["bootstrap","tls-auth","runtime-upgrade","sql-cron-feedback"]' || '["tls-auth","sql-cron","runtime","feedback-streaming","bootstrap","bootstrap-upgrade"]') }}
-    services: *browser-qualification-services
-    env: *browser-qualification-env
-    steps: *browser-qualification-steps
 
   browser-runtime-upgrade:
     name: browser-runtime-upgrade
     runs-on: ubuntu-24.04
-    if: *runtime-upgrade-early
+    if: *first-wave
     timeout-minutes: 25
     strategy:
       matrix:
         include:
           - group: runtime-upgrade
-            latencyFast: 'true'
-            fixtureReuse: 'true'
             fullApi: 'true'
     env: *browser-qualification-env
     steps: *browser-qualification-steps
@@ -717,34 +418,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.integration == 'true'
     timeout-minutes: 20
-    services:
-      mysql:
-        image: ${{ needs.plan.outputs.latencyFast != 'true' && 'mysql:8.4' || '' }}
-        env:
-          MYSQL_ROOT_PASSWORD: qualification-test-password
-        ports: ['3306:3306']
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
-          --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
-      query-mysql:
-        image: ${{ inputs.baseline != true && needs.plan.outputs.latencyFast != 'true' && 'mysql:8.4' || '' }}
-        env:
-          MYSQL_ROOT_PASSWORD: qualification-test-password
-        ports: ['13306:3306']
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
-          --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
-      edge-fixture-mysql:
-        image: ${{ inputs.baseline != true && needs.plan.outputs.latencyFast != 'true' && 'mysql:8.4' || '' }}
-        env:
-          MYSQL_ROOT_PASSWORD: qualification-test-password
-        ports: ['23306:3306']
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
-          --health-interval=2s --health-timeout=5s --health-retries=50
     env:
       PLANNED_LAYOUT: ${{ needs.plan.outputs.layoutMatrix }}
-      SLIDE_CI_SCHEMA_EFFICIENCY: ${{ needs.plan.outputs.schemaEfficiency == 'true' && '1' || '' }}
+      SLIDE_CI_SCHEMA_EFFICIENCY: '1'
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
       DB_USER: root
@@ -765,33 +441,9 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-        if: needs.plan.outputs.latencyFast != 'true'
       - name: Prepare Edge databases and dependencies in parallel
-        if: needs.plan.outputs.latencyFast == 'true'
         run: bash scripts/ci/prepare-browser-databases.sh edge
-      - name: Install Chromium, Microsoft Edge and the isolated NSS trust tooling
-        if: inputs.baseline == true
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libnss3-tools
-          pnpm --filter slide-frontend exec playwright install --with-deps chromium
-          pnpm --filter slide-frontend exec playwright install --with-deps msedge
-      - name: "Edge critical paths: login, investigation terminal state, trusted HTTPS/WSS"
-        if: inputs.baseline == true
-        env:
-          T06_TEST_MYSQL_PORT: '3306'
-          T06_TEST_MYSQL_PASSWORD: qualification-test-password
-          SLIDE_TLS_BROWSER_CHANNEL: msedge
-        run: pnpm --filter slide-frontend exec playwright test --config playwright.edge-ci.config.ts
-      - name: Instance query states with live MySQL and permissions
-        if: inputs.baseline == true
-        env:
-          MAX163_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
-          MAX163_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
-        run: pnpm --filter slide-frontend exec playwright test --config playwright.instance-query.config.ts
       - name: Run Edge and instance-query in separate MySQL fixtures
-        if: inputs.baseline != true
         env:
           T06_TEST_MYSQL_PORT: ${{ env.DB_PORT }}
           T06_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
@@ -800,7 +452,7 @@ jobs:
           MAX163_TEST_MYSQL_PASSWORD: ${{ env.DB_PASSWORD }}
           CI_EDGE_FIXTURE_MYSQL_PORT: '23306'
           CI_EDGE_TLS_MYSQL_PORT: '33306'
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+          SLIDE_CI_LATENCY_FAST: '1'
         run: bash scripts/ci/run-edge-qualification.sh
       - uses: actions/upload-artifact@v4
         if: always()
@@ -810,14 +462,11 @@ jobs:
           include-hidden-files: true
           retention-days: 30
       - name: Remove the temporary Edge databases
-        if: always() && needs.plan.outputs.latencyFast == 'true'
+        if: always()
         run: bash scripts/ci/prepare-browser-databases.sh cleanup
 
   # The investigation workspace specs own their isolated servers and fixture.
-  # Running them beside the managed qualification steps cuts the former
-  # single-job wall time roughly in half; the two jobs share no runtime state.
-  # Each runner hosts two isolated Playwright processes. The latency baseline
-  # retains the previous two-runner schedule for a same-commit comparison.
+  # Each runner hosts two isolated Playwright processes with dedicated MySQL servers.
   investigation-workspace-qualification:
     runs-on: ubuntu-24.04
     needs: plan
@@ -826,22 +475,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.latencyFast == 'true' && '[1,2,3,4]' || '[1,2]') }}
+        shard: [1, 2, 3, 4]
     env:
       PLANNED_LAYOUT: ${{ needs.plan.outputs.layoutMatrix }}
       WORKSPACE_MYSQL_CONTAINER: &workspace-mysql-container slide-ci-workspace-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
       WORKSPACE_MYSQL_PASSWORD: &workspace-mysql-password qualification-test-password
-      SLIDE_CI_LATENCY_FAST: &slide-ci-latency-fast ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && '1' || '' }}
-      SLIDE_CI_SCHEMA_EFFICIENCY: &slide-ci-schema-efficiency ${{ inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true && inputs.fixture_reuse_baseline != true && inputs.schema_efficiency_baseline != true && '1' || '' }}
-    services:
-      mysql:
-        image: ${{ (inputs.baseline == true || inputs.fixture_baseline == true) && 'mysql:8.4' || '' }}
-        env:
-          MYSQL_ROOT_PASSWORD: qualification-test-password
-        ports: ['3306:3306']
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pqualification-test-password"
-          --health-interval=${{ inputs.baseline == true && '10s' || '2s' }} --health-timeout=5s --health-retries=${{ inputs.baseline == true && '10' || '50' }}
+      SLIDE_CI_LATENCY_FAST: '1'
+      SLIDE_CI_SCHEMA_EFFICIENCY: '1'
     steps: &workspace-steps
       - uses: actions/checkout@v4
         with:
@@ -854,42 +494,21 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-        if: inputs.baseline == true || inputs.fixture_baseline == true
-      - name: Install Chromium for the workspace fixture
-        if: inputs.baseline == true
-        run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
-      - name: Verify the hosted Chromium environment
-        if: inputs.baseline != true && inputs.fixture_baseline == true
-        run: bash scripts/qualification/install-ci-chromium.sh
       - name: Prepare Workspace dependencies and MySQL in parallel
-        if: inputs.baseline != true && inputs.fixture_baseline != true
         run: bash scripts/ci/prepare-workspace-fixtures.sh
-      - name: Investigation workspace real SQL, JWT, HTTP, WS and browser acceptance
-        if: inputs.baseline == true
-        env:
-          T06_TEST_MYSQL_PORT: '3306'
-          T06_TEST_MYSQL_PASSWORD: qualification-test-password
-          T11_TEST_MYSQL_PORT: '3306'
-          T11_TEST_MYSQL_PASSWORD: qualification-test-password
-          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ github.workspace }}/frontend/test-results-investigation/shard-${{ matrix.shard }}/results.json
-        run: pnpm --filter slide-frontend exec playwright test --config playwright.investigation.config.ts --shard=${{ matrix.shard }}/2 --reporter=list,json
       - name: Run isolated investigation workspace shards on this runner
-        if: inputs.baseline != true
         env:
           BROWSER_LEG: ${{ matrix.shard }}
-          SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
+          SLIDE_CI_FIXTURE_FAST: '1'
           T06_TEST_MYSQL_PASSWORD: qualification-test-password
           T11_TEST_MYSQL_PASSWORD: qualification-test-password
         run: |
-          if [[ "$SLIDE_CI_FIXTURE_FAST" == '1' ]]; then
-            : "${WORKSPACE_MYSQL_PORT:?Missing disposable Workspace MySQL port}"
-          fi
-          export T06_TEST_MYSQL_PORT="${WORKSPACE_MYSQL_PORT:-3306}"
-          export T11_TEST_MYSQL_PORT="$T06_TEST_MYSQL_PORT"
+          : "${WORKSPACE_MYSQL_PORT:?Missing disposable Workspace MySQL port}"
+          export T06_TEST_MYSQL_PORT="$WORKSPACE_MYSQL_PORT"
+          export T11_TEST_MYSQL_PORT="$WORKSPACE_MYSQL_PORT"
           bash scripts/qualification/run-browser-shards.sh workspace "$BROWSER_LEG"
       - name: Remove the disposable Workspace MySQL service
-        if: always() && inputs.baseline != true && inputs.fixture_baseline != true
+        if: always()
         run: |
           result=0
           for name in "$WORKSPACE_MYSQL_CONTAINER" "${WORKSPACE_MYSQL_CONTAINER}-2"; do
@@ -910,7 +529,7 @@ jobs:
 
   investigation-workspace-early:
     runs-on: ubuntu-24.04
-    if: *fixture-reuse-first-wave
+    if: *first-wave
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -919,13 +538,12 @@ jobs:
     env:
       WORKSPACE_MYSQL_CONTAINER: *workspace-mysql-container
       WORKSPACE_MYSQL_PASSWORD: *workspace-mysql-password
-      SLIDE_CI_LATENCY_FAST: *slide-ci-latency-fast
-      SLIDE_CI_SCHEMA_EFFICIENCY: *slide-ci-schema-efficiency
+      SLIDE_CI_LATENCY_FAST: '1'
+      SLIDE_CI_SCHEMA_EFFICIENCY: '1'
     steps: *workspace-steps
 
-  # Recovery scripts own their disposable containers. The four optimized legs
-  # run independent scenarios together, retaining order inside each scenario.
-  # The five original legs remain available for a same-commit baseline.
+  # Recovery scripts own their disposable containers. The four legs run
+  # independent scenarios together, retaining order inside each scenario.
   recovery-qualification:
     runs-on: ubuntu-latest
     needs: plan
@@ -934,7 +552,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(inputs.baseline == true && '["environment-startup","environment-recovery","environment-stability","scenarios-authority","scenarios-delivery"]' || '["startup","recovery","stability","scenarios"]') }}
+        group: [startup, recovery, stability, scenarios]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -944,83 +562,35 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - name: Install dependencies for the baseline recovery group
-        if: inputs.baseline == true
-        run: pnpm install --frozen-lockfile
       - name: Install dependencies and prefetch the shared MySQL image
-        if: inputs.baseline != true
         run: bash scripts/qualification/install-ci-mysql-dependencies.sh
       - name: Run isolated recovery scenarios on this runner
-        if: inputs.baseline != true
         env:
           RECOVERY_GROUP: ${{ matrix.group }}
           CI_SCOPE_REUSE_API_QUALIFICATION: ${{ needs.plan.outputs.reuseApiQualification == 'true' && '1' || '' }}
           RECOVERY_FULL_API: ${{ needs.plan.outputs.api }}
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+          SLIDE_CI_LATENCY_FAST: '1'
         run: bash scripts/qualification/run-recovery-group.sh "$RECOVERY_GROUP"
-      - name: Empty database and repeat startup
-        if: matrix.group == 'environment-startup'
-        run: bash scripts/qualification/run-environment.sh bootstrap-upgrade
-      - name: PostgreSQL credential collection and client release
-        if: matrix.group == 'environment-startup'
-        run: bash scripts/qualification/run-pg-collection.sh
-      - name: Worker failover and fencing
-        if: matrix.group == 'environment-startup'
-        run: bash scripts/qualification/run-environment.sh failover
-      - name: Startup lease, D1 readiness and Compose feature passthrough
-        if: matrix.group == 'environment-recovery'
-        run: pnpm --filter slide-api exec tsx ../../tests/qualification/startup-readiness.test.ts
-      - name: Report occurrence crashes and atomic notification outbox
-        if: matrix.group == 'environment-recovery'
-        run: bash scripts/qualification/run-report-recovery.sh
       - uses: actions/upload-artifact@v4
-        if: always() && (matrix.group == 'environment-recovery' || matrix.group == 'recovery')
+        if: always() && matrix.group == 'recovery'
         with:
           name: recovery-initialization-${{ github.sha }}
           path: .qualification/report-recovery/
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
-      - name: Backup and restore
-        if: matrix.group == 'environment-stability'
-        run: bash scripts/qualification/run-environment.sh backup-restore
-      - name: Concurrent workflow stability
-        if: matrix.group == 'environment-stability'
-        run: bash scripts/qualification/run-environment.sh stability
-      - name: Delegation ceilings and live grant revocation in isolated MySQL
-        if: matrix.group == 'scenarios-authority'
-        run: bash scripts/qualification/run-auth-boundary.sh
-      - name: Database alert single ownership and legacy result bridges in isolated MySQL
-        if: matrix.group == 'scenarios-authority'
-        run: bash scripts/qualification/run-investigation-bridges.sh
-      - name: Instance removal, connection release and retry in isolated MySQL
-        if: matrix.group == 'scenarios-authority' && needs.plan.outputs.api != 'true'
-        run: bash scripts/qualification/run-instance-removal.sh
-      - name: Analysis dispatch crashes, unknown billing windows and revoked authority
-        if: matrix.group == 'scenarios-delivery' && needs.plan.outputs.api != 'true'
-        run: bash scripts/qualification/run-analysis-recovery.sh
-      - name: Metrics retention through production workflow assembly and isolated MySQL
-        if: matrix.group == 'scenarios-delivery'
-        run: bash scripts/qualification/run-metric-retention.sh
-      - name: Bounded V23 source claims, lease loss and production formal publication
-        if: matrix.group == 'scenarios-delivery'
-        run: bash scripts/qualification/run-v23-source.sh
-      - name: Event lifecycle transactions, conflict and manual confirmation in isolated MySQL
-        if: matrix.group == 'scenarios-delivery' && needs.plan.outputs.api != 'true'
-        run: bash scripts/qualification/run-alert-event-transitions.sh
 
-  # Each optimized leg runs three duration-balanced serial workers, each with its
-  # own disposable server. The baseline retains eight Vitest shards and the
-  # dedicated execution recovery leg.
+  # Each leg runs three duration-balanced serial workers, each with its own
+  # disposable MySQL server.
   investigation-api-qualification:
     runs-on: ubuntu-24.04
     needs: plan
-    if: needs.plan.outputs.api == 'true' && needs.plan.outputs.apiEarly != 'true'
+    if: needs.plan.outputs.api == 'true' && needs.plan.outputs.firstWave != 'true'
     timeout-minutes: 40
     strategy: &api-qualification-strategy
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.baseline == true && '[1,2,3,4,5,6,7,8,"exec"]' || (inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true) && '[1,2,3,4,5,6,7,8,9,10]' || '[1,2,3,4,5,6]') }}
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps: &api-qualification-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -1030,38 +600,22 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - name: Install dependencies for the baseline API shard
-        if: inputs.baseline == true
-        run: pnpm install --frozen-lockfile
-      - name: Install dependencies and prefetch the shared MySQL image
-        if: inputs.baseline != true && inputs.api_schedule_baseline == true
-        run: bash scripts/qualification/install-ci-mysql-dependencies.sh
-      - name: Install browser for API suites with Chromium coverage
-        if: inputs.baseline == true
-        run: pnpm --filter slide-frontend exec playwright install --with-deps chromium
-      - name: Full API candidate against isolated MySQL (shard ${{ matrix.shard }})
-        if: inputs.baseline == true
-        env:
-          T12_API_SHARD: ${{ matrix.shard }}
-        run: T12_OUTPUT_DIR="$GITHUB_WORKSPACE/.qualification/t12/api-shard-${{ matrix.shard }}" bash scripts/qualification/run-investigation-rollout.sh --api
       - name: Run independently isolated API workers in this leg
-        if: inputs.baseline != true
         env:
-          CI_SCOPE_REUSE_API_QUALIFICATION: ${{ strategy.job-total == 10 && env.CI_SCOPE_BASELINE != '1' && '1' || '' }}
-          CI_API_WORKER_STRATEGY: ${{ (inputs.runner_schedule_baseline == true || env.CI_SCOPE_BASELINE == '1') && 'baseline' || 'optimized' }}
+          CI_SCOPE_REUSE_API_QUALIFICATION: '1'
+          CI_API_WORKER_STRATEGY: optimized
           API_LEG: ${{ matrix.shard }}
-          API_LEG_COUNT: ${{ strategy.job-total }}
-          SLIDE_CI_FIXTURE_FAST: ${{ inputs.fixture_baseline != true && '1' || '' }}
-          SLIDE_CI_API_SCHEDULE_FAST: ${{ inputs.api_schedule_baseline != true && '1' || '' }}
-          SLIDE_CI_API_BUDGET_FAST: ${{ strategy.job-total == 10 && '1' || '' }}
-          SLIDE_CI_LATENCY_FAST: ${{ strategy.job-total == 10 && '1' || '' }}
-          SLIDE_CI_FIXTURE_REUSE: ${{ strategy.job-total == 10 && inputs.fixture_reuse_baseline != true && '1' || '' }}
-          SLIDE_CI_SCHEMA_EFFICIENCY: ${{ strategy.job-total == 10 && inputs.fixture_reuse_baseline != true && inputs.schema_efficiency_baseline != true && '1' || '' }}
+          API_LEG_COUNT: '10'
+          SLIDE_CI_FIXTURE_FAST: '1'
+          SLIDE_CI_API_SCHEDULE_FAST: '1'
+          SLIDE_CI_API_BUDGET_FAST: '1'
+          SLIDE_CI_LATENCY_FAST: '1'
+          SLIDE_CI_FIXTURE_REUSE: '1'
+          SLIDE_CI_SCHEMA_EFFICIENCY: '1'
           T12_API_WORKERS_PER_LEG: '3'
           T12_OUTPUT_DIR: ${{ github.workspace }}/.qualification/t12/api-shard-${{ matrix.shard }}
         run: node scripts/qualification/run-api-matrix.mjs "$API_LEG" "$API_LEG_COUNT"
       - name: Upload passed cases assigned to this API leg
-        if: strategy.job-total == 10 && env.CI_SCOPE_BASELINE != '1'
         uses: actions/upload-artifact@v4
         with:
           name: api-qualification-evidence-${{ github.sha }}-${{ matrix.shard }}
@@ -1083,7 +637,7 @@ jobs:
   # Release still requires successful planning, source checks and all tests.
   investigation-api-early:
     runs-on: ubuntu-24.04
-    if: github.event_name != 'pull_request' && inputs.baseline != true && inputs.fixture_baseline != true && inputs.api_schedule_baseline != true && inputs.latency_baseline != true
+    if: *first-wave
     timeout-minutes: 40
     strategy: *api-qualification-strategy
     steps: *api-qualification-steps
@@ -1139,7 +693,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Real rootless controller, nonce MySQL and runtime security gate
         env:
-          CI_BENCHMARK_LEGACY: ${{ inputs.baseline == true }}
           CI_SCOPE_REUSE_API_QUALIFICATION: ${{ needs.plan.outputs.reuseApiQualification == 'true' && '1' || '' }}
         run: bash scripts/qualification/run-rootless-sandbox.sh --runtime-only
       - uses: actions/upload-artifact@v4
@@ -1154,18 +707,13 @@ jobs:
   release-artifact:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [plan, security, backend, frontend, frontend-early, agent-core, sandbox-controller, browser, browser-audit-early, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-runtime-upgrade, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification]
+    needs: [plan, security, backend, frontend, frontend-early, browser, browser-audit-early, browser-qualification-early, browser-runtime-upgrade, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification]
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.artifact == 'true'
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        if: needs.plan.outputs.latencyFast != 'true'
-        with:
-          version: 11.19.0
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: ${{ needs.plan.outputs.latencyFast != 'true' && 'pnpm' || '' }}
       - name: Download this run's API case evidence
         if: needs.plan.outputs.reuseApiQualification == 'true'
         uses: actions/download-artifact@v4
@@ -1180,32 +728,20 @@ jobs:
           CI_NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci/check-gate.mjs --checks-only
       - uses: actions/download-artifact@v4
-        if: inputs.baseline != true
         with:
           name: prepared-frontend-${{ github.sha }}
           path: ${{ runner.temp }}/slide-frontend
-      - run: pnpm install --frozen-lockfile
-        if: needs.plan.outputs.latencyFast != 'true'
       - name: Build traceable release artifact
         env:
-          RELEASE_PREPARED_FRONTEND: ${{ inputs.baseline != true && format('{0}/slide-frontend', runner.temp) || '' }}
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
-        run: |
-          if [[ "$SLIDE_CI_LATENCY_FAST" == 1 ]]; then
-            bash scripts/release/build-artifact.sh
-          else
-            pnpm release:artifact
-          fi
+          RELEASE_PREPARED_FRONTEND: ${{ format('{0}/slide-frontend', runner.temp) }}
+          SLIDE_CI_LATENCY_FAST: '1'
+        run: bash scripts/release/build-artifact.sh
       - name: Exercise atomic rollback
         env:
-          SLIDE_CI_LATENCY_FAST: ${{ needs.plan.outputs.latencyFast == 'true' && '1' || '' }}
+          SLIDE_CI_LATENCY_FAST: '1'
         run: |
           artifact="$(find .artifacts -name 'slide-*.tar.gz' -type f | head -1)"
-          if [[ "$SLIDE_CI_LATENCY_FAST" == 1 ]]; then
-            bash scripts/release/rollback-drill.sh "$artifact"
-          else
-            pnpm release:rollback-drill "$artifact"
-          fi
+          bash scripts/release/rollback-drill.sh "$artifact"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ needs.plan.outputs.rolloutCapacity == 'true' && 'slide' || 'ci-rehearsal' }}-${{ github.sha }}
@@ -1214,13 +750,13 @@ jobs:
             .artifacts/*.sha256
           if-no-files-found: error
           include-hidden-files: true
-          compression-level: ${{ inputs.baseline == true && 6 || 0 }}
+          compression-level: 0
           retention-days: 30
 
   ci-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [plan, security, backend, frontend, frontend-early, agent-core, sandbox-controller, browser, browser-audit-early, browser-qualification, browser-qualification-baseline, browser-qualification-early, browser-runtime-upgrade, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
+    needs: [plan, security, backend, frontend, frontend-early, browser, browser-audit-early, browser-qualification-early, browser-runtime-upgrade, browser-edge-qualification, investigation-workspace-qualification, investigation-workspace-early, recovery-qualification, investigation-api-qualification, investigation-api-early, investigation-rollout-qualification, rootless-sandbox-qualification, release-artifact]
     if: always()
     steps:
       - uses: actions/checkout@v4

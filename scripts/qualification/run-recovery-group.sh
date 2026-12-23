@@ -16,7 +16,7 @@ run_step() {
     compose) pnpm --filter slide-api exec tsx ../../tests/qualification/startup-readiness.test.ts compose ;;
     bootstrap-upgrade|failover|backup-restore) bash scripts/qualification/run-environment.sh "$1" ;;
     stability)
-      if [[ "$full_api" == true && "$fast" == 1 && "${CI_SCOPE_REUSE_API_QUALIFICATION:-}" == 1 && "${CI_SCOPE_BASELINE:-}" != 1 ]]; then
+      if [[ "$full_api" == true && "$fast" == 1 && "${CI_SCOPE_REUSE_API_QUALIFICATION:-}" == 1 ]]; then
         bash scripts/qualification/run-environment.sh stability --reuse-api-bounded-queue
       else
         bash scripts/qualification/run-environment.sh stability

@@ -15,7 +15,7 @@ test('scheduled, manual, release, and control runs always require capacity', () 
   for (const eventName of ['schedule', 'workflow_dispatch', 'release', 'unknown']) {
     assert.equal(requiresRolloutCapacity({ eventName, paths: [css] }), true, eventName);
   }
-  for (const options of [{ baseline: true }, { releaseCandidate: true }, { ref: 'refs/tags/v1.2.31' }]) {
+  for (const options of [{ releaseCandidate: true }, { ref: 'refs/tags/v1.2.31' }]) {
     assert.equal(requiresRolloutCapacity({ eventName: 'push', paths: [css], ...options }), true);
   }
 });
@@ -23,7 +23,7 @@ test('scheduled, manual, release, and control runs always require capacity', () 
 test('a manual benchmark can rehearse standard rollout without weakening formal candidates', () => {
   const benchmark = { eventName: 'workflow_dispatch', benchmark: true };
   assert.equal(requiresRolloutCapacity(benchmark), false);
-  for (const options of [{ baseline: true }, { releaseCandidate: true }, { ref: 'refs/tags/v1.2.31' }, { eventName: 'schedule' }]) {
+  for (const options of [{ releaseCandidate: true }, { ref: 'refs/tags/v1.2.31' }, { eventName: 'schedule' }]) {
     assert.equal(requiresRolloutCapacity({ ...benchmark, ...options }), true);
   }
 });

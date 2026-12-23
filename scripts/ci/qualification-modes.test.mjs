@@ -273,18 +273,13 @@ test('rollout-only preserves capacity qualification and cleanup without repeatin
   assert.match(result.trace, /docker stop/);
 }));
 
-test('ordinary CI rollout selects standard scope explicitly and the baseline restores full capacity', () => harness(run => {
+test('ordinary CI rollout selects standard scope explicitly', () => harness(run => {
   const script = 'scripts/qualification/run-investigation-rollout.sh';
-  const standard = run(script, ['--rollout-standard'], { CI_SCOPE_BASELINE: '0' });
+  const standard = run(script, ['--rollout-standard']);
   assert.equal(standard.status, 0, standard.stderr);
   assert.match(standard.trace, /investigation-rollout\.ts --standard/);
   assert.doesNotMatch(standard.trace, /vitest|playwright|slide-api test/);
   assert.match(standard.trace, /docker stop/);
-
-  const baseline = run(script, ['--rollout-standard'], { CI_SCOPE_BASELINE: '1' });
-  assert.equal(baseline.status, 0, baseline.stderr);
-  assert.match(baseline.trace, /investigation-rollout\.ts/);
-  assert.doesNotMatch(baseline.trace, /investigation-rollout\.ts --standard/);
 
   const invalid = run(script, ['--rollout-standard', '--unknown']);
   assert.equal(invalid.status, 64);

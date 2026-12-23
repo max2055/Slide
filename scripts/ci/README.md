@@ -87,54 +87,10 @@ Use `pnpm --filter slide-frontend test:browser` for ordinary desktop browser
 regressions. The historical `run-MAX-*.sh` browser wrappers are opt-in
 qualification entry points with their own fixtures.
 
-To compare schedules on one commit, dispatch `CI` twice on the same ref, once
-with `baseline=true` and once with the default `baseline=false`. Wait for each
-run before dispatching the next so they use the runner pool independently.
-Both runs execute the full candidate, including its publication and rollback
-gate. Use the Actions run SHA and job timestamps when comparing results.
-
-To measure the API and Workspace fixture changes and updated Audit weights on
-standard GitHub runners, dispatch the same commit with `baseline=false` and
-`fixture_baseline=true` for the previous configuration. Dispatch it again with
-`fixture_baseline=false` after the first run finishes. Audit assigns entire spec
-files and verifies the selected test IDs from its Playwright reports.
-
-To compare API scheduling and image preparation, keep
-`baseline=false` and `fixture_baseline=false` in both runs and switch only
-`api_schedule_baseline` from `true` to `false`. Wait for the first run to finish.
-Both modes use the same API worker assignments and standard hosted runners.
-Use `latency_baseline=true` with the other comparison inputs off to measure
-the previous six-leg API schedule, two-runner Audit and Workspace and
-rootless-before-browser scheduling. Run the same commit again with
-`latency_baseline=false` after the first run settles to measure the latency
-schedule. Both runs require the same coverage, database versions, release
-checksum, rollback drill and final gate. Measure runner queue with job
-`created_at` to `started_at` and keep dependency wait separate.
-
-On main, nightly and manual latency runs, the full API matrix starts alongside
-planning because those events always require it. The fixture reuse schedule
-also starts frontend, Audit and Workspace in that wave. PRs still select work
-from their changed paths. The release gate checks the selected jobs and the
-result of planning. When using the older fixture or API scheduling
-comparisons above, set `latency_baseline=true` in both runs to hold the newer
-shard counts and scheduling constant.
-
-To measure fixture reuse and first-wave scheduling, dispatch the same commit
-first with `fixture_reuse_baseline=true` and then with it set to `false` after
-the first run completes. Keep every other comparison input off in both runs.
-The control keeps the ten-leg API plan, six browser qualification runners and
-the previous initialization and job ordering. Both runs execute the release
-precheck, archive checksum verification, rollback drill, and final gate.
-The frontend observation-detail test uses the same native toggle and fixture
-in both runs.
-
-To measure the subsequent API schema, Edge, and Workspace optimizations,
-dispatch the same commit first with `schema_efficiency_baseline=true` and
-then with it set to `false` after the first run completes. Keep the earlier
-baseline inputs off. Both runs retain the ten-leg API, four groups of
-managed browser qualification, first-wave frontend and browser checks,
-independent migration and recovery qualification, rollback, and release
-gate. Compare wall time and the sum of job durations before packaging.
+On main, nightly and manual runs, the full API matrix, frontend, Audit,
+Workspace, and `browser-runtime-upgrade` start in the first wave because those
+events always require them. PRs select work from their changed paths. The
+release gate checks the selected jobs and the result of planning.
 
 ## Desktop scope and same-commit comparisons
 
@@ -154,12 +110,10 @@ verifies the same evidence at the final gate. The standalone recovery and
 rootless qualification entry points keep their own checks, including the real
 sandbox and deployment qualification.
 
-Dispatch the following profiles **sequentially on the same commit** using the
-workflow's `scope_profile` input. Leave the older baseline inputs off.
+Dispatch the following profiles using the workflow's `scope_profile` input:
 
 | Profile | Coverage and output |
 | --- | --- |
-| `previous` | Prior coverage and duplicate qualification, with the earlier default browser inventory. Full capacity and release checks. |
 | `release` (default) | Current desktop and API ownership policy, full capacity, rollback drill and release artifact. |
 | `routine` | Benchmark the ordinary rollout path with the same full job graph and rollback drill. The artifact is named `ci-rehearsal-<sha>`. |
 | `layout` | Release checks plus the extended browser layout and historical compatibility matrix. |
@@ -173,12 +127,6 @@ the `slide-<sha>` Actions artifact. For a rehearsal-only main build, dispatch
 Both 10,000-event idempotency checks keep their original scale.
 
 ## Runtime and API worker scheduling
-
-For a full release comparison, dispatch the same branch at the same commit with
-`scope_profile=release` in both runs. Set `runner_schedule_baseline=true` for
-the control, wait for completion, then run with `runner_schedule_baseline=false`.
-Leave the other baseline switches off. Both runs must produce a release archive,
-pass the upstream evidence checks, and complete the rollback drill and final gate.
 
 On unconditional full runs, runtime and legacy upgrade start in the first wave,
 alongside all ten API legs. Audit leg 3 starts after planning to leave a slot
