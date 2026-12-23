@@ -436,9 +436,14 @@ export class HertzBeatClient {
   async summary(signal?: AbortSignal): Promise<HertzBeatResult<{ apps: HertzBeatSummaryEntry[] }>> {
     const res = await this.requestEnvelope<{ apps?: unknown }>('/api/summary', { signal });
     if (res.kind !== 'found') return res;
-    const apps = res.data && typeof res.data === 'object' && Array.isArray(res.data.apps)
-      ? res.data.apps as HertzBeatSummaryEntry[]
+    const data = res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+      ? res.data
       : null;
+    const rawApps = data?.apps;
+    // Apache HertzBeat 1.9.1 returns { apps: null } when the instance has 0 monitors.
+    const apps = Array.isArray(rawApps)
+      ? rawApps as HertzBeatSummaryEntry[]
+      : (rawApps === null ? [] : null);
     if (!apps) return { kind: 'upstream_unavailable', reason: 'SUMMARY_INVALID' };
     return { kind: 'found', data: { apps } };
   }

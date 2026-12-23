@@ -544,4 +544,28 @@ describe('HertzBeatClient', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('normalizes empty HertzBeat /api/summary { apps: null } to [] and rejects invalid summary payloads (#1276)', async () => {
+    const payloads = [
+      { code: 0, data: { apps: null } },
+      { code: 0, data: null },
+      { code: 0, data: {} },
+      { code: 0, data: [] },
+      { code: 0, data: { apps: 'invalid' } },
+      { code: 0, data: { apps: 42 } },
+      { code: 0, data: { apps: {} } },
+    ];
+    let idx = 0;
+    const mockFetch = vi.fn<typeof fetch>(async () => jsonResponse(payloads[idx++]));
+    const client = new HertzBeatClient({
+      origin: 'http://127.0.0.1:1157',
+      auth: { mode: 'token', token: 'fixture-empty-tok' },
+      request: mockFetch,
+    });
+
+    expect(await client.summary()).toEqual({ kind: 'found', data: { apps: [] } });
+    for (let i = 1; i < payloads.length; i += 1) {
+      expect(await client.summary()).toEqual({ kind: 'upstream_unavailable', reason: 'SUMMARY_INVALID' });
+    }
+  });
 });

@@ -325,6 +325,48 @@ describe('HertzBeatConfigService', () => {
     expect(bad).toMatchObject({ ok: false, errorCode: 'HERTZBEAT_AUTH_FAILED' });
   });
 
+  it('treats empty HertzBeat /api/summary { apps: null } as 0 monitors and rejects malformed summary shapes (#1276)', async () => {
+    const { executor } = createMemoryExecutor();
+    const service = new HertzBeatConfigService(() => executor, () => ({}), Date.now, { selfPorts: [3000] });
+    const fakeFetch = vi.fn<typeof fetch>();
+    const emptyCred = 'fixture-empty-val';
+    const badCred = 'fixture-bad-val';
+
+    fakeFetch
+      .mockResolvedValueOnce(makeResponse(200, { code: 0, data: { token: 'jwt-empty' } }))
+      .mockResolvedValueOnce(makeResponse(200, { code: 0, data: { apps: null } }))
+      .mockResolvedValueOnce(makeResponse(200, { code: 0, data: { available: true } }));
+    const emptyOk = await service.testConnection({
+      apiOrigin: 'http://127.0.0.1:1157',
+      authMode: 'password',
+      username: 'admin',
+      password: emptyCred,
+    }, fakeFetch);
+    expect(emptyOk).toMatchObject({ ok: true, totalMonitors: 0, appsCount: 0, warehouseAvailable: true });
+
+    for (const invalidBody of [
+      { code: 0, data: null },
+      { code: 0, data: {} },
+      { code: 0, data: [] },
+      { code: 0, data: { apps: 'invalid' } },
+      { code: 0, data: { apps: 123 } },
+      { code: 0, data: { apps: {} } },
+      { code: 1, data: { apps: null } },
+    ]) {
+      fakeFetch.mockReset();
+      fakeFetch
+        .mockResolvedValueOnce(makeResponse(200, { code: 0, data: { token: 'jwt-bad' } }))
+        .mockResolvedValueOnce(makeResponse(200, invalidBody));
+      const res = await service.testConnection({
+        apiOrigin: 'http://127.0.0.1:1157',
+        authMode: 'password',
+        username: 'admin',
+        password: badCred,
+      }, fakeFetch);
+      expect(res).toMatchObject({ ok: false, errorCode: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' });
+    }
+  });
+
   // PR 1 independent review P1-1, P1-2 (parseStored), P1-5, P2-4 regressions
   it('checks all historical source_id tables and fails closed on probe errors (P1-1)', async () => {
     for (const table of HISTORICAL_SOURCE_ID_TABLES) {
