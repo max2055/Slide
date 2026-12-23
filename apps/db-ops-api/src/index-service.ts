@@ -543,24 +543,46 @@ class IndexService {
   }
 
   /**
-   * 达梦索引采集 — 使用 ALL_INDEXES / ALL_IND_COLUMNS
+   * 达梦索引采集 — 使用 ALL_INDEXES / ALL_IND_COLUMNS（无 DBA_SEGMENTS 权限时自动降级）
    */
   private async collectDamengIndexes(dmConnection: any, username: string): Promise<IndexEntry[]> {
     const owner = username.toUpperCase();
     const entries: IndexEntry[] = [];
 
-    const result = await dmConnection.execute(`
-      SELECT
-        i.TABLE_NAME, i.INDEX_NAME, i.INDEX_TYPE, i.UNIQUENESS,
-        c.COLUMN_NAME, c.COLUMN_POSITION,
-        NVL(i.NUM_ROWS, 0) as num_rows,
-        NVL(s.BYTES, 0) as index_size
-      FROM ALL_INDEXES i
-      JOIN ALL_IND_COLUMNS c ON c.INDEX_OWNER = i.OWNER AND c.INDEX_NAME = i.INDEX_NAME AND c.TABLE_NAME = i.TABLE_NAME
-      LEFT JOIN DBA_SEGMENTS s ON s.OWNER = i.OWNER AND s.SEGMENT_NAME = i.INDEX_NAME AND s.SEGMENT_TYPE = 'INDEX'
-      WHERE i.OWNER = :owner
-      ORDER BY i.TABLE_NAME, i.INDEX_NAME, c.COLUMN_POSITION
-    `, [owner]);
+    let hasDbaSegments = false;
+    try {
+      await dmConnection.execute('SELECT 1 FROM DBA_SEGMENTS WHERE ROWNUM = 1');
+      hasDbaSegments = true;
+    } catch {
+      hasDbaSegments = false;
+    }
+
+    const sql = hasDbaSegments
+      ? `
+        SELECT
+          i.TABLE_NAME, i.INDEX_NAME, i.INDEX_TYPE, i.UNIQUENESS,
+          c.COLUMN_NAME, c.COLUMN_POSITION,
+          NVL(i.NUM_ROWS, 0) as num_rows,
+          NVL(s.BYTES, 0) as index_size
+        FROM ALL_INDEXES i
+        JOIN ALL_IND_COLUMNS c ON c.INDEX_OWNER = i.OWNER AND c.INDEX_NAME = i.INDEX_NAME AND c.TABLE_NAME = i.TABLE_NAME
+        LEFT JOIN DBA_SEGMENTS s ON s.OWNER = i.OWNER AND s.SEGMENT_NAME = i.INDEX_NAME AND s.SEGMENT_TYPE = 'INDEX'
+        WHERE i.OWNER = :owner
+        ORDER BY i.TABLE_NAME, i.INDEX_NAME, c.COLUMN_POSITION
+      `
+      : `
+        SELECT
+          i.TABLE_NAME, i.INDEX_NAME, i.INDEX_TYPE, i.UNIQUENESS,
+          c.COLUMN_NAME, c.COLUMN_POSITION,
+          NVL(i.NUM_ROWS, 0) as num_rows,
+          0 as index_size
+        FROM ALL_INDEXES i
+        JOIN ALL_IND_COLUMNS c ON c.INDEX_OWNER = i.OWNER AND c.INDEX_NAME = i.INDEX_NAME AND c.TABLE_NAME = i.TABLE_NAME
+        WHERE i.OWNER = :owner
+        ORDER BY i.TABLE_NAME, i.INDEX_NAME, c.COLUMN_POSITION
+      `;
+
+    const result = await dmConnection.execute(sql, [owner]);
 
     for (const row of result.rows) {
       const isUnique = row[3] === 'UNIQUE' ? 0 : 1;

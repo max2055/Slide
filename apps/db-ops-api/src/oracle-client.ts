@@ -1,4 +1,5 @@
 import oracledb from 'oracledb';
+import { isOracleJdbcBridgeAvailable } from './oracle-jdbc-bridge.js';
 
 // Calibrated to locked node-oracledb@6.10.0 lib/errors.js:
 // - DPI-1047 / DPI-1072: Instant Client missing, incompatible arch, or unsupported version
@@ -63,9 +64,10 @@ export function supportsOracleCallTimeout(
 }
 
 export interface OracleClientStatus {
-  mode: 'thick' | 'thin';
+  mode: 'thick' | 'thin' | 'jdbc';
   requestedMode: string | null;
   libDirConfigured: boolean;
+  jdbcBridgeAvailable: boolean;
   clientVersion: number | null;
   clientVersionString: string | null;
   initializationError: string | null;
@@ -87,21 +89,39 @@ function parseOracleDriverEnv(env: NodeJS.ProcessEnv): {
   return { rawMode, requestedMode, libDir };
 }
 
+export function shouldUseOracleJdbcBridge(env: NodeJS.ProcessEnv = process.env): boolean {
+  const { requestedMode } = parseOracleDriverEnv(env);
+  return requestedMode === 'jdbc';
+}
+
+export function canFallbackToOracleJdbcBridge(env: NodeJS.ProcessEnv = process.env): boolean {
+  const { requestedMode } = parseOracleDriverEnv(env);
+  if (requestedMode === 'thick' || requestedMode === 'thin') {
+    return false;
+  }
+  return isOracleJdbcBridgeAvailable(env);
+}
+
 /**
  * node-oracledb 6 defaults to Thin mode, which cannot connect to Oracle 11g.
- * Thick mode is opt-in in source deployments because Oracle Instant Client is
- * separately licensed; the production API image bundles a validated ARM64
- * client and enables Thick mode through its image/Compose defaults.
+ * When Oracle 11g is detected (NJS-138) and Slide's internal Java ojdbc8
+ * subprocess bridge is available, Slide transparently switches to the bridge
+ * without requiring Oracle Instant Client. Explicit Thick mode remains
+ * supported when operators configure NODE_ORACLEDB_DRIVER_MODE=thick.
  */
 export function initializeOracleClient(env: NodeJS.ProcessEnv = process.env): void {
   const { rawMode, requestedMode, libDir } = parseOracleDriverEnv(env);
-  if (requestedMode !== undefined && requestedMode !== 'thick' && requestedMode !== 'thin') {
+  if (requestedMode !== undefined && requestedMode !== 'thick' && requestedMode !== 'thin' && requestedMode !== 'jdbc') {
     configurationError = new Error(
-      `ORACLE_DRIVER_MODE_INVALID: Unsupported NODE_ORACLEDB_DRIVER_MODE="${rawMode}". Expected "thick" or "thin".`,
+      `ORACLE_DRIVER_MODE_INVALID: Unsupported NODE_ORACLEDB_DRIVER_MODE="${rawMode}". Expected "thick", "thin", or "jdbc".`,
     );
     return;
   }
   configurationError = undefined;
+
+  if (requestedMode === 'jdbc') {
+    return;
+  }
 
   if (!oracledb.thin || thickInitAttempted) return;
 
@@ -135,6 +155,7 @@ export function ensureOracleClientReady(env: NodeJS.ProcessEnv = process.env): v
 
 export function getOracleClientStatus(env: NodeJS.ProcessEnv = process.env): OracleClientStatus {
   const { requestedMode, libDir } = parseOracleDriverEnv(env);
+  const jdbcBridgeAvailable = isOracleJdbcBridgeAvailable(env);
   const clientVersion = typeof oracledb.oracleClientVersion === 'number' && oracledb.oracleClientVersion > 0
     ? oracledb.oracleClientVersion
     : null;
@@ -142,9 +163,10 @@ export function getOracleClientStatus(env: NodeJS.ProcessEnv = process.env): Ora
     ? oracledb.oracleClientVersionString
     : null;
   return {
-    mode: oracledb.thin ? 'thin' : 'thick',
+    mode: requestedMode === 'jdbc' ? 'jdbc' : (oracledb.thin ? 'thin' : 'thick'),
     requestedMode: requestedMode ?? null,
     libDirConfigured: Boolean(libDir),
+    jdbcBridgeAvailable,
     clientVersion,
     clientVersionString,
     initializationError: initializationError?.message ?? null,

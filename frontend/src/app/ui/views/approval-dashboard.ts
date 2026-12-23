@@ -1208,10 +1208,10 @@ export class ApprovalDashboard extends LitElement {
       <div class="history-toolbar">
         <label class="search">查找摘要或目标<input type="search" placeholder="查找 SQL、工具或资源" .value=${this.historyQuery} @input=${(e: Event) => this.changeHistoryFilter('historyQuery', (e.target as HTMLInputElement).value)}></label>
         <label>审批结果<select .value=${this.decisionFilter} @change=${(e: Event) => this.changeHistoryFilter('decisionFilter', (e.target as HTMLSelectElement).value)}>
-          <option value="all">全部审批结果</option><option value="approved">已通过</option><option value="rejected">已驳回</option><option value="cancelled">已取消</option><option value="expired">已过期</option>
+          <option value="all">不限</option><option value="approved">已通过</option><option value="rejected">已驳回</option><option value="cancelled">已取消</option><option value="expired">已过期</option>
         </select></label>
         <label>执行结果<select @change=${(e: Event) => this.changeHistoryFilter('executionFilter', (e.target as HTMLSelectElement).value)}>
-          <option value="all" .selected=${this.executionFilter === 'all'}>全部执行结果</option>${Object.entries(executionLabels).map(([value, label]) => html`<option value=${value} .selected=${this.executionFilter === value}>${label}</option>`)}
+          <option value="all" .selected=${this.executionFilter === 'all'}>不限</option>${Object.entries(executionLabels).map(([value, label]) => html`<option value=${value} .selected=${this.executionFilter === value}>${label}</option>`)}
         </select></label>
       </div>
       <p class="history-notice">仅筛选本次已读取记录：SQL 与 Agent 各最多 100 条，不代表全部历史。</p>

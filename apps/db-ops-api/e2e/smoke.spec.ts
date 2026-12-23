@@ -18,7 +18,7 @@ const ALL_PAGES = ["dashboard", "instances-db", "alerts", "reports", "metric-reg
 const INSTANCE_SUB_TABS: Record<string, string> = {
   overview: "概览", metrics: "实时监控", topsql: "慢查询", trend: "趋势",
   sessions: "会话", capacity: "容量", schema: "表结构", indexes: "索引",
-  sqlaudit: "SQL 审核", logs: "日志",
+  logs: "日志",
 };
 
 // Collectors

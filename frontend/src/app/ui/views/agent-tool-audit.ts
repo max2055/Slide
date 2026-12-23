@@ -243,8 +243,8 @@ export class AgentToolAuditPage extends LitElement {
         <div class="filters">
           <app-form-field label="Tool"><input type="text" .value=${this.toolName} @input=${(event: Event) => { this.toolName = (event.target as HTMLInputElement).value; }}></app-form-field>
           <app-form-field label="操作者 ID"><input type="text" inputmode="numeric" .value=${this.actorId} @input=${(event: Event) => { this.actorId = (event.target as HTMLInputElement).value; }}></app-form-field>
-          <app-form-field label="阶段"><select .value=${this.phase} @change=${(event: Event) => { this.phase = (event.target as HTMLSelectElement).value; }}><option value="">全部</option><option value="discovery">工具发现</option><option value="decision">权限决策</option><option value="result">执行结果</option></select></app-form-field>
-          <app-form-field label="授权判定"><select .value=${this.allowed} @change=${(event: Event) => { this.allowed = (event.target as HTMLSelectElement).value; }}><option value="">全部</option><option value="true">允许</option><option value="false">拒绝</option></select></app-form-field>
+          <app-form-field label="阶段"><select .value=${this.phase} @change=${(event: Event) => { this.phase = (event.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="discovery">工具发现</option><option value="decision">权限决策</option><option value="result">执行结果</option></select></app-form-field>
+          <app-form-field label="授权判定"><select .value=${this.allowed} @change=${(event: Event) => { this.allowed = (event.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="true">允许</option><option value="false">拒绝</option></select></app-form-field>
           <app-form-field label="开始时间"><input type="datetime-local" .value=${this.from} @input=${(event: Event) => { this.from = (event.target as HTMLInputElement).value; }}></app-form-field>
           <app-form-field label="结束时间"><input type="datetime-local" .value=${this.to} @input=${(event: Event) => { this.to = (event.target as HTMLInputElement).value; }}></app-form-field>
           <button class="btn-primary" @click=${() => this.load(true)}>查询</button>

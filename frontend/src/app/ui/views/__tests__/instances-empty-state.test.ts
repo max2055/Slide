@@ -8,5 +8,8 @@ it('keeps the create action and resource headers accessible for an empty invento
   const table = page.shadowRoot.querySelector('resource-metrics-table'); await table.updateComplete;
   expect(table.shadowRoot.querySelectorAll('thead')).toHaveLength(1);
   expect(table.shadowRoot.textContent).toContain('没有符合条件的资源');
-  expect([...page.shadowRoot.querySelectorAll('button')].some((b: HTMLButtonElement) => b.textContent?.includes('添加实例'))).toBe(true);
+  const addButton = page.shadowRoot.querySelector('.resource-action--add') as HTMLButtonElement | null;
+  expect(addButton).not.toBeNull();
+  expect(addButton?.getAttribute('aria-label')).toBe('添加实例');
+  expect(addButton?.textContent?.trim()).toBe('添加');
 });

@@ -131,14 +131,14 @@ export abstract class AgentListPage<T> extends LitElement {
         <input type="search" aria-label=${options.placeholder} placeholder=${options.placeholder} .value=${this.query}
           @input=${(e: Event) => { this.query = (e.target as HTMLInputElement).value; this.page = 0; }}>
         <select aria-label="清单筛选" .value=${this.filter} @change=${(e: Event) => { this.filter = (e.target as HTMLSelectElement).value; this.page = 0; }}>
-          <option value="all">全部状态</option>${options.filters.map(([value, label]) => html`<option value=${value}>${label}</option>`)}
+          <option value="all">状态</option>${options.filters.map(([value, label]) => html`<option value=${value}>${label}</option>`)}
         </select>
         <select aria-label="排序" .value=${this.sort} @change=${(e: Event) => { this.sort = (e.target as HTMLSelectElement).value; this.page = 0; }}>
           ${options.recent ? html`<option value="recent">最近活跃优先</option>` : nothing}
           <option value="name">名称升序</option><option value="name-desc">名称降序</option>
         </select>
       </div>
-      <p class="caption">${options.note ?? '技术标识与全文在详情中查看。'} 检索范围为本次服务返回的全部记录。</p>
+      ${options.note ? html`<p class="caption">${options.note}</p>` : nothing}
       <app-card .compact=${true}>
         ${this.loading ? html`<div class="state skeleton" role="status">正在加载${this.collection === 'tools' ? '工具' : this.collection === 'sessions' ? '会话' : '技能'}清单…</div>`
           : this.error ? html`<div class="state" role="alert"><app-empty-state title=${this.error.includes('权限') || this.error.includes('登录') ? '当前没有查看权限' : '暂时无法读取'} description=${this.error}></app-empty-state><button class="btn" @click=${this.load}>重新读取</button></div>`

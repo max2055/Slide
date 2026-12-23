@@ -73,6 +73,15 @@ for(const type of ['instance','server','network_device'] as const)test(`${type}:
     return !!content && !!nav && content.x+content.width<=nav.x;
   }).toBe(true);
   await page.evaluate(()=>delete document.documentElement.dataset.sidebarPosition);
+  await expect.poll(async()=>{
+    const content=await links.boundingBox(),nav=await page.locator('.shell-nav').boundingBox();
+    const firstTrack=await page.evaluate(()=>{
+      const shell=document.querySelector('.shell');
+      return shell ? parseFloat(getComputedStyle(shell).gridTemplateColumns) : NaN;
+    });
+    return !!content && !!nav && Number.isFinite(firstTrack) && firstTrack<=nav.width+2
+      && content.x>=nav.x+nav.width && content.x+content.width<=390;
+  }).toBe(true);
   const before=env.counts();
   await record.click();
   await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});

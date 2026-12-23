@@ -210,16 +210,13 @@ it('ignores legacy native metric deep links in favor of HertzBeat KPI summary an
 });
 
 it.each(['detailTab=diagnosis&detailSection=sqlaudit', 'detailTab=performance&detailSection=sqlaudit', 'detailTab=sqlaudit'])(
-  'opens SQL console audit from the legacy %s route',
+  'falls back safely to metrics tab instead of redirecting legacy %s route to removed SQL audit',
   async params => {
     history.replaceState(null, '', `/instance-detail?id=4&${params}`);
     mockDetails();
     const view = document.body.appendChild(document.createElement('instance-detail-page'));
-    await vi.waitFor(() => expect(location.pathname).toBe('/sql-console'));
-    const destination = new URL(location.href);
-    expect(destination.searchParams.get('instanceId')).toBe('4');
-    expect(destination.searchParams.get('view')).toBe('audit');
-    expect(destination.searchParams.get('returnTo')).toBe('/instance-detail?id=4&detailTab=performance&detailSection=topsql');
+    await vi.waitFor(() => expect(view.shadowRoot?.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim()).toBe('监控数据'));
+    expect(location.pathname).toBe('/instance-detail');
     expect(view.shadowRoot?.querySelector('sql-audit-tab')).toBeNull();
   },
 );

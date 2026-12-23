@@ -12,7 +12,6 @@ import "../components/app-badge.js";
 import "../components/app-dialog.js";
 import "../components/app-form-field.js";
 import "../components/app-empty-state.js";
-import "../components/hertzbeat-adopt-dialog.js";
 import "../components/instance-host-field.js";
 import { icons } from "../../../icons.js";
 import { authFetch } from "../../../api/index.js";
@@ -32,18 +31,15 @@ import {
   describeSyncToast,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
-  fetchHertzBeatUnclaimedCounts,
   formatHertzBeatSyncError,
-  formatUnclaimedCountHint,
-  hasAdminOrPermission,
   hertzbeatSyncBadge,
   isHertzBeatBound,
+  missingCredentialBadge,
   mysqlVersionNotice,
   utf8ByteLength,
   validateMonitorOverrides,
   type HertzBeatCapabilitiesState,
   type HertzBeatSyncOutcomeDto,
-  type HertzBeatUnclaimedKindCount,
 } from "../components/hertzbeat-resource-helpers.js";
 
 import { monitoringFilter, monitoringOptions } from '../components/resource-monitoring-status.js';
@@ -175,8 +171,6 @@ function hasStoredPermission(required: string, includeActionWildcard = false): b
 @customElement("instances-page")
 export class InstancesPage extends LitElement {
   @state() private hertzbeatCapabilities: HertzBeatCapabilitiesState = { ...EMPTY_HERTZBEAT_CAPABILITIES };
-  @state() private unclaimedCount: HertzBeatUnclaimedKindCount | null = null;
-  @state() private showAdoptDialog = false;
   @state() private monitorInterval = '60';
   @state() private monitorHost = '';
   @state() private monitorPort = '';
@@ -219,15 +213,6 @@ export class InstancesPage extends LitElement {
 
     .page {
       padding: 0;
-    }
-
-    @media (max-width: 700px) {
-      .resource-toolbar-meta {
-        flex-wrap: wrap;
-        gap: var(--space-xs) var(--space-md);
-        padding-block: var(--space-sm);
-      }
-      #instance-search-help { flex-basis: 100%; order: 1; }
     }
 
     /* 主卡片 */
@@ -626,10 +611,8 @@ export class InstancesPage extends LitElement {
     }
     .delete-option input { margin-top: 3px; flex-shrink: 0; }
     .delete-option small { display: block; color: var(--muted); font-size: var(--text-xs); margin-top: 2px; }
-    .name-cell { display: inline-flex; align-items: center; gap: var(--space-xs); flex-wrap: wrap; min-width: 0; }
   `];
 
-  @state() private searchResultCount: number | null = null;
   @state() private instances: DatabaseInstance[] = [];
   @state() private loading = true;
   @state() private refreshing = false;
@@ -669,11 +652,8 @@ export class InstancesPage extends LitElement {
   private hostRelationRequestVersion = 0;
   private readonly handlePermissionsLoaded = (event: Event) => {
     this.instancesRequest++;
-    this.unclaimedCountRequest++;
     this.instances = [];
-    this.unclaimedCount = null;
     this.metricsLoading = false;
-    this.searchResultCount = null;
     this.refreshing = false;
     if (this.editingInstance || this.deletingInstance) this._resetDialogs();
     if (event.type === 'slide-permissions-loaded' && hasListPermission('instance:view')) {
@@ -696,15 +676,18 @@ export class InstancesPage extends LitElement {
     return hasStoredPermission('instance:update', true);
   }
 
-  private get canImportInstance(): boolean {
-    return this.canCreateInstance && hasAdminOrPermission('instance:manage');
-  }
-
   private get canManageHostRelations(): boolean {
     return hasStoredPermission("instance:manage")
       && this.canViewHostRelations
       && hasStoredPermission("servers:manage");
   }
+
+  private readonly handleNavReset = (event: Event) => {
+    const tab = (event as CustomEvent<{ tab?: string }>).detail?.tab;
+    if (tab === 'instances-db' && (this.showAddDialog || this.showEditDialog)) {
+      this._closeDialogs();
+    }
+  };
 
   private ageTimer?: ReturnType<typeof setInterval>;
   override connectedCallback(): void {
@@ -712,41 +695,27 @@ export class InstancesPage extends LitElement {
     this.ageTimer = setInterval(() => this.requestUpdate(), 30_000);
     window.addEventListener("slide-permissions-loaded", this.handlePermissionsLoaded);
     window.addEventListener("slide-session-expired", this.handlePermissionsLoaded);
+    window.addEventListener("slide-nav-reset", this.handleNavReset);
   }
 
   override disconnectedCallback(): void {
     this.instancesRequest++;
-    this.unclaimedCountRequest++;
     clearInterval(this.ageTimer);
     window.removeEventListener("slide-permissions-loaded", this.handlePermissionsLoaded);
     window.removeEventListener("slide-session-expired", this.handlePermissionsLoaded);
+    window.removeEventListener("slide-nav-reset", this.handleNavReset);
     super.disconnectedCallback();
   }
 
   private editorReturnId: number | null = null;
   @state() private metricRefreshVersion = 0;
   @state() private metricsLoading = false;
-  private openColumnSettings() {
-    this.renderRoot.querySelector<ResourceMetricsTable>('resource-metrics-table')?.openColumnSettings();
-  }
 
   override firstUpdated() {
     this.loadInstances();
   }
 
   private instancesRequest = 0;
-  private unclaimedCountRequest = 0;
-
-  private async refreshUnclaimedCount() {
-    const request = ++this.unclaimedCountRequest;
-    if (!this.hertzbeatCapabilities.managedInventory || !this.canImportInstance) {
-      this.unclaimedCount = null;
-      return;
-    }
-    const counts = await fetchHertzBeatUnclaimedCounts();
-    if (request !== this.unclaimedCountRequest || !this.isConnected) return;
-    this.unclaimedCount = counts?.instance ?? null;
-  }
 
   private async loadInstances(refresh = false) {
     const request = ++this.instancesRequest;
@@ -768,12 +737,6 @@ export class InstancesPage extends LitElement {
       const capabilities = await fetchHertzBeatCapabilities();
       if (request !== this.instancesRequest) return;
       this.hertzbeatCapabilities = capabilities;
-      if (capabilities.managedInventory && this.canImportInstance) {
-        void this.refreshUnclaimedCount();
-      } else {
-        this.unclaimedCountRequest++;
-        this.unclaimedCount = null;
-      }
       this.loading = false;
       this.metricRefreshVersion++;
       const url = new URL(window.location.href), editId = Number(url.searchParams.get('edit'));
@@ -788,8 +751,6 @@ export class InstancesPage extends LitElement {
     } catch {
       if (request !== this.instancesRequest) return;
       this.instances = [];
-      this.unclaimedCountRequest++;
-      this.unclaimedCount = null;
       this.error = failure;
       this.loading = false;
       this.refreshing = false;
@@ -847,7 +808,6 @@ export class InstancesPage extends LitElement {
   override render() {
     if (this.showAddDialog || this.showEditDialog) return this._renderFormDialog(this.showEditDialog ? '编辑数据库实例' : '添加数据库实例', this.showEditDialog);
     const listReady = !this.loading && !this.error;
-    const showCount = listReady && !this.metricsLoading;
     const filtered = this.filteredInstances;
 
     return html`
@@ -862,8 +822,7 @@ export class InstancesPage extends LitElement {
                 class="search-input"
                 type="search"
                 aria-label="搜索数据库实例"
-                aria-describedby="instance-search-help"
-                placeholder="搜索数据库实例"
+                placeholder="搜索名称、主机、类型、版本、状态（空格组合）"
                 name="search-instances"
                 autocomplete="off"
                 .value=${this.searchQuery}
@@ -875,52 +834,31 @@ export class InstancesPage extends LitElement {
               ${monitoringOptions().map(([key, label]) => html`<option value=${key}>${label}</option>`)}
             </select>
             <div class="toolbar-actions">
-              <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${!listReady || filtered.length === 0}>列设置</button>
               ${this.activeFilterCount > 0
                 ? html`<button class="btn-ghost resource-filter-reset" @click=${this.resetFilters}>重置筛选</button>`
                 : nothing}
               <button aria-busy=${String(this.loading || this.refreshing || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this.loading || this.refreshing || this.metricsLoading} @click=${this.refreshInstances}>
                  刷新
               </button>
-              ${this.hertzbeatCapabilities.managedInventory && this.canImportInstance ? html`
-                <button
-                  class="btn resource-action"
-                  type="button"
-                  title=${formatUnclaimedCountHint(this.unclaimedCount) || nothing}
-                  @click=${() => { this.showAdoptDialog = true; }}
-                >
-                  ${icons['download']} 从 HertzBeat 导入
-                  ${this.unclaimedCount && this.unclaimedCount.total > 0
-                    ? html`<app-badge class="resource-action-badge" variant="info">${this.unclaimedCount.total}</app-badge>`
-                    : nothing}
-                </button>
-              ` : nothing}
-              <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canCreateInstance} title=${this.canCreateInstance ? '添加实例' : '需要实例创建权限'} @click=${() => this.canCreateInstance && this._addInstance()}>
-                ${icons['plus']} 添加实例
+              <button class="btn-primary resource-action resource-action--add" type="button" aria-label="添加实例" .disabled=${!this.canCreateInstance} title=${this.canCreateInstance ? '添加实例' : '需要实例创建权限'} @click=${() => this.canCreateInstance && this._addInstance()}>
+                ${icons['plus']} 添加
               </button>
             </div>
           </div>
 
-          <div class="resource-toolbar-meta" aria-live="polite">
-            ${showCount && (this.searchResultCount !== null || !filtered.length) ? html`<span class="resource-result-count">共 ${filtered.length ? this.searchResultCount : 0} 个数据库实例</span>` : nothing}
-            <span id="instance-search-help">支持名称、主机、类型、版本、状态；空格组合搜索</span>
-            ${this.activeFilterCount > 0
-              ? html`<span class="resource-filter-state">已启用 ${this.activeFilterCount} 项筛选</span>`
-              : nothing}
-          </div>
-
           ${this.loading ? html`<div class="loading" role="status">正在读取数据库实例清单…</div>` :
             this.error ? html`<div class="loading" role="alert">${this.error} <button class="btn btn-refresh" @click=${this.refreshInstances}>重试读取清单</button></div>` : nothing}
-          <resource-metrics-table resourceType="instance" .statusFilter=${monitoringFilter(this.filter)} ?hidden=${!listReady} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.searchQuery}
-            .columns=${[{ key: 'name', label: '实例' }, { key: 'address', label: '地址' }, { key: 'version', label: '版本' }, { key: 'actions', label: '操作', width: '15rem' }]}
+          <resource-metrics-table resourceType="instance" .statusFilter=${monitoringFilter(this.filter)} ?hidden=${!listReady} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.searchQuery}
+            .columns=${[{ key: 'name', label: '实例', width: '16rem' }, { key: 'address', label: '地址', width: '11.5rem' }, { key: 'version', label: '版本', width: '9rem' }, { key: 'actions', label: '操作', width: '15rem' }]}
             .entries=${filtered.map(inst => {
               const hb = inst.hertzbeat as HertzBeatResourceSummary | undefined;
               const badge = hertzbeatSyncBadge(hb);
+              const credBadge = missingCredentialBadge(inst.hasCredential, inst.credentialUsable, '监控同步与 SQL 工作台');
               const showSyncAction = this.hertzbeatCapabilities.managedInventory
                 && (hb?.syncStatus === 'creating' || hb?.syncStatus === 'sync_failed');
-              return { id: inst.id, type: inst.db_type, version: inst.db_version,
+              return { id: inst.id, type: inst.db_type,
                 searchValues: [inst.name, inst.host],
-                name: html`<span class="name-cell"><span class="resource-name"><button class="btn-ghost" title=${inst.name} @click=${() => this._viewDetail(inst)}>${inst.name}</button><span class="full-value" aria-hidden="true">${inst.name}</span></span>${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`,
+                name: html`<span class="resource-name-cell"><span class="resource-name"><button class="btn-ghost" title=${inst.name} @click=${() => this._viewDetail(inst)}>${inst.name}</button><span class="full-value" aria-hidden="true">${inst.name}</span></span>${credBadge ? html`<app-badge variant=${credBadge.variant} title=${credBadge.title}>${credBadge.label}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`,
                 address: `${inst.host}:${inst.port}`,
                 actions: html`<div class="actions instance-actions">
                   <button type="button" class="btn-sm" data-resource-detail-id=${inst.id} @click=${() => this._viewDetail(inst)}>详情</button>
@@ -938,21 +876,6 @@ export class InstancesPage extends LitElement {
       ${this._renderAddDialog()}
       ${this._renderEditDialog()}
       ${this._renderDeleteDialog()}
-      <hertzbeat-adopt-dialog
-        .open=${this.showAdoptDialog}
-        resourceKind="instance"
-        .existingResources=${this.instances.map((inst) => ({
-          id: inst.id,
-          name: inst.name,
-          host: inst.host,
-          port: inst.port,
-          dbType: inst.db_type,
-          bound: isHertzBeatBound(inst.hertzbeat as HertzBeatResourceSummary | undefined),
-        }))}
-        @close=${() => { this.showAdoptDialog = false; }}
-        @adopted=${() => void this.loadInstances()}
-        @unclaimed-deleted=${() => void this.refreshUnclaimedCount()}
-      ></hertzbeat-adopt-dialog>
     `;
   }
 

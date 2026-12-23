@@ -170,7 +170,7 @@ test.describe("Instance detail interaction", () => {
     }
 
     // Click each sub-tab by index (tabs are always in same order)
-    const subTabs = ["overview", "metrics", "topsql", "trend", "sessions", "capacity", "schema", "indexes", "sqlaudit", "logs"];
+    const subTabs = ["overview", "metrics", "topsql", "trend", "sessions", "capacity", "schema", "indexes", "logs"];
     for (let i = 0; i < subTabs.length && i < tabCount; i++) {
       const sub = subTabs[i];
       cur = `instance-${sub}`;

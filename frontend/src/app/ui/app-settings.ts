@@ -525,11 +525,8 @@ export function hasTier2MonitorPermission(
 }
 
 export function sqlConsoleAccess(permissions: Set<string> | null | undefined) {
-  const canViewInstance = hasSlidePermission(permissions, 'instance:view');
   return {
     canQuery: hasSlidePermission(permissions, 'instance:query'),
-    canViewAudit: canViewInstance && hasSlidePermission(permissions, 'sql:view'),
-    canSubmitAudit: canViewInstance && hasSlidePermission(permissions, 'sql:audit'),
   };
 }
 

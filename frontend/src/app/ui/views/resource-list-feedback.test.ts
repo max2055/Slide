@@ -23,7 +23,7 @@ const cases = [
   ['network-devices-page', '/api/network-devices', { id: 1, name: 'switch', host: 'switch.invalid', status: 'unknown' }],
 ] as const;
 
-it.each(cases)('%s has one refresh for inventory and HertzBeat monitoring summary, and columns in the search toolbar', async (tag, endpoint, entry) => {
+it.each(cases)('%s has one refresh for inventory and HertzBeat monitoring summary, always-visible HertzBeat columns, and compact add button', async (tag, endpoint, entry) => {
   let finish: ((value: unknown) => void) | undefined;
   let holdMetrics = false;
   authFetch.mockImplementation(async (url: string) => {
@@ -43,9 +43,15 @@ it.each(cases)('%s has one refresh for inventory and HertzBeat monitoring summar
   const table = root.querySelector('resource-metrics-table');
   expect(table.shadowRoot.querySelector('.toolbar')).toBeNull();
   expect(table.shadowRoot.querySelector('.btn-refresh')).toBeNull();
-  const columns = [...root.querySelectorAll('.resource-toolbar button')].find((el: any) => el.textContent.trim() === '列设置') as HTMLButtonElement;
-  expect(columns).toBeTruthy();
-  expect(columns.closest('.resource-toolbar')?.querySelector('input')).toBeTruthy();
+  expect(table.shadowRoot.querySelector('#resource-scroll-help')).toBeNull();
+  expect(root.querySelector('.resource-toolbar-meta')).toBeNull();
+  const columns = [...root.querySelectorAll('.resource-toolbar button')].find((el: any) => el.textContent.trim() === '列设置');
+  expect(columns).toBeUndefined();
+  const addBtn = root.querySelector('.resource-action--add') as HTMLButtonElement;
+  expect(addBtn.textContent?.trim()).toBe('添加');
+  for (const select of [...root.querySelectorAll('.resource-toolbar select')] as HTMLSelectElement[]) {
+    expect(select.options[0]?.textContent?.trim().startsWith('全部')).toBe(false);
+  }
   // Same IDs and metadata must still re-read HertzBeat monitoring summary, without remounting.
   authFetch.mockClear(); holdMetrics = true;
   refresh.click();
@@ -103,7 +109,34 @@ it.each([
     await vi.waitFor(() => expect(editButton()?.disabled).toBe(false));
     editButton()?.click();
     await vi.waitFor(() => expect(page.renderRoot.querySelector('resource-editor-shell')).toBeTruthy());
+
+    // Clicking the active sidebar menu item dispatches slide-nav-reset and returns to the list.
+    const tab = tag === 'servers-page' ? 'servers' : 'network-devices';
+    window.dispatchEvent(new CustomEvent('slide-nav-reset', { detail: { tab } }));
+    await vi.waitFor(() => expect(page.renderRoot.querySelector('resource-editor-shell')).toBeNull());
   } finally {
     history.replaceState(null, '', previousUrl);
   }
+});
+
+it('closes instances-page inline edit view when clicking the active sidebar menu item', async () => {
+  localStorage.setItem('permissions', JSON.stringify(['instance:view', 'instance:update']));
+  readCurrentPermissions.mockResolvedValue(['instance:view', 'instance:update']);
+  authFetch.mockImplementation(async (url: string) => {
+    if (url === '/api/database/instances') return response([{ id: 1, name: 'oracle1521', host: '192.0.2.1', port: 1521, db_type: 'oracle', health_status: 'unknown' }]);
+    if (url === '/api/monitoring/hertzbeat/capabilities') return response({ configured: true, managedInventory: true });
+    if (url.endsWith('/monitoring-summary')) return response({ items: [{ id: 1, source: 'none' }] });
+    if (url === '/api/database/instances/1/hosts') return response({ hosts: [] });
+    return response({});
+  });
+  const page = document.createElement('instances-page') as any;
+  document.body.append(page);
+  const editButton = () => page.shadowRoot?.querySelector('resource-metrics-table')?.shadowRoot
+    ?.querySelector('button[data-resource-edit-id="1"]') as HTMLButtonElement | null;
+  await vi.waitFor(() => expect(editButton()).toBeTruthy());
+  editButton()!.click();
+  await vi.waitFor(() => expect(page.shadowRoot?.textContent).toContain('编辑数据库实例'));
+  window.dispatchEvent(new CustomEvent('slide-nav-reset', { detail: { tab: 'instances-db' } }));
+  await vi.waitFor(() => expect(page.shadowRoot?.querySelector('resource-metrics-table')).toBeTruthy());
+  expect(page.shadowRoot?.textContent).not.toContain('编辑数据库实例');
 });

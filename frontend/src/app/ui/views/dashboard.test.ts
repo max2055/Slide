@@ -15,7 +15,7 @@ afterEach(() => { document.body.replaceChildren(); history.replaceState({}, '', 
 
 describe('operations overview semantics', () => {
   it('combines monitoring details into four filters and keeps the reasons available', () => {
-    expect(monitoringOptions().map(([, label]) => label)).toEqual(['全部监控状态', '采集正常', '有告警', '待检查', '未监控']);
+    expect(monitoringOptions().map(([, label]) => label)).toEqual(['监控状态', '采集正常', '有告警', '待检查', '未监控']);
     expect(monitoringFilter('stale')).toBe('unknown');
     expect(monitoringFilter('paused')).toBe('unbound');
     const summary = { id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: now, alert: 'unknown' } as const;

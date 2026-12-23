@@ -266,8 +266,11 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
     expect(visibleIds).not.toContain('slow_query');
   });
 
-  it('keeps Dameng operational snapshot groups hidden from detail-page visible profile', () => {
+  it('keeps Dameng operational snapshot groups hidden from detail-page visible profile and collects VERSION in basic', () => {
     const { doc } = loadDefine('dm');
+    const basic = findMetric(doc, 'basic');
+    expect(findField(basic, 'VERSION')).toMatchObject({ type: 1 });
+    expect(String(basic.jdbc?.sql ?? '')).toContain('V$VERSION');
     const parsed = parseAppDefineGroups(doc, 'dm')!;
     const visibleIds = parsed
       .filter((group) => group.visible && !HIDDEN_DISPLAY_GROUP_IDS.has(displayId(group.name)))
@@ -277,8 +280,13 @@ describe('deploy/hertzbeat/define versioned templates (#1195)', () => {
     expect(visibleIds).not.toContain('workload_rank');
   });
 
-  it.each(['linux', 'ubuntu', 'centos'] as const)('fixes %s Mb/iops units and cumulative/since-boot labels', (app) => {
+  it.each(['linux', 'ubuntu', 'centos'] as const)('fixes %s Mb/iops units, cumulative/since-boot labels, and os-release basic version', (app) => {
     const { doc } = loadDefine(app);
+    const basic = findMetric(doc, 'basic') as RawMetric & { ssh?: { parseType?: string; script?: string } };
+    expect(findField(basic, 'version')).toMatchObject({ type: 1 });
+    expect(basic.ssh?.parseType).toBe('oneRow');
+    expect(basic.ssh?.script).toContain('/etc/os-release');
+    expect(basic.ssh?.script).toContain('uname -r');
     for (const field of findMetric(doc, 'memory').fields.filter((entry) => entry.field !== 'usage')) {
       expect(field.unit).toBe('MB');
     }

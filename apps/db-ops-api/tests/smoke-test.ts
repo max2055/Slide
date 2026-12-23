@@ -194,27 +194,6 @@ const ROUTES: TestCase[] = [
   { method: "GET", path: "/api/ai/analysis/1", name: "Get AI analysis 1", auth: true, expect: [200, 404] },
   { method: "GET", path: "/api/ai/analysis/1/status", name: "AI analysis status", auth: true, expect: [200, 404] },
 
-  // ── SQL audit ──
-  {
-    method: "POST",
-    path: "/api/sql/audit",
-    name: "Submit SQL audit",
-    auth: true,
-    body: { sql: "SELECT 1", instance_id: 1 },
-    expect: [200, 201, 400, 404],
-  },
-  { method: "GET", path: "/api/sql/audit/1", name: "Get SQL audit 1", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/sql/audit/1/status", name: "SQL audit status", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/sql/audit/instance/1", name: "SQL audit by instance", auth: true, expect: [200, 404] },
-  {
-    method: "POST",
-    path: "/api/sql/audit/batch",
-    name: "Batch SQL audit (retired)",
-    auth: true,
-    body: { entries: [{ sql: "SELECT 2", instance_id: 1 }] },
-    expect: [200, 410],
-  },
-
   // ── Capacity predictions ──
   {
     method: "GET",

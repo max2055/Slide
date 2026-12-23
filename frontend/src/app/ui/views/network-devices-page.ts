@@ -19,7 +19,6 @@ import "../components/app-dialog.js";
 import "../components/app-empty-state.js";
 import "../components/app-form-field.js";
 import "../components/app-ssh-auth-selector.js";
-import "../components/hertzbeat-adopt-dialog.js";
 import {
   appendMonitorOverrides,
   buildDeleteQuery,
@@ -27,15 +26,13 @@ import {
   describeSyncToast,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
-  fetchHertzBeatUnclaimedCounts,
   formatHertzBeatSyncError,
-  formatUnclaimedCountHint,
   hertzbeatSyncBadge,
   isHertzBeatBound,
+  missingCredentialBadge,
   validateMonitorOverrides,
   type HertzBeatCapabilitiesState,
   type HertzBeatSyncOutcomeDto,
-  type HertzBeatUnclaimedKindCount,
 } from "../components/hertzbeat-resource-helpers.js";
 
 type DeviceForm = {
@@ -81,7 +78,6 @@ const deleteReceiptUnknown = "删除结果尚未确认，请刷新列表核对�
 export class NetworkDevicesPage extends LitElement {
   createRenderRoot() { return this; }
 
-  @state() private searchResultCount = 0;
   @state() private devices: NetworkDevice[] = [];
   @state() private loading = true;
   @state() private error: string | null = null;
@@ -110,8 +106,6 @@ export class NetworkDevicesPage extends LitElement {
   @state() private metricsLoading = false;
   @state() private canManageDeviceEditor = false;
   @state() private hertzbeatCapabilities: HertzBeatCapabilitiesState = { ...EMPTY_HERTZBEAT_CAPABILITIES };
-  @state() private unclaimedCount: HertzBeatUnclaimedKindCount | null = null;
-  @state() private showAdoptDialog = false;
   @state() private monitorInterval = '60';
   @state() private monitorHost = '';
   @state() private monitorPort = '';
@@ -121,17 +115,9 @@ export class NetworkDevicesPage extends LitElement {
   private initialMonitorOverrides = { interval: '60', host: '', port: '' };
   private editingDevice: NetworkDevice | null = null;
 
-  private openColumnSettings() {
-    this.renderRoot.querySelector<ResourceMetricsTable>('resource-metrics-table')?.openColumnSettings();
-  }
-
-  private unclaimedCountRequest = 0;
-
   private readonly listAccessChanged = (event: Event) => {
     this.inventoryRequest++;
-    this.unclaimedCountRequest++;
     this.devices = [];
-    this.unclaimedCount = null;
     this.metricsLoading = false;
     this.canManageDeviceEditor = false;
     if (this.editingId !== null) {
@@ -148,33 +134,29 @@ export class NetworkDevicesPage extends LitElement {
       this.error = '无法读取网络设备清单，请确认登录和查看权限';
     }
   };
+  private readonly handleNavReset = (event: Event) => {
+    const tab = (event as CustomEvent<{ tab?: string }>).detail?.tab;
+    if (tab === 'network-devices' && this.showDialog) {
+      this.closeDialog();
+    }
+  };
   override connectedCallback() {
     super.connectedCallback();
     window.addEventListener('slide-permissions-loaded', this.listAccessChanged);
     window.addEventListener('slide-session-expired', this.listAccessChanged);
+    window.addEventListener('slide-nav-reset', this.handleNavReset);
   }
   override disconnectedCallback() {
     this.inventoryRequest++;
-    this.unclaimedCountRequest++;
     window.removeEventListener('slide-permissions-loaded', this.listAccessChanged);
     window.removeEventListener('slide-session-expired', this.listAccessChanged);
+    window.removeEventListener('slide-nav-reset', this.handleNavReset);
     super.disconnectedCallback();
   }
 
   override firstUpdated() { void this.loadDevices(); }
 
   async refreshReadData() { await this.loadDevices(true); }
-
-  private async refreshUnclaimedCount() {
-    const request = ++this.unclaimedCountRequest;
-    if (!this.hertzbeatCapabilities.managedInventory || !this.canManageDeviceEditor) {
-      this.unclaimedCount = null;
-      return;
-    }
-    const counts = await fetchHertzBeatUnclaimedCounts();
-    if (request !== this.unclaimedCountRequest || !this.isConnected) return;
-    this.unclaimedCount = counts?.['network-device'] ?? null;
-  }
 
   async loadDevices(background = false): Promise<void> {
     const request = ++this.inventoryRequest;
@@ -199,20 +181,6 @@ export class NetworkDevicesPage extends LitElement {
       const capabilities = await fetchHertzBeatCapabilities();
       if (request !== this.inventoryRequest) return;
       this.hertzbeatCapabilities = capabilities;
-      if (capabilities.managedInventory) {
-        void management.then(allowed => {
-          if (request !== this.inventoryRequest || !this.isConnected) return;
-          if (allowed) {
-            void this.refreshUnclaimedCount();
-          } else {
-            this.unclaimedCountRequest++;
-            this.unclaimedCount = null;
-          }
-        });
-      } else {
-        this.unclaimedCountRequest++;
-        this.unclaimedCount = null;
-      }
       const url = new URL(location.href);
       if (url.searchParams.has('edit') && !this.showDialog) {
         const editId = Number(url.searchParams.get('edit'));
@@ -238,8 +206,6 @@ export class NetworkDevicesPage extends LitElement {
     } catch (error) {
       if (request !== this.inventoryRequest) return;
       this.devices = [];
-      this.unclaimedCountRequest++;
-      this.unclaimedCount = null;
       this.error = error instanceof Error ? error.message : "加载网络设备失败";
     } finally {
       if (request === this.inventoryRequest) this.loading = false;
@@ -612,9 +578,9 @@ export class NetworkDevicesPage extends LitElement {
 
   private columns() {
     return [
-      { key: "device", label: "设备" }, { key: "address", label: "地址" },
-      { key: "model", label: "型号" },
-      { key: "actions", label: "操作", width: "14rem" },
+      { key: "device", label: "设备", width: "16rem" }, { key: "address", label: "地址", width: "11.5rem" },
+      { key: "model", label: "型号", width: "10rem" },
+      { key: "actions", label: "操作", width: "15rem" },
     ];
   }
 
@@ -623,12 +589,13 @@ export class NetworkDevicesPage extends LitElement {
       const hb = device.hertzbeat;
       const showSyncAction = this.hertzbeatCapabilities.managedInventory
         && (hb?.syncStatus === 'creating' || hb?.syncStatus === 'sync_failed');
+      const credBadge = missingCredentialBadge(device.hasSnmpCredential, undefined, 'SNMP 监控与探测');
       return {
         id: device.id, type: null, model: device.model, version: device.os_version,
         searchValues: [device.name, device.label, device.host, device.site],
         device: (() => {
           const badge = hertzbeatSyncBadge(hb);
-          return html`<span class="resource-name"><button class="btn-ghost" type="button" title=${device.label || device.name} @click=${() => this.navigate(device.id)}>${device.label || device.name}</button><span class="full-value" aria-hidden="true">${device.label || device.name}</span></span>${device.sshCredentialType === "key" ? html`<app-badge variant=${device.hostKeyFingerprint ? "ok" : "warn"}>${device.hostKeyFingerprint ? "SSH 指纹校验" : device.sshTrustMode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}`;
+          return html`<span class="resource-name-cell"><span class="resource-name"><button class="btn-ghost" type="button" title=${device.label || device.name} @click=${() => this.navigate(device.id)}>${device.label || device.name}</button><span class="full-value" aria-hidden="true">${device.label || device.name}</span></span>${credBadge ? html`<app-badge variant=${credBadge.variant} title=${credBadge.title}>${credBadge.label}</app-badge>` : nothing}${device.sshCredentialType === "key" ? html`<app-badge variant=${device.hostKeyFingerprint ? "ok" : "warn"}>${device.hostKeyFingerprint ? "SSH 指纹校验" : device.sshTrustMode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`;
         })(),
         address: device.host,
         site: device.site || "--",
@@ -875,25 +842,19 @@ export class NetworkDevicesPage extends LitElement {
             <span class="search-icon">${icons.search}</span>
             <input class="resource-search-input" aria-label="搜索网络设备" placeholder="搜索名称、主机、站点、类型、型号、版本、状态（空格组合）" .value=${this.search} @input=${(e: Event) => (this.search = (e.target as HTMLInputElement).value)}>
           </div>
-          <select class="resource-filter" aria-label="站点筛选" .value=${this.siteFilter} @change=${(e: Event) => (this.siteFilter = (e.target as HTMLSelectElement).value)}><option value="all" .selected=${this.siteFilter === "all"}>全部站点</option>${sites.map((site) => html`<option value=${site} .selected=${this.siteFilter === site}>${site}</option>`)}</select>
-          <select class="resource-filter" aria-label="Slide 连接状态（登记）筛选" .value=${this.connectionFilter} @change=${(e: Event) => (this.connectionFilter = (e.target as HTMLSelectElement).value)}>
-            <option value="all">全部 Slide 连接状态（登记）</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option>
+          <select class="resource-filter" aria-label="站点筛选" .value=${this.siteFilter} @change=${(e: Event) => (this.siteFilter = (e.target as HTMLSelectElement).value)}><option value="all" .selected=${this.siteFilter === "all"}>站点</option>${sites.map((site) => html`<option value=${site} .selected=${this.siteFilter === site}>${site}</option>`)}</select>
+          <select class="resource-filter" aria-label="连接状态筛选" .value=${this.connectionFilter} @change=${(e: Event) => (this.connectionFilter = (e.target as HTMLSelectElement).value)}>
+            <option value="all">连接状态</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option>
           </select>
           <select class="resource-filter" aria-label="监控状态筛选" .value=${monitoringFilter(this.statusFilter)} @change=${(e: Event) => (this.statusFilter = monitoringFilter((e.target as HTMLSelectElement).value))}>${monitoringOptions().map(([key, label]) => html`<option value=${key}>${label}</option>`)}</select>
           <div class="toolbar-actions">
-              <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${filtered.length === 0}>列设置</button>
             ${this.activeFilterCount > 0 ? html`<button class="btn-ghost resource-filter-reset" type="button" @click=${this.resetFilters}>重置筛选</button>` : nothing}
             <button aria-busy=${String(this.loading || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this.loading || this.metricsLoading} @click=${this.loadDevices}> 刷新</button>
-            ${this.hertzbeatCapabilities.managedInventory && this.canManageDeviceEditor ? html`<button class="btn resource-action" type="button" title=${formatUnclaimedCountHint(this.unclaimedCount) || nothing} @click=${() => { this.showAdoptDialog = true; }}>${icons.download} 从 HertzBeat 导入${this.unclaimedCount && this.unclaimedCount.total > 0 ? html`<app-badge class="resource-action-badge" variant="info">${this.unclaimedCount.total}</app-badge>` : nothing}</button>` : nothing}
-            <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canManageDeviceEditor} title=${this.canManageDeviceEditor ? '添加设备' : '需要网络设备管理权限'} @click=${() => this.canManageDeviceEditor && this.openCreate()}>${icons.plus} 添加设备</button>
+            <button class="btn-primary resource-action resource-action--add" type="button" aria-label="添加设备" .disabled=${!this.canManageDeviceEditor} title=${this.canManageDeviceEditor ? '添加设备' : '需要网络设备管理权限'} @click=${() => this.canManageDeviceEditor && this.openCreate()}>${icons.plus} 添加</button>
           </div>
         </div>
-        <div class="resource-toolbar-meta" aria-live="polite">
-          <span class="resource-result-count">共 ${filtered.length ? this.searchResultCount : 0} 台网络设备</span>
-          ${this.activeFilterCount > 0 ? html`<span class="resource-filter-state">已启用 ${this.activeFilterCount} 项筛选</span>` : nothing}
-        </div>
         ${filtered.length
-          ? html`<resource-metrics-table resourceType="network_device" .statusFilter=${monitoringFilter(this.statusFilter)} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.search} .columns=${this.columns()} .entries=${this.rows()} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this.navigate(e.detail.id)}></resource-metrics-table>`
+          ? html`<resource-metrics-table resourceType="network_device" .statusFilter=${monitoringFilter(this.statusFilter)} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this.search} .columns=${this.columns()} .entries=${this.rows()} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this.navigate(e.detail.id)}></resource-metrics-table>`
           : this.devices.length > 0
             ? html`<div style="text-align:center;padding-bottom:var(--space-lg);">
                 <app-empty-state title="当前条件无匹配的网络设备" description=${`已纳管 ${this.devices.length} 台网络设备，但当前站点或连接状态筛选无匹配结果。`} icon="search"></app-empty-state>
@@ -901,21 +862,6 @@ export class NetworkDevicesPage extends LitElement {
               </div>`
             : html`<app-empty-state title="暂无网络设备" description="添加网络设备以开始只读采集。" icon="globe"></app-empty-state>`}
       </app-card>`}
-      ${this.renderDeleteDialog()}
-      <hertzbeat-adopt-dialog
-        .open=${this.showAdoptDialog}
-        resourceKind="network-device"
-        .existingResources=${this.devices.map((device) => ({
-          id: device.id,
-          name: device.label || device.name,
-          host: device.host,
-          port: device.snmp_port,
-          vendor: device.vendor,
-          bound: isHertzBeatBound(device.hertzbeat),
-        }))}
-        @close=${() => { this.showAdoptDialog = false; }}
-        @adopted=${() => void this.loadDevices()}
-        @unclaimed-deleted=${() => void this.refreshUnclaimedCount()}
-      ></hertzbeat-adopt-dialog>`}`;
+      ${this.renderDeleteDialog()}`}`;
   }
 }

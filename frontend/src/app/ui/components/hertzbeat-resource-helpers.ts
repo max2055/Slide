@@ -1,6 +1,5 @@
 import { authFetch } from '../../../api/index.js';
 import type { HertzBeatCapabilities, HertzBeatResourceSummary } from '../../../api/generated/public-api.js';
-import { hasListPermission } from './resource-list-access.js';
 
 export type HertzBeatResourceKind = 'instance' | 'server' | 'network-device';
 
@@ -64,10 +63,6 @@ export function normalizeDetailTab(tab: string | null | undefined): string {
 
 export function isHertzBeatBound(summary?: HertzBeatResourceSummary | null): boolean {
   return Boolean(summary && summary.syncStatus !== 'none');
-}
-
-export function hasAdminOrPermission(required: string): boolean {
-  return hasListPermission(required);
 }
 
 export async function fetchHertzBeatCapabilities(signal?: AbortSignal): Promise<HertzBeatCapabilitiesState> {
@@ -150,12 +145,32 @@ export function hertzbeatSyncBadge(summary?: HertzBeatResourceSummary | null): {
     case 'remote_missing':
       return { variant: 'warn', label: '远端缺失', title: 'HertzBeat 中未找到对应监控任务，可在详情页核对或重建' };
     case 'synced':
-      return summary.ownership === 'adopted'
-        ? { variant: 'muted', label: '已导入', title: `已从 HertzBeat 导入并关联（任务 #${summary.monitorId ?? ''}）` }
-        : null;
+      return null;
     default:
       return null;
   }
+}
+
+export function missingCredentialBadge(
+  hasCredential: boolean | undefined,
+  credentialUsable?: boolean,
+  usageLabel = '监控同步或按需操作',
+): { variant: 'warn'; label: string; title: string } | null {
+  if (hasCredential === false) {
+    return {
+      variant: 'warn',
+      label: '待补凭据',
+      title: `尚未保存凭据，请在编辑页补录以启用${usageLabel}`,
+    };
+  }
+  if (hasCredential === true && credentialUsable === false) {
+    return {
+      variant: 'warn',
+      label: '待补凭据',
+      title: `已保存的凭据不可解密或待轮换，请在编辑页重新录入以启用${usageLabel}`,
+    };
+  }
+  return null;
 }
 
 const SYNC_ERROR_MESSAGES: Readonly<Record<string, string>> = {

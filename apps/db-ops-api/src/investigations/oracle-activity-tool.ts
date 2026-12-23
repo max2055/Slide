@@ -7,9 +7,16 @@ import { databaseService } from '../database-service.js';
 import { instanceDatabaseService } from '../instance-database-service.js';
 import { hertzBeatRuntime } from '../monitoring/hertzbeat/runtime.js';
 import {
+  canFallbackToOracleJdbcBridge,
   ensureOracleClientReady,
+  shouldUseOracleJdbcBridge,
   supportsOracleCallTimeout,
 } from '../oracle-client.js';
+import {
+  isOracle11gThinUnsupportedError,
+  openOracleJdbcConnection,
+  OracleJdbcBridgeConnection,
+} from '../oracle-jdbc-bridge.js';
 import { withTimeout } from '../promise-timeout.js';
 import { cleanupDeadline, instanceAccessLifecycle } from '../resources/instance-access-lifecycle.js';
 import { authorizeDatabaseTarget } from '../security/database-target-policy.js';
@@ -635,13 +642,36 @@ export function createReadOracleActivityTool(deps: OracleActivityToolDependencie
           let connection: OracleConnectionLike | null = null;
           let releaseTemp: (() => Promise<void>) | null = null;
           context.signal?.throwIfAborted();
+          const openConnection = async (): Promise<OracleConnectionLike> => {
+            if (!deps.driver && shouldUseOracleJdbcBridge()) {
+              return openOracleJdbcConnection({
+                user: instance.username,
+                password,
+                connectString,
+                connectTimeoutMs: 3_000,
+              }) as unknown as OracleConnectionLike;
+            }
+            try {
+              return await driver.getConnection({
+                user: instance.username,
+                password,
+                connectString,
+                connectTimeout: 3,
+              });
+            } catch (err) {
+              if (!deps.driver && isOracle11gThinUnsupportedError(err) && canFallbackToOracleJdbcBridge()) {
+                return openOracleJdbcConnection({
+                  user: instance.username,
+                  password,
+                  connectString,
+                  connectTimeoutMs: 3_000,
+                }) as unknown as OracleConnectionLike;
+              }
+              throw err;
+            }
+          };
           connection = await withTimeout(
-            driver.getConnection({
-              user: instance.username,
-              password,
-              connectString,
-              connectTimeout: 3,
-            }),
+            openConnection(),
             CONNECT_TIMEOUT_MS,
             'ORACLE_CONNECT_TIMEOUT',
             (lateConn) => {
@@ -674,7 +704,7 @@ export function createReadOracleActivityTool(deps: OracleActivityToolDependencie
               await connection.close().catch(() => undefined);
             }
           });
-          if (supportsOracleCallTimeout(driver)) {
+          if (connection instanceof OracleJdbcBridgeConnection || supportsOracleCallTimeout(driver)) {
             connection.callTimeout = queryTimeoutMs;
           }
 

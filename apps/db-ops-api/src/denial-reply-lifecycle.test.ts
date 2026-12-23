@@ -129,7 +129,6 @@ afterEach(() => vi.restoreAllMocks());
 
 const alertPage = { items: [], total: 0, unread: 0, critical: 0, warning: 0, resolved: 0, level_counts: {} };
 const completedAnalysis = { id: 9, instance_id: 25, status: 'completed', analysis_type: 'fault_diagnosis' };
-const completedSqlAudit = { ...completedAnalysis, analysis_type: 'sql_audit' };
 
 it('returns scoped dashboard capacity JSON with truthful unavailable state when HertzBeat is unconfigured', async () => {
   const { fastify, send } = await setup();
@@ -179,9 +178,6 @@ it.each([
   ['/api/ai/analysis/status/:id', { ok: true, record: completedAnalysis }, '/api/ai/analysis/status/9'],
   ['/api/ai/analysis/:id/status', completedAnalysis, '/api/ai/analysis/9/status'],
   ['/api/ai/analysis/:id', completedAnalysis, '/api/ai/analysis/9'],
-  ['/api/sql/audit/:id', completedSqlAudit, '/api/sql/audit/9'],
-  ['/api/sql/audit/:id/status', completedAnalysis, '/api/sql/audit/9/status'],
-  ['/api/sql/audit/instance/:instanceId', [completedSqlAudit], '/api/sql/audit/instance/25'],
   ['/api/models', [{ id: 'fixture-model', name: 'fixture-model', provider: 'fixture', reasoning: false }]],
   ['/api/schema/snapshots/:instanceId', [], '/api/schema/snapshots/25'],
   ['/api/schema/snapshot/:instanceId', { tables: [] }, '/api/schema/snapshot/25'],
@@ -226,7 +222,6 @@ it.each([
           getAnalysisById: async () => completedAnalysis,
         },
         canReadAnalysis: () => true,
-        sqlAuditService: { getAuditResult: async () => completedSqlAudit, getAuditHistory: async () => [completedSqlAudit] },
         aiAnalysisConfigService: { getConfig: async () => ({ enabled: false }) },
         scoringConfigService: { getConfiguredWeights: async () => ({ cpu: 1 }) },
         authDatabaseService: { getAllUsers: async () => [] },

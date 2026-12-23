@@ -17,7 +17,6 @@ import "../components/app-empty-state.js";
 import "../components/app-data-table.js";
 import "../components/app-card.js";
 import "../components/app-ssh-auth-selector.js";
-import "../components/hertzbeat-adopt-dialog.js";
 import { icons } from "../../../icons.js";
 import { authFetch } from "../../../api/index.js";
 import type { HertzBeatResourceSummary } from "../../../api/generated/public-api.js";
@@ -29,15 +28,13 @@ import {
   describeSyncToast,
   EMPTY_HERTZBEAT_CAPABILITIES,
   fetchHertzBeatCapabilities,
-  fetchHertzBeatUnclaimedCounts,
   formatHertzBeatSyncError,
-  formatUnclaimedCountHint,
   hertzbeatSyncBadge,
   isHertzBeatBound,
+  missingCredentialBadge,
   validateMonitorOverrides,
   type HertzBeatCapabilitiesState,
   type HertzBeatSyncOutcomeDto,
-  type HertzBeatUnclaimedKindCount,
 } from "../components/hertzbeat-resource-helpers.js";
 import { SERVER_ENVIRONMENT_OPTIONS } from './server-environment.js';
 
@@ -277,7 +274,6 @@ export class ServersPage extends LitElement {
 
   `];
 
-  @state() private searchResultCount = 0;
   @state() private _servers: ServerRow[] = [];
   @state() private _searchQuery = restoredListState('server')?.state.search ?? "";
   @state() private _loading = true;
@@ -325,8 +321,6 @@ export class ServersPage extends LitElement {
   @state() private metricsLoading = false;
   @state() private canManageServerEditor = false;
   @state() private hertzbeatCapabilities: HertzBeatCapabilitiesState = { ...EMPTY_HERTZBEAT_CAPABILITIES };
-  @state() private unclaimedCount: HertzBeatUnclaimedKindCount | null = null;
-  @state() private showAdoptDialog = false;
   @state() private monitorInterval = '60';
   @state() private monitorHost = '';
   @state() private monitorPort = '';
@@ -336,18 +330,10 @@ export class ServersPage extends LitElement {
   private initialMonitorOverrides = { interval: '60', host: '', port: '' };
   private _editingServer: ServerRow | null = null;
 
-  private openColumnSettings() {
-    this.renderRoot.querySelector<ResourceMetricsTable>('resource-metrics-table')?.openColumnSettings();
-  }
-
-  private unclaimedCountRequest = 0;
-
   private readonly listAccessChanged = (event: Event) => {
     this.inventoryRequest++;
     this.editorRequest++;
-    this.unclaimedCountRequest++;
     this._servers = [];
-    this.unclaimedCount = null;
     this.metricsLoading = false;
     this.canManageServerEditor = false;
     if (this._editingId !== null) {
@@ -364,17 +350,25 @@ export class ServersPage extends LitElement {
       this.inventoryError = '无法读取服务器清单，请确认登录和查看权限';
     }
   };
+  private readonly handleNavReset = (event: Event) => {
+    const tab = (event as CustomEvent<{ tab?: string }>).detail?.tab;
+    if (tab === 'servers' && this._showDialog) {
+      this._closeDialog();
+    }
+  };
+
   override connectedCallback() {
     super.connectedCallback();
     window.addEventListener('slide-permissions-loaded', this.listAccessChanged);
     window.addEventListener('slide-session-expired', this.listAccessChanged);
+    window.addEventListener('slide-nav-reset', this.handleNavReset);
   }
   override disconnectedCallback() {
     this.inventoryRequest++;
     this.editorRequest++;
-    this.unclaimedCountRequest++;
     window.removeEventListener('slide-permissions-loaded', this.listAccessChanged);
     window.removeEventListener('slide-session-expired', this.listAccessChanged);
+    window.removeEventListener('slide-nav-reset', this.handleNavReset);
     super.disconnectedCallback();
   }
 
@@ -383,17 +377,6 @@ export class ServersPage extends LitElement {
   }
 
   async refreshReadData() { await this._loadServers(true); }
-
-  private async _refreshUnclaimedCount() {
-    const request = ++this.unclaimedCountRequest;
-    if (!this.hertzbeatCapabilities.managedInventory || !this.canManageServerEditor) {
-      this.unclaimedCount = null;
-      return;
-    }
-    const counts = await fetchHertzBeatUnclaimedCounts();
-    if (request !== this.unclaimedCountRequest || !this.isConnected) return;
-    this.unclaimedCount = counts?.server ?? null;
-  }
 
   private async _loadServers(background = false) {
     const request = ++this.inventoryRequest;
@@ -425,20 +408,6 @@ export class ServersPage extends LitElement {
       const capabilities = await fetchHertzBeatCapabilities();
       if (request !== this.inventoryRequest) return;
       this.hertzbeatCapabilities = capabilities;
-      if (capabilities.managedInventory) {
-        void management.then(allowed => {
-          if (request !== this.inventoryRequest || !this.isConnected) return;
-          if (allowed) {
-            void this._refreshUnclaimedCount();
-          } else {
-            this.unclaimedCountRequest++;
-            this.unclaimedCount = null;
-          }
-        });
-      } else {
-        this.unclaimedCountRequest++;
-        this.unclaimedCount = null;
-      }
       const url = new URL(location.href), editId = Number(url.searchParams.get('edit'));
       const edit = this._servers.find(server => server.id === editId);
       if (url.searchParams.has('edit') && !this._showDialog) {
@@ -454,8 +423,6 @@ export class ServersPage extends LitElement {
     } catch {
       if (request !== this.inventoryRequest) return;
       this._servers = [];
-      this.unclaimedCountRequest++;
-      this.unclaimedCount = null;
       this.inventoryError = failure;
     } finally {
       if (request === this.inventoryRequest) this._loading = false;
@@ -866,9 +833,9 @@ export class ServersPage extends LitElement {
 
   private _getColumns() {
     return [
-      { key: "host", label: "主机名称" }, { key: "address", label: "地址" },
-      { key: "version", label: "系统版本" },
-      { key: "actions", label: "操作", width: "14rem" },
+      { key: "host", label: "主机名称", width: "16rem" }, { key: "address", label: "地址", width: "11.5rem" },
+      { key: "version", label: "系统版本", width: "13rem" },
+      { key: "actions", label: "操作", width: "15rem" },
     ];
   }
 
@@ -877,12 +844,13 @@ export class ServersPage extends LitElement {
       const hb = srv.hertzbeat;
       const showSyncAction = this.hertzbeatCapabilities.managedInventory
         && (hb?.syncStatus === 'creating' || hb?.syncStatus === 'sync_failed');
+      const credBadge = missingCredentialBadge(srv.hasCredential, srv.credentialUsable, '监控同步与按需 SSH 诊断');
       return {
-        id: srv.id, type: canonicalOsLabel(srv.os_type), version: srv.os_version,
+        id: srv.id, type: canonicalOsLabel(srv.os_type),
         searchValues: [srv.label, srv.host, srv.os_type],
         host: (() => {
           const badge = hertzbeatSyncBadge(hb);
-          return html`<span class="resource-name"><button class="btn-ghost" title=${srv.label?.trim() || srv.host} @click=${() => this._navigateToDetail(srv.id)}>${srv.label?.trim() || srv.host}</button><span class="full-value" aria-hidden="true">${srv.label?.trim() || srv.host}</span></span>${srv.credential_type === "key" ? html`<app-badge variant=${srv.host_key_fingerprint ? "ok" : "warn"}>${srv.host_key_fingerprint ? "SSH 指纹校验" : srv.ssh_trust_mode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}`;
+          return html`<span class="resource-name-cell"><span class="resource-name"><button class="btn-ghost" title=${srv.label?.trim() || srv.host} @click=${() => this._navigateToDetail(srv.id)}>${srv.label?.trim() || srv.host}</button><span class="full-value" aria-hidden="true">${srv.label?.trim() || srv.host}</span></span>${credBadge ? html`<app-badge variant=${credBadge.variant} title=${credBadge.title}>${credBadge.label}</app-badge>` : nothing}${srv.credential_type === "key" ? html`<app-badge variant=${srv.host_key_fingerprint ? "ok" : "warn"}>${srv.host_key_fingerprint ? "SSH 指纹校验" : srv.ssh_trust_mode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`;
         })(),
         address: `${srv.host}:${srv.port ?? 22}`,
         label: srv.label || html`<span style="color:var(--muted);">—</span>`,
@@ -914,9 +882,8 @@ export class ServersPage extends LitElement {
                 <button aria-busy=${String(this._loading || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this._loading || this.metricsLoading} @click=${this._loadServers}>
                    刷新
                 </button>
-                ${this._renderImportButton()}
-                <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canManageServerEditor} title=${this.canManageServerEditor ? '添加服务器' : '需要服务器管理权限'} @click=${() => this.canManageServerEditor && this._openAddDialog()}>
-                  ${icons['plus']} 添加服务器
+                <button class="btn-primary resource-action resource-action--add" type="button" aria-label="添加服务器" .disabled=${!this.canManageServerEditor} title=${this.canManageServerEditor ? '添加服务器' : '需要服务器管理权限'} @click=${() => this.canManageServerEditor && this._openAddDialog()}>
+                  ${icons['plus']} 添加
                 </button>
               </div>
             </div>
@@ -934,7 +901,6 @@ export class ServersPage extends LitElement {
 
           <!-- Delete Confirmation Dialog -->
           ${this._renderDeleteDialog()}
-          ${this._renderAdoptDialog()}
         </div>
       `;
     }
@@ -958,46 +924,38 @@ export class ServersPage extends LitElement {
               />
             </div>
             <select class="form-select filter-select" aria-label="OS filter" .value=${this._osFilter} @change=${(e: Event) => (this._osFilter = (e.target as HTMLSelectElement).value)}>
-              <option value="all">全部操作系统</option>
+              <option value="all">操作系统</option>
               ${CANONICAL_OS_OPTIONS.map((option) => html`<option value=${option.value}>${option.label}</option>`)}
             </select>
-            <select class="form-select filter-select" aria-label="Slide 连接状态（登记）筛选" .value=${this._connectionFilter} @change=${(e: Event) => (this._connectionFilter = (e.target as HTMLSelectElement).value)}>
-              <option value="all">全部 Slide 连接状态（登记）</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option>
+            <select class="form-select filter-select" aria-label="连接状态筛选" .value=${this._connectionFilter} @change=${(e: Event) => (this._connectionFilter = (e.target as HTMLSelectElement).value)}>
+              <option value="all">连接状态</option><option value="online">在线</option><option value="offline">离线</option><option value="unreachable">不可达</option><option value="error">异常</option>
             </select>
             <select class="form-select filter-select" aria-label="监控状态筛选" .value=${monitoringFilter(this._statusFilter)} @change=${(e: Event) => (this._statusFilter = monitoringFilter((e.target as HTMLSelectElement).value))}>
               ${monitoringOptions().map(([key, label]) => html`<option value=${key}>${label}</option>`)}
             </select>
             <select class="form-select filter-select" aria-label="Environment filter" .value=${this._environmentFilter} @change=${(e: Event) => (this._environmentFilter = (e.target as HTMLSelectElement).value)}>
-              <option value="all">全部环境</option>
+              <option value="all">环境</option>
               ${SERVER_ENVIRONMENT_OPTIONS.map((option) => html`<option value=${option.value}>${option.label}</option>`)}
             </select>
             <select class="form-select filter-select" aria-label="Database relation filter" .value=${this._relationFilter} @change=${(e: Event) => (this._relationFilter = (e.target as HTMLSelectElement).value)}>
-              <option value="all">全部关联状态</option>
+              <option value="all">关联状态</option>
               <option value="linked">已关联数据库</option>
               <option value="unlinked">未关联数据库</option>
             </select>
             <div class="toolbar-actions">
-              <button class="btn resource-action" type="button" aria-haspopup="dialog" @click=${this.openColumnSettings} .disabled=${rows.length === 0}>列设置</button>
               ${this._activeFilterCount > 0
                 ? html`<button class="btn-ghost resource-filter-reset" @click=${this._resetFilters}>重置筛选</button>`
                 : nothing}
               <button aria-busy=${String(this._loading || this.metricsLoading)} class="btn btn-refresh resource-action resource-action--refresh" type="button" .disabled=${this._loading || this.metricsLoading} @click=${this._loadServers}>
                  刷新
               </button>
-              ${this._renderImportButton()}
-              <button class="btn-primary resource-action resource-action--add" type="button" .disabled=${!this.canManageServerEditor} title=${this.canManageServerEditor ? '添加服务器' : '需要服务器管理权限'} @click=${() => this.canManageServerEditor && this._openAddDialog()}>
-                ${icons['plus']} 添加服务器
+              <button class="btn-primary resource-action resource-action--add" type="button" aria-label="添加服务器" .disabled=${!this.canManageServerEditor} title=${this.canManageServerEditor ? '添加服务器' : '需要服务器管理权限'} @click=${() => this.canManageServerEditor && this._openAddDialog()}>
+                ${icons['plus']} 添加
               </button>
             </div>
           </div>
-          <div class="resource-toolbar-meta" aria-live="polite">
-            <span class="resource-result-count">共 ${rows.length ? this.searchResultCount : 0} 台服务器</span>
-            ${this._activeFilterCount > 0
-              ? html`<span class="resource-filter-state">已启用 ${this._activeFilterCount} 项筛选</span>`
-              : nothing}
-          </div>
           ${rows.length > 0
-            ? html`<resource-metrics-table resourceType="server" .statusFilter=${monitoringFilter(this._statusFilter)} @resource-results-changed=${(e: CustomEvent<number>) => { this.searchResultCount = e.detail; }} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this._searchQuery} .columns=${columns} .entries=${rows} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this._navigateToDetail(e.detail.id)}></resource-metrics-table>`
+            ? html`<resource-metrics-table resourceType="server" .statusFilter=${monitoringFilter(this._statusFilter)} .refreshVersion=${this.metricRefreshVersion} @resource-metrics-loading=${(e: CustomEvent<boolean>) => { this.metricsLoading = e.detail; }} .search=${this._searchQuery} .columns=${columns} .entries=${rows} @resource-metric-open=${(e: CustomEvent<{ id: number }>) => this._navigateToDetail(e.detail.id)}></resource-metrics-table>`
             : html`<app-empty-state title="无匹配服务器" description="尝试更换搜索关键词" icon="search"></app-empty-state>`}
         </div>
 
@@ -1006,44 +964,7 @@ export class ServersPage extends LitElement {
 
         <!-- Delete Confirmation Dialog -->
         ${this._renderDeleteDialog()}
-        ${this._renderAdoptDialog()}
       </div>
-    `;
-  }
-
-  private _renderImportButton() {
-    if (!this.hertzbeatCapabilities.managedInventory || !this.canManageServerEditor) return nothing;
-    return html`
-      <button
-        class="btn resource-action"
-        type="button"
-        title=${formatUnclaimedCountHint(this.unclaimedCount) || nothing}
-        @click=${() => { this.showAdoptDialog = true; }}
-      >
-        ${icons['download']} 从 HertzBeat 导入
-        ${this.unclaimedCount && this.unclaimedCount.total > 0
-          ? html`<app-badge class="resource-action-badge" variant="info">${this.unclaimedCount.total}</app-badge>`
-          : nothing}
-      </button>
-    `;
-  }
-
-  private _renderAdoptDialog() {
-    return html`
-      <hertzbeat-adopt-dialog
-        .open=${this.showAdoptDialog}
-        resourceKind="server"
-        .existingResources=${this._servers.map((srv) => ({
-          id: srv.id,
-          name: srv.label?.trim() || srv.host,
-          host: srv.host,
-          port: srv.port ?? 22,
-          bound: isHertzBeatBound(srv.hertzbeat),
-        }))}
-        @close=${() => { this.showAdoptDialog = false; }}
-        @adopted=${() => void this._loadServers()}
-        @unclaimed-deleted=${() => void this._refreshUnclaimedCount()}
-      ></hertzbeat-adopt-dialog>
     `;
   }
 

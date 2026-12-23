@@ -25,12 +25,18 @@ import { assertCredentialUsable, CredentialRotationRequiredError } from './crede
 import { assertCreatableDatabaseType } from './adapters/capability-matrix.js';
 import { authorizeDatabaseTarget } from './security/database-target-policy.js';
 import {
+  canFallbackToOracleJdbcBridge,
   ensureOracleClientReady,
   formatOracleConnectionError,
   initializeOracleClient,
   isOracleClientError,
+  shouldUseOracleJdbcBridge,
   supportsOracleCallTimeout,
 } from './oracle-client.js';
+import {
+  createOracleJdbcPool,
+  isOracle11gThinUnsupportedError,
+} from './oracle-jdbc-bridge.js';
 import { withTimeout } from './promise-timeout.js';
 
 initializeOracleClient();
@@ -984,14 +990,34 @@ class InstanceDatabaseService {
         const serviceName = config.database?.trim() || 'ORCL';
         const connectString = `(DESCRIPTION=(CONNECT_TIMEOUT=10)(TRANSPORT_CONNECT_TIMEOUT=5)(ADDRESS=(PROTOCOL=TCP)(HOST=${pinnedHost})(PORT=${config.port}))(CONNECT_DATA=(SERVICE_NAME=${serviceName})))`;
 
-        const testPool = guard(await oracledb.createPool({
-          user: config.username,
-          password: config.password,
-          connectString,
-          poolMin: 0,
-          poolMax: 1,
-          poolTimeout: 10,
-        }));
+        type TestPoolLike = {
+          isJdbcBridgePool?: boolean;
+          getConnection: () => Promise<{
+            callTimeout?: number;
+            execute: (sql: string) => Promise<unknown>;
+            close: () => Promise<void>;
+            breakExecution?: () => Promise<void>;
+            break?: () => Promise<void>;
+          }>;
+          close: (drainTime?: number) => Promise<void>;
+        };
+
+        const { username: user, password } = config;
+        let testPool: TestPoolLike = shouldUseOracleJdbcBridge()
+          ? guard(createOracleJdbcPool({
+              user,
+              password,
+              connectString,
+              connectTimeoutMs: 10_000,
+            }))
+          : guard(await oracledb.createPool({
+              user,
+              password,
+              connectString,
+              poolMin: 0,
+              poolMax: 1,
+              poolTimeout: 10,
+            }));
 
         let connection: {
           callTimeout?: number;
@@ -1032,8 +1058,23 @@ class InstanceDatabaseService {
           if (closeError !== undefined) throw closeError;
         });
 
-        connection = await testPool.getConnection();
-        if (supportsOracleCallTimeout(oracledb)) {
+        try {
+          connection = await testPool.getConnection();
+        } catch (connectErr) {
+          if (!testPool.isJdbcBridgePool && isOracle11gThinUnsupportedError(connectErr) && canFallbackToOracleJdbcBridge()) {
+            await testPool.close(0).catch(() => undefined);
+            testPool = guard(createOracleJdbcPool({
+              user,
+              password,
+              connectString,
+              connectTimeoutMs: 10_000,
+            }));
+            connection = await testPool.getConnection();
+          } else {
+            throw connectErr;
+          }
+        }
+        if (testPool.isJdbcBridgePool || supportsOracleCallTimeout(oracledb)) {
           connection.callTimeout = 5_000;
           await connection.execute('SELECT 1 FROM DUAL');
         } else {

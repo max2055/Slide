@@ -374,6 +374,7 @@ const catalog: Record<CatalogMetricApp, NativeDisplayTemplate> = {
         { name: "PORT_NUM", label: "端口号", type: 1, dimension: false, unit: null },
         { name: "CTL_PATH", label: "控制路径", type: 1, dimension: false, unit: null },
         { name: "MAX_SESSIONS", label: "最大会话数", type: 0, dimension: false, unit: null },
+        { name: "VERSION", label: "数据库版本", type: 1, dimension: false, unit: null },
       ] },
       { name: "status", label: "状态", columns: [
         { name: "status", label: "状态", type: 1, dimension: false, unit: null },

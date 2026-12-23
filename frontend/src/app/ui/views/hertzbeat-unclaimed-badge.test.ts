@@ -16,6 +16,7 @@ vi.mock('../permissions.js', async (importOriginal) => {
 import './instances-db.js';
 import './servers-page.js';
 import './network-devices-page.js';
+import './hertzbeat-unclaimed-import.js';
 import {
   fetchHertzBeatUnclaimedCounts,
   formatUnclaimedCountHint,
@@ -34,12 +35,6 @@ function badgeLabel(badge: Element | null): string {
     .map((node) => node.textContent ?? '')
     .join('')
     .trim();
-}
-
-function findImportButton(root: DocumentFragment | HTMLElement): HTMLButtonElement | undefined {
-  return [...root.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
-    btn.textContent?.includes('从 HertzBeat 导入'),
-  );
 }
 
 const pageCases = [
@@ -62,7 +57,6 @@ const pageCases = [
       credentialVersion: 1,
     },
     managePerms: ['instance:view', 'instance:create', 'instance:manage'],
-    viewPerms: ['instance:view'],
   },
   {
     tag: 'servers-page',
@@ -75,9 +69,10 @@ const pageCases = [
       label: 'srv-1',
       os_type: 'linux',
       status: 'online',
+      hasCredential: true,
+      credentialUsable: true,
     },
     managePerms: ['servers:view', 'servers:manage'],
-    viewPerms: ['servers:view'],
   },
   {
     tag: 'network-devices-page',
@@ -92,13 +87,13 @@ const pageCases = [
       ssh_port: 22,
       status: 'online',
       collection_enabled: true,
+      hasSnmpCredential: true,
     },
     managePerms: ['network_devices:view', 'network_devices:manage'],
-    viewPerms: ['network_devices:view'],
   },
 ] as const;
 
-describe('HertzBeat unclaimed count badge on resource list pages (#1194)', () => {
+describe('HertzBeat unclaimed import in settings and cleanup on resource list pages (#1194)', () => {
   beforeEach(() => {
     authFetch.mockReset();
     showToast.mockReset();
@@ -130,66 +125,121 @@ describe('HertzBeat unclaimed count badge on resource list pages (#1194)', () =>
     expect(await fetchHertzBeatUnclaimedCounts()).toEqual({ instance: { total: 3, paused: 1 } });
   });
 
-  it.each(pageCases)('$tag displays badge when total > 0, includes paused hint, refreshes on delete/adopt, and hides on 0 or 503', async (tc) => {
-    localStorage.setItem('permissions', JSON.stringify(tc.managePerms));
-    readCurrentPermissions.mockResolvedValue([...tc.managePerms]);
+  it('displays unclaimed count badges per manageable kind in settings, opens adopt dialog, and refreshes on delete/adopt/503', async () => {
+    let countsBody: () => unknown = () => ({
+      instance: { total: 3, paused: 1 },
+      server: { total: 2, paused: 0 },
+      'network-device': { total: 0, paused: 0 },
+    });
+    let countsStatus = 200;
 
-    let countResponse: () => Promise<unknown> | unknown = () => jsonRes({ [tc.kind]: { total: 3, paused: 1 } });
     authFetch.mockImplementation(async (url: string) => {
-      if (url === tc.listUrl) return jsonRes([tc.entry]);
-      if (url === '/api/monitoring/hertzbeat/capabilities') return jsonRes({ configured: true, managedInventory: true });
-      if (url === '/api/monitoring/hertzbeat/unclaimed/counts') return countResponse();
-      if (url.endsWith('/monitoring-summary')) return jsonRes({ items: [{ id: 1, source: 'none' }] });
+      if (url === '/api/monitoring/hertzbeat/unclaimed/counts') {
+        return jsonRes(countsBody(), countsStatus);
+      }
+      if (url === '/api/servers') {
+        return jsonRes([pageCases[1].entry]);
+      }
+      if (url.startsWith('/api/monitoring/hertzbeat/unclaimed?')) {
+        return jsonRes({ items: [] });
+      }
       return jsonRes({});
     });
 
-    const page = document.createElement(tc.tag) as HTMLElement & { renderRoot: DocumentFragment | HTMLElement };
-    document.body.append(page);
+    const el = document.createElement('hertzbeat-unclaimed-import') as HTMLElement & {
+      permissions: Set<string> | null;
+      enabled: boolean;
+      shadowRoot: ShadowRoot;
+    };
+    el.permissions = new Set(['admin:*']);
+    el.enabled = true;
+    document.body.append(el);
 
     await vi.waitFor(() => {
-      const btn = findImportButton(page.renderRoot);
-      expect(btn).toBeTruthy();
-      expect(badgeLabel(btn!.querySelector('app-badge'))).toBe('3');
-      expect(btn!.getAttribute('title')).toContain('含 1 个已暂停');
+      const instanceRow = el.shadowRoot.querySelector('[data-import-kind="instance"]')!;
+      expect(badgeLabel(instanceRow.querySelector('app-badge'))).toBe('3');
+      expect(instanceRow.querySelector('button[data-action="open-import"]')?.getAttribute('title')).toContain('含 1 个已暂停');
+    });
+    expect(badgeLabel(el.shadowRoot.querySelector('[data-import-kind="server"] app-badge'))).toBe('2');
+    expect(el.shadowRoot.querySelector('[data-import-kind="network-device"] app-badge')).toBeNull();
+
+    // Opening server import loads existing servers and opens adopt dialog
+    const openServerBtn = el.shadowRoot.querySelector<HTMLButtonElement>('button[data-action="open-import"][data-kind="server"]')!;
+    openServerBtn.click();
+    await vi.waitFor(() => {
+      const dialog = el.shadowRoot.querySelector('hertzbeat-adopt-dialog') as any;
+      expect(dialog.open).toBe(true);
+      expect(dialog.resourceKind).toBe('server');
+      expect(dialog.existingResources).toHaveLength(1);
     });
 
-    // After deleting an unclaimed monitor -> badge refreshes to 2 (0 paused)
-    countResponse = () => jsonRes({ [tc.kind]: { total: 2, paused: 0 } });
-    const adoptDialog = page.renderRoot.querySelector('hertzbeat-adopt-dialog')!;
+    // After deleting an unclaimed monitor -> badge refreshes
+    countsBody = () => ({ instance: { total: 2, paused: 0 }, server: { total: 1, paused: 0 }, 'network-device': { total: 0, paused: 0 } });
+    const adoptDialog = el.shadowRoot.querySelector('hertzbeat-adopt-dialog')!;
     adoptDialog.dispatchEvent(new CustomEvent('unclaimed-deleted', { detail: { monitorId: 10 }, bubbles: true, composed: true }));
     await vi.waitFor(() => {
-      const btn = findImportButton(page.renderRoot)!;
-      expect(badgeLabel(btn.querySelector('app-badge'))).toBe('2');
-      expect(btn.getAttribute('title')).not.toContain('已暂停');
+      expect(badgeLabel(el.shadowRoot.querySelector('[data-import-kind="instance"] app-badge'))).toBe('2');
     });
 
-    // On failure (503) -> clears badge, never shows 0
-    countResponse = () => jsonRes({ error: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' }, 503);
+    // On failure (503) -> clears badges, never shows 0
+    countsStatus = 503;
+    countsBody = () => ({ error: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' });
     adoptDialog.dispatchEvent(new CustomEvent('unclaimed-deleted', { detail: { monitorId: 11 }, bubbles: true, composed: true }));
     await vi.waitFor(() => {
-      const btn = findImportButton(page.renderRoot)!;
-      expect(btn.querySelector('app-badge')).toBeNull();
-      expect(btn.textContent).not.toContain('0');
+      expect(el.shadowRoot.querySelector('[data-import-kind="instance"] app-badge')).toBeNull();
     });
 
-    // After adopt -> total === 0 hides badge
-    countResponse = () => jsonRes({ [tc.kind]: { total: 0, paused: 0 } });
+    // After adopt -> total === 0 hides badges and emits hertzbeat-adopted
+    let adoptedEvents = 0;
+    el.addEventListener('hertzbeat-adopted', () => { adoptedEvents += 1; });
+    countsStatus = 200;
+    countsBody = () => ({ instance: { total: 0, paused: 0 }, server: { total: 0, paused: 0 }, 'network-device': { total: 0, paused: 0 } });
     adoptDialog.dispatchEvent(new CustomEvent('adopted', { detail: {}, bubbles: true, composed: true }));
-    await vi.waitFor(() => {
-      const calls = authFetch.mock.calls.filter(([u]) => u === '/api/monitoring/hertzbeat/unclaimed/counts');
-      expect(calls.length).toBeGreaterThanOrEqual(4);
-    });
-    expect(findImportButton(page.renderRoot)!.querySelector('app-badge')).toBeNull();
+    await vi.waitFor(() => expect(adoptedEvents).toBe(1));
+    expect(el.shadowRoot.querySelectorAll('.count-badge')).toHaveLength(0);
   });
 
-  it.each(pageCases)('$tag does not fetch unclaimed counts without manage permission or when managedInventory is false', async (tc) => {
-    localStorage.setItem('permissions', JSON.stringify(tc.viewPerms));
-    readCurrentPermissions.mockResolvedValue([...tc.viewPerms]);
+  it('scopes import rows by resource manage permission and skips fetches when disabled or lacking permissions', async () => {
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/monitoring/hertzbeat/unclaimed/counts') {
+        return jsonRes({ server: { total: 1, paused: 0 } });
+      }
+      return jsonRes({});
+    });
+
+    const el = document.createElement('hertzbeat-unclaimed-import') as HTMLElement & {
+      permissions: Set<string> | null;
+      enabled: boolean;
+      shadowRoot: ShadowRoot;
+    };
+    el.permissions = new Set(['config:view']);
+    el.enabled = true;
+    document.body.append(el);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(authFetch).not.toHaveBeenCalled();
+    expect(el.shadowRoot.textContent).toContain('缺少数据库、服务器或网络设备的管理权限');
+
+    el.permissions = new Set(['config:view', 'servers:manage']);
+    await vi.waitFor(() => expect(el.shadowRoot.querySelectorAll('[data-import-kind]')).toHaveLength(1));
+    expect(el.shadowRoot.querySelector('[data-import-kind="server"]')).not.toBeNull();
+    expect(el.shadowRoot.querySelector('[data-import-kind="instance"]')).toBeNull();
+
+    // Disabled integration clears counts without fetching
+    authFetch.mockClear();
+    el.enabled = false;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(authFetch).not.toHaveBeenCalled();
+    expect(el.shadowRoot.textContent).toContain('启用并保存上方 HertzBeat 集成配置');
+  });
+
+  it.each(pageCases)('$tag no longer renders import button or fetches unclaimed counts on the list page', async (tc) => {
+    localStorage.setItem('permissions', JSON.stringify(tc.managePerms));
+    readCurrentPermissions.mockResolvedValue([...tc.managePerms]);
 
     authFetch.mockImplementation(async (url: string) => {
       if (url === tc.listUrl) return jsonRes([tc.entry]);
       if (url === '/api/monitoring/hertzbeat/capabilities') return jsonRes({ configured: true, managedInventory: true });
-      if (url === '/api/monitoring/hertzbeat/unclaimed/counts') throw new Error('must not fetch counts without permission');
+      if (url === '/api/monitoring/hertzbeat/unclaimed/counts') throw new Error('list page must not fetch unclaimed counts');
       if (url.endsWith('/monitoring-summary')) return jsonRes({ items: [{ id: 1, source: 'none' }] });
       return jsonRes({});
     });
@@ -198,26 +248,8 @@ describe('HertzBeat unclaimed count badge on resource list pages (#1194)', () =>
     document.body.append(page);
     await vi.waitFor(() => expect(authFetch.mock.calls.some(([u]) => u === '/api/monitoring/hertzbeat/capabilities')).toBe(true));
     await new Promise((r) => setTimeout(r, 20));
-    expect(findImportButton(page.renderRoot)).toBeUndefined();
-    expect(authFetch.mock.calls.some(([u]) => u === '/api/monitoring/hertzbeat/unclaimed/counts')).toBe(false);
-
-    // Also verify managedInventory: false does not fetch counts even with manage permission
-    page.remove();
-    authFetch.mockClear();
-    localStorage.setItem('permissions', JSON.stringify(tc.managePerms));
-    readCurrentPermissions.mockResolvedValue([...tc.managePerms]);
-    authFetch.mockImplementation(async (url: string) => {
-      if (url === tc.listUrl) return jsonRes([tc.entry]);
-      if (url === '/api/monitoring/hertzbeat/capabilities') return jsonRes({ configured: false, managedInventory: false });
-      if (url === '/api/monitoring/hertzbeat/unclaimed/counts') throw new Error('must not fetch counts when disabled');
-      if (url.endsWith('/monitoring-summary')) return jsonRes({ items: [{ id: 1, source: 'none' }] });
-      return jsonRes({});
-    });
-    const page2 = document.createElement(tc.tag) as HTMLElement & { renderRoot: DocumentFragment | HTMLElement };
-    document.body.append(page2);
-    await vi.waitFor(() => expect(authFetch.mock.calls.some(([u]) => u === '/api/monitoring/hertzbeat/capabilities')).toBe(true));
-    await new Promise((r) => setTimeout(r, 20));
-    expect(findImportButton(page2.renderRoot)).toBeUndefined();
+    expect(page.renderRoot.textContent).not.toContain('从 HertzBeat 导入');
+    expect(page.renderRoot.querySelector('hertzbeat-adopt-dialog')).toBeNull();
     expect(authFetch.mock.calls.some(([u]) => u === '/api/monitoring/hertzbeat/unclaimed/counts')).toBe(false);
   });
 });

@@ -33,7 +33,7 @@ interface SystemAuditRecord {
 }
 
 const EVENT_TYPES = [
-  ['', '全部'],
+  ['', '不限'],
   ['system_operation', '系统操作'],
   ['login', '登录'],
   ['logout', '登出'],
@@ -293,12 +293,12 @@ export class SystemAuditPage extends LitElement {
           <app-form-field label="操作类型"><select .value=${this.eventType} @change=${(event: Event) => { this.eventType = (event.target as HTMLSelectElement).value; }}>${EVENT_TYPES.map(([value, label]) => html`<option value=${value}>${label}</option>`)}</select></app-form-field>
           <app-form-field label="操作结果">
             <select .value=${this.result} @change=${(event: Event) => { this.result = (event.target as HTMLSelectElement).value; }}>
-              <option value="">全部结果</option><option value="success">成功</option><option value="failure">失败</option><option value="pending">处理中</option>
+              <option value="">不限</option><option value="success">成功</option><option value="failure">失败</option><option value="pending">处理中</option>
             </select>
           </app-form-field>
           <app-form-field label="请求类别">
             <select .value=${this.requestCategory} @change=${(event: Event) => { this.requestCategory = (event.target as HTMLSelectElement).value; }}>
-              <option value="">全部请求</option><option value="business">业务操作</option><option value="background">后台请求</option>
+              <option value="">不限</option><option value="business">业务操作</option><option value="background">后台请求</option>
             </select>
           </app-form-field>
           <app-form-field label="开始时间"><input type="datetime-local" .value=${this.startTime} @input=${(event: Event) => { this.startTime = (event.target as HTMLInputElement).value; this.scopeTimeOverridden = true; }}></app-form-field>

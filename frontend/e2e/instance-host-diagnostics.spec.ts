@@ -615,7 +615,7 @@ test('partial create locks base fields and retries only the host relation', asyn
   await page.goto('/instances-db');
   const instancesPage = page.locator('instances-page');
   await expect(instancesPage).toBeVisible({ timeout: 15_000 });
-  await instancesPage.getByRole('button', { name: '+ 添加实例', exact: true }).click();
+  await instancesPage.getByRole('button', { name: '添加实例', exact: true }).click();
   const dialog = instancesPage.locator('app-dialog[title="添加数据库实例"]');
   await expect(dialog.locator('[role="dialog"]')).toBeVisible();
   await dialog.locator('app-form-field[label="实例名称"] input').fill(instanceName);

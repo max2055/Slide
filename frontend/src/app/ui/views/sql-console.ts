@@ -4,7 +4,6 @@ import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { customElement, property, state } from "lit/decorators.js";
 import "../components/app-dialog.js";
 import "../components/app-notice.js";
-import "./sql-audit-tab.js";
 import { basicSetup } from "codemirror";
 import { EditorView } from "@codemirror/view";
 import { Compartment, EditorState } from "@codemirror/state";
@@ -323,24 +322,80 @@ interface Tab {
 @customElement("sql-console-page")
 export class SqlConsolePage extends LitElement {
   static styles = [sharedFieldStyles, sharedBtnStyles, css`
-    :host { display: flex; flex-direction: column; height: calc(100vh - 120px); gap: var(--space-md); }
-    .tab-bar { display: flex; align-items: center; gap: var(--space-xs); padding: var(--space-xs) var(--space-sm); background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius-md); overflow-x: auto; flex-shrink: 0; min-height: 36px; }
-    .tab { display: flex; align-items: center; gap: var(--space-xs); padding: var(--space-xs) var(--space-md); border-radius: var(--radius-sm); cursor: pointer; font-size: var(--text-sm); color: var(--muted); white-space: nowrap; max-width: 160px; background: transparent; border: none; }
-    .tab:hover { background: var(--bg-hover); }
-    .tab.active { color: var(--text-strong); background: var(--card); border: 1px solid var(--border); border-bottom: none; }
+    :host { display: flex; flex-direction: column; height: calc(100vh - 104px); min-height: 520px; gap: var(--space-sm); }
+    .resource-page-header { margin-bottom: var(--space-xs); flex-shrink: 0; }
+    .resource-page-header h1 { margin: 0; color: var(--text-strong); font-size: var(--text-xl); line-height: 1.3; }
+
+    .console-shell {
+      display: flex; flex-direction: column; flex: 1; min-height: 0;
+      background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-sm); overflow: hidden;
+    }
+
+    .toolbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: var(--space-md); padding: var(--space-md) var(--space-lg);
+      background: var(--card); border-bottom: 1px solid var(--border);
+      flex-wrap: wrap; flex-shrink: 0;
+    }
+    .toolbar-context {
+      display: flex; align-items: center; gap: var(--space-sm);
+      flex-wrap: wrap; min-width: 0; flex: 1 1 auto;
+    }
+    .toolbar-actions {
+      display: flex; align-items: center; gap: var(--space-sm);
+      flex-wrap: wrap; flex-shrink: 0; margin-left: auto;
+    }
+    .toolbar-divider {
+      width: 1px; height: 20px; background: var(--border);
+      margin: 0 2px; flex-shrink: 0;
+    }
+    .toolbar select {
+      height: var(--control-height, 40px);
+      padding: var(--space-sm) 34px var(--space-sm) var(--space-md);
+      border: 1px solid var(--input, var(--border)); border-radius: var(--radius-sm);
+      font-size: var(--text-base); background-color: var(--input-bg, var(--card));
+      color: var(--text-strong); min-width: 190px; max-width: 280px;
+    }
+    .toolbar select.database-select {
+      min-width: 132px; max-width: 190px;
+    }
+    .dialect-badge {
+      display: inline-flex; align-items: center; height: 24px; padding: 0 var(--space-sm);
+      border-radius: var(--radius-sm); border: 1px solid var(--border);
+      background: var(--panel-strong); color: var(--muted-strong);
+      font-family: var(--mono); font-size: var(--text-xs); font-weight: 600;
+      letter-spacing: 0.02em; white-space: nowrap; flex-shrink: 0;
+    }
+
+    .tab-bar {
+      display: flex; align-items: flex-end; gap: var(--space-xs);
+      padding: var(--space-xs) var(--space-md) 0;
+      background: var(--panel-strong); border-bottom: 1px solid var(--border);
+      overflow-x: auto; flex-shrink: 0; min-height: 38px;
+    }
+    .tab {
+      display: inline-flex; align-items: center; gap: var(--space-xs);
+      padding: 6px var(--space-md); border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+      cursor: pointer; font-size: var(--text-sm); font-weight: 500;
+      color: var(--muted); white-space: nowrap; max-width: 180px;
+      background: transparent; border: 1px solid transparent; border-bottom: none;
+      margin-bottom: -1px;
+    }
+    .tab:hover { color: var(--text-strong); background: var(--bg-hover); }
+    .tab.active {
+      color: var(--text-strong); font-weight: 600;
+      background: var(--card); border-color: var(--border);
+      border-bottom: 1px solid var(--card);
+    }
     .tab-label { overflow: hidden; text-overflow: ellipsis; cursor: text; }
     .tab-close { display: flex; align-items: center; justify-content: center; width: 16px; height: 16px; border: none; background: none; cursor: pointer; color: var(--muted); padding: 0; font-size: var(--text-md); border-radius: var(--radius-sm); }
     .tab-close:hover { background: var(--danger-subtle); color: var(--danger); }
-    .tab-add { display: flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: none; background: none; cursor: pointer; color: var(--muted); font-size: 16px; font-weight: 600; border-radius: var(--radius-sm); flex-shrink: 0; }
+    .tab-add { display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; margin-bottom: 5px; border: none; background: none; cursor: pointer; color: var(--muted); font-size: 16px; font-weight: 600; border-radius: var(--radius-sm); flex-shrink: 0; }
     .tab-add:hover { background: var(--accent-subtle); color: var(--accent-text); }
     .tab-rename-input { font-size: var(--text-sm); padding: 0 var(--space-xs); border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--card); color: var(--text); outline: none; width: 120px; }
-    .tab-warning { font-size: var(--text-xs); color: var(--warn); margin-left: var(--space-sm); white-space: nowrap; }
+    .tab-warning { font-size: var(--text-xs); color: var(--warn); margin: 0 0 8px var(--space-sm); white-space: nowrap; }
 
-
-
-    .toolbar { display: flex; gap: var(--space-md); align-items: center; flex-shrink: 0; flex-wrap: wrap; background: var(--bg-elevated); }
-    .toolbar select { padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-base); background: var(--card); color: var(--text); min-width: 200px; }
-    .shortcut { font-size: var(--text-xs); color: var(--muted); margin-left: var(--space-sm); }
     .workbench-return-banner {
       display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); flex-wrap: wrap;
       padding: var(--space-sm) var(--space-md); border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
@@ -361,11 +416,11 @@ export class SqlConsolePage extends LitElement {
     }
     .active-investigation-link:hover { text-decoration: underline; }
 
-    .main-area { display: flex; flex: 1; gap: var(--space-md); min-height: 0; }
-    .browser { width: 240px; flex-shrink: 0; border: 1px solid var(--border); border-radius: var(--radius-md); overflow: auto; background: var(--card); }
-    .browser-header { padding: var(--space-sm) var(--space-md); font-size: var(--text-sm); font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--card); z-index: 1; }
-    .editor-area { flex: 1; display: flex; flex-direction: column; min-width: 0; gap: var(--space-md); }
-    .cm-wrap { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; flex: 1; min-height: 150px; }
+    .main-area { display: flex; flex: 1; gap: 0; min-height: 0; background: var(--card); }
+    .browser { width: 236px; flex-shrink: 0; border-right: 1px solid var(--border); overflow: auto; background: var(--panel-strong); display: flex; flex-direction: column; }
+    .browser-header { padding: var(--space-sm) var(--space-md); font-size: var(--text-xs); font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--panel-strong); z-index: 1; }
+    .editor-area { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--card); }
+    .cm-wrap { overflow: hidden; flex: 1; min-height: 160px; background: var(--card); }
     .cm-wrap .cm-editor { height: 100%; }
     .cm-wrap .cm-editor .cm-scroller { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: var(--text-base); }
 
@@ -380,44 +435,44 @@ export class SqlConsolePage extends LitElement {
     .col-type { font-size: 10px; color: var(--muted); }
     .icon { width: 14px; height: 14px; opacity: 1; }
 
-    .results { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; max-height: 300px; display: flex; flex-direction: column; background: var(--card); }
-    .results-header { padding: var(--space-sm) var(--space-md); font-size: var(--text-sm); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: var(--space-sm); flex-wrap: wrap; flex-shrink: 0; }
+    .results { border-top: 1px solid var(--border); overflow: hidden; max-height: 320px; display: flex; flex-direction: column; background: var(--card); }
+    .results-header { padding: var(--space-sm) var(--space-md); font-size: var(--text-sm); background: var(--panel-strong); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: var(--space-sm); flex-wrap: wrap; flex-shrink: 0; }
     .results-header-left { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; }
-    .results-source { font-size: var(--text-xs); color: var(--muted); padding: 2px var(--space-sm); border-radius: var(--radius-sm); background: var(--bg-elevated); border: 1px solid var(--border); }
+    .results-source { font-size: var(--text-xs); color: var(--muted); padding: 2px var(--space-sm); border-radius: var(--radius-sm); background: var(--card); border: 1px solid var(--border); }
     .results-truncated-banner { padding: var(--space-xs) var(--space-md); font-size: var(--text-xs); color: var(--warn-text, var(--text-strong)); background: var(--warn-subtle); border-bottom: 1px solid var(--warn); flex-shrink: 0; }
     .results-scroll { overflow: auto; flex: 1; }
     .results table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
-    .results th { position: sticky; top: 0; background: var(--bg-elevated); padding: 0; font-weight: 600; border-bottom: 1px solid var(--border); z-index: 1; }
+    .results th { position: sticky; top: 0; background: var(--panel-strong); padding: 0; font-weight: 600; border-bottom: 1px solid var(--border); z-index: 1; }
     .results th:hover { background: var(--accent-subtle); }
     .result-sort { width: 100%; padding: var(--space-xs) var(--space-md); font: inherit; user-select: none; }
     .result-sort:focus-visible { outline-offset: -2px; }
     .result-sort-direction { color: var(--accent-text); font-size: var(--text-xs); }
     .results td { padding: var(--space-xs) var(--space-md); border-bottom: 1px solid var(--border); max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .results td.null { color: var(--muted); font-style: italic; }
-    .results-header-right { display: flex; align-items: center; gap: var(--space-md); }
+    .results-header-right { display: flex; align-items: center; gap: var(--space-sm); }
     .page-info { font-size: var(--text-sm); color: var(--muted); white-space: nowrap; }
-    .page-size-select { padding: var(--space-xs) var(--space-sm); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-sm); background: var(--card); color: var(--text); }
+    .page-size-select { padding: var(--space-xs) 30px var(--space-xs) var(--space-sm); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-sm); background-color: var(--input-bg, var(--card)); color: var(--text); }
     .page-nav { display: flex; align-items: center; gap: var(--space-xs); }
     .page-num { font-size: var(--text-sm); color: var(--muted); min-width: 40px; text-align: center; }
-    .error-box { padding: var(--space-md) var(--space-lg); background: var(--danger-subtle); border: 1px solid var(--danger); border-radius: var(--radius-md); color: var(--danger); font-size: var(--text-base); font-family: monospace; white-space: pre-wrap; }
-    .approval-notice { padding: var(--space-md); background: var(--warn-subtle); border: 1px solid var(--warn); border-radius: var(--radius-md); font-size: var(--text-base); }
+    .error-box { margin: var(--space-sm) var(--space-md); padding: var(--space-md) var(--space-lg); background: var(--danger-subtle); border: 1px solid var(--danger); border-radius: var(--radius-md); color: var(--danger); font-size: var(--text-base); font-family: monospace; white-space: pre-wrap; }
+    .approval-notice { margin: var(--space-sm) var(--space-md); padding: var(--space-md); background: var(--warn-subtle); border: 1px solid var(--warn); border-radius: var(--radius-md); font-size: var(--text-base); }
     .approval-sql { margin: var(--space-sm) 0 0; padding: var(--space-sm) var(--space-md); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-sm); font-family: var(--mono, monospace); font-size: var(--text-xs); white-space: pre-wrap; word-break: break-all; max-height: 160px; overflow: auto; }
-    .unknown-receipt-box { padding: var(--space-md) var(--space-lg); background: var(--warn-subtle); border: 1px solid var(--warn); border-radius: var(--radius-md); color: var(--text-strong); font-size: var(--text-sm); display: flex; flex-direction: column; gap: var(--space-xs); }
+    .unknown-receipt-box { margin: var(--space-sm) var(--space-md); padding: var(--space-md) var(--space-lg); background: var(--warn-subtle); border: 1px solid var(--warn); border-radius: var(--radius-md); color: var(--text-strong); font-size: var(--text-sm); display: flex; flex-direction: column; gap: var(--space-xs); }
     .unknown-receipt-meta { font-family: var(--mono, monospace); font-size: var(--text-xs); color: var(--muted); }
     .empty-state { padding: var(--space-xl); text-align: center; color: var(--muted); }
     .loading { padding: var(--space-lg); text-align: center; color: var(--muted); }
 
     /* Browser tabs (Schema/History toggle) */
-    .browser-tabs { display: flex; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+    .browser-tabs { display: flex; border-bottom: 1px solid var(--border); flex-shrink: 0; background: var(--panel-strong); }
     .browser-tab { flex: 1; padding: var(--space-sm) var(--space-md); font-size: var(--text-sm); font-weight: 600; cursor: pointer; border: none; background: none; color: var(--muted); border-bottom: 2px solid transparent; }
-    .browser-tab.active { color: var(--accent-text); border-bottom-color: var(--accent); background: var(--accent-subtle); }
+    .browser-tab.active { color: var(--accent-text); border-bottom-color: var(--accent); background: var(--card); }
 
     /* History panel */
     .history-panel { display: flex; flex-direction: column; height: 100%; overflow: hidden; }
     .history-search { padding: var(--space-sm); flex-shrink: 0; }
-    .history-search-input { width: 100%; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-sm); background: var(--bg-elevated); color: var(--text); outline: none; box-sizing: border-box; }
+    .history-search-input { width: 100%; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-sm); background: var(--card); color: var(--text); outline: none; box-sizing: border-box; }
     .history-search-input:focus { border-color: var(--accent); }
-    .history-instance-filter { width: 100%; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-sm); background: var(--bg-elevated); color: var(--text); outline: none; box-sizing: border-box; margin-top: var(--space-sm); }
+    .history-instance-filter { width: 100%; padding: var(--space-sm) 30px var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-sm); background-color: var(--input-bg, var(--card)); color: var(--text); outline: none; box-sizing: border-box; margin-top: var(--space-sm); }
     .history-list { flex: 1; overflow-y: auto; padding: var(--space-xs) 0; }
     .history-item { padding: var(--space-sm) var(--space-md); cursor: pointer; border-bottom: 1px solid var(--border); transition: background .15s; }
     .history-item:hover { background: var(--accent-subtle); }
@@ -431,33 +486,40 @@ export class SqlConsolePage extends LitElement {
     .history-end { padding: var(--space-md); text-align: center; font-size: var(--text-xs); color: var(--muted); }
 
     /* Plan tree */
-    .plan-tree { font-family: var(--mono); font-size: var(--text-sm); }
+    .plan-tree { font-family: var(--mono); font-size: var(--text-sm); overflow: auto; flex: 1; padding: var(--space-xs) 0; }
     .plan-node-row { display: flex; align-items: center; gap: var(--space-sm); padding: var(--space-xs) var(--space-sm); cursor: pointer; border-radius: var(--radius-sm); margin: var(--space-xs); transition: background .1s; }
     .plan-node-row:hover { background: var(--accent-subtle); }
     .plan-chevron { width: 14px; flex-shrink: 0; color: var(--muted); font-size: 10px; }
     .plan-chevron-empty { width: 14px; }
     .plan-op { flex: 1; font-weight: 500; color: var(--text-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .plan-stat { font-size: var(--text-xs); color: var(--muted); white-space: nowrap; flex-shrink: 0; }
-    .plan-detail-badge { font-size: 10px; padding: 0 var(--space-sm); border-radius: var(--radius-md); background: var(--bg-elevated); color: var(--muted); flex-shrink: 0; }
+    .plan-detail-badge { font-size: 10px; padding: 0 var(--space-sm); border-radius: var(--radius-md); background: var(--panel-strong); color: var(--muted); flex-shrink: 0; }
     .plan-children { margin-left: var(--space-xl); border-left: 1px solid var(--border); }
 
     /* Explain container */
-    .explain-container { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; background: var(--card); max-height: 400px; display: flex; flex-direction: column; }
-    .explain-summary { display: flex; justify-content: space-between; align-items: center; padding: var(--space-sm) var(--space-md); background: var(--bg-elevated); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+    .explain-container { border-top: 1px solid var(--border); overflow: hidden; background: var(--card); max-height: 400px; display: flex; flex-direction: column; }
+    .explain-summary { display: flex; justify-content: space-between; align-items: center; padding: var(--space-sm) var(--space-md); background: var(--panel-strong); border-bottom: 1px solid var(--border); flex-shrink: 0; }
     .explain-summary-stats { display: flex; gap: var(--space-lg); font-size: var(--text-sm); color: var(--text); }
     .explain-summary-stats strong { font-weight: 600; color: var(--text-strong); }
     .explain-grade { font-size: var(--text-sm); font-weight: 600; }
     .explain-toolbar { display: flex; justify-content: space-between; align-items: center; padding: var(--space-xs) var(--space-md); border-bottom: 1px solid var(--border); flex-shrink: 0; }
-    .explain-toggle { display: flex; gap: var(--space-xs); background: var(--bg-elevated); border-radius: var(--radius-sm); padding: var(--space-xs); }
+    .explain-toggle { display: flex; gap: var(--space-xs); background: var(--panel-strong); border-radius: var(--radius-sm); padding: var(--space-xs); }
     .explain-toggle-btn { padding: var(--space-xs) var(--space-md); font-size: var(--text-sm); font-weight: 500; border: none; background: transparent; color: var(--muted); cursor: pointer; border-radius: var(--radius-sm); }
     .explain-toggle-btn.active { background: var(--card); color: var(--text-strong); box-shadow: var(--shadow-sm); }
     /* Plan table */
     .plan-table-scroll { overflow: auto; flex: 1; }
     .plan-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
-    .plan-table th { position: sticky; top: 0; background: var(--bg-elevated); padding: var(--space-sm) var(--space-md); text-align: left; font-weight: 600; border-bottom: 1px solid var(--border); z-index: 1; font-size: var(--text-xs); }
+    .plan-table th { position: sticky; top: 0; background: var(--panel-strong); padding: var(--space-sm) var(--space-md); text-align: left; font-weight: 600; border-bottom: 1px solid var(--border); z-index: 1; font-size: var(--text-xs); }
     .plan-table td { padding: var(--space-xs) var(--space-md); border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: var(--text-xs); }
     .plan-table-detail { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
     .plan-table tr:hover td { background: var(--accent-subtle); }
+
+    @media (max-width: 960px) {
+      .toolbar { padding: var(--space-sm) var(--space-md); }
+      .toolbar-actions { margin-left: 0; }
+      .toolbar-divider { display: none; }
+      .browser { width: 200px; }
+    }
   `];
 
   @state() private instances: InstanceOption[] = [];
@@ -470,8 +532,6 @@ export class SqlConsolePage extends LitElement {
   @state() private requestedInstanceInvalid = false;
   @state() private requestedInstanceError = '';
   @property({ attribute: false }) canQuery = true;
-  @property({ attribute: false }) canViewAudit = false;
-  @property({ attribute: false }) canSubmitAudit = false;
   @property({ attribute: false }) canViewInvestigations?: boolean;
   @property({ attribute: false }) canViewIndexes?: boolean;
   @state() private returnTo = '';
@@ -481,7 +541,6 @@ export class SqlConsolePage extends LitElement {
   @state() private indexDialogOpen = false;
   @state() private indexModuleReady = false;
   @state() private indexModuleError = '';
-  @state() private requestedAudit = false;
   @state() private sessionInvalidated = false;
   @state() private sessionNotice = '';
   @state() private _receiptRuntimeStatus: Record<string, { operationId?: string; checkedState?: string; checkedDetail?: string; checkedAt?: string; checkError?: string }> = {};
@@ -871,7 +930,7 @@ export class SqlConsolePage extends LitElement {
 
   private get _canQuery(): boolean {
     const selected = this.instances.find(instance => instance.id === this.selectedId);
-    return this.canQuery && !this.sessionInvalidated && !this.showAudit && !this.instanceListLoading
+    return this.canQuery && !this.sessionInvalidated && !this.instanceListLoading
       && Boolean(selected) && !this._isRetiredLegacyInstance(selected)
       && Boolean(this.activeTab?.editorView);
   }
@@ -892,7 +951,6 @@ export class SqlConsolePage extends LitElement {
 
   private _readUrlContext() {
     const params = new URL(location.href).searchParams;
-    this.requestedAudit = params.get('view') === 'audit';
     const hasInstanceParam = params.has('instanceId');
     const rawId = params.get('instanceId');
     const validId = rawId && /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(Number(rawId)) ? Number(rawId) : 0;
@@ -943,7 +1001,7 @@ export class SqlConsolePage extends LitElement {
   private _investigationHref(investigationId: string): string {
     const params = new URLSearchParams({
       investigation: investigationId,
-      returnTo: this._sectionHref(false),
+      returnTo: this._consoleHref(),
     });
     return `/workbench?${params}`;
   }
@@ -1054,11 +1112,11 @@ export class SqlConsolePage extends LitElement {
   override connectedCallback() {
     super.connectedCallback();
     this._activeCallerSession = this._captureCallerSession();
-    document.addEventListener("keydown", this._globalKeyHandler);
     window.addEventListener("slide-session-expired", this._sessionBoundaryHandler);
     window.addEventListener("storage", this._storageBoundaryHandler);
     this._readUrlContext();
-    if (!this.showAudit) this._restoreTabs();
+    if (!this.canQuery) return;
+    this._restoreTabs();
     if (this.requestedInstanceInvalid) this.selectedId = 0;
     else if (this.requestedInstanceId > 0) this.selectedId = this.requestedInstanceId;
     void this.loadInstances();
@@ -1076,7 +1134,6 @@ export class SqlConsolePage extends LitElement {
     this._historyRequestId++;
     this.historyLoading = false;
     this._clearExplain();
-    document.removeEventListener("keydown", this._globalKeyHandler);
     window.removeEventListener("slide-session-expired", this._sessionBoundaryHandler);
     window.removeEventListener("storage", this._storageBoundaryHandler);
     for (const tab of this.tabs) {
@@ -1086,12 +1143,6 @@ export class SqlConsolePage extends LitElement {
       tab.editorView = null;
     }
   }
-
-  private _globalKeyHandler = (e: KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && this._canQuery && !this.loading) {
-      e.preventDefault(); this._execute();
-    }
-  };
 
   private _switchTab(tabId: string, persist = true) {
     const tab = this.tabs.find(t => t.id === tabId);
@@ -1662,8 +1713,7 @@ export class SqlConsolePage extends LitElement {
     this.activeInvestigationsLoading = false;
     this.indexDialogOpen = false;
     this.objectsLoading = Boolean(read);
-    if (changed && !this.showAudit) this._saveTabs();
-    if (this.showAudit) { this.objectsLoading = false; return; }
+    if (changed) this._saveTabs();
     if (!read) return;
     const { signal } = read;
     void this._loadDatabases(id, signal);
@@ -2767,10 +2817,225 @@ export class SqlConsolePage extends LitElement {
 
   private _formatSQL() {
     const sql = this.getSQL();
-    const formatted = sql
-      .replace(/\b(SELECT|FROM|WHERE|AND|OR|ORDER BY|GROUP BY|HAVING|LIMIT|JOIN|LEFT JOIN|INNER JOIN|ON|SET|VALUES)\b/gi, '\n$1')
-      .replace(/\n\s*\n/g, '\n').trim();
-    this.setSQL(formatted);
+    if (!sql.trim()) return;
+    this.setSQL(this._formatSqlText(sql));
+  }
+
+  /**
+   * Lexer-aware SQL formatter: preserves quoted strings, quoted identifiers,
+   * and comments untouched, keeps compound JOIN/ORDER BY/GROUP BY clauses
+   * together, and indents CTEs/subqueries and AND/OR/ON continuations cleanly.
+   */
+  private _formatSqlText(sql: string): string {
+    type Token = { kind: 'literal' | 'comment' | 'word' | 'punct' | 'space'; value: string };
+    const tokens: Token[] = [];
+    let i = 0;
+    const len = sql.length;
+
+    while (i < len) {
+      const ch = sql[i];
+      // Line comment
+      if (ch === '-' && sql[i + 1] === '-') {
+        const start = i;
+        while (i < len && sql[i] !== '\n') i++;
+        tokens.push({ kind: 'comment', value: sql.slice(start, i) });
+        continue;
+      }
+      // Block comment
+      if (ch === '/' && sql[i + 1] === '*') {
+        const start = i;
+        i += 2;
+        while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+        if (i < len) i += 2;
+        tokens.push({ kind: 'comment', value: sql.slice(start, i) });
+        continue;
+      }
+      // Quoted string or identifier ('...', "...", `...`)
+      if (ch === "'" || ch === '"' || ch === '`') {
+        const quote = ch;
+        const start = i++;
+        while (i < len) {
+          if (sql[i] === '\\' && quote !== '`' && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (sql[i] === quote) {
+            i++;
+            if (sql[i] === quote) {
+              i++;
+              continue;
+            }
+            break;
+          }
+          i++;
+        }
+        tokens.push({ kind: 'literal', value: sql.slice(start, i) });
+        continue;
+      }
+      // Whitespace
+      if (/\s/.test(ch)) {
+        while (i < len && /\s/.test(sql[i])) i++;
+        tokens.push({ kind: 'space', value: ' ' });
+        continue;
+      }
+      // Word / identifier / number
+      if (/[A-Za-z0-9_$#]/.test(ch)) {
+        const start = i++;
+        while (i < len && /[A-Za-z0-9_$#]/.test(sql[i])) i++;
+        tokens.push({ kind: 'word', value: sql.slice(start, i) });
+        continue;
+      }
+      // Multi-char operators
+      const two = sql.slice(i, i + 2);
+      if (['>=', '<=', '<>', '!=', '||', '::', ':=', '->'].includes(two)) {
+        tokens.push({ kind: 'punct', value: two });
+        i += 2;
+        continue;
+      }
+      tokens.push({ kind: 'punct', value: ch });
+      i++;
+    }
+
+    // Filter out redundant spaces for clean assembly
+    const items = tokens.filter(t => t.kind !== 'space');
+    const MAJOR_THREE = new Set([
+      'LEFT OUTER JOIN', 'RIGHT OUTER JOIN', 'FULL OUTER JOIN',
+      'FETCH FIRST', 'FETCH NEXT',
+    ]);
+    const MAJOR_TWO = new Set([
+      'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN', 'INNER JOIN', 'CROSS JOIN', 'NATURAL JOIN',
+      'GROUP BY', 'ORDER BY', 'UNION ALL',
+    ]);
+    const MAJOR_ONE = new Set([
+      'WITH', 'SELECT', 'FROM', 'WHERE', 'HAVING', 'LIMIT', 'OFFSET',
+      'JOIN', 'UNION', 'INTERSECT', 'EXCEPT', 'MINUS', 'SET', 'VALUES',
+    ]);
+    const INDENTED_ONE = new Set(['AND', 'OR', 'ON']);
+
+    const out: string[] = [];
+    let parenDepth = 0;
+    const indent = (depth: number) => '  '.repeat(Math.max(0, depth));
+    const pushNewline = (depth: number) => {
+      while (out.length && out[out.length - 1] === ' ') out.pop();
+      if (out.length > 0 && !out[out.length - 1].endsWith('\n')) out.push('\n');
+      out.push(indent(depth));
+    };
+    const needsSpaceBefore = (val: string) => {
+      if (!out.length) return false;
+      const prev = out[out.length - 1];
+      if (!prev || prev.endsWith('\n') || prev.endsWith(' ') || prev.endsWith('(') || prev.endsWith('.')) return false;
+      if (val === ',' || val === ')' || val === ';' || val === '.') return false;
+      return true;
+    };
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const cur = items[idx];
+      if (cur.kind === 'comment') {
+        if (cur.value.startsWith('--')) {
+          if (out.length && !out[out.length - 1].endsWith('\n')) out.push(' ');
+          out.push(cur.value);
+          pushNewline(parenDepth);
+        } else {
+          if (needsSpaceBefore(cur.value)) out.push(' ');
+          out.push(cur.value);
+        }
+        continue;
+      }
+
+      if (cur.kind === 'word') {
+        const w1 = cur.value.toUpperCase();
+        const w2 = items[idx + 1]?.kind === 'word' ? `${w1} ${items[idx + 1].value.toUpperCase()}` : '';
+        const w3 = w2 && items[idx + 2]?.kind === 'word' ? `${w2} ${items[idx + 2].value.toUpperCase()}` : '';
+
+        if (w3 && MAJOR_THREE.has(w3)) {
+          if (out.length) pushNewline(parenDepth);
+          out.push(w3);
+          idx += 2;
+          continue;
+        }
+        if (w2 && MAJOR_TWO.has(w2)) {
+          if (out.length) pushNewline(parenDepth);
+          out.push(w2);
+          idx += 1;
+          continue;
+        }
+        if (MAJOR_ONE.has(w1)) {
+          if (out.length) pushNewline(parenDepth);
+          out.push(w1);
+          continue;
+        }
+        if (INDENTED_ONE.has(w1)) {
+          if (out.length) pushNewline(parenDepth + 1);
+          out.push(w1);
+          continue;
+        }
+        if (needsSpaceBefore(cur.value)) out.push(' ');
+        out.push(cur.value);
+        continue;
+      }
+
+      if (cur.kind === 'punct' && cur.value === '(') {
+        const prevWord = idx > 0 && items[idx - 1].kind === 'word' ? items[idx - 1].value.toUpperCase() : '';
+        const nextWord = items[idx + 1]?.kind === 'word' ? items[idx + 1].value.toUpperCase() : '';
+        const isSubquery = nextWord === 'SELECT' || nextWord === 'WITH';
+        const isKeywordBeforeParen = ['AS', 'IN', 'EXISTS', 'NOT', 'AND', 'OR', 'WHERE', 'ON', 'FROM', 'JOIN', 'HAVING', 'WHEN', 'THEN', 'ELSE'].includes(prevWord);
+        if (isKeywordBeforeParen && needsSpaceBefore('(')) out.push(' ');
+        out.push('(');
+        parenDepth++;
+        if (isSubquery) {
+          pushNewline(parenDepth);
+        }
+        continue;
+      }
+
+      if (cur.kind === 'punct' && cur.value === ')') {
+        parenDepth = Math.max(0, parenDepth - 1);
+        while (out.length && out[out.length - 1] === ' ') out.pop();
+        const prevText = out.join('');
+        const lastNewline = prevText.lastIndexOf('\n');
+        const hasMultilineBody = lastNewline >= 0 && prevText.slice(prevText.lastIndexOf('(')).includes('\n');
+        if (hasMultilineBody) {
+          pushNewline(parenDepth);
+        }
+        out.push(')');
+        continue;
+      }
+
+      if (cur.kind === 'punct' && cur.value === ',') {
+        out.push(',');
+        // Break after closing CTE definition: `),`
+        if (idx > 0 && items[idx - 1].value === ')' && parenDepth === 0) {
+          pushNewline(0);
+        } else {
+          out.push(' ');
+        }
+        continue;
+      }
+
+      if (cur.kind === 'punct' && cur.value === '.') {
+        while (out.length && out[out.length - 1] === ' ') out.pop();
+        out.push('.');
+        continue;
+      }
+
+      if (cur.kind === 'punct' && cur.value === ';') {
+        while (out.length && out[out.length - 1] === ' ') out.pop();
+        out.push(';');
+        if (idx + 1 < items.length) pushNewline(0);
+        continue;
+      }
+
+      if (needsSpaceBefore(cur.value)) out.push(' ');
+      out.push(cur.value);
+    }
+
+    return out
+      .join('')
+      .split('\n')
+      .map(line => line.replace(/[ \t]+$/g, ''))
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
   }
 
   private _toggleSort(column: string) {
@@ -2872,26 +3137,59 @@ export class SqlConsolePage extends LitElement {
       if (fallback) return fallback;
       return result;
     }
+    if (dbType === 'oracle' && typeof plan?.query_plan?.text === 'string') {
+      const parsed = this._normalizeOracleTextPlan(plan.query_plan.text);
+      if (parsed) return parsed;
+    }
+    if (dbType === 'dameng' && typeof plan?.query_plan?.text === 'string') {
+      const parsed = this._normalizeDamengTextPlan(plan.query_plan.text);
+      if (parsed) return parsed;
+    }
     const fallback = this._tryGenericPlan(plan, dbType);
     if (fallback) return fallback;
     return { operation: 'unknown', rows: 0, cost: 0, children: [], details: {} };
   }
 
   private _normalizeMySQLPlan(plan: any): PlanNode {
-    const qb = plan.query_block;
+    const qb = plan?.query_block;
     if (!qb) {
-      const qp = plan.query_plan;
-      if (qp && Object.keys(qp).length > 0) {
-        const rows = Number(qp.estimated_rows || qp.rows || qp.rows_examined_per_scan || 0);
-        const cost = Number(qp.estimated_total_cost || qp.cost || qp.query_cost || 0);
-        const details = {};
-        if (qp.index_used) details['Index'] = qp.index_used;
-        if (qp.key_len) details['Key Length'] = qp.key_len;
-        return { operation: qp.operation || qp.type || qp.access_type || 'Table Scan', rows, cost, children: [], details };
+      const qp = plan?.query_plan;
+      if (qp && typeof qp === 'object' && Object.keys(qp).length > 0) {
+        return this._normalizeMySQLV2Node(qp);
       }
       return { operation: 'No plan data available', rows: 0, cost: 0, children: [], details: {} };
     }
     return this._normalizeMySQLNode(qb);
+  }
+
+  private _normalizeMySQLV2Node(qp: any): PlanNode {
+    const rawRows = qp.estimated_rows ?? qp.rows ?? qp.rows_examined_per_scan ?? 0;
+    const rawCost = qp.estimated_total_cost ?? qp.estimated_cost ?? qp.cost ?? qp.query_cost ?? 0;
+    const rows = Number.isFinite(Number(rawRows)) ? Math.round(Number(rawRows)) : 0;
+    const cost = Number.isFinite(Number(rawCost)) ? Number(Number(rawCost).toFixed(2)) : 0;
+    const details: Record<string, any> = {};
+    if (qp.table_name) details['Table'] = qp.table_name;
+    if (qp.index_name || qp.index_used) details['Index'] = qp.index_name || qp.index_used;
+    if (qp.access_type) details['Access Type'] = qp.access_type;
+    if (qp.join_type) details['Join Type'] = qp.join_type;
+    if (qp.condition) details['Condition'] = qp.condition;
+    if (qp.lookup_condition) details['Lookup'] = qp.lookup_condition;
+    if (qp.key_len) details['Key Length'] = qp.key_len;
+    if (typeof qp.covering === 'boolean') details['Covering Index'] = qp.covering;
+    if (Array.isArray(qp.sort_fields) && qp.sort_fields.length) details['Sort'] = qp.sort_fields.join(', ');
+    if (qp.group_by) details['Group By'] = true;
+
+    const children: PlanNode[] = Array.isArray(qp.inputs)
+      ? qp.inputs.map((child: any) => this._normalizeMySQLV2Node(child))
+      : [];
+
+    return {
+      operation: qp.operation || qp.type || qp.access_type || 'Table Scan',
+      rows,
+      cost,
+      children,
+      details,
+    };
   }
 
   private _normalizeMySQLNode(node: any): PlanNode {
@@ -2912,7 +3210,7 @@ export class SqlConsolePage extends LitElement {
     if (node.table?.filtered) details['Filtered %'] = node.table.filtered;
     if (node.table?.using_index) details['Using Index'] = true;
     if (node.table?.using_where) details['Using Where'] = true;
-    if (node.table?.using_temporary) details['Using Temporary'] = true;
+    if (node.table?.using_temporary || node.using_temporary_table) details['Using Temporary'] = true;
     if (node.using_filesort || node.table?.using_filesort) details['Using Filesort'] = true;
     if (node.possible_keys) details['Possible Keys'] = node.possible_keys;
 
@@ -2925,9 +3223,23 @@ export class SqlConsolePage extends LitElement {
     if (node.ordering_operation) {
       children.push(this._normalizeMySQLNode(node.ordering_operation));
     }
+    if (node.grouping_operation) {
+      children.push(this._normalizeMySQLNode(node.grouping_operation));
+    }
+    if (node.duplicates_removal) {
+      children.push(this._normalizeMySQLNode(node.duplicates_removal));
+    }
     if (node.nested_loop) {
       for (const nl of node.nested_loop) {
         children.push(this._normalizeMySQLNode(nl));
+      }
+    }
+    if (node.table?.materialized_from_subquery?.query_block) {
+      children.push(this._normalizeMySQLNode(node.table.materialized_from_subquery.query_block));
+    }
+    if (Array.isArray(node.attached_subqueries)) {
+      for (const sub of node.attached_subqueries) {
+        if (sub?.query_block) children.push(this._normalizeMySQLNode(sub.query_block));
       }
     }
 
@@ -2938,6 +3250,159 @@ export class SqlConsolePage extends LitElement {
       children,
       details,
     };
+  }
+
+  private _parseCompactMetric(raw: string): number {
+    const text = raw.trim().replace(/,/g, '');
+    if (!text) return 0;
+    const match = text.match(/^([\d.]+)\s*([KMG])?/i);
+    if (!match) return 0;
+    const value = Number(match[1]);
+    if (!Number.isFinite(value)) return 0;
+    const unit = (match[2] || '').toUpperCase();
+    if (unit === 'K') return Math.round(value * 1_000);
+    if (unit === 'M') return Math.round(value * 1_000_000);
+    if (unit === 'G') return Math.round(value * 1_000_000_000);
+    return value;
+  }
+
+  /** Parse Oracle DBMS_XPLAN text table + Predicate Information into a nested PlanNode tree. */
+  private _normalizeOracleTextPlan(text: string): PlanNode | null {
+    const lines = text.split(/\r?\n/);
+    const predicates = new Map<number, string>();
+    let inPredicates = false;
+    let currentPredId: number | null = null;
+
+    for (const line of lines) {
+      if (/^Predicate Information/i.test(line.trim())) {
+        inPredicates = true;
+        currentPredId = null;
+        continue;
+      }
+      if (inPredicates) {
+        if (/^(?:Column Projection|Note|Outline Data|Query Block Name)/i.test(line.trim())) {
+          inPredicates = false;
+          currentPredId = null;
+          continue;
+        }
+        if (/^-{3,}$/.test(line.trim())) continue;
+        const predMatch = line.match(/^\s*(\d+)\s*-\s*(.+)$/);
+        if (predMatch) {
+          currentPredId = Number(predMatch[1]);
+          predicates.set(currentPredId, predMatch[2].trim());
+        } else if (currentPredId !== null && line.trim()) {
+          predicates.set(currentPredId, `${predicates.get(currentPredId)} ${line.trim()}`);
+        }
+      }
+    }
+
+    const parsedRows: Array<{ id: number; indent: number; node: PlanNode }> = [];
+    for (const line of lines) {
+      if (!line.startsWith('|')) continue;
+      const cells = line.split('|').slice(1, -1);
+      if (cells.length < 5) continue;
+      const idMatch = cells[0].trim().match(/^\*?\s*(\d+)$/);
+      if (!idMatch) continue;
+      const id = Number(idMatch[1]);
+      const rawOp = cells[1];
+      const indent = rawOp.length - rawOp.trimStart().length;
+      const op = rawOp.trim();
+      const name = (cells[2] || '').trim();
+      const rows = this._parseCompactMetric(cells[3] || '');
+      const bytes = (cells[4] || '').trim();
+      const costRaw = (cells[5] || '').trim();
+      const costMatch = costRaw.match(/^([\d.,]+[KMG]?)/i);
+      const cost = costMatch ? this._parseCompactMetric(costMatch[1]) : 0;
+      const time = (cells[6] || '').trim();
+
+      const details: Record<string, any> = {};
+      if (name) details['Object'] = name;
+      if (bytes) details['Bytes'] = bytes;
+      if (time) details['Time'] = time;
+      if (predicates.has(id)) details['Predicate'] = predicates.get(id);
+
+      parsedRows.push({
+        id,
+        indent,
+        node: {
+          operation: name ? `${op} (${name})` : op,
+          rows,
+          cost,
+          children: [],
+          details,
+        },
+      });
+    }
+
+    if (parsedRows.length === 0) return null;
+
+    const stack: Array<{ indent: number; node: PlanNode }> = [];
+    let root: PlanNode | null = null;
+    for (const item of parsedRows) {
+      while (stack.length > 0 && stack[stack.length - 1].indent >= item.indent) {
+        stack.pop();
+      }
+      if (stack.length === 0) {
+        root = item.node;
+      } else {
+        stack[stack.length - 1].node.children.push(item.node);
+      }
+      stack.push({ indent: item.indent, node: item.node });
+    }
+    return root;
+  }
+
+  /** Parse Dameng DM8 numbered indented EXPLAIN text into a nested PlanNode tree. */
+  private _normalizeDamengTextPlan(text: string): PlanNode | null {
+    const lines = text.split(/\r?\n/);
+    const parsedRows: Array<{ indent: number; node: PlanNode }> = [];
+
+    for (const line of lines) {
+      const match = line.match(/^\s*\d+(\s+)#([^:]+):\s*\[(\d+),\s*(\d+),\s*(\d+)\](.*)$/);
+      if (!match) continue;
+      const indent = match[1].length;
+      const op = match[2].trim();
+      const cost = Number(match[3]) || 0;
+      const rows = Number(match[4]) || 0;
+      const bytes = Number(match[5]) || 0;
+      const tail = match[6].replace(/^\s*;?\s*/, '').trim();
+
+      const details: Record<string, any> = {};
+      if (bytes > 0) details['Bytes'] = bytes;
+      if (tail) details['Detail'] = tail;
+
+      // Extract concise target object (e.g. `VERIFY_ORDERS as o` or `IDX_VO_CUST(VERIFY_ORDERS as o)`)
+      const objMatch = tail.match(/([A-Z0-9_]+\([^)]+\))/i);
+      const label = objMatch ? `#${op} · ${objMatch[1]}` : `#${op}`;
+
+      parsedRows.push({
+        indent,
+        node: {
+          operation: label,
+          rows,
+          cost,
+          children: [],
+          details,
+        },
+      });
+    }
+
+    if (parsedRows.length === 0) return null;
+
+    const stack: Array<{ indent: number; node: PlanNode }> = [];
+    let root: PlanNode | null = null;
+    for (const item of parsedRows) {
+      while (stack.length > 0 && stack[stack.length - 1].indent >= item.indent) {
+        stack.pop();
+      }
+      if (stack.length === 0) {
+        root = item.node;
+      } else {
+        stack[stack.length - 1].node.children.push(item.node);
+      }
+      stack.push({ indent: item.indent, node: item.node });
+    }
+    return root;
   }
 
   private _normalizePGPlan(plan: any): PlanNode {
@@ -2970,7 +3435,7 @@ export class SqlConsolePage extends LitElement {
   private _tryGenericPlan(plan: any, dbType: string): PlanNode | null {
     if (!plan || typeof plan !== 'object') return null;
 
-    if (plan.query) {
+    if (plan.query && typeof plan.query === 'object') {
       return this._explainNormalizer(plan.query, 'mysql');
     }
     if (plan.execution_plan) {
@@ -2999,38 +3464,77 @@ export class SqlConsolePage extends LitElement {
 
   private _efficiencyGrade(node: PlanNode): { grade: string; color: string; label: string } {
     const op = node.operation.toLowerCase();
-    if (op.includes('index') && !op.includes('full scan')) {
-      return { grade: 'good', color: 'var(--ok)', label: '索引扫描 — 效率高' };
+    // Evaluate children first so leaf full-table scans surface clearly even beneath root Limit/Sort/Select nodes
+    if (node.children.length > 0) {
+      const childGrades = node.children.map(c => this._efficiencyGrade(c));
+      const fullScanChild = childGrades.find(g => g.grade === 'warn' && g.label.includes('全表扫描'));
+      if (fullScanChild) return fullScanChild;
+      const warnChild = childGrades.find(g => g.grade === 'warn');
+      if (warnChild) return warnChild;
     }
-    if (op.includes('full table scan') || op.includes('seq scan')) {
-      return { grade: 'warn', color: 'var(--warn)', label: '全表扫描 — 需检查索引' };
+    if (
+      op.includes('full table scan')
+      || op.includes('table access full')
+      || op.includes('table scan')
+      || op.includes('seq scan')
+      || op.includes('#cscn')
+      || /^all\b/.test(op)
+    ) {
+      return { grade: 'warn', color: 'var(--warn)', label: '含全表扫描 — 建议检查索引' };
     }
     if (op.includes('temporary') || op.includes('temp')) {
-      return { grade: 'warn', color: 'var(--warn)', label: '临时表 — 需优化' };
+      return { grade: 'warn', color: 'var(--warn)', label: '含临时表 — 可进一步优化' };
     }
-    if (op.includes('filesort') || op.includes('sort')) {
-      return { grade: 'warn', color: 'var(--warn)', label: '文件排序 — 可优化' };
+    if (op.includes('filesort')) {
+      return { grade: 'warn', color: 'var(--warn)', label: '含文件排序 — 可优化' };
+    }
+    if (
+      (op.includes('index') && !op.includes('full scan'))
+      || op.includes('#ssek')
+      || op.includes('#blkup')
+    ) {
+      return { grade: 'good', color: 'var(--ok)', label: '索引扫描 — 效率高' };
     }
     if (op.includes('const') || op.includes('eq_ref')) {
       return { grade: 'good', color: 'var(--ok)', label: '等值匹配 — 高效' };
     }
     if (node.children.length > 0) {
       const childGrades = node.children.map(c => this._efficiencyGrade(c));
-      const worst = childGrades.reduce((worst, cur) => cur.grade === 'warn' ? cur : worst, childGrades[0]);
-      return worst;
+      const indexChild = childGrades.find(g => g.label.includes('索引扫描'));
+      if (indexChild) return indexChild;
     }
     return { grade: 'good', color: 'var(--ok)', label: '常规扫描 — 效率良好' };
   }
 
-  private _calculateSummary(node: PlanNode): { totalCost: number; totalRows: number; grade: string } {
-    let totalCost = node.cost;
-    let totalRows = node.rows;
-    for (const child of node.children) {
-      const childSummary = this._calculateSummary(child);
-      totalCost += childSummary.totalCost;
-      totalRows += childSummary.totalRows;
+  private _collectPlanMetrics(node: PlanNode): { maxCost: number; leafRows: number } {
+    if (node.children.length === 0) {
+      return { maxCost: node.cost, leafRows: node.rows };
     }
-    return { totalCost, totalRows, grade: this._efficiencyGrade(node).label };
+    let maxCost = node.cost;
+    let leafRows = 0;
+    for (const child of node.children) {
+      const m = this._collectPlanMetrics(child);
+      if (m.maxCost > maxCost) maxCost = m.maxCost;
+      leafRows += m.leafRows;
+    }
+    return { maxCost, leafRows: leafRows || node.rows };
+  }
+
+  private _calculateSummary(node: PlanNode): { totalCost: number; totalRows: number; grade: string } {
+    const { maxCost, leafRows } = this._collectPlanMetrics(node);
+    return {
+      totalCost: Number(maxCost.toFixed(2)),
+      totalRows: Math.round(leafRows),
+      grade: this._efficiencyGrade(node).label,
+    };
+  }
+
+  private _collectExpandableNodes(node: PlanNode, out: Set<PlanNode>, limit = 60) {
+    if (out.size >= limit) return;
+    out.add(node);
+    for (const child of node.children) {
+      this._collectExpandableNodes(child, out, limit);
+    }
   }
 
   /* ---- Tree view renderer ---- */
@@ -3112,7 +3616,9 @@ export class SqlConsolePage extends LitElement {
       if (plan.error) throw new Error(plan.error);
       const dbType = resp.db_type || instance?.db_type || 'mysql';
       this.explainData = this._explainNormalizer(plan, dbType);
-      this._expandedNodes = new Set([this.explainData]); // root expanded by default
+      const expanded = new Set<PlanNode>();
+      this._collectExpandableNodes(this.explainData, expanded);
+      this._expandedNodes = expanded;
     } catch (error) {
       if (this._explainRead !== read) return;
       this.explainError = signal.reason?.name === 'TimeoutError'
@@ -3166,13 +3672,10 @@ export class SqlConsolePage extends LitElement {
     `;
   }
 
-  private get showAudit() { return this.requestedAudit || !this.canQuery; }
-
-  private _sectionHref(audit: boolean) {
+  private _consoleHref() {
     const params = new URLSearchParams();
     if (this.selectedId) params.set('instanceId', String(this.selectedId));
     if (this.returnTo) params.set('returnTo', this.returnTo);
-    if (audit) params.set('view', 'audit');
     return location.pathname + (params.size ? `?${params}` : '');
   }
 
@@ -3183,7 +3686,6 @@ export class SqlConsolePage extends LitElement {
               ?disabled=${this.instanceListLoading || !visibleInstances.length}
               @change=${(e: Event) => {
                 const id = Number((e.target as HTMLSelectElement).value);
-                if (id > 0 && this.showAudit) this.requestedInstanceError = '';
                 void this._selectInstance(id);
               }}>
         <option value="0" ?selected=${!instance}>选择数据库实例...</option>
@@ -3227,50 +3729,22 @@ export class SqlConsolePage extends LitElement {
     `;
   }
 
-  private _renderAudit(instance?: InstanceOption) {
-    const allowed = this.canViewAudit || this.canSubmitAudit;
-    return html`
-      ${this._renderWorkbenchReturnBanner()}
-      <div class="toolbar">
-        ${this.returnTo && !this._isWorkbenchReturnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
-        ${this.canQuery ? html`<a class="btn" href=${this._sectionHref(false)}>SQL 查询</a>` : nothing}
-        ${allowed ? this._instanceSelect(instance) : nothing}
-      </div>
-      ${!allowed ? html`<app-notice severity="error">没有权限查看或提交 SQL 审核。</app-notice>`
-        : this.instanceListError ? html`<app-notice severity="error">${this.instanceListError}
-          <button class="btn btn-refresh" @click=${() => this.loadInstances()}>重试</button></app-notice>`
-        : this.instanceListLoading ? html`<p role="status">正在读取数据库实例…</p>`
-        : this.requestedInstanceError ? html`<app-notice severity="error">${this.requestedInstanceError}</app-notice>`
-        : instance ? html`<sql-audit-tab .instanceId=${instance.id} .canView=${this.canViewAudit} .canSubmit=${this.canSubmitAudit}></sql-audit-tab>`
-        : html`<p>选择数据库实例后查看 SQL 审核。</p>`}
-    `;
-  }
-
   override render() {
     const instance = this.instances.find(i => i.id === this.selectedId);
-    if (this.showAudit) return this._renderAudit(instance);
+    if (!this.canQuery) {
+      return html`
+        <header class="resource-page-header"><h1>SQL 工作台</h1></header>
+        ${this._renderWorkbenchReturnBanner()}
+        <app-notice severity="error">没有权限访问 SQL 工作台。</app-notice>
+      `;
+    }
     return this._renderQuerySurface(instance);
   }
 
   private _renderQuerySurface(instance?: InstanceOption) {
     const r = this.activeTab?.result;
     return html`
-      <div class="tab-bar">
-        ${this.tabs.map(tab => html`
-          <div class="tab ${tab.id === this.activeTabId ? 'active' : ''}" @click=${() => this._switchTab(tab.id)}>
-            ${this._editingTabId === tab.id
-              ? html`<input class="tab-rename-input" .value=${this._editingTabName}
-                  @input=${(e: InputEvent) => { this._editingTabName = (e.target as HTMLInputElement).value; }}
-                  @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') this._finishRename(); if (e.key === 'Escape') this._editingTabId = null; }}
-                  @blur=${this._finishRename} @click=${(e: Event) => e.stopPropagation()} />`
-              : html`<span class="tab-label" @dblclick=${() => this._startRename(tab.id, tab.name)}>${tab.name}</span>`
-            }
-            <button class="tab-close" aria-label=${`关闭 ${tab.name}`} @click=${(e: Event) => { e.stopPropagation(); this._closeTab(tab.id); }}>${icons['x']}</button>
-          </div>
-        `)}
-        <button class="tab-add" aria-label="新建查询页签" @click=${() => this._createTab('')}>+</button>
-        ${this.tabs.length >= 10 ? html`<span class="tab-warning">已打开 ${this.tabs.length} 个标签页，建议关闭不再使用的标签</span>` : ''}
-      </div>
+      <header class="resource-page-header"><h1>SQL 工作台</h1></header>
 
       ${this._showTabConfirm ? html`
         <app-dialog .open=${true} size="sm" title="确认关闭" @app-dialog-close=${() => this._showTabConfirm = null}>
@@ -3283,53 +3757,7 @@ export class SqlConsolePage extends LitElement {
       ` : ''}
 
       ${this._renderWorkbenchReturnBanner()}
-
-      <div class="toolbar">
-        ${this.returnTo && !this._isWorkbenchReturnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
-        ${this.canViewAudit || this.canSubmitAudit ? html`<a class="btn" href=${this._sectionHref(true)}>SQL 审核</a>` : nothing}
-        ${this._instanceSelect(instance)}
-        <select aria-label="目标数据库"
-                @change=${(e: Event) => { this._selectDatabase((e.target as HTMLSelectElement).value); }}
-                ?disabled=${!instance}>
-          <option value="">选择数据库...</option>
-          ${this.databases.map(db => html`
-            <option value=${db} ?selected=${this.selectedDatabase === db}>${db}</option>
-          `)}
-        </select>
-        <button class="btn btn-execute" aria-busy=${this.loading} ?disabled=${this.loading || !this._canQuery} @click=${this._execute}>
-          ${this.loading ? "执行中..." : "执行"} <span class="shortcut">Ctrl+Enter</span>
-        </button>
-        <button class="btn btn-explain" aria-busy=${this.explainLoading} ?disabled=${this.explainLoading || !this._canQuery || !this.getSQL().trim()} @click=${this._fetchExplain}>
-          ${this.explainLoading ? "分析中..." : html`${icons['eye']} 分析计划`}
-        </button>
-        <button class="btn btn-format" ?disabled=${!this.activeTab?.editorView} @click=${this._formatSQL}>格式化</button>
-        ${instance && this._canViewIndexes ? html`
-          <button type="button" class="btn" ?disabled=${this._isRetiredLegacyInstance(instance)} @click=${() => void this._openIndexDiagnostics()}>索引诊断</button>
-        ` : instance && !this._isRetiredLegacyInstance(instance) && this._canViewInstanceDetail ? html`
-          <a class="btn" href=${`/instance-detail?id=${instance.id}&detailTab=diagnosis`}>索引诊断</a>
-        ` : nothing}
-        <span style="font-size:12px;color:var(--muted)">${instance ? `${instance.db_type?.toUpperCase()} SQL` : ""}</span>
-      </div>
-
       ${this._renderActiveInvestigations(instance)}
-
-      <app-dialog .open=${this.indexDialogOpen && Boolean(instance)} size="xl"
-        title=${instance ? `索引按需诊断 · ${instance.name}` : '索引按需诊断'}
-        @app-dialog-close=${() => { this.indexDialogOpen = false; }}>
-        ${this.indexDialogOpen && instance
-          ? this.indexModuleError
-            ? html`<app-notice severity="error">${this.indexModuleError}</app-notice>`
-            : this.indexModuleReady
-              ? html`<index-management-page .instanceId=${instance.id}></index-management-page>`
-              : html`<p role="status">正在加载索引诊断面板…</p>`
-          : nothing}
-        <div slot="footer" style="display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;">
-          ${instance && this._canViewInstanceDetail
-            ? html`<a class="btn-ghost btn-sm" href=${`/instance-detail?id=${instance.id}&detailTab=diagnosis`}>前往实例详情</a>`
-            : html`<span></span>`}
-          <button type="button" class="btn" @click=${() => { this.indexDialogOpen = false; }}>关闭</button>
-        </div>
-      </app-dialog>
 
       ${this.sessionNotice ? html`
         <app-notice severity="warning">
@@ -3357,7 +3785,57 @@ export class SqlConsolePage extends LitElement {
         <app-notice severity="info" role="status">当前没有可访问的数据库实例。</app-notice>
       ` : nothing}
 
-      <div class="main-area">
+      <section class="console-shell" aria-label="SQL 工作台">
+        <div class="toolbar">
+          <div class="toolbar-context">
+            ${this.returnTo && !this._isWorkbenchReturnTo ? html`<a class="btn" href=${this.returnTo}>返回实例详情</a>` : nothing}
+            ${this._instanceSelect(instance)}
+            <select class="database-select" aria-label="目标数据库"
+                    @change=${(e: Event) => { this._selectDatabase((e.target as HTMLSelectElement).value); }}
+                    ?disabled=${!instance}>
+              <option value="">选择数据库...</option>
+              ${this.databases.map(db => html`
+                <option value=${db} ?selected=${this.selectedDatabase === db}>${db}</option>
+              `)}
+            </select>
+            ${instance?.db_type ? html`<span class="dialect-badge">${instance.db_type.toUpperCase()}</span>` : nothing}
+          </div>
+          <div class="toolbar-actions">
+            <button class="btn-primary btn-execute" aria-busy=${this.loading} ?disabled=${this.loading || !this._canQuery} @click=${this._execute}>
+              ${this.loading ? "执行中..." : "执行"}
+            </button>
+            <span class="toolbar-divider" aria-hidden="true"></span>
+            <button class="btn btn-explain" aria-busy=${this.explainLoading} ?disabled=${this.explainLoading || !this._canQuery || !this.getSQL().trim()} @click=${this._fetchExplain}>
+              ${this.explainLoading ? "分析中..." : "分析计划"}
+            </button>
+            <button class="btn btn-format" ?disabled=${!this.activeTab?.editorView} @click=${this._formatSQL}>格式化</button>
+            ${instance && this._canViewIndexes ? html`
+              <button type="button" class="btn" ?disabled=${this._isRetiredLegacyInstance(instance)} @click=${() => void this._openIndexDiagnostics()}>索引诊断</button>
+            ` : instance && !this._isRetiredLegacyInstance(instance) && this._canViewInstanceDetail ? html`
+              <a class="btn" href=${`/instance-detail?id=${instance.id}&detailTab=diagnosis`}>索引诊断</a>
+            ` : nothing}
+          </div>
+        </div>
+
+        <app-dialog .open=${this.indexDialogOpen && Boolean(instance)} size="xl"
+          title=${instance ? `索引按需诊断 · ${instance.name}` : '索引按需诊断'}
+          @app-dialog-close=${() => { this.indexDialogOpen = false; }}>
+          ${this.indexDialogOpen && instance
+            ? this.indexModuleError
+              ? html`<app-notice severity="error">${this.indexModuleError}</app-notice>`
+              : this.indexModuleReady
+                ? html`<index-management-page .instanceId=${instance.id}></index-management-page>`
+                : html`<p role="status">正在加载索引诊断面板…</p>`
+            : nothing}
+          <div slot="footer" style="display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;">
+            ${instance && this._canViewInstanceDetail
+              ? html`<a class="btn-ghost btn-sm" href=${`/instance-detail?id=${instance.id}&detailTab=diagnosis`}>前往实例详情</a>`
+              : html`<span></span>`}
+            <button type="button" class="btn" @click=${() => { this.indexDialogOpen = false; }}>关闭</button>
+          </div>
+        </app-dialog>
+
+        <div class="main-area">
         <div class="browser">
           <div class="browser-tabs">
             <button class="browser-tab ${this.sidebarView === 'schema' ? 'active' : ''}"
@@ -3410,7 +3888,7 @@ export class SqlConsolePage extends LitElement {
                     this.historyInstanceFilter = parseInt((e.target as HTMLSelectElement).value);
                     this._loadHistory(true);
                   }}>
-                  <option value="0" ?selected=${this.historyInstanceFilter === 0}>全部实例</option>
+                  <option value="0" ?selected=${this.historyInstanceFilter === 0}>实例</option>
                   ${this.instances.map(inst => html`
                     <option value=${inst.id} ?selected=${inst.id === this.historyInstanceFilter}>${inst.name}</option>
                   `)}
@@ -3453,6 +3931,22 @@ export class SqlConsolePage extends LitElement {
         </div>
 
         <div class="editor-area">
+          <div class="tab-bar">
+            ${this.tabs.map(tab => html`
+              <div class="tab ${tab.id === this.activeTabId ? 'active' : ''}" @click=${() => this._switchTab(tab.id)}>
+                ${this._editingTabId === tab.id
+                  ? html`<input class="tab-rename-input" .value=${this._editingTabName}
+                      @input=${(e: InputEvent) => { this._editingTabName = (e.target as HTMLInputElement).value; }}
+                      @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') this._finishRename(); if (e.key === 'Escape') this._editingTabId = null; }}
+                      @blur=${this._finishRename} @click=${(e: Event) => e.stopPropagation()} />`
+                  : html`<span class="tab-label" @dblclick=${() => this._startRename(tab.id, tab.name)}>${tab.name}</span>`
+                }
+                <button class="tab-close" aria-label=${`关闭 ${tab.name}`} @click=${(e: Event) => { e.stopPropagation(); this._closeTab(tab.id); }}>${icons['x']}</button>
+              </div>
+            `)}
+            <button class="tab-add" aria-label="新建查询页签" @click=${() => this._createTab('')}>+</button>
+            ${this.tabs.length >= 10 ? html`<span class="tab-warning">已打开 ${this.tabs.length} 个标签页，建议关闭不再使用的标签</span>` : ''}
+          </div>
           <div class="cm-wrap" ?hidden=${this.activeTab?.editorMountFailed}></div>
           ${this.activeTab?.editorMountFailed ? html`
             <app-notice severity="error">
@@ -3570,7 +4064,7 @@ export class SqlConsolePage extends LitElement {
                   </div>
                   <div class="results-header-right">
                     <button
-                      class="btn-export"
+                      class="btn btn-sm btn-export"
                       @click=${this._exportCSV}
                       ?disabled=${total === 0}
                       title=${isTruncated ? `结果已按 1000 行上限截断，CSV 仅包含已返回的 ${total} 行` : '导出当前查询结果 CSV'}>
@@ -3626,6 +4120,7 @@ export class SqlConsolePage extends LitElement {
           })() : ""}
         </div>
       </div>
+      </section>
     `;
   }
 }

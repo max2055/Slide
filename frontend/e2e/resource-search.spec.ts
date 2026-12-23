@@ -66,8 +66,8 @@ async function mount(page: Page, list: typeof lists[number], menu?: string) {
   }
   const host = page.locator(list[0]);
   const input = host.locator('.resource-toolbar input');
-  const count = host.locator('.resource-result-count');
   const table = host.locator('resource-metrics-table');
+  const count = table.locator('.pages').last();
   const rows = table.locator('.desktop-resources tbody tr:not(:has(.data-table-empty))');
   await expect(rows).toHaveCount(20);
   await expect(host.getByRole('button', { name: '刷新', exact: true })).toBeEnabled();
@@ -137,7 +137,7 @@ for (const list of lists) {
     await info.attach('observed', { body: JSON.stringify(result), contentType: 'application/json' });
     await page.screenshot({ path: info.outputPath('search.png'), fullPage: true });
     expect.soft(focused).toBe(true);
-    await expect(count).toContainText('共 3 ');
+    await expect(count).toContainText('筛选结果 3 /');
   });
   for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     const fullSearch = width === desktopViewport.width || includeLayoutMatrix;
@@ -163,7 +163,7 @@ for (const list of lists) {
           await expect(f.input).toBeFocused();
           await page.keyboard.type('aLpHa');
           await expect(f.rows).toHaveCount(3);
-          await expect(f.count).toContainText('共 3 ');
+          await expect(f.count).toContainText('筛选结果 3 /');
         } else {
           await expect(f.rows.first()).toBeInViewport();
           await expect.poll(() => f.table.locator('.desktop-resources .scroll')
@@ -174,9 +174,8 @@ for (const list of lists) {
         return;
       }
       const check = async (count: number, visible = count) => {
-        await expect(f.count).toContainText(`共 ${count} `);
         await expect(f.rows).toHaveCount(visible);
-        if (await f.table.count()) await expect(f.table.locator('.pages').last()).toContainText(`筛选结果 ${count} /`);
+        if (await f.table.count()) await expect(f.count).toContainText(`筛选结果 ${count} /`);
       };
       await check(25, 20);
       await f.table.getByRole('button', { name: '下一页', exact: true }).click();
@@ -195,19 +194,19 @@ for (const list of lists) {
       await page.keyboard.press('Shift+Tab'); await page.keyboard.press('Tab');
       await expect(f.input).toBeFocused();
       await page.screenshot({ path: info.outputPath('focused-search.png'), fullPage: true });
-      // AND terms, case-insensitivity, host/type/version/model and status aliases.
-      for (const query of ['ALPHA 192.0.2.', ...(list[3] === 'instance' ? ['alpha mysql'] : list[3] === 'server' ? ['alpha rhel'] : []), ...(list[3] === 'instance' ? ['alpha 8.4.2'] : []), ...(list[3] === 'network_device' ? ['alpha C9300'] : [])]) {
+      // AND terms, case-insensitivity, host/type/model and status aliases.
+      for (const query of ['ALPHA 192.0.2.', ...(list[3] === 'instance' ? ['alpha mysql'] : list[3] === 'server' ? ['alpha rhel'] : []), ...(list[3] === 'network_device' ? ['alpha C9300'] : [])]) {
         await f.input.fill(query); await check(3);
       }
       if (list[3] === 'network_device') {
         await f.input.fill('alpha 东站'); await check(2);
         await f.host.getByLabel('站点筛选').selectOption('西站'); await check(0);
         await f.input.fill(''); await check(12);
-        await f.host.getByLabel('Slide 连接状态（登记）筛选').selectOption('online'); await check(0);
+        await f.host.getByLabel('连接状态筛选').selectOption('online'); await check(0);
         await f.host.getByLabel('站点筛选').selectOption('all'); await check(13);
         await f.input.fill('alpha'); await check(2);
       } else if (list[3] === 'server') {
-        await f.host.getByLabel('Slide 连接状态（登记）筛选', { exact: true }).selectOption('online');
+        await f.host.getByLabel('连接状态筛选', { exact: true }).selectOption('online');
         await f.input.fill('alpha'); await check(2);
         await f.input.fill(''); await check(13);
       } else {
@@ -238,8 +237,11 @@ for (const list of lists) {
       await f.host.getByRole('button', { name: '刷新', exact: true }).click();
       if (list[3] === 'server') {
         await expect(f.host.locator('app-empty-state[title="暂无服务器"]')).toBeVisible();
-        await expect(f.count).toHaveCount(0); // Existing empty-inventory layout omits the toolbar count.
-      } else await expect(f.count).toContainText('共 0 ');
+        await expect(f.table).toHaveCount(0);
+      } else if (list[3] === 'network_device') {
+        await expect(f.host.locator('app-empty-state[title="暂无网络设备"]')).toBeVisible();
+        await expect(f.table).toHaveCount(0);
+      } else await expect(f.count).toContainText('筛选结果 0 /');
       await expect(f.rows).toHaveCount(0);
       expect(errors).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

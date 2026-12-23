@@ -129,7 +129,7 @@ describe('more-monitors-page', () => {
     expect(el.textContent).toContain('缺少通用监控查看权限');
   });
 
-  it('renders category pills, sanitized items, truncation warning, and SSO target=monitors jump link', async () => {
+  it('renders unified resource toolbar, category filter select, sanitized items without intervals column, truncation warning, and per-row HertzBeat SSO jump link', async () => {
     const requestedUrls: string[] = [];
     authFetch.mockImplementation(async (url: string) => {
       requestedUrls.push(url);
@@ -187,19 +187,26 @@ describe('more-monitors-page', () => {
     expect(el.textContent).toContain('缓存');
     expect(el.textContent).toContain('服务探活');
     expect(el.textContent).toContain('2,000 条单次上限');
+    expect(el.textContent).not.toContain('只读浏览 HertzBeat');
+    expect(el.querySelector('.tier2-summary-strip')).toBeNull();
+    expect(el.querySelector('a.tier2-manage-link')).toBeNull();
+    expect(el.querySelector('.resource-toolbar .btn-refresh')).not.toBeNull();
 
-    const manageLink = el.querySelector<HTMLAnchorElement>('a.tier2-manage-link');
-    expect(manageLink?.getAttribute('href')).toBe(
-      '/hertzbeat-jump?target=monitors&expectedOrigin=http%3A%2F%2Flocalhost%3A1157',
+    const headers = [...el.querySelectorAll('th')].map((th) => th.textContent?.trim());
+    expect(headers).not.toContain('周期');
+    expect(headers[0]).toBe('序号');
+
+    const rowJump = el.querySelector<HTMLAnchorElement>('a.tier2-external-link');
+    expect(rowJump?.getAttribute('href')).toBe(
+      '/hertzbeat-jump?monitorId=501&expectedOrigin=http%3A%2F%2Flocalhost%3A1157',
     );
-    expect(manageLink?.getAttribute('target')).toBe('_blank');
-    expect(manageLink?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(rowJump?.getAttribute('target')).toBe('_blank');
+    expect(rowJump?.getAttribute('rel')).toBe('noopener noreferrer');
 
-    // Clicking a category pill triggers a filtered list fetch.
-    const cachePill = [...el.querySelectorAll<HTMLButtonElement>('button.tier2-pill')].find((b) =>
-      b.textContent?.includes('缓存'),
-    )!;
-    cachePill.click();
+    const categorySelect = el.querySelector<HTMLSelectElement>('select[aria-label="按监控分类筛选"]')!;
+    expect(categorySelect.options[0]?.textContent?.trim()).toBe('分类');
+    categorySelect.value = 'cache';
+    categorySelect.dispatchEvent(new Event('change'));
     await flush();
     expect(requestedUrls.some((u) => u.includes('/tier2/monitors?') && u.includes('category=cache'))).toBe(true);
   });

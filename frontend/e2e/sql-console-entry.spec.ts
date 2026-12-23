@@ -7,7 +7,7 @@ const atPath = (path: string) => (response: Response) => new URL(response.url())
 // The isolated qualification service receives real credentials when provisioning the target.
 test.use({ trace: 'off', locale: 'zh-CN' });
 
-test('SQL workbench editor enforces permission denials and restores live on-demand query and audit surfaces across desktop viewports', async ({ page }) => {
+test('SQL workbench editor enforces permission denials and renders minimalist single-view query surface across desktop viewports', async ({ page }) => {
   const nonce = randomUUID().replaceAll('-', '');
   const target = { ...qualificationMysqlTarget(), database_name: `qualification_editor_${nonce}` };
   const pageErrors: string[] = [];
@@ -78,7 +78,7 @@ test('SQL workbench editor enforces permission denials and restores live on-dema
     expect(highRisk.status()).toBe(409);
     expect(await highRisk.json()).toMatchObject({ reasonCode: 'NEEDS_APPROVAL', riskLevel: 'high', policyEligible: false });
 
-    // Verify browser UI renders the live SQL editor, toolbar actions, and SQL audit link.
+    // Verify browser UI renders the minimalist single-view SQL workbench without SQL audit entry.
     const navigation = page.locator('.sidebar-nav');
     const menu = navigation.getByRole('link', { name: 'SQL 工作台' });
     const workbench = page.locator('sql-console-page');
@@ -87,14 +87,8 @@ test('SQL workbench editor enforces permission denials and restores live on-dema
     await expect(workbench.locator('.cm-content[contenteditable="true"]')).toBeVisible();
     await expect(workbench.getByRole('button', { name: /^执行/ })).toBeVisible();
     await expect(workbench.getByRole('button', { name: /分析计划/ })).toBeVisible();
-
-    const auditLink = workbench.getByRole('link', { name: 'SQL 审核' });
-    await expect(auditLink).toBeVisible();
-    await auditLink.click();
-    const auditSelect = workbench.locator('.toolbar select').first();
-    await expect(auditSelect).toBeVisible();
-    await auditSelect.selectOption(String(id));
-    await expect(workbench.locator('sql-audit-tab')).toBeVisible();
+    await expect(workbench.getByRole('link', { name: 'SQL 审核' })).toHaveCount(0);
+    await expect(workbench.locator('sql-audit-tab')).toHaveCount(0);
 
     for (const viewport of [
       { width: 1440, height: 900 },

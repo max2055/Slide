@@ -45,14 +45,18 @@ test('button consistency across formal resource and governance pages', async ({ 
       await expect(page.locator('html')).toHaveAttribute('data-density', density);
       const button = page.locator(tag).locator('.btn-refresh').first();
       await expect(button).toBeVisible(); await expect(button).toBeEnabled();
-      await expect(button).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
-      await expect(button).toHaveCSS('border-color', 'rgba(0, 0, 0, 0)');
       // Theme attributes change before the button's color transition finishes.
-      const expectedColor = await button.evaluate(el => {
-        const probe = document.createElement('span'); probe.style.color = 'var(--btn-ghost-color)';
-        el.append(probe); const color = getComputedStyle(probe).color; probe.remove(); return color;
+      const expected = await button.evaluate(el => {
+        const probe = document.createElement('button'); probe.className = 'btn';
+        el.parentElement!.append(probe);
+        const s = getComputedStyle(probe);
+        const result = { bg: s.backgroundColor, border: s.borderColor, color: s.color };
+        probe.remove();
+        return result;
       });
-      await expect(button).toHaveCSS('color', expectedColor);
+      await expect(button).toHaveCSS('background-color', expected.bg);
+      await expect(button).toHaveCSS('border-color', expected.border);
+      await expect(button).toHaveCSS('color', expected.color);
       const style = await button.evaluate(el => {
         const s = getComputedStyle(el), icon = getComputedStyle(el, '::before');
         return { height: Math.round(el.getBoundingClientRect().height * 100) / 100, font: s.fontSize, weight: s.fontWeight, padding: s.padding, radius: s.borderRadius, color: s.color, background: s.backgroundColor, border: s.borderColor, icon: icon.maskImage, iconSize: icon.width };
@@ -66,8 +70,8 @@ test('button consistency across formal resource and governance pages', async ({ 
       await expect(button).toBeEnabled();
       measurements.push({ path, width, mode, density, style });
       await page.mouse.move(0, 0);
-      await expect(button).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
-      await expect(button).toHaveCSS('color', expectedColor);
+      await expect(button).toHaveCSS('background-color', expected.bg);
+      await expect(button).toHaveCSS('color', expected.color);
       await page.screenshot({ path: `${output}/consistency-${path}-${width}-${mode}-${density}.png`, fullPage: true, animations: 'disabled' });
     }
   }
@@ -200,7 +204,7 @@ test('feedback: readable actions, consistent resource gutters, inset selects and
         expect(gutter).toBeGreaterThanOrEqual(8);
         expect(gutter).toBe(await view.locator('.resource-toolbar').evaluate(el => parseFloat(getComputedStyle(el).paddingLeft)));
         await expect(table.locator('.toolbar')).toHaveCount(0);
-        await expect(view.locator('.resource-toolbar').getByRole('button', { name: '列设置', exact: true })).toBeVisible();
+        await expect(view.locator('.resource-toolbar').getByRole('button', { name: '列设置', exact: true })).toHaveCount(0);
       } else if (path === 'attention') {
         await expect(view.getByText('MAX-186 待处理事项 · 长标题用于间距复核')).toBeVisible();
         const gap = await view.evaluate(el => {
@@ -294,17 +298,7 @@ test('resource feedback: unified stored refresh, compact columns, neutral names,
       const refresh = view.getByRole('button', { name:'刷新', exact:true });
       await expect(refresh).toHaveCount(1); await expect(refresh).toBeEnabled();
       await expect(view.getByRole('button', {name:'刷新指标', exact:true})).toHaveCount(0);
-      const columns = view.locator('.resource-toolbar').getByRole('button', {name:'列设置',exact:true});
-      await expect(columns).toBeVisible();
-      await columns.focus(); await page.keyboard.press('Enter');
-      const dialog = table.locator('app-dialog[title="列设置"]');
-      await expect(dialog.getByRole('dialog', {name:'列设置',exact:true})).toBeVisible();
-      const choice = dialog.getByRole('checkbox').first(), name = await choice.evaluate(el=>el.parentElement!.textContent!.trim());
-      await choice.uncheck(); await dialog.getByRole('button',{name:'完成',exact:true}).click();
-      await expect(columns).toBeFocused();
-      await expect(table.getByRole('columnheader',{name,exact:true})).toHaveCount(0);
-      await columns.click(); await dialog.getByRole('button',{name:'恢复默认',exact:true}).click();
-      await page.keyboard.press('Escape'); await expect(columns).toBeFocused();
+      await expect(view.locator('.resource-toolbar').getByRole('button', {name:'列设置',exact:true})).toHaveCount(0);
       await expect(table.getByRole('columnheader',{name:'序号',exact:true})).toBeVisible();
       expect(await table.locator('tbody tr td:first-child').allTextContents()).toEqual(path === 'servers' ? ['1','2'] : ['1']);
       if (path === 'servers') {
@@ -331,7 +325,7 @@ test('resource feedback: unified stored refresh, compact columns, neutral names,
       expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
       if(width===1920) {
         const search = view.locator('.resource-toolbar input').first();
-        expect(Math.abs((await search.boundingBox())!.y-(await columns.boundingBox())!.y)).toBeLessThan(10);
+        expect(Math.abs((await search.boundingBox())!.y-(await refresh.boundingBox())!.y)).toBeLessThan(10);
       }
       await page.mouse.move(0,0);
       await page.screenshot({path:`${output}/resource-${path}-${width}-${mode}.png`,fullPage:true,animations:'disabled'});

@@ -207,7 +207,7 @@ export function renderApp(state: AppViewState) {
     if (tab === 'more-monitors' || tab === 'more-monitor-detail') {
       return hasTier2MonitorPermission(legacyPermissions);
     }
-    if (tab === 'sql-console') return sqlAccess.canQuery || sqlAccess.canViewAudit || sqlAccess.canSubmitAudit;
+    if (tab === 'sql-console') return sqlAccess.canQuery;
     const required = TAB_REQUIRED_PERMISSIONS[tab];
     return !required || hasSlidePermission(legacyPermissions, required);
   };
@@ -727,7 +727,7 @@ export function renderApp(state: AppViewState) {
           ? html`<feedback-page></feedback-page>`
           : nothing}
         ${state.tab === "sql-console"
-          ? html`<sql-console-page .canQuery=${sqlAccess.canQuery} .canViewAudit=${sqlAccess.canViewAudit} .canSubmitAudit=${sqlAccess.canSubmitAudit} .canViewInvestigations=${hasSlidePermission(legacyPermissions, 'chat:view')} .canViewIndexes=${hasSlidePermission(legacyPermissions, 'index:view')}></sql-console-page>`
+          ? html`<sql-console-page .canQuery=${sqlAccess.canQuery} .canViewInvestigations=${hasSlidePermission(legacyPermissions, 'chat:view')} .canViewIndexes=${hasSlidePermission(legacyPermissions, 'index:view')}></sql-console-page>`
           : nothing}
         ${state.tab === "approval"
           ? html`<approval-dashboard></approval-dashboard>`

@@ -590,7 +590,7 @@ export const zh_CN: TranslationMap = {
     pageSizeRows: "{count} 条",
     unavailablePage: "原选页面已不可用",
     buttonColors: "按钮颜色",
-    buttonColorsDesc: "主操作使用强调填充，筛选及取消使用次要按钮；刷新使用无底色、无边框的环形箭头＋文字，颜色与行内操作共用轻量配色。字号、尺寸和圆角跟随上方密度与圆角设置。",
+    buttonColorsDesc: "主操作使用强调填充，刷新、筛选及取消统一使用带边框浅底的次要按钮；行内操作使用轻量配色。字号、尺寸和圆角跟随上方密度与圆角设置。",
     primaryAction: "主要操作",
     primaryFill: "主要操作填充色",
     primaryText: "主要操作文字色",

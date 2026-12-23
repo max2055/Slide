@@ -291,8 +291,7 @@ export class InstanceDetailPage extends LitElement {
       return;
     }
     if (explicit === 'sqlaudit' || ((explicit === 'diagnosis' || explicit === 'performance') && explicitSection === 'sqlaudit')) {
-      history.replaceState(history.state, '', this._sqlConsoleHref(true, true));
-      window.dispatchEvent(new PopStateEvent('popstate'));
+      this.activeTab = 'metrics';
       return;
     }
     if (explicit === 'topsql' || explicit === 'qan' || explicit === 'sessions') {
@@ -313,17 +312,6 @@ export class InstanceDetailPage extends LitElement {
     } else if (this.activeTab === 'diagnosis' && explicitSection && ['health', 'diagnosis'].includes(explicitSection)) {
       this.diagnosisSection = explicitSection as 'health' | 'diagnosis';
     }
-  }
-
-  private _sqlConsoleHref(audit = false, fromLegacy = false) {
-    const from = new URL(location.href);
-    if (fromLegacy) {
-      from.searchParams.set('detailTab', 'performance');
-      from.searchParams.set('detailSection', 'topsql');
-    }
-    const params = new URLSearchParams({ instanceId: String(this.instanceId), returnTo: from.pathname + from.search });
-    if (audit) params.set('view', 'audit');
-    return `${from.pathname.replace(/\/instance-detail\/?$/, '/sql-console')}?${params}`;
   }
 
   private writeSectionUrl(section?: string) {

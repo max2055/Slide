@@ -794,7 +794,7 @@ export class IndexManagementPage extends LitElement {
                       this.requestUpdate();
                     }}"
                   >
-                    <option value="">全部表</option>
+                    <option value="">不限</option>
                     ${[...new Set([...this.tables, this.selectedTable].filter(Boolean))].map(
                       (t) => html`<option value="${t}">${t}</option>`,
                     )}

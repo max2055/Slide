@@ -12,7 +12,18 @@ import { scoringConfigService } from './scoring-config-service.js';
 import { withTimeout } from './promise-timeout.js';
 import { authorizeDatabaseTarget } from './security/database-target-policy.js';
 import { classifySql, stripPostgresTrailingTerminator } from './sql-validator.js';
-import { ensureOracleClientReady, formatOracleConnectionError, initializeOracleClient } from './oracle-client.js';
+import {
+  canFallbackToOracleJdbcBridge,
+  ensureOracleClientReady,
+  formatOracleConnectionError,
+  initializeOracleClient,
+  shouldUseOracleJdbcBridge,
+} from './oracle-client.js';
+import {
+  createOracleJdbcPool,
+  isOracle11gThinUnsupportedError,
+  shutdownOracleJdbcBridge,
+} from './oracle-jdbc-bridge.js';
 import { getDamengServerVersion, observeDamengServerVersions } from './dameng-server-version.js';
 import { withInstanceExecutionLock } from './instance-execution-lock.js';
 
@@ -405,35 +416,69 @@ class DatabaseService {
         return true;
       } else if (dbType === 'oracle') {
         ensureOracleClientReady();
-        // Oracle 连接 — 使用连接池 (D-14) + TCPS (D-13)
-        // D-19: 检测 oracledb 版本 — Thin mode 支持 12c+, 11g 需要 Thick mode
-        if (oracledb.oracleClientVersion === 0 || oracledb.oracleClientVersion == null) {
-          // Thin mode (纯 JS), 适用 12c+
-          console.log(`[Oracle] Thin mode — 适用于 Oracle 12c+`);
+        const connectString = `(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=${connectionConfig.host})(PORT=${config.port}))(CONNECT_DATA=(SERVICE_NAME=${config.database || 'ORCL'})))`;
+
+        const { user, password } = config;
+        const openViaJdbcBridge = async () => {
+          const jdbcPool = instanceAccessLifecycle.guardDriver(
+            id,
+            createOracleJdbcPool({
+              user,
+              password,
+              connectString,
+            }) as unknown as oracledb.Pool,
+          );
+          candidate = { oraclePool: jdbcPool };
+          const jdbcConn = await jdbcPool.getConnection();
+          candidate.oracleConnection = jdbcConn;
+          await jdbcConn.execute('SELECT 1 FROM DUAL');
+          return { pool: jdbcPool, connection: jdbcConn };
+        };
+
+        let pool: oracledb.Pool;
+        let connection: oracledb.Connection;
+        if (shouldUseOracleJdbcBridge()) {
+          console.log(`[Oracle] Java ojdbc8 subprocess mode`);
+          ({ pool, connection } = await openViaJdbcBridge());
         } else {
-          console.log(`[Oracle] Thick mode (oracleClientVersion=${oracledb.oracleClientVersion})`);
+          // D-19: 检测 oracledb 版本 — Thin mode 支持 12c+, 11g 自动回退到内置 Java ojdbc8 子进程（或显式 Thick mode）
+          if (oracledb.oracleClientVersion === 0 || oracledb.oracleClientVersion == null) {
+            console.log(`[Oracle] Thin mode — 适用于 Oracle 12c+`);
+          } else {
+            console.log(`[Oracle] Thick mode (oracleClientVersion=${oracledb.oracleClientVersion})`);
+          }
+          // D-18: NLS_LANG 默认 AMERICAN_AMERICA.AL32UTF8 (oracledb 默认值)
+          const nativePool = instanceAccessLifecycle.guardDriver(id, await (oracledb.createPool({
+            user,
+            password,
+            connectString,
+            fetchAsString: [oracledb.NUMBER],
+            fetchAsBuffer: [oracledb.CLOB],
+            poolMax: 4,
+            poolMin: 0,
+            poolTimeout: 60,
+            queueRequests: 1,
+            queueMax: 500,
+            queueTimeout: 60000,
+          } as any) as unknown as Promise<oracledb.Pool>));
+          candidate = { oraclePool: nativePool };
+          try {
+            const nativeConn = await nativePool.getConnection();
+            candidate.oracleConnection = nativeConn;
+            await nativeConn.execute('SELECT 1 FROM DUAL');
+            pool = nativePool;
+            connection = nativeConn;
+          } catch (nativeErr) {
+            if (isOracle11gThinUnsupportedError(nativeErr) && canFallbackToOracleJdbcBridge()) {
+              await nativePool.close(0).catch(() => undefined);
+              candidate = {};
+              console.log(`[Oracle] Oracle 11g detected (NJS-138); switching to internal Java ojdbc8 subprocess`);
+              ({ pool, connection } = await openViaJdbcBridge());
+            } else {
+              throw nativeErr;
+            }
+          }
         }
-        // D-18: NLS_LANG 默认 AMERICAN_AMERICA.AL32UTF8 (oracledb 默认值)
-
-        const pool = instanceAccessLifecycle.guardDriver(id, await (oracledb.createPool({
-          user: config.user,
-          password: config.password,
-          connectString: `(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=${connectionConfig.host})(PORT=${config.port}))(CONNECT_DATA=(SERVICE_NAME=${config.database || 'ORCL'})))`,
-          fetchAsString: [oracledb.NUMBER],
-          fetchAsBuffer: [oracledb.CLOB],
-          poolMax: 4,
-          poolMin: 0,
-          poolTimeout: 60,
-          queueRequests: 1,
-          queueMax: 500,
-          queueTimeout: 60000,
-        } as any) as unknown as Promise<oracledb.Pool>));
-        candidate = { oraclePool: pool };
-
-        // 获取持久连接（保持向后兼容）
-        const connection = await pool.getConnection();
-        candidate.oracleConnection = connection;
-        await connection.execute('SELECT 1 FROM DUAL');
 
         await instanceAccessLifecycle.assertAvailable(id);
         this.connections.set(id, {
@@ -599,6 +644,7 @@ class DatabaseService {
 
   async closeAllConnections(): Promise<void> {
     await Promise.all([...this.connections.keys()].map(id => this.removeConnection(id)));
+    await shutdownOracleJdbcBridge().catch(() => undefined);
   }
 
   private async closeConnection(id: number): Promise<void> {

@@ -98,8 +98,7 @@ function canOpenLandingTab(tab: Tab, permissions: Set<string> | null) {
     return hasTier2MonitorPermission(permissions);
   }
   if (tab === 'sql-console') {
-    const access = sqlConsoleAccess(permissions);
-    return access.canQuery || access.canViewAudit || access.canSubmitAudit;
+    return sqlConsoleAccess(permissions).canQuery;
   }
   return hasSlidePermission(permissions, TAB_REQUIRED_PERMISSIONS[tab]);
 }

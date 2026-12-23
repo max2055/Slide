@@ -839,7 +839,7 @@ export class DatabaseLogTab extends LitElement {
         <div class="filter-bar">
           <label>级别:</label>
           <select aria-label="日志级别" ?disabled=${this.accessInvalidated} @change=${(e: Event) => { this.filterLevel = (e.target as HTMLSelectElement).value; this._handleFilterChange(); }}>
-            <option value="all" ?selected=${this.filterLevel === "all"}>全部</option>
+            <option value="all" ?selected=${this.filterLevel === "all"}>不限</option>
             <option value="info" ?selected=${this.filterLevel === "info"}>INFO</option>
             <option value="warning" ?selected=${this.filterLevel === "warning"}>WARNING</option>
             <option value="error" ?selected=${this.filterLevel === "error"}>ERROR</option>
@@ -851,7 +851,7 @@ export class DatabaseLogTab extends LitElement {
             <option value="6h" ?selected=${this.filterTimeRange === "6h"}>最近 6 小时</option>
             <option value="24h" ?selected=${this.filterTimeRange === "24h"}>最近 24 小时</option>
             <option value="7d" ?selected=${this.filterTimeRange === "7d"}>最近 7 天</option>
-            <option value="all" ?selected=${this.filterTimeRange === "all"}>全部已保存记录</option>
+            <option value="all" ?selected=${this.filterTimeRange === "all"}>不限</option>
           </select>
           <input
             type="text"

@@ -35,8 +35,9 @@ async function checkControlStyles(page: Page, testInfo: TestInfo, width: number,
   expect(styles.light).toEqual(styles.shadow);
   expect(styles.light[1].icon).toContain('data:image/svg+xml');
   expect(styles.light[1].iconSize).toBe('16px');
-  expect(styles.light[1].bg).toBe('rgba(0, 0, 0, 0)');
-  expect(styles.light[1].border).toBe('rgba(0, 0, 0, 0)');
+  expect(styles.light[1].bg).toBe(styles.light[2].bg);
+  expect(styles.light[1].border).toBe(styles.light[2].border);
+  expect(styles.light[1].color).toBe(styles.light[2].color);
   expect(styles.light[0].height).toBe(styles.light[1].height);
   expect(styles.light[1].height).toBe(styles.light[2].height);
   expect(styles.light[3].height).toBeLessThanOrEqual(styles.light[1].height);
@@ -69,16 +70,12 @@ test('custom palette and border radius reach both DOM roots', { tag: '@visual-co
   });
   for (const root of [page.locator('#light'), page.locator('#shadow')]) {
     const button = root.locator('.btn-refresh').first();
-    await expect(button).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
-    await expect(button).toHaveCSS('border-color', 'rgba(0, 0, 0, 0)');
-    await expect(button).toHaveCSS('color', 'rgb(226, 232, 240)');
+    await expect(button).toHaveCSS('background-color', 'rgb(41, 59, 72)');
+    await expect(button).toHaveCSS('border-color', 'rgb(100, 116, 139)');
+    await expect(button).toHaveCSS('color', 'rgb(255, 255, 255)');
     await expect(button).toHaveCSS('border-radius', '0px');
     await button.focus(); await expect(button).toBeFocused();
     expect(await button.evaluate(el => getComputedStyle(el).outlineStyle)).toBe('solid');
-    await button.hover();
-    await expect(button).toHaveCSS('background-color', 'rgb(51, 65, 85)');
-    await expect(button).toHaveCSS('color', 'rgb(255, 255, 255)');
-    await expect(button).toHaveCSS('border-color', 'rgba(0, 0, 0, 0)');
     const primary = root.locator('.btn-primary'); await primary.hover();
     await expect(primary).toHaveCSS('color', 'rgb(255, 255, 255)');
   }
