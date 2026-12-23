@@ -795,4 +795,31 @@ describe('HertzBeat Tier 2 routes', () => {
 
     await app.close();
   });
+
+  it('returns an empty summary when empty HertzBeat 1.9.1 responds with { apps: null } (#1276)', async () => {
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/summary') {
+        return jsonResponse({ code: 0, data: { apps: null } });
+      }
+      return new Response('unexpected', { status: 500 });
+    });
+
+    const runtime = makeRuntime(mockFetch);
+    const app = makeTestApp({ current: makeActor() }, runtime);
+
+    const res = await app.inject({ method: 'GET', url: '/api/monitoring/hertzbeat/tier2/summary' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      configured: true,
+      total: 0,
+      available: 0,
+      unavailable: 0,
+      paused: 0,
+      categories: [],
+      apps: [],
+    });
+
+    await app.close();
+  });
 });

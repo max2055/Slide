@@ -720,8 +720,13 @@ export class HertzBeatConfigService {
           return { ok: false, latencyMs: this.now() - started, errorCode: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' };
         }
         const summaryJson = await readJsonBounded(summaryRes);
-        const apps = (summaryJson?.data as { apps?: unknown } | undefined)?.apps;
-        if (summaryJson?.code !== 0 || !Array.isArray(apps)) {
+        const summaryData = summaryJson?.data && typeof summaryJson.data === 'object' && !Array.isArray(summaryJson.data)
+          ? summaryJson.data as { apps?: unknown }
+          : null;
+        const rawApps = summaryData?.apps;
+        // Apache HertzBeat 1.9.1 returns { apps: null } when the instance has 0 monitors.
+        const apps = Array.isArray(rawApps) ? rawApps : (rawApps === null ? [] : null);
+        if (summaryJson?.code !== 0 || apps === null) {
           return { ok: false, latencyMs: this.now() - started, errorCode: 'HERTZBEAT_UPSTREAM_UNAVAILABLE' };
         }
         const totalMonitors = apps.reduce((sum: number, entry: unknown) => {
