@@ -12,7 +12,7 @@ export type MonitoringSummary = { id: number; source: 'none' } | {
 };
 export const monitoringBatchSize = 20;
 export const monitoringFilterOptions = {
-  all: '全部监控状态', normal: '监控正常 / 样本新鲜', warning: '警告 / 活动告警', critical: '严重告警',
+  all: '监控状态', normal: '监控正常 / 样本新鲜', warning: '警告 / 活动告警', critical: '严重告警',
   task_only: '任务正常', paused: '已暂停', down: '任务异常', empty: '暂无样本',
   stale: '样本已过期', unbound: '未绑定 / 未关联监控', unknown: '监控状态未知',
 } as const;

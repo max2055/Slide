@@ -27,14 +27,12 @@ export class ResourceMetricsTable extends LitElement {
   @property() search = '';
   @property() statusFilter: MonitoringFilter = 'all';
   @property({ type: Number }) refreshVersion = 0;
-  openColumnSettings() { this.columnsOpen = true; }
   async focusEditAction(id: number) {
     await this.updateComplete;
     const layout = '.desktop-resources';
     await Promise.all([...this.renderRoot.querySelectorAll<LitElement>(`${layout} app-data-table`)].map(table => table.updateComplete));
     this.renderRoot.querySelector<HTMLButtonElement>(`${layout} [data-resource-edit-id="${id}"]`)?.focus();
   }
-  @state() private columnsOpen = false;
   @state() private monitoring = new Map<number, MonitoringSummary | null>();
   private previousSearch = '';
   private reportedResultCount: number | undefined;
@@ -113,11 +111,9 @@ export class ResourceMetricsTable extends LitElement {
     }
     try {
       const saved = JSON.parse(sessionStorage.getItem(`resource-list:${this.resourceType}`) ?? 'null');
-      if (saved) { if(!returned)this.page = Math.max(1, Number(saved.page) || 1); this.hiddenColumns = Array.isArray(saved.hiddenColumns) && saved.densityVersion === 2 ? saved.hiddenColumns : this.defaultHiddenColumns; }
+      if (saved && !returned) this.page = Math.max(1, Number(saved.page) || 1);
     } catch { /* Storage may be unavailable; navigation still works. */ }
   }
-  private get defaultHiddenColumns() { return ['type', 'site', 'binding', 'database_size', 'uptime', 'disk', 'network', 'interfaces']; }
-  @state() private hiddenColumns: string[] = this.defaultHiddenColumns;
   override updated(changed: PropertyValues) {
     if (!this.isConnected) return;
     const scroll = this.renderRoot.querySelector('.scroll');
@@ -128,7 +124,7 @@ export class ResourceMetricsTable extends LitElement {
     }
     this.restorePreferences();
     if (this.restoredType === this.resourceType) {
-      try { sessionStorage.setItem(`resource-list:${this.resourceType}`, JSON.stringify({ page: this.page, hiddenColumns: this.hiddenColumns, densityVersion: 2 })); } catch { /* Optional preference storage. */ }
+      try { sessionStorage.setItem(`resource-list:${this.resourceType}`, JSON.stringify({ page: this.page })); } catch { /* Optional preference storage. */ }
     }
     const identity = `${this.resourceType}:${this.entries.map(e => [e.id, e.type, e.version, e.model].join(':')).join(',')}`;
     const entriesChanged = identity !== this.identity;
@@ -138,7 +134,7 @@ export class ResourceMetricsTable extends LitElement {
     if (searchChanged || filterChanged) this.page = 1;
     if (entriesChanged) { this.identity = identity; this.monitoring = new Map(); }
     if (entriesChanged || changed.has('refreshVersion')) this.listMetrics = new Map();
-    if (entriesChanged || searchChanged || filterChanged || changed.has('refreshVersion') || changed.has('hiddenColumns')) {
+    if (entriesChanged || searchChanged || filterChanged || changed.has('refreshVersion')) {
       void this.load(changed.has('refreshVersion'));
     }
     void this.restorePosition();
@@ -238,8 +234,14 @@ export class ResourceMetricsTable extends LitElement {
   private isStatusTerm(term: string) {
     return statusSearchLabels.some(label => label.includes(term));
   }
+  private get usesHertzBeatVersion() {
+    return this.resourceType === 'instance' || this.resourceType === 'server';
+  }
   private matchesEntry(entry: ResourceEntry, term: string) {
-    return [unknown(entry.type), unknown(entry.version), ...(this.resourceType === 'network_device' ? [unknown(entry.model)] : []), ...(entry.searchValues ?? [])]
+    const versionTerm = this.usesHertzBeatVersion
+      ? (this.listMetrics.get(entry.id)?.version?.text ?? '')
+      : unknown(entry.version);
+    return [unknown(entry.type), versionTerm, ...(this.resourceType === 'network_device' ? [unknown(entry.model)] : []), ...(entry.searchValues ?? [])]
       .some(value => String(value ?? '').toLowerCase().includes(term));
   }
   private get searchesStatus() { return this.statusFilter !== 'all' || this.terms.some(term => this.isStatusTerm(term)); }
@@ -264,16 +266,25 @@ export class ResourceMetricsTable extends LitElement {
     }
   }
   private get visible() { const filtered = this.filtered; const page = Math.min(this.page, Math.max(1, Math.ceil(filtered.length / this.pageSize))); return filtered.slice((page - 1) * this.pageSize, page * this.pageSize); }
-  private get metricColumns(): { key: ListMetricKey; label: string; help?: string }[] {
-    if (this.resourceType === 'instance') return [{ key: 'database_size', label: '数据库大小', help: '支持范围与统计口径' }, { key: 'uptime', label: '运行时长' }];
-    if (this.resourceType === 'server') return [
-      { key: 'disk', label: '磁盘（挂载点）' },
-      { key: 'network', label: '网络累计流量（逐接口）' },
+  private get metricColumns(): { key: ListMetricKey; label: string; help?: string; width?: string }[] {
+    if (this.resourceType === 'instance') return [
+      { key: 'database_size', label: '数据库大小', help: '支持范围与统计口径', width: '9.5rem' },
+      { key: 'uptime', label: '运行时长', width: '10rem' },
     ];
-    return [{ key: 'interfaces', label: '接口摘要' }];
+    if (this.resourceType === 'server') return [
+      { key: 'disk', label: '磁盘（挂载点）', width: '10.5rem' },
+      { key: 'network', label: '网络累计流量（逐接口）', width: '12rem' },
+    ];
+    return [{ key: 'interfaces', label: '接口摘要', width: '11rem' }];
+  }
+  private get listMetricFetchKeys(): ListMetricKey[] {
+    return [
+      ...(this.usesHertzBeatVersion ? ['version' as const] : []),
+      ...this.metricColumns.map(column => column.key),
+    ];
   }
   private async loadListMetrics(type: ResourceType, generation: number, request: AbortController) {
-    const keys = this.metricColumns.map(column => column.key).filter(key => !this.hiddenColumns.includes(key));
+    const keys = this.listMetricFetchKeys;
     if (!keys.length || request.signal.aborted) return;
     const queue = this.visible.filter(entry => this.monitoring.get(entry.id)?.source === 'hertzbeat'
       && keys.some(key => !this.listMetrics.get(entry.id)?.[key]));
@@ -285,7 +296,7 @@ export class ResourceMetricsTable extends LitElement {
         const missing = keys.filter(key => !previous?.[key]);
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(18_000)]);
         const cells = await readHertzBeatListMetrics(type, id, missing, signal).catch(() =>
-          Object.fromEntries(missing.map(key => [key, { text: '读取失败' }])));
+          Object.fromEntries(missing.map(key => [key, key === 'version' ? { text: '' } : { text: '读取失败' }])));
         if (generation !== this.generation || request.signal.aborted) return;
         this.listMetrics = new Map(this.listMetrics).set(id, { ...previous, ...cells });
       }
@@ -316,6 +327,12 @@ export class ResourceMetricsTable extends LitElement {
     this.dispatchEvent(new CustomEvent('resource-metrics-loading', { detail: value, bubbles: true, composed: true }));
   }
   @state() private sizeHelpOpen = false;
+  private versionCell(entry: ResourceEntry) {
+    if (!this.usesHertzBeatVersion) return this.value(entry.version);
+    const metric = this.listMetrics.get(entry.id)?.version;
+    if (!metric?.sample || !metric.text) return '';
+    return this.value(metric.text, metric.title ?? metric.text);
+  }
   private listMetric(entry: ResourceEntry, key: ListMetricKey) {
     const monitoring = this.monitoring.get(entry.id);
     const metric = this.listMetrics.get(entry.id)?.[key];
@@ -330,38 +347,43 @@ export class ResourceMetricsTable extends LitElement {
     const metricColumns = this.metricColumns;
     const base = this.columns.filter(c => !['health', 'collection', 'last_collection'].includes(c.key));
     const baseKeys = new Set(['row_number', ...base.map(c => c.key), 'monitoring', 'latest_sample']);
-    const optionalColumns = metricColumns.filter(c => !baseKeys.has(c.key));
-    const extraColumns = optionalColumns.filter(c => !this.hiddenColumns.includes(c.key));
+    const alwaysMetricColumns = metricColumns.filter(c => !baseKeys.has(c.key));
     const columns = [
       { key: 'row_number', label: '序号', width: '3.5rem' }, ...base.filter(c => c.key !== 'actions'),
       { key: 'monitoring', label: '监控状态', width: '10rem' },
       { key: 'latest_sample', label: '最近有效样本', width: '11rem' },
-      ...base.filter(c => c.key === 'actions'), ...extraColumns,
+      ...alwaysMetricColumns,
+      ...base.filter(c => c.key === 'actions'),
     ];
+    const minWidthRem = columns.reduce((sum, col) => {
+      const match = col.width?.trim().match(/^(\d+(?:\.\d+)?)rem$/u);
+      return sum + (match ? Number(match[1]) : 11);
+    }, 0);
     const offset = (Math.min(this.page, Math.max(1, Math.ceil(this.filtered.length / this.pageSize))) - 1) * this.pageSize;
     const rows = this.visible.map((entry, index) => ({
-      ...entry, row_number: offset + index + 1, type: unknown(entry.type), version: this.value(entry.version), model: this.value(entry.model), address: this.value(entry.address), ...this.monitoringCells(entry),
+      ...entry, row_number: offset + index + 1, type: unknown(entry.type), version: this.versionCell(entry), model: this.value(entry.model), address: this.value(entry.address), ...this.monitoringCells(entry),
       ...Object.fromEntries(metricColumns.map(column => [column.key, this.listMetric(entry, column.key)])),
     }));
     return html`<style>${sharedBtnStyles}
       :host { display:block; box-sizing:border-box; min-width:0; max-width:100%; padding:var(--space-lg); color:var(--text); } .pages { display:flex; gap:var(--space-sm); flex-wrap:wrap; align-items:center; margin:0 0 var(--space-md); } .pages { margin:var(--space-md) 0 0; } @media(max-width:640px) { :host { padding:var(--space-md); } }
       .scroll { max-width:100%; overflow:auto; border:1px solid var(--border); border-radius:var(--radius-sm); }
       app-data-table .data-table { table-layout:fixed; }
-      app-data-table .data-table th, app-data-table .data-table td { white-space:nowrap; vertical-align:middle; }
+      app-data-table .data-table th, app-data-table .data-table td { box-sizing:border-box; white-space:nowrap; vertical-align:middle; }
       .actions { display:flex; gap:var(--space-xs); flex-wrap:nowrap; align-items:center; }
       .actions > button { white-space:nowrap; flex-shrink:0; }
       .instance-actions { gap:var(--space-sm); }
       .instance-actions > .danger { margin-inline-start:var(--space-xs); }
+      .resource-name-cell { display:flex; align-items:center; gap:var(--space-xs); flex-wrap:nowrap; min-width:0; max-width:100%; }
+      .resource-name-cell > .resource-name { flex:0 1 auto; min-width:0; }
+      .resource-name-cell > app-badge { flex-shrink:0; }
       .cell-value, .resource-name { display:block; position:relative; min-width:0; max-width:100%; }
       .truncated, .resource-name > button { display:block; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; box-sizing:border-box; }
       .resource-name > button { font-weight:600; }
       .full-value { display:none; position:fixed; inset:auto; margin:0; width:max-content; box-sizing:border-box; max-width:min(26rem,calc(100vw - 2 * var(--space-md))); max-height:calc(100dvh - 2 * var(--space-md)); overflow:auto; white-space:normal; overflow-wrap:anywhere; padding:var(--space-sm); background:var(--bg-elevated); color:var(--text-strong); border:1px solid var(--border); border-radius:var(--radius-sm); box-shadow:var(--shadow-md); font-size:var(--text-sm); }
       .full-value:popover-open { display:block; }
-      .column-choice { display:flex; align-items:center; gap:var(--space-sm); padding-block:var(--space-xs); }
       small { display:block; color:var(--muted); }
       :focus-visible { outline:2px solid var(--text-strong); outline-offset:2px; }
       .scroll app-data-table .column-help:focus-visible { outline:2px solid var(--text-strong); outline-offset:2px; }
-      .scroll-hint { color:var(--muted); font-size:var(--text-sm); margin:0 0 var(--space-sm); }
       @media(max-width:640px) { :host { padding:var(--space-sm) var(--space-md); } .actions > button { min-height:44px; box-sizing:border-box; } }
 
     </style>
@@ -375,13 +397,8 @@ export class ResourceMetricsTable extends LitElement {
       <p>可在资源详情查看表空间与对象容量明细。</p>
       <div slot="footer"><button class="btn" @click=${() => { this.sizeHelpOpen = false; }}>关闭</button></div>
     </app-dialog>` : nothing}
-    <app-dialog .open=${this.columnsOpen} size="sm" title="列设置" @app-dialog-close=${() => { this.columnsOpen = false; }}>
-      <p>基础列始终显示。可按需增加指标列；窄屏左右滚动查看。</p>
-      ${optionalColumns.map(c => html`<label class="column-choice"><input type="checkbox" .checked=${!this.hiddenColumns.includes(c.key)} @change=${(e: Event) => { this.hiddenColumns = (e.target as HTMLInputElement).checked ? this.hiddenColumns.filter(k => k !== c.key) : [...this.hiddenColumns, c.key]; }}>${c.label}</label>`)}
-      <div slot="footer"><button class="btn" @click=${() => { this.hiddenColumns = this.defaultHiddenColumns; }}>恢复默认</button> <button class="btn-primary" @click=${() => { this.columnsOpen = false; }}>完成</button></div>
-    </app-dialog>
     ${this.pending && this.searchesStatus ? html`<p role="status">正在读取匹配资源的监控状态…</p>` : nothing}
-    <div class="desktop-resources">${this.hasHorizontalOverflow ? html`<p class="scroll-hint" id="resource-scroll-help">左右滚动查看全部列；也可聚焦表格后按左右方向键。聚焦截断内容可查看全文。</p>` : nothing}<div class="scroll" @scroll=${this.positionFullValue} @focusin=${this.showFullValue} @focusout=${this.leaveFullValue} @mouseover=${this.showFullValue} @mouseout=${this.leaveFullValue} role="region" tabindex="0" aria-label=${this.hasHorizontalOverflow ? '资源表格，可横向滚动' : '资源表格'} aria-describedby=${this.hasHorizontalOverflow ? 'resource-scroll-help' : nothing}><app-data-table style=${`min-width:${(this.resourceType === 'instance' ? 72 : 68) + extraColumns.length * 12}rem`} @app-table-column-help=${() => { this.sizeHelpOpen = true; }} .striped=${false} .dense=${true} .columns=${columns} .rows=${rows} emptyMessage="没有符合条件的资源"></app-data-table></div></div>
+    <div class="desktop-resources"><div class="scroll" @scroll=${this.positionFullValue} @focusin=${this.showFullValue} @focusout=${this.leaveFullValue} @mouseover=${this.showFullValue} @mouseout=${this.leaveFullValue} role="region" tabindex="0" aria-label=${this.hasHorizontalOverflow ? '资源表格，可横向滚动' : '资源表格'}><app-data-table style=${`min-width:${minWidthRem}rem`} @app-table-column-help=${() => { this.sizeHelpOpen = true; }} .striped=${false} .dense=${true} .columns=${columns} .rows=${rows} emptyMessage="没有符合条件的资源"></app-data-table></div></div>
     <div class="pages"><span>筛选结果 ${this.filtered.length} / ${this.entries.length}</span><button class="btn" .disabled=${this.page <= 1} @click=${() => { this.page--; void this.load(); }}>上一页</button><span>第 ${Math.min(this.page, Math.max(1, Math.ceil(this.filtered.length / this.pageSize)))} 页</span><button class="btn" .disabled=${this.page * this.pageSize >= this.filtered.length} @click=${() => { this.page++; void this.load(); }}>下一页</button></div>`;
   }
 }

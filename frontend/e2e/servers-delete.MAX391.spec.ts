@@ -87,14 +87,14 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
       const beforeSuccessReads = reads;
       release();
       await expect(dialog).toHaveCount(0);
-      await expect(host.locator('.resource-result-count')).toContainText('共 1 ');
+      await expect(host.locator('resource-metrics-table .pages').last()).toContainText('筛选结果 1 /');
       await expect.poll(() => reads).toBeGreaterThan(beforeSuccessReads);
       await expect(page.locator('app-toast-container')).toContainText('服务器已删除');
       await expect(host.locator('.resource-toolbar input')).toBeFocused();
       await host.locator('.resource-toolbar input').fill('MAX391');
-      await expect(host.locator('.resource-result-count')).toContainText('共 0 ');
+      await expect(host.locator('resource-metrics-table .pages').last()).toContainText('筛选结果 0 /');
       await host.locator('.resource-toolbar input').fill('保留');
-      await expect(host.locator('.resource-result-count')).toContainText('共 1 ');
+      await expect(host.locator('resource-metrics-table .pages').last()).toContainText('筛选结果 1 /');
       expect(deletes).toEqual(['/api/servers/391001', '/api/servers/391001']);
       await page.screenshot({ path: info.outputPath('success.png') });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

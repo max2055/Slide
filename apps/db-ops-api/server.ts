@@ -49,7 +49,7 @@ import { instanceAccessLifecycle } from './src/resources/instance-access-lifecyc
 import { registerWorkflowHandlers, registerCronRunHandler } from './src/workflows/register-workflow-handlers.js';
 import { registerHealthRoutes } from './src/health-routes.js';
 import { registerLLMSceneRoutes } from './src/llm/scene-routes.js';
-import { LLMConfigurationError, resolveSceneModel } from './src/llm/scene-routing.js';
+import { resolveSceneModel } from './src/llm/scene-routing.js';
 import { registerModelDiscoveryRoutes } from './src/llm/model-discovery.js';
 import { registerConnectionTestRoutes } from './src/llm/connection-test-routes.js';
 import { capacityInstanceIds } from './src/capacity-scope.js';
@@ -147,7 +147,6 @@ import { capabilityService } from './src/resources/capability-service.js';
 import { instanceHostService } from './src/resources/instance-host-service.js';
 import { registerInstanceHostRoutes } from './src/instance-host-routes.js';
 import { instanceDiagnosticContextService } from './src/instance-diagnostic-context-service.js';
-import { sqlAuditService } from './src/sql-audit-service.js';
 import { queryAuditLogs, auditLogManager, DatabaseAuditLogStore } from './src/audit/audit-log.js';
 import { registerSystemAuditRoutes } from './src/audit/system-audit-routes.js';
 import { sqlExecutor } from './src/sql-executor.js';
@@ -3661,7 +3660,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     preHandler: [verifyToken, requirePermission('ai:manage')],
     handler: async (_request, reply) => reply.code(410).send({
       error: 'LEGACY_AI_ANALYSIS_RETIRED',
-      message: '旧版 AI 分析派发已并入正式调查体系，请通过 /api/investigations 发起调查；SQL 审核请使用 /api/sql/audit；历史记录仍可只读查看。',
+      message: '旧版 AI 分析派发已并入正式调查体系，请通过 /api/investigations 发起调查；历史记录仍可只读查看。',
     }),
   });
 
@@ -3870,120 +3869,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     handler: async (_request, reply) => reply.code(410).send({
       error: 'LEGACY_AI_ANALYSIS_RETIRED',
       message: '旧版自动 AI 分析配置写入已退役，历史配置仍可只读查看，请通过正式调查与告警策略管理。',
-    }),
-  });
-
-  // ========== SQL 审核 API ==========
-
-  // 提交 SQL 审核
-  fastify.post('/api/sql/audit', {
-    config: { rateLimit: expensiveOperationRateLimitConfig },
-    preHandler: [verifyToken, requirePermission('sql:audit')],
-    handler: async (request, reply) => {
-      try {
-        const body = request.body as { sql_text: string; instance_id: number };
-        const { sql_text, instance_id } = body;
-
-        if (!sql_text || !sql_text.trim()) {
-          return reply.code(400).send({ error: '缺少必要参数：sql_text' });
-        }
-        if (!instance_id || !Number.isInteger(instance_id) || instance_id <= 0) {
-          return reply.code(400).send({ error: '缺少必要参数：instance_id（正整数）' });
-        }
-        if (sql_text.length > 50 * 1024) {
-          return reply.code(400).send({ error: 'sql_text 超过最大长度（50KB）' });
-        }
-        if (!hasInstanceAccess((request as any).user, instance_id, 'read-only')) {
-          return reply.code(403).send({ error: '无权访问该实例' });
-        }
-
-        const result = await sqlAuditService.submitAudit(sql_text.trim(), instance_id, (request as any).user);
-
-        return reply.send({
-          success: true,
-          analysis_id: result.analysisId,
-          record_id: result.recordId,
-          pre_audit_results: result.preAuditResults,
-        });
-      } catch (error: any) {
-        if (error instanceof LLMConfigurationError) {
-          return reply.code(422).send({ error: 'SQL_AUDIT_MODEL_UNAVAILABLE' });
-        }
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 查询单个审核结果
-  fastify.get('/api/sql/audit/:id', {
-    preHandler: [verifyToken, requirePermission('sql:view')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const result = await sqlAuditService.getAuditResult(Number(id));
-        if (!result) {
-          return reply.code(404).send({ error: '审核记录不存在' });
-        }
-        if (!hasInstanceAccess((request as any).user, Number(result.instance_id), 'read-only')) {
-          return reply.code(404).send({ error: '审核记录不存在' });
-        }
-        return reply.send(result);
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 轮询审核状态
-  fastify.get('/api/sql/audit/:id/status', {
-    preHandler: [verifyToken, requirePermission('sql:view')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const analysis = await aiAnalysisDatabaseService.getAnalysisById(Number(id));
-        if (!analysis) {
-          return reply.code(404).send({ error: '审核记录不存在' });
-        }
-        if (!hasInstanceAccess((request as any).user, Number(analysis.instance_id), 'read-only')) {
-          return reply.code(404).send({ error: '审核记录不存在' });
-        }
-        return reply.send({
-          id: analysis.id,
-          status: analysis.status,
-          analysis_type: analysis.analysis_type,
-          instance_id: analysis.instance_id,
-          created_at: analysis.created_at,
-          completed_at: analysis.completed_at,
-          error_message: analysis.error_message,
-        });
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 实例审核历史
-  fastify.get('/api/sql/audit/instance/:instanceId', {
-    preHandler: [verifyToken, requirePermission('sql:view'), requireInstanceAccess('read-only')],
-    handler: async (request, reply) => {
-      try {
-        const { instanceId } = request.params as any;
-        const { limit } = request.query as any;
-        const history = await sqlAuditService.getAuditHistory(Number(instanceId), limit ? Number(limit) : 20);
-        return reply.send(history);
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 批量审核慢查询（已随旧版内置慢查询采集退役，单条 SQL 审核请使用 POST /api/sql/audit）
-  fastify.post('/api/sql/audit/batch', {
-    config: { rateLimit: expensiveOperationRateLimitConfig },
-    preHandler: [verifyToken, requirePermission('sql:audit')],
-    handler: async (_request, reply) => reply.code(410).send({
-      error: SLIDE_MONITORING_CUTOVER,
-      message: '旧版慢查询批量审核已随内置慢查询采集退役，请通过 /api/sql/audit 或 SQL 工作台提交单条 SQL 审核。',
     }),
   });
 

@@ -172,4 +172,51 @@ describe('servers-page HertzBeat list sync retry (#1267)', () => {
     await settle(readonlyPage);
     expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/sync'))).toBe(false);
   });
+
+  it('shows inline 待补凭据 badge when server credentials are missing or unusable and never shows 已导入', async () => {
+    const adoptedMissing = {
+      ...makeServer(31, 'srv-missing', 'synced'),
+      hasCredential: false,
+      credentialUsable: false,
+      hertzbeat: {
+        ...makeServer(31, 'srv-missing', 'synced').hertzbeat,
+        ownership: 'adopted',
+      },
+    };
+    const unusableCred = {
+      ...makeServer(32, 'srv-unusable', 'synced'),
+      hasCredential: true,
+      credentialUsable: false,
+    };
+    const healthyAdopted = {
+      ...makeServer(33, 'srv-healthy', 'synced'),
+      hasCredential: true,
+      credentialUsable: true,
+      hertzbeat: {
+        ...makeServer(33, 'srv-healthy', 'synced').hertzbeat,
+        ownership: 'adopted',
+      },
+    };
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/servers') return jsonRes([adoptedMissing, unusableCred, healthyAdopted]);
+      if (url === '/api/monitoring/hertzbeat/capabilities') {
+        return jsonRes({ configured: true, managedInventory: true, uiOrigin: 'http://127.0.0.1:1157' });
+      }
+      if (url.endsWith('/monitoring-summary')) return jsonRes({ items: [] });
+      return jsonRes({});
+    });
+
+    const page = document.createElement('servers-page') as any;
+    document.body.append(page);
+    await settle(page);
+
+    const tableRoot = () => page.shadowRoot.querySelector('resource-metrics-table').shadowRoot;
+    await vi.waitFor(() => expect(tableRoot().querySelectorAll('tbody tr').length).toBe(3));
+    const rows = [...tableRoot().querySelectorAll('tbody tr')];
+    expect(rows[0].querySelector('.resource-name-cell')?.textContent).toContain('待补凭据');
+    expect(rows[0].querySelector('.resource-name-cell')?.textContent).not.toContain('已导入');
+    expect(rows[1].querySelector('.resource-name-cell')?.textContent).toContain('待补凭据');
+    expect(rows[2].querySelector('.resource-name-cell')?.textContent).not.toContain('待补凭据');
+    expect(rows[2].querySelector('.resource-name-cell')?.textContent).not.toContain('已导入');
+  });
 });

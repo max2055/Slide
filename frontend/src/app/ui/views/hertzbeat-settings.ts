@@ -15,6 +15,8 @@ import '../components/app-form-field.js';
 import { showToast } from '../components/app-toast-container.js';
 import './hertzbeat-alert-rule-bindings.ts';
 import type { HertzbeatAlertRuleBindings } from './hertzbeat-alert-rule-bindings.ts';
+import './hertzbeat-unclaimed-import.ts';
+import type { HertzbeatUnclaimedImport } from './hertzbeat-unclaimed-import.ts';
 
 export type HertzBeatAuthMode = 'password' | 'token';
 
@@ -291,8 +293,12 @@ export class HertzbeatSettingsPage extends LitElement {
         showToast(this.errorMessage, 'error');
         return;
       }
+      const wasEnabled = Boolean(this.saved?.enabled && this.saved?.apiOrigin);
       this.applyDto(body as unknown as HertzBeatConfigDto);
       showToast('HertzBeat 配置已加密保存', 'success');
+      if (wasEnabled && this.saved?.enabled && this.saved?.apiOrigin) {
+        void this.renderRoot.querySelector<HertzbeatUnclaimedImport>('hertzbeat-unclaimed-import')?.reload();
+      }
     } catch {
       this.errorMessage = '保存请求失败，请稍后重试。';
       showToast(this.errorMessage, 'error');
@@ -351,6 +357,7 @@ export class HertzbeatSettingsPage extends LitElement {
             ?disabled=${this.busy}
             @click=${() => {
               void this.load();
+              void this.renderRoot.querySelector<HertzbeatUnclaimedImport>('hertzbeat-unclaimed-import')?.reload();
               void this.renderRoot.querySelector<HertzbeatAlertRuleBindings>('hertzbeat-alert-rule-bindings')?.reload();
             }}
           >刷新</button>
@@ -549,6 +556,14 @@ export class HertzbeatSettingsPage extends LitElement {
               </app-card>
             </form>
           `}
+
+        <hertzbeat-unclaimed-import
+          .permissions=${this.permissions}
+          .enabled=${Boolean(this.saved?.enabled && this.saved?.apiOrigin)}
+          @hertzbeat-adopted=${() => {
+            void this.renderRoot.querySelector<HertzbeatAlertRuleBindings>('hertzbeat-alert-rule-bindings')?.reload();
+          }}
+        ></hertzbeat-unclaimed-import>
 
         <hertzbeat-alert-rule-bindings .permissions=${this.permissions}></hertzbeat-alert-rule-bindings>
       </div>

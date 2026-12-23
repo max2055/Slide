@@ -44,12 +44,8 @@ describe('server instance authorization coverage', () => {
     expect(route.block).not.toContain('monitorCollector.collectInstanceNow');
   });
 
-  it('protects SQL audit instance parameter routes and checks instance ownership on lookups', () => {
-    const [route] = routeBlocks('/api/sql/audit/instance/:instanceId');
-    expect(route?.block).toContain("requireInstanceAccess('read-only')");
-    expect(source).toContain("hasInstanceAccess((request as any).user, instance_id, 'read-only')");
-    expect(source).toContain("hasInstanceAccess((request as any).user, Number(result.instance_id), 'read-only')");
-    expect(source).toContain("hasInstanceAccess((request as any).user, Number(analysis.instance_id), 'read-only')");
+  it('removes legacy SQL audit HTTP routes with no backend compatibility shims', () => {
+    expect(routeBlocks('/api/sql/audit')).toHaveLength(0);
   });
 
   it('retires legacy V1 collector, alert-engine, baseline, alert-rule, and silence write routes (Invariant I11)', () => {

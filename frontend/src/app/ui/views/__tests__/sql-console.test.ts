@@ -228,6 +228,84 @@ describe('SQL Console', () => {
       const node = { operation: 'root', rows: 1, cost: 1, details: {}, children: [{ operation: 'child', rows: 2, cost: 3, details: {}, children: [] }] };
       expect(subject._flattenPlan(node).map((item: any) => item.operation)).toEqual(['root', 'child']);
     });
+
+    it('recursively normalizes MySQL 9.x EXPLAIN JSON v2 query_plan.inputs', () => {
+      const subject = page();
+      const result = subject._explainNormalizer({
+        query: '/* select#1 */ select 1',
+        query_plan: {
+          operation: 'Limit: 10 row(s)',
+          access_type: 'limit',
+          inputs: [{
+            operation: 'Table scan on c',
+            table_name: 'verify_customers',
+            access_type: 'table',
+            estimated_rows: 200,
+            estimated_total_cost: 20.25,
+          }],
+        },
+      }, 'mysql');
+      expect(result.operation).toBe('Limit: 10 row(s)');
+      expect(result.children).toHaveLength(1);
+      expect(result.children[0]).toMatchObject({ operation: 'Table scan on c', rows: 200, cost: 20.25 });
+      expect(subject._calculateSummary(result)).toMatchObject({ totalCost: 20.25, totalRows: 200 });
+      expect(subject._efficiencyGrade(result).grade).toBe('warn');
+    });
+
+    it('parses Oracle DBMS_XPLAN text and Predicate Information into a nested tree', () => {
+      const subject = page();
+      const text = [
+        'Oracle 执行计划:',
+        '-----------------------------------------------------------------------',
+        '| Id  | Operation                  | Name            | Rows | Bytes | Cost (%CPU)| Time     |',
+        '-----------------------------------------------------------------------',
+        '|   0 | SELECT STATEMENT           |                 |    2 |   146 |    22  (14)| 00:00:01 |',
+        '|*  1 |  HASH JOIN                 |                 |   42 |  2856 |    10   (0)| 00:00:01 |',
+        '|*  2 |   TABLE ACCESS FULL        | VERIFY_ORDERS   |   42 |  1848 |     7   (0)| 00:00:01 |',
+        '|*  3 |   TABLE ACCESS FULL        | VERIFY_CUSTOMERS|  100 |  2400 |     3   (0)| 00:00:01 |',
+        '-----------------------------------------------------------------------',
+        'Predicate Information (identified by operation id):',
+        '---------------------------------------------------',
+        '   2 - filter("O"."STATUS"=\'PAID\')',
+      ].join('\n');
+      const result = subject._explainNormalizer({ query_plan: { operation: 'EXPLAIN', text } }, 'oracle');
+      expect(result.operation).toBe('SELECT STATEMENT');
+      expect(result.cost).toBe(22);
+      expect(result.children[0].operation).toBe('HASH JOIN');
+      expect(result.children[0].children).toHaveLength(2);
+      expect(result.children[0].children[0].details.Predicate).toContain('PAID');
+      expect(subject._efficiencyGrade(result).label).toContain('全表扫描');
+    });
+
+    it('parses Dameng DM8 numbered indented EXPLAIN text into a nested tree', () => {
+      const subject = page();
+      const text = [
+        '达梦数据库执行计划:',
+        '1   #NSET2: [3, 1, 265]',
+        '2     #HASH2 INNER JOIN: [2, 15, 265]; KEY(c.CUSTOMER_ID=o.CUSTOMER_ID)',
+        '3       #CSCN2: [1, 200, 148]; INDEX1(VERIFY_CUSTOMERS as c)',
+        '4       #SSEK2: [1, 3, 4]; IDX_VO_CUST(VERIFY_ORDERS as o)',
+      ].join('\n');
+      const result = subject._explainNormalizer({ query_plan: { operation: 'EXPLAIN', text } }, 'dameng');
+      expect(result.operation).toBe('#NSET2');
+      expect(result.cost).toBe(3);
+      expect(result.children[0].children).toHaveLength(2);
+      expect(result.children[0].children[0].rows).toBe(200);
+      expect(subject._efficiencyGrade(result).label).toContain('全表扫描');
+    });
+
+    it('formats complex SQL without breaking compound JOINs or string literals containing keywords', () => {
+      const subject = page();
+      const raw = `with r as (select c.region from verify_customers c inner join verify_orders o on o.customer_id = c.customer_id where o.remark like '%order or renewal%' and c.status = 'ACTIVE') select r.region, count(*) from r left join verify_order_items i on i.order_id = r.order_id group by r.region order by r.region limit 10`;
+      const formatted = subject._formatSqlText(raw);
+      expect(formatted).toContain("'%order or renewal%'");
+      expect(formatted).toContain('INNER JOIN verify_orders');
+      expect(formatted).toContain('LEFT JOIN verify_order_items');
+      expect(formatted).not.toMatch(/LEFT\s*\n\s*JOIN/);
+      expect(formatted).not.toMatch(/INNER\s*\n\s*JOIN/);
+      expect(formatted).toContain('GROUP BY r.region');
+      expect(formatted).toContain('ORDER BY r.region');
+    });
   });
 });
 

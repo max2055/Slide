@@ -70,7 +70,12 @@ describe('instances-page HertzBeat v3 integration', () => {
     const page = document.createElement('instances-page') as any;
     document.body.append(page);
     await settle(page);
-    await vi.waitFor(() => expect(page.shadowRoot.textContent).toContain('从 HertzBeat 导入'));
+    await vi.waitFor(() => expect(page.shadowRoot.querySelector('resource-metrics-table')).not.toBeNull());
+    expect(page.shadowRoot.textContent).not.toContain('从 HertzBeat 导入');
+    const tableRoot = page.shadowRoot.querySelector('resource-metrics-table').shadowRoot;
+    await vi.waitFor(() => expect(tableRoot.textContent).toContain('mysql3306'));
+    expect(tableRoot.textContent).not.toContain('已导入');
+    expect(tableRoot.textContent).not.toContain('待补凭据');
     expect(authFetch.mock.calls.some(([url]) => String(url).includes('/managed-monitor'))).toBe(false);
 
     page._editInstance(boundMysql);
@@ -389,5 +394,42 @@ describe('instances-page HertzBeat v3 integration', () => {
     await settle(page);
     expect(tableRoot().querySelector('[data-resource-sync-id="91"]')).toBeNull();
     expect(tableRoot().querySelector('[data-resource-sync-id="92"]')).toBeNull();
+  });
+
+  it('shows inline 待补凭据 badge when credentials are missing or unusable, never 已导入', async () => {
+    const missingCredInst = {
+      ...boundMysql,
+      id: 95,
+      name: 'adopted-no-cred',
+      hasCredential: false,
+      credentialUsable: false,
+    };
+    const unusableCredInst = {
+      ...boundMysql,
+      id: 96,
+      name: 'rotated-unusable',
+      hasCredential: true,
+      credentialUsable: false,
+    };
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/database/instances') return jsonRes([boundMysql, missingCredInst, unusableCredInst]);
+      if (url === '/api/monitoring/hertzbeat/capabilities') return jsonRes({ configured: true, managedInventory: true });
+      if (url.endsWith('/monitoring-summary')) return jsonRes({ items: [] });
+      return jsonRes({});
+    });
+
+    const page = document.createElement('instances-page') as any;
+    document.body.append(page);
+    await settle(page);
+
+    const tableRoot = page.shadowRoot.querySelector('resource-metrics-table').shadowRoot;
+    await vi.waitFor(() => expect(tableRoot.querySelectorAll('tbody tr')).toHaveLength(3));
+    const rows = [...tableRoot.querySelectorAll('tbody tr')];
+    expect(rows[0].querySelector('.resource-name-cell')?.textContent).not.toContain('已导入');
+    expect(rows[0].querySelector('.resource-name-cell')?.textContent).not.toContain('待补凭据');
+    expect(rows[1].querySelector('.resource-name-cell app-badge')?.getAttribute('variant')).toBe('warn');
+    expect(rows[1].querySelector('.resource-name-cell app-badge')?.textContent).toContain('待补凭据');
+    expect(rows[2].querySelector('.resource-name-cell app-badge')?.getAttribute('variant')).toBe('warn');
+    expect(rows[2].querySelector('.resource-name-cell app-badge')?.textContent).toContain('待补凭据');
   });
 });

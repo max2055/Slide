@@ -124,29 +124,55 @@ describe('MAX-561/#684 and MAX-562/#685 history', () => {
   });
 });
 
-it('opens a scoped audit for a history-only user without issuing SQL console detail reads', async () => {
+it('renders minimalist single-view workbench without SQL audit entry even if ?view=audit is in URL', async () => {
   const previous = location.href;
   history.replaceState(null, '', '/sql-console?view=audit&instanceId=2&returnTo=%2Finstance-detail%3Fid%3D2');
-  fetchHistory.mockReset().mockImplementation(async (url) =>
-    String(url) === '/api/database/instances'
-      ? Response.json([{ id: 2, name: '二号库', db_type: 'oracle' }])
-      : Response.json([]));
+  fetchHistory.mockReset().mockImplementation(async (url) => {
+    const path = String(url);
+    if (path === '/api/database/instances') {
+      return Response.json([{ id: 2, name: '二号库', db_type: 'oracle', host: '10.0.0.2', port: 1521 }]);
+    }
+    return Response.json([]);
+  });
   const el = subject();
-  el.canQuery = false;
-  el.canViewAudit = true;
+  el.canQuery = true;
+  vi.spyOn(el, '_switchTab').mockImplementation(() => {});
   document.body.append(el);
   try {
     await vi.waitFor(() => {
-      expect(el.shadowRoot.querySelector('sql-audit-tab')?.instanceId).toBe(2);
-      expect(fetchHistory.mock.calls.map(([url]) => url)).toEqual([
-        '/api/database/instances', '/api/sql/audit/instance/2?limit=20',
-      ]);
+      expect(el.shadowRoot.querySelector('#sql-instance')?.value).toBe('2');
     });
-    expect(el.shadowRoot.querySelector('.btn-execute')).toBeNull();
-    expect(el.shadowRoot.querySelector('sql-audit-tab').shadowRoot.querySelector('textarea')).toBeNull();
-    expect(el.shadowRoot.querySelector('a').getAttribute('href')).toBe('/instance-detail?id=2');
+    expect(el.shadowRoot.querySelector('sql-audit-tab')).toBeNull();
+    expect(el.shadowRoot.textContent).not.toContain('SQL 审核');
+    const execBtn = el.shadowRoot.querySelector('.toolbar-actions .btn-primary.btn-execute') as HTMLButtonElement | null;
+    expect(execBtn).not.toBeNull();
+    expect(execBtn?.textContent?.trim()).toBe('执行');
+    expect(execBtn?.querySelector('.shortcut')).toBeNull();
+    const executeSpy = vi.spyOn(el, '_execute').mockResolvedValue(undefined);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true }));
+    expect(executeSpy).not.toHaveBeenCalled();
+    expect(el.shadowRoot.querySelector('.toolbar-context .dialect-badge')?.textContent?.trim()).toBe('ORACLE');
+    expect(el.shadowRoot.querySelector('.editor-area > .tab-bar')).not.toBeNull();
+    expect(el.shadowRoot.querySelector('.toolbar-context a')?.getAttribute('href')).toBe('/instance-detail?id=2');
   } finally {
     el.remove();
     history.replaceState(null, '', previous);
+  }
+});
+
+it('denies access cleanly without issuing instance reads when canQuery is false', async () => {
+  fetchHistory.mockReset();
+  const el = subject();
+  el.canQuery = false;
+  document.body.append(el);
+  try {
+    await el.updateComplete;
+    expect(fetchHistory).not.toHaveBeenCalled();
+    expect(el.shadowRoot.querySelector('.btn-execute')).toBeNull();
+    expect(el.shadowRoot.querySelector('sql-audit-tab')).toBeNull();
+    expect(el.shadowRoot.textContent).toContain('没有权限访问 SQL 工作台');
+  } finally {
+    el.remove();
   }
 });

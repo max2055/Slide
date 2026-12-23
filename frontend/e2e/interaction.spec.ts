@@ -163,7 +163,7 @@ test.describe("Instance detail interaction", () => {
       console.log(`  Alternative tabs found: ${await clickable.count()}`);
     }
 
-    for (const sub of ["overview", "metrics", "topsql", "trend", "sessions", "capacity", "schema", "indexes", "sqlaudit", "logs"]) {
+    for (const sub of ["overview", "metrics", "topsql", "trend", "sessions", "capacity", "schema", "indexes", "logs"]) {
       cur = `instance-${sub}`;
       const btn = page.locator("button").filter({ hasText: new RegExp(sub, "i") }).first();
       if ((await btn.count()) === 0) {

@@ -79,6 +79,13 @@ async function renderPage(
     if (url === '/api/monitoring/hertzbeat/alert-rule-bindings' && method === 'GET') {
       return jsonResponse(200, baseBindingsDto(options.bindingsDto));
     }
+    if (url === '/api/monitoring/hertzbeat/unclaimed/counts' && method === 'GET') {
+      return jsonResponse(200, {
+        instance: { total: 1, paused: 0 },
+        server: { total: 0, paused: 0 },
+        'network-device': { total: 0, paused: 0 },
+      });
+    }
     return jsonResponse(404, { error: 'NOT_FOUND' });
   });
   const page = document.createElement('hertzbeat-settings-page') as Page;
@@ -256,6 +263,9 @@ describe('hertzbeat-settings-page', () => {
     const beforeConfigCalls = mocks.authFetch.mock.calls.filter(
       ([u, init]) => u === '/api/monitoring/hertzbeat/config' && (!init?.method || init.method === 'GET'),
     ).length;
+    const beforeCountsCalls = mocks.authFetch.mock.calls.filter(
+      ([u, init]) => u === '/api/monitoring/hertzbeat/unclaimed/counts' && (!init?.method || init.method === 'GET'),
+    ).length;
 
     root.querySelector<HTMLButtonElement>('button.btn-refresh')!.click();
     await flush(page);
@@ -266,8 +276,12 @@ describe('hertzbeat-settings-page', () => {
     const afterConfigCalls = mocks.authFetch.mock.calls.filter(
       ([u, init]) => u === '/api/monitoring/hertzbeat/config' && (!init?.method || init.method === 'GET'),
     ).length;
+    const afterCountsCalls = mocks.authFetch.mock.calls.filter(
+      ([u, init]) => u === '/api/monitoring/hertzbeat/unclaimed/counts' && (!init?.method || init.method === 'GET'),
+    ).length;
 
     expect(afterConfigCalls).toBe(beforeConfigCalls + 1);
     expect(afterBindingsCalls).toBe(beforeBindingsCalls + 1);
+    expect(afterCountsCalls).toBe(beforeCountsCalls + 1);
   });
 });

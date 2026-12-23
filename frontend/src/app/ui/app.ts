@@ -598,6 +598,7 @@ export class SlideApp extends LitElement {
     setTabInternal(this as unknown as Parameters<typeof setTabInternal>[0], next);
     this.navDrawerOpen = false;
     if (preserveContext) return;
+    window.dispatchEvent(new CustomEvent("slide-nav-reset", { detail: { tab: next } }));
     // Clear URL search params when switching tabs via sidebar
     // Preserve the context identifier for detail tabs (page refresh support).
     const url = new URL(window.location.href);

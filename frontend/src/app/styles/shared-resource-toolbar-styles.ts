@@ -17,9 +17,9 @@ export const sharedResourceToolbarStyles = css`
   .resource-toolbar .search-box,
   .resource-toolbar .resource-search {
     position: relative;
-    flex: 1 1 300px;
-    min-width: 240px;
-    max-width: 400px;
+    flex: 1 1 180px;
+    min-width: 150px;
+    max-width: 260px;
   }
 
   .resource-toolbar .search-input,
@@ -58,11 +58,11 @@ export const sharedResourceToolbarStyles = css`
   .resource-toolbar .resource-filter {
     flex: 0 1 auto;
     width: auto;
-    min-width: 128px;
-    max-width: 248px;
+    min-width: 78px;
+    max-width: 172px;
     height: var(--control-height, 40px);
     box-sizing: border-box;
-    padding: var(--space-sm) 34px var(--space-sm) var(--space-md);
+    padding: var(--space-sm) 30px var(--space-sm) 10px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     font-size: var(--text-sm);
@@ -126,12 +126,9 @@ export const sharedResourceToolbarStyles = css`
     justify-content: center;
   }
 
-  .resource-toolbar .resource-action--refresh {
-    min-width: 88px;
-  }
-
+  .resource-toolbar .resource-action--refresh,
   .resource-toolbar .resource-action--add {
-    min-width: 128px;
+    min-width: 0;
   }
 
   .resource-toolbar .resource-action-badge {
@@ -141,37 +138,6 @@ export const sharedResourceToolbarStyles = css`
 
   .resource-toolbar .resource-action-badge::before {
     display: none;
-  }
-
-  .resource-toolbar-meta {
-    display: flex;
-    align-items: center;
-    gap: var(--space-md);
-    min-height: var(--control-height, 40px);
-    padding: 0 var(--space-lg);
-    border-bottom: 1px solid var(--border);
-    color: var(--muted);
-    font-size: var(--text-sm);
-  }
-
-  .resource-result-count {
-    color: var(--text-strong);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .resource-filter-state {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-xs);
-  }
-
-  .resource-filter-state::before {
-    content: "";
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--accent);
   }
 
   .resource-filter-reset {
@@ -226,10 +192,6 @@ export const sharedResourceToolbarStyles = css`
     .resource-toolbar .toolbar-actions {
       width: 100%;
       justify-content: flex-end;
-    }
-
-    .resource-toolbar-meta {
-      padding: 0 var(--space-md);
     }
   }
 `;

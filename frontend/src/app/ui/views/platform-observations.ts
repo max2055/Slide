@@ -266,7 +266,7 @@ export class PlatformObservationsPage extends LitElement {
           </select></label>
           <label>组件 <select ?disabled=${this.loading}
             @change=${(event: Event) => this.setFilter('component', (event.target as HTMLSelectElement).value)}>
-            <option value="" .selected=${live(!this.component)}>全部组件</option>
+            <option value="" .selected=${live(!this.component)}>不限</option>
             ${componentsInWindow.map(key => html`<option value=${key} .selected=${live(this.component === key)}>${label(components, key)}</option>`)}
           </select></label>
           <label><input type="checkbox" .checked=${this.failuresOnly} ?disabled=${this.loading}

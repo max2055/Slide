@@ -256,6 +256,14 @@ metrics:
           zh-CN: 启动时间
           en-US: Uptime
           ja-JP: アップタイム
+    aliasFields:
+      - hostname
+      - version
+      - uptime
+    calculates:
+      - hostname=hostname
+      - version=version
+      - uptime=uptime
     # the protocol used for monitoring, eg: sql, ssh, http, telnet, wmi, snmp, sdk
     protocol: ssh
     # the config content when protocol is ssh
@@ -287,9 +295,9 @@ metrics:
       # ssh proxy private key
       proxyPrivateKey: ^_^proxyPrivateKey^_^
       # ssh run collect script
-      script: (uname -r ; hostname ; uptime | awk -F "," '{print $1}' | sed  "s/ //g") | sed ":a;N;s/\n/^/g;ta" | awk -F '^' 'BEGIN{print "version hostname uptime"} {print $1, $2, $3}'
+      script: "export LANG=C LC_ALL=C; h=$(hostname 2>/dev/null || uname -n); v=\"\"; if [ -r /etc/os-release ]; then v=$(awk -F= '{k=$1; sub(/^[^=]*=/,\"\"); gsub(/\\r/,\"\"); gsub(/^[\\042\\047]|[\\042\\047]$/,\"\"); if(k==\"PRETTY_NAME\") p=$0; else if(k==\"NAME\") n=$0; else if(k==\"VERSION_ID\") r=$0} END{if(p!=\"\") print p; else if(n!=\"\") print (r!=\"\" ? n \" \" r : n)}' /etc/os-release); fi; if [ -z \"$v\" ] && [ -r /etc/redhat-release ]; then v=$(awk 'NR==1{gsub(/\\r/,\"\"); print; exit}' /etc/redhat-release); fi; if [ -z \"$v\" ]; then v=$(uname -r); fi; u=$(uptime | awk -F \",\" '{print $1}' | sed 's/ //g'); printf '%s\\n%s\\n%s\\n' \"$h\" \"$v\" \"$u\""
       # ssh response data parse type: oneRow, multiRow
-      parseType: multiRow
+      parseType: oneRow
 
   - name: cpu
     i18n:

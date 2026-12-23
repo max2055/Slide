@@ -333,7 +333,7 @@ export class OperationsKnowledge extends LitElement {
         <label>案例状态<select aria-label="案例状态" .value=${this.filter} @change=${(e: Event) => { this.filter = (e.target as HTMLSelectElement).value; void this.search(); }}>
           ${['published','pending_review','draft','expired','withdrawn'].map(v => html`<option value=${v}>${operationLabels[v]}</option>`)}</select></label>
         <label>搜索案例<input aria-label="搜索案例" maxlength="200" placeholder="搜索症状、方法或适用条件" .value=${this.query} @input=${(e: Event) => this.query = (e.target as HTMLInputElement).value}></label>
-        <label>资源类型<select aria-label="资源类型" .value=${this.resourceType} @change=${(e: Event) => { this.resourceType = (e.target as HTMLSelectElement).value; void this.search(); }}><option value="">全部资源</option><option value="instance">数据库实例</option><option value="server">服务器</option><option value="network_device">网络设备</option></select></label>
+        <label>资源类型<select aria-label="资源类型" .value=${this.resourceType} @change=${(e: Event) => { this.resourceType = (e.target as HTMLSelectElement).value; void this.search(); }}><option value="">不限</option><option value="instance">数据库实例</option><option value="server">服务器</option><option value="network_device">网络设备</option></select></label>
         <button class="btn" ?disabled=${p.loading || p.accessInvalidated}>搜索</button>
         <button class="btn-ghost" type="button" ?disabled=${p.accessInvalidated} @click=${() => { this.query = ''; this.resourceType = ''; this.filter = 'published'; void this.search(); }}>清除筛选</button>
       </form>${this.status(p)}
@@ -437,7 +437,7 @@ export class OperationsKnowledge extends LitElement {
           @input=${(e: Event) => this.sourceQuery = (e.target as HTMLInputElement).value}></label>
         <label>调查对象<select .value=${this.sourceResource} ?disabled=${inventory.loading || !inventory.data}
           @change=${(e: Event) => { this.sourceResource = (e.target as HTMLSelectElement).value; void this.loadSources(); }}>
-          <option value="">全部对象</option>
+          <option value="">不限</option>
           ${(inventory.data?.items ?? []).map(item => html`<option value=${workspaceResourceKey(item.resource)}>${item.label} · ${resourceLabel(item.resource)}</option>`)}
         </select></label>
         <button class="btn" type="submit" ?disabled=${p.accessInvalidated}>查找调查</button>

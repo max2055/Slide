@@ -991,8 +991,8 @@ export class CronJobsSettings extends LitElement {
     return html`
       <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px;">
         <label for="cron-filter-mode" style="font-size:12px;color:var(--muted);">筛选模式<span aria-hidden="true">：</span></label>
-        <select id="cron-filter-mode" class="form-input" style="width:auto;min-width:140px;" .value=${this.filterMode} @change=${(e: Event) => { this.filterMode = (e.target as HTMLSelectElement).value as "all" | "script" | "agent"; }}>
-          <option value="all">全部</option>
+        <select id="cron-filter-mode" class="form-input" style="width:auto;min-width:96px;" .value=${this.filterMode} @change=${(e: Event) => { this.filterMode = (e.target as HTMLSelectElement).value as "all" | "script" | "agent"; }}>
+          <option value="all">不限</option>
           <option value="script">Script</option>
           <option value="agent">Agent</option>
         </select>

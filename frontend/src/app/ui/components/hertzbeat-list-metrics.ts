@@ -50,11 +50,26 @@ function parseGroups(input: unknown): ViewerGroup[] | undefined {
   return groups;
 }
 
-export type ListMetricKey = 'database_size' | 'uptime' | 'disk' | 'network' | 'interfaces';
+export type ListMetricKey = 'version' | 'database_size' | 'uptime' | 'disk' | 'network' | 'interfaces';
 export type ListMetricCell = { text: string; title?: string; sample?: true };
 export type ListMetricCells = Partial<Record<ListMetricKey, ListMetricCell>>;
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+
+function formatBasicVersion(raw: string): { text: string; title?: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '&nbsp;' || trimmed.toLowerCase() === 'null' || trimmed.toLowerCase() === 'unavailable') {
+    return null;
+  }
+  const mysqlStripped = trimmed.replace(
+    /_(?:Linux|Win\d+|Windows|FreeBSD|macOS|Darwin|Solaris|SunOS|AIX)_[A-Za-z0-9._-]+$/iu,
+    '',
+  );
+  if (mysqlStripped && mysqlStripped !== trimmed) {
+    return { text: mysqlStripped, title: trimmed };
+  }
+  return { text: trimmed };
+}
 
 function field(group: ViewerGroup, id: string, type: 'number' | 'text', unit: string | null | readonly (string | null)[]) {
   return group.columns.findIndex(column => column.id === id && column.type === type
@@ -79,6 +94,24 @@ function formatSize(bytes: number): string {
 }
 
 function projection(key: ListMetricKey, groups: ViewerGroup[]): Projection | undefined {
+  if (key === 'version') {
+    const basic = groups.find(candidate => candidate.id === 'basic');
+    if (!basic) return;
+    let index = -1;
+    for (const colId of ['version', 'server-version', 'database-version'] as const) {
+      const candidate = field(basic, colId, 'text', null);
+      if (candidate >= 0) { index = candidate; break; }
+    }
+    if (index < 0) return;
+    return {
+      group: basic,
+      summarize(rows) {
+        const raw = rows[0]?.values[index];
+        if (typeof raw !== 'string') return;
+        return formatBasicVersion(raw) ?? undefined;
+      },
+    };
+  }
   if (key === 'database_size') {
     const summary = groups.find(group => group.id === 'database-size');
     const bytes = summary ? field(summary, 'size-bytes', 'number', 'B') : -1;
@@ -190,46 +223,63 @@ export async function readHertzBeatListMetrics(type: ResourceType, id: number, k
   const groups = isRecord(profile) && profile.source === 'hertzbeat' ? parseGroups(profile.groups) : undefined;
   if (!isRecord(profile) || !groups || typeof profile.catalogRevision !== 'string') throw new Error('监控指标配置无效');
   const revision = profile.catalogRevision;
+  const specs = new Map<ListMetricKey, Projection>();
+  const groupKeys = new Map<string, ListMetricKey[]>();
   for (const key of keys) {
     const spec = projection(key, groups);
     if (!spec) {
-      result[key] = { text: '未采集此项' };
+      result[key] = key === 'version' ? { text: '' } : { text: '未采集此项' };
       continue;
     }
+    specs.set(key, spec);
+    const list = groupKeys.get(spec.group.id) ?? [];
+    list.push(key);
+    groupKeys.set(spec.group.id, list);
+  }
+  await Promise.all([...groupKeys.entries()].map(async ([groupId, targetKeys]) => {
+    const group = specs.get(targetKeys[0])!.group;
     try {
       const response = await authFetch(`${url}/query`, {
         ...options, method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ operation: 'latest-group', metricId: spec.group.id, catalogRevision: revision }),
+        body: JSON.stringify({ operation: 'latest-group', metricId: groupId, catalogRevision: revision }),
       });
       if (!response.ok) throw new Error('监控样本读取失败');
       const body: unknown = await response.json();
       const data = isRecord(body) && body.code === 0 ? body.data : undefined;
-      if (!isRecord(data) || data.operation !== 'latest-group' || data.metricId !== spec.group.id || !Array.isArray(data.rows)) {
+      if (!isRecord(data) || data.operation !== 'latest-group' || data.metricId !== groupId || !Array.isArray(data.rows)) {
         throw new Error('监控样本无效');
       }
       if (data.status !== 'available' && data.status !== 'stale') {
-        result[key] = { text: data.status === 'empty' ? '暂无样本' : '样本状态待确认' };
-        continue;
+        for (const key of targetKeys) {
+          result[key] = key === 'version'
+            ? { text: '' }
+            : { text: data.status === 'empty' ? '暂无样本' : '样本状态待确认' };
+        }
+        return;
       }
       const time = typeof data.time === 'number' ? new Date(data.time) : null;
       if (!time || !Number.isFinite(time.getTime()) || time.getTime() > Date.now()) throw new Error('监控采样时间无效');
       const rows = data.rows.filter((row): row is Row => isRecord(row) && (row.dimension === null || typeof row.dimension === 'string')
-        && Array.isArray(row.values) && row.values.length === spec.group.columns.length);
+        && Array.isArray(row.values) && row.values.length === group.columns.length);
       if (rows.length !== data.rows.length) throw new Error('监控样本记录无效');
-      const value = rows.length ? spec.summarize(rows) : undefined;
-      if (!value) {
-        result[key] = { text: '暂无有效值' };
-        continue;
+      for (const key of targetKeys) {
+        const value = rows.length ? specs.get(key)!.summarize(rows) : undefined;
+        if (!value) {
+          result[key] = key === 'version' ? { text: '' } : { text: '暂无有效值' };
+          continue;
+        }
+        result[key] = {
+          text: data.status === 'stale' ? `${value.text}（已过期）` : value.text,
+          title: [value.title, `采集时间 ${time.toLocaleString('zh-CN')}`].filter(Boolean).join('；'),
+          sample: true,
+        };
       }
-      result[key] = {
-        text: data.status === 'stale' ? `${value.text}（已过期）` : value.text,
-        title: [value.title, `采集时间 ${time.toLocaleString('zh-CN')}`].filter(Boolean).join('；'),
-        sample: true,
-      };
     } catch (error) {
       if (signal.aborted) throw error;
-      result[key] = { text: '读取失败' };
+      for (const key of targetKeys) {
+        result[key] = key === 'version' ? { text: '' } : { text: '读取失败' };
+      }
     }
-  }
+  }));
   return result;
 }

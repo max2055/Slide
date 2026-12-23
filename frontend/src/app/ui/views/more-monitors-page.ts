@@ -361,12 +361,12 @@ export class MoreMonitorsPage extends LitElement {
 
   private columns(): DataTableColumn[] {
     return [
+      { key: 'rowNumber', label: '序号', width: '3.5rem' },
       { key: 'name', label: '监控任务' },
       { key: 'app', label: '应用模板' },
       { key: 'category', label: '分类' },
       { key: 'instance', label: '监控目标（脱敏）' },
       { key: 'status', label: '状态', width: '104px' },
-      { key: 'intervals', label: '周期', width: '88px' },
       { key: 'updatedAt', label: '更新时间', width: '168px' },
       { key: 'actions', label: '操作', width: '180px', textAlign: 'right' },
     ];
@@ -375,10 +375,13 @@ export class MoreMonitorsPage extends LitElement {
   private rows() {
     const basePath = inferBasePath();
     const uiOrigin = this.capabilities.uiOrigin;
-    return (this.list?.items ?? []).map((item) => {
+    const pageSize = this.list?.pageSize ?? DEFAULT_PAGE_SIZE;
+    const offset = this.page * pageSize;
+    return (this.list?.items ?? []).map((item, index) => {
       const badge = statusBadge(item.status);
       const jumpHref = uiOrigin ? buildHertzBeatJumpPath(item.id, uiOrigin, basePath) : null;
       return {
+        rowNumber: offset + index + 1,
         name: html`
           <div class="tier2-name-cell">
             <button
@@ -402,7 +405,6 @@ export class MoreMonitorsPage extends LitElement {
           ? html`<span class="tier2-instance" title=${item.instance}>${item.instance}</span>`
           : html`<span class="tier2-muted">—</span>`,
         status: html`<app-badge variant=${badge.variant}>${badge.label}</app-badge>`,
-        intervals: item.intervals ? `${item.intervals}s` : html`<span class="tier2-muted">—</span>`,
         updatedAt: item.updatedAt
           ? html`<span class="tier2-time">${item.updatedAt}</span>`
           : html`<span class="tier2-muted">未知</span>`,
@@ -438,6 +440,7 @@ export class MoreMonitorsPage extends LitElement {
     const total = this.list?.total ?? 0;
     const pageSize = this.list?.pageSize ?? DEFAULT_PAGE_SIZE;
     const totalPages = total > 0 ? Math.ceil(total / pageSize) : 1;
+    const categories = this.summary?.categories ?? [];
     const apps = this.availableApps();
 
     return html`
@@ -446,31 +449,6 @@ export class MoreMonitorsPage extends LitElement {
         more-monitors-page {
           display: block;
           min-width: 0;
-        }
-        more-monitors-page .tier2-header {
-          display: flex;
-          align-items: flex-start;
-          justify-content: space-between;
-          gap: var(--space-md);
-          flex-wrap: wrap;
-          margin-bottom: var(--space-md);
-        }
-        more-monitors-page .tier2-header-copy h1 {
-          margin: 0;
-          color: var(--text-strong);
-          font-size: var(--text-xl);
-          line-height: 1.3;
-        }
-        more-monitors-page .tier2-header-copy p {
-          margin: var(--space-xs) 0 0;
-          color: var(--muted);
-          font-size: var(--text-sm);
-        }
-        more-monitors-page .tier2-header-actions {
-          display: flex;
-          align-items: center;
-          gap: var(--space-sm);
-          flex-wrap: wrap;
         }
         more-monitors-page .tier2-manage-link {
           display: inline-flex;
@@ -483,71 +461,6 @@ export class MoreMonitorsPage extends LitElement {
           width: 14px;
           height: 14px;
           flex-shrink: 0;
-        }
-        more-monitors-page .tier2-summary-strip {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: var(--space-md);
-          flex-wrap: wrap;
-          padding: var(--space-md) var(--space-lg);
-          border-bottom: 1px solid var(--border);
-          background: var(--bg-elevated);
-        }
-        more-monitors-page .tier2-kpis {
-          display: flex;
-          align-items: center;
-          gap: var(--space-md);
-          flex-wrap: wrap;
-        }
-        more-monitors-page .tier2-kpi {
-          display: inline-flex;
-          align-items: baseline;
-          gap: var(--space-xs);
-          font-size: var(--text-sm);
-          color: var(--muted);
-        }
-        more-monitors-page .tier2-kpi strong {
-          font-size: var(--text-md);
-          font-variant-numeric: tabular-nums;
-          color: var(--text-strong);
-        }
-        more-monitors-page .tier2-kpi--ok strong { color: var(--ok); }
-        more-monitors-page .tier2-kpi--danger strong { color: var(--danger); }
-        more-monitors-page .tier2-kpi--muted strong { color: var(--muted); }
-        more-monitors-page .tier2-category-pills {
-          display: flex;
-          align-items: center;
-          gap: var(--space-xs);
-          flex-wrap: wrap;
-        }
-        more-monitors-page .tier2-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          height: 30px;
-          padding: 0 var(--space-md);
-          border: 1px solid var(--border);
-          border-radius: var(--radius-full);
-          background: var(--card);
-          color: var(--text);
-          font-size: var(--text-xs);
-          font-weight: 500;
-          cursor: pointer;
-          transition: background var(--duration-normal) var(--ease-out), border-color var(--duration-normal) var(--ease-out);
-        }
-        more-monitors-page .tier2-pill:hover {
-          border-color: var(--border-strong);
-          background: var(--bg-hover);
-        }
-        more-monitors-page .tier2-pill.active {
-          background: var(--accent-solid);
-          border-color: var(--accent);
-          color: var(--accent-solid-foreground);
-        }
-        more-monitors-page .tier2-pill-count {
-          font-variant-numeric: tabular-nums;
-          opacity: 0.85;
         }
         more-monitors-page .tier2-banner {
           display: flex;
@@ -563,13 +476,14 @@ export class MoreMonitorsPage extends LitElement {
           background: var(--warn-subtle);
           color: var(--warn);
         }
-        more-monitors-page .tier2-banner--error {
-          background: var(--danger-subtle);
-          color: var(--danger);
+        more-monitors-page .tier2-table-wrap {
+          padding: var(--space-lg);
         }
         more-monitors-page .tier2-table-scroll {
           width: 100%;
           overflow-x: auto;
+          border: 1px solid var(--border);
+          border-radius: var(--radius-sm);
         }
         more-monitors-page .tier2-name-cell {
           display: flex;
@@ -657,44 +571,20 @@ export class MoreMonitorsPage extends LitElement {
         more-monitors-page .tier2-pagination {
           display: flex;
           align-items: center;
-          justify-content: space-between;
-          gap: var(--space-md);
-          flex-wrap: wrap;
-          padding: var(--space-md) var(--space-lg);
-          border-top: 1px solid var(--border);
-          font-size: var(--text-sm);
-          color: var(--muted);
-        }
-        more-monitors-page .tier2-pagination-controls {
-          display: flex;
-          align-items: center;
           gap: var(--space-sm);
+          flex-wrap: wrap;
+          margin: var(--space-md) 0 0;
+          font-size: var(--text-sm);
+          color: var(--text);
+        }
+        @media (max-width: 640px) {
+          more-monitors-page .tier2-table-wrap {
+            padding: var(--space-sm) var(--space-md);
+          }
         }
       </style>
 
-      <header class="tier2-header">
-        <div class="tier2-header-copy">
-          <h1>更多监控</h1>
-          <p>只读浏览 HertzBeat 中非数据库 / 服务器 / 网络设备的其余通用监控任务；新增、编辑与删除请前往 HertzBeat 原生 UI 完成。</p>
-        </div>
-        <div class="tier2-header-actions">
-          <button
-            type="button"
-            class="btn btn-refresh"
-            aria-busy=${String(this.loading)}
-            .disabled=${this.loading}
-            @click=${() => void this.loadAll(true)}
-          >刷新</button>
-          ${manageHref ? html`
-            <a
-              class="btn-primary btn-sm tier2-manage-link"
-              href=${manageHref}
-              target="_blank"
-              rel="noopener noreferrer"
-            >在 HertzBeat 中管理 ${icons['external-link']}</a>
-          ` : nothing}
-        </div>
-      </header>
+      <header class="resource-page-header"><h1>更多监控</h1></header>
 
       ${this.error ? html`
         <app-card>
@@ -723,33 +613,6 @@ export class MoreMonitorsPage extends LitElement {
         </app-card>
       ` : html`
         <app-card .compact=${true}>
-          ${this.summary && this.summary.configured ? html`
-            <div class="tier2-summary-strip">
-              <div class="tier2-kpis" aria-label="通用监控状态汇总">
-                <span class="tier2-kpi">全部 <strong>${this.summary.total}</strong></span>
-                <span class="tier2-kpi tier2-kpi--ok">正常 <strong>${this.summary.available}</strong></span>
-                <span class="tier2-kpi tier2-kpi--danger">异常 <strong>${this.summary.unavailable}</strong></span>
-                <span class="tier2-kpi tier2-kpi--muted">已暂停 <strong>${this.summary.paused}</strong></span>
-              </div>
-              <div class="tier2-category-pills" role="group" aria-label="按监控分类筛选">
-                <button
-                  type="button"
-                  class="tier2-pill${this.selectedCategory === 'all' ? ' active' : ''}"
-                  aria-pressed=${String(this.selectedCategory === 'all')}
-                  @click=${() => this.selectCategory('all')}
-                >全部分类 <span class="tier2-pill-count">${this.summary.total}</span></button>
-                ${this.summary.categories.map((entry) => html`
-                  <button
-                    type="button"
-                    class="tier2-pill${this.selectedCategory === entry.category ? ' active' : ''}"
-                    aria-pressed=${String(this.selectedCategory === entry.category)}
-                    @click=${() => this.selectCategory(entry.category)}
-                  >${formatTier2CategoryLabel(entry.category)} <span class="tier2-pill-count">${entry.total}</span></button>
-                `)}
-              </div>
-            </div>
-          ` : nothing}
-
           <div class="resource-toolbar">
             <div class="resource-search">
               <span class="search-icon">${icons.search}</span>
@@ -767,11 +630,25 @@ export class MoreMonitorsPage extends LitElement {
 
             <select
               class="resource-filter"
+              aria-label="按监控分类筛选"
+              .value=${this.selectedCategory}
+              @change=${(e: Event) => this.selectCategory((e.target as HTMLSelectElement).value)}
+            >
+              <option value="all" ?selected=${this.selectedCategory === 'all'}>分类</option>
+              ${categories.map((entry) => html`
+                <option value=${entry.category} ?selected=${this.selectedCategory === entry.category}>
+                  ${formatTier2CategoryLabel(entry.category)} (${entry.total})
+                </option>
+              `)}
+            </select>
+
+            <select
+              class="resource-filter"
               aria-label="按应用模板筛选"
               .value=${this.selectedApp}
               @change=${(e: Event) => this.onAppChange((e.target as HTMLSelectElement).value)}
             >
-              <option value="all" ?selected=${this.selectedApp === 'all'}>全部应用模板</option>
+              <option value="all" ?selected=${this.selectedApp === 'all'}>应用模板</option>
               ${apps.map((entry) => html`
                 <option value=${entry.app} ?selected=${this.selectedApp === entry.app}>
                   ${entry.app} (${entry.total})
@@ -785,7 +662,7 @@ export class MoreMonitorsPage extends LitElement {
               .value=${this.selectedStatus}
               @change=${(e: Event) => this.onStatusChange((e.target as HTMLSelectElement).value as 'all' | 'up' | 'down' | 'paused')}
             >
-              <option value="all" ?selected=${this.selectedStatus === 'all'}>全部状态</option>
+              <option value="all" ?selected=${this.selectedStatus === 'all'}>状态</option>
               <option value="up" ?selected=${this.selectedStatus === 'up'}>正常</option>
               <option value="down" ?selected=${this.selectedStatus === 'down'}>异常</option>
               <option value="paused" ?selected=${this.selectedStatus === 'paused'}>已暂停</option>
@@ -793,8 +670,15 @@ export class MoreMonitorsPage extends LitElement {
 
             <div class="toolbar-actions">
               ${this.activeFilterCount > 0 ? html`
-                <button type="button" class="btn-ghost" @click=${() => this.resetFilters()}>重置筛选</button>
+                <button type="button" class="btn-ghost resource-filter-reset" @click=${() => this.resetFilters()}>重置筛选</button>
               ` : nothing}
+              <button
+                type="button"
+                class="btn btn-refresh resource-action resource-action--refresh"
+                aria-busy=${String(this.loading)}
+                .disabled=${this.loading}
+                @click=${() => void this.loadAll(true)}
+              >刷新</button>
             </div>
           </div>
 
@@ -834,36 +718,36 @@ export class MoreMonitorsPage extends LitElement {
               ` : nothing}
             </app-empty-state>
           ` : html`
-            <div class="tier2-table-scroll" tabindex="0" role="region" aria-label="通用监控列表，可横向滚动">
-              <app-data-table
-                .columns=${this.columns()}
-                .rows=${this.rows()}
-                .loading=${this.loading}
-                .dense=${true}
-                emptyMessage="暂无通用监控任务"
-              ></app-data-table>
-            </div>
-            ${this.list && total > 0 ? html`
-              <div class="tier2-pagination">
-                <span>
-                  共 ${total} 条${this.list.truncated ? '（已截断）' : ''} · 第 ${this.page + 1} / ${totalPages} 页
-                </span>
-                <div class="tier2-pagination-controls">
+            <div class="tier2-table-wrap">
+              <div class="tier2-table-scroll" tabindex="0" role="region" aria-label="通用监控列表，可横向滚动">
+                <app-data-table
+                  .columns=${this.columns()}
+                  .rows=${this.rows()}
+                  .loading=${this.loading}
+                  .striped=${false}
+                  .dense=${true}
+                  emptyMessage="暂无通用监控任务"
+                ></app-data-table>
+              </div>
+              ${this.list && total > 0 ? html`
+                <div class="tier2-pagination">
+                  <span>共 ${total} 条${this.list.truncated ? '（已截断）' : ''}</span>
                   <button
                     type="button"
-                    class="btn btn-sm"
+                    class="btn"
                     .disabled=${this.loading || this.page <= 0}
                     @click=${() => this.goToPage(this.page - 1)}
                   >上一页</button>
+                  <span>第 ${this.page + 1} / ${totalPages} 页</span>
                   <button
                     type="button"
-                    class="btn btn-sm"
+                    class="btn"
                     .disabled=${this.loading || this.page + 1 >= totalPages}
                     @click=${() => this.goToPage(this.page + 1)}
                   >下一页</button>
                 </div>
-              </div>
-            ` : nothing}
+              ` : nothing}
+            </div>
           `}
         </app-card>
       `}

@@ -11,44 +11,83 @@ const sample = (value: number | null = 0, state = 'available'): any => ({ profil
 const response = (data: unknown, status = 200) => ({ ok: status === 200, status, json: async () => data });
 const mount = async (count = 1) => { const el = new ResourceMetricsTable(); el.entries = Array.from({ length: count }, (_, i) => ({ id: i + 1, type: i % 2 ? null : 'MySQL', version: '8' })); document.body.append(el); await el.updateComplete; return el as any; };
 afterEach(() => { document.body.replaceChildren(); authFetch.mockReset(); bulkSelection.clear(); sessionStorage.clear(); history.replaceState({}, '', '/'); });
-it('loads optional metrics only for visible columns and associated resources in cutover mode', async () => {
+it('loads always-visible HertzBeat version and metric columns only for associated resources in cutover mode', async () => {
   const time = Date.now() - 1000;
   const revision = '1'.repeat(64);
-  authFetch.mockImplementation(async (path: string) => {
+  authFetch.mockImplementation(async (path: string, init?: RequestInit) => {
     if (path.endsWith('/monitoring-summary')) return response({ items: [
       { id: 1, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: time, alert: 'clear' }, { id: 2, source: 'none' },
     ] });
     if (path.endsWith('/1/hertzbeat/metrics')) return response({ source: 'hertzbeat', catalogRevision: revision,
-      groups: [{ id: 'status', label: '状态', columns: [{ id: 'uptime', label: '运行时间', unit: 's', type: 'number' }] }] });
-    if (path.endsWith('/1/hertzbeat/metrics/query')) return response({ code: 0, data: {
-      operation: 'latest-group', metricId: 'status', status: 'stale', time, rows: [{ dimension: null, values: [0] }],
-    } });
+      groups: [
+        { id: 'basic', label: '基础信息', columns: [{ id: 'version', label: '版本', unit: null, type: 'text' }] },
+        { id: 'status', label: '状态', columns: [{ id: 'uptime', label: '运行时间', unit: 's', type: 'number' }] },
+      ] });
+    if (path.endsWith('/1/hertzbeat/metrics/query')) {
+      const { metricId } = JSON.parse(String(init?.body));
+      if (metricId === 'basic') {
+        return response({ code: 0, data: {
+          operation: 'latest-group', metricId: 'basic', status: 'available', time, rows: [{ dimension: null, values: ['8.4.3_Linux_x86_64'] }],
+        } });
+      }
+      return response({ code: 0, data: {
+        operation: 'latest-group', metricId: 'status', status: 'stale', time, rows: [{ dimension: null, values: [0] }],
+      } });
+    }
     throw Error(`unexpected request: ${path}`);
   });
   const el = new ResourceMetricsTable();
-  el.entries = [{ id: 1, type: 'MySQL', version: '8' }, { id: 2 }];
+  el.columns = [{ key: 'name', label: '实例' }, { key: 'version', label: '版本' }, { key: 'actions', label: '操作' }];
+  el.entries = [{ id: 1, type: 'MySQL', name: 'db-1', actions: '详情' }, { id: 2, name: 'db-2', actions: '详情' }];
   document.body.append(el);
   const table = () => el.shadowRoot!.querySelector('app-data-table')!;
-  await vi.waitFor(() => expect(table().textContent).toContain('采集正常'));
-  expect(authFetch.mock.calls.map(([path]) => path)).toEqual(['/api/resources/instance/hertzbeat/monitoring-summary']);
+  await vi.waitFor(() => expect(table().textContent).toContain('0 秒（已过期）'));
+  expect(el.shadowRoot?.querySelector('app-dialog[title="列设置"]')).toBeNull();
   expect(el.shadowRoot?.querySelector('[aria-label="批量采集配置"]')).toBeNull();
   expect(el.shadowRoot?.textContent).not.toContain('Slide 采集配置');
-  el.openColumnSettings();
-  await el.updateComplete;
-  for (const label of Array.from(el.shadowRoot!.querySelectorAll('.column-choice'))) {
-    if (['数据库大小', '运行时长'].includes(label.textContent!.trim())) label.querySelector('input')!.click();
-  }
-  await vi.waitFor(() => expect(table().textContent).toContain('0 秒（已过期）'));
   const rows = table().querySelectorAll('tbody tr');
+  expect(rows[0].querySelector('td:nth-child(3) .truncated')?.textContent?.trim()).toBe('8.4.3');
+  expect(rows[0].querySelector('td:nth-child(3) .full-value')?.textContent).toContain('8.4.3_Linux_x86_64');
+  expect(rows[0].querySelector('td:nth-child(3) .full-value')?.textContent).toContain('采集时间');
   expect(rows[0].textContent).toContain('未采集此项');
-  expect(rows[1].lastElementChild?.textContent).toContain('未监控');
-  expect(authFetch.mock.calls.map(([path]) => path)).toEqual([
-    '/api/resources/instance/hertzbeat/monitoring-summary', '/api/resources/instance/1/hertzbeat/metrics',
-    '/api/resources/instance/1/hertzbeat/metrics/query',
-  ]);
-  expect(JSON.parse(String(authFetch.mock.calls.at(-1)?.[1].body))).toEqual({
-    operation: 'latest-group', metricId: 'status', catalogRevision: revision,
-  });
+  expect(rows[1].querySelector('td:nth-child(3)')?.textContent?.trim()).toBe('');
+  expect(rows[1].textContent).toContain('未监控');
+  const queriedGroups = authFetch.mock.calls
+    .filter(([path]) => String(path).endsWith('/1/hertzbeat/metrics/query'))
+    .map(([, init]) => JSON.parse(String(init?.body)));
+  expect(queriedGroups).toHaveLength(2);
+  expect(queriedGroups).toEqual(expect.arrayContaining([
+    { operation: 'latest-group', metricId: 'basic', catalogRevision: revision },
+    { operation: 'latest-group', metricId: 'status', catalogRevision: revision },
+  ]));
+});
+it('projects versions from HertzBeat basic group across DB/Linux templates and leaves blank when uncollected', async () => {
+  const time = Date.now() - 1000;
+  const cases = [
+    { kind: 'instance' as const, col: { id: 'version', label: '版本', type: 'text' as const, unit: null }, raw: '9.6.0_Linux_aarch64', expected: '9.6.0', titleIncludes: '9.6.0_Linux_aarch64' },
+    { kind: 'instance' as const, col: { id: 'server-version', label: '服务器版本', type: 'text' as const, unit: null }, raw: '16.4 (Debian 16.4-1)', expected: '16.4 (Debian 16.4-1)', titleIncludes: '采集时间' },
+    { kind: 'instance' as const, col: { id: 'database-version', label: '数据库版本', type: 'text' as const, unit: null }, raw: '19.0.0.0.0', expected: '19.0.0.0.0', titleIncludes: '采集时间' },
+    { kind: 'server' as const, col: { id: 'version', label: '操作系统版本', type: 'text' as const, unit: null }, raw: 'Ubuntu 22.04.5 LTS', expected: 'Ubuntu 22.04.5 LTS', titleIncludes: '采集时间' },
+  ];
+  for (const tc of cases) {
+    authFetch.mockImplementation(async (path: string) => {
+      if (!path.endsWith('/query')) {
+        return response({ source: 'hertzbeat', catalogRevision: '1'.repeat(64), groups: [{ id: 'basic', label: '基本信息', columns: [tc.col] }] });
+      }
+      return response({ code: 0, data: { operation: 'latest-group', metricId: 'basic', status: 'available', time, rows: [{ dimension: null, values: [tc.raw] }] } });
+    });
+    const cells = await readHertzBeatListMetrics(tc.kind, 1, ['version'], new AbortController().signal);
+    expect(cells.version).toMatchObject({ text: tc.expected, title: expect.stringContaining(tc.titleIncludes), sample: true });
+    authFetch.mockReset();
+  }
+  // When basic has no version field (e.g., legacy DM template), leaves blank rather than "未采集此项"
+  authFetch.mockResolvedValueOnce(response({
+    source: 'hertzbeat',
+    catalogRevision: '2'.repeat(64),
+    groups: [{ id: 'basic', label: '基本信息', columns: [{ id: 'port-num', label: '端口号', type: 'text', unit: null }] }],
+  }));
+  const missing = await readHertzBeatListMetrics('instance', 1, ['version'], new AbortController().signal);
+  expect(missing.version).toEqual({ text: '' });
 });
 it('projects approved database summaries using byte and second units', async () => {
   const time = Date.now() - 1000;
@@ -179,9 +218,8 @@ it('combines search terms across metadata and ignores obsolete saved filters', a
   sessionStorage.setItem('resource-list:instance', JSON.stringify({ filters: { type: 'PostgreSQL' }, collection: 'disabled', hiddenColumns: ['version'] }));
   authFetch.mockResolvedValue(response(sample()));
   const el = await mount(25);
-  el.search = 'mysql 8'; await el.updateComplete;
+  el.search = 'mysql'; await el.updateComplete;
   expect(el.filtered).toHaveLength(13);
-  expect(el.hiddenColumns).not.toContain('version');
   expect(el.shadowRoot.querySelectorAll('select')).toHaveLength(0);
   el.search = '未知'; await el.updateComplete;
   expect(el.filtered).toHaveLength(12);
@@ -202,8 +240,7 @@ it('numbers filtered rows continuously across pages and keeps the number column 
   el.search = 'mysql'; await el.updateComplete; await el.updateComplete;
   expect(table.rows.map((r: any) => r.row_number)).toEqual(Array.from({length: 13}, (_, i) => i + 1));
   expect(table.rows.map((r: any) => r.id)).toEqual(Array.from({length: 13}, (_, i) => 2 * i + 1));
-  el.openColumnSettings(); await el.updateComplete;
-  expect([...el.shadowRoot.querySelectorAll('.column-choice')].some((label: any) => label.textContent.includes('序号'))).toBe(false);
+  expect(el.shadowRoot.querySelector('app-dialog[title="列设置"]')).toBeNull();
 });
 
 it('marks capacity unsupported only when all providers reject the actual version', () => {
@@ -217,16 +254,15 @@ it('marks capacity unsupported only when all providers reject the actual version
 });
 
 
-it('keeps the core business columns fixed even with obsolete hidden-column choices', async () => {
+it('shows all HertzBeat columns by default with actions at the right and leaves uncollected version blank', async () => {
   authFetch.mockResolvedValue(response({}, 503));
   const el = await mount();
   el.columns = [{ key: 'name', label: '实例' }, { key: 'address', label: '地址' }, { key: 'version', label: '版本' }, { key: 'health', label: '观测健康' }, { key: 'actions', label: '操作' }];
   el.entries = [{ id: 101, type: 'MySQL', version: null, address: 'database.example:3306', name: '长名称-生产订单数据库', health: '未知 · 已过期', actions: '详情 编辑 测试 删除' }];
-  el.hiddenColumns = ['name', 'version', 'address', 'health', 'collection', 'last_collection', 'actions', ...el.defaultHiddenColumns];
   await el.updateComplete; await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
   const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
-  expect(table.columns.map((c: any) => c.label)).toEqual(['序号', '实例', '地址', '版本', '监控状态', '最近有效样本', '操作']);
-  expect(table.querySelector('tbody td:nth-child(4)').textContent).toContain('未知');
+  expect(table.columns.map((c: any) => c.label)).toEqual(['序号', '实例', '地址', '版本', '监控状态', '最近有效样本', '数据库大小', '运行时长', '操作']);
+  expect(table.querySelector('tbody td:nth-child(4)').textContent.trim()).toBe('');
   expect(table.textContent).toContain('待检查');
   expect(el.shadowRoot.querySelector('.mobile-resources')).toBeNull();
   expect(el.shadowRoot.querySelector('.scroll').getAttribute('tabindex')).toBe('0');
@@ -274,15 +310,15 @@ it('renders HertzBeat monitoring badges and clears them when permissions change'
 });
 
 
-it('upgrades the old automatic all-column default while retaining explicit current column choices', async () => {
+it('always exposes HertzBeat metric columns across all resource types even with obsolete sessionStorage choices', async () => {
   authFetch.mockResolvedValue(response({}, 503));
-  sessionStorage.setItem('resource-list:instance', JSON.stringify({ page: 1, hiddenColumns: [] }));
-  const legacy = await mount(); await legacy.updateComplete;
-  expect(legacy.hiddenColumns).toContain('uptime');
-  legacy.remove();
-  sessionStorage.setItem('resource-list:instance', JSON.stringify({ page: 1, hiddenColumns: [], densityVersion: 2 }));
-  const current = await mount(); await current.updateComplete;
-  expect(current.hiddenColumns).toEqual([]);
+  sessionStorage.setItem('resource-list:server', JSON.stringify({ page: 1, hiddenColumns: ['disk', 'network'], densityVersion: 2 }));
+  const el = await mount();
+  el.resourceType = 'server';
+  el.columns = [{ key: 'host', label: '主机名称' }, { key: 'address', label: '地址' }, { key: 'version', label: '系统版本' }, { key: 'actions', label: '操作' }];
+  await el.updateComplete; await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
+  const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
+  expect(table.columns.map((c: any) => c.label)).toEqual(['序号', '主机名称', '地址', '系统版本', '监控状态', '最近有效样本', '磁盘（挂载点）', '网络累计流量（逐接口）', '操作']);
 });
 
 it('filters all inventory pages by simplified monitoring status with compact authorized batches', async () => {
@@ -320,4 +356,22 @@ it('shows an unassociated resource after cutover without a legacy Slide state or
   expect(table.textContent).not.toContain('Slide');
   expect(table.querySelector('time')).toBeNull();
   expect(authFetch.mock.calls.some(([url]) => String(url).endsWith('/overview'))).toBe(false);
+});
+
+it('computes app-data-table min-width from every rendered column so unsized columns never collapse', async () => {
+  authFetch.mockResolvedValue(response({ items: [{ id: 1, source: 'none' }] }));
+  const el = new ResourceMetricsTable();
+  el.resourceType = 'server';
+  el.columns = [
+    { key: 'host', label: '主机名称', width: '16rem' },
+    { key: 'address', label: '地址', width: '11.5rem' },
+    { key: 'version', label: '系统版本', width: '13rem' },
+    { key: 'actions', label: '操作', width: '15rem' },
+  ];
+  el.entries = [{ id: 1, host: 'srv-1', address: '192.0.2.1:22', actions: '详情' }];
+  document.body.append(el);
+  await el.updateComplete;
+  const table = el.shadowRoot!.querySelector('app-data-table') as HTMLElement;
+  // 3.5 (row_number) + 16 + 11.5 + 13 + 10 (monitoring) + 11 (latest_sample) + 10.5 (disk) + 12 (network) + 15 (actions) = 102.5rem
+  expect(table.getAttribute('style')).toContain('min-width:102.5rem');
 });

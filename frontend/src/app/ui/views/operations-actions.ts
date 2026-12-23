@@ -230,7 +230,7 @@ export class OperationsActions extends LitElement {
     const d=this.discovery;
     return html`<app-card .compact=${true}><div class="toolbar plan-list-filters">
       <label>计划状态<select aria-label="计划状态筛选" @change=${(e: Event) => { this.stateFilter = (e.target as HTMLSelectElement).value; void this.discover(); }}>
-        <option value="" .selected=${!this.stateFilter}>全部状态</option>
+        <option value="" .selected=${!this.stateFilter}>不限</option>
         ${['draft', 'pending_approval', 'approved', 'rejected', 'expired'].map(state => html`<option value=${state} .selected=${state === this.stateFilter}>${operationLabels[state]}</option>`)}
       </select></label>
       <button class="btn btn-refresh" ?disabled=${d.locked} @click=${()=>this.discover()}>查找计划</button></div>

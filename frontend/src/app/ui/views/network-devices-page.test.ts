@@ -814,4 +814,77 @@ describe('HertzBeat save sync toasts (#1266)', () => {
     readCurrentPermissions.mockResolvedValue([]);
     localStorage.clear();
   });
+
+  it('shows inline 待补凭据 only when SNMP credential is missing and never renders 已导入', async () => {
+    const devices = [
+      {
+        id: 51,
+        name: 'sw-missing-snmp',
+        host: '192.0.2.51',
+        snmp_port: 161,
+        ssh_port: 22,
+        vendor: 'huawei',
+        snmpVersion: 2,
+        status: 'online',
+        collection_enabled: true,
+        hasSnmpCredential: false,
+        hasSshCredential: false,
+        last_check_at: null,
+        hertzbeat: {
+          monitorId: 701,
+          app: 'huawei_switch',
+          syncStatus: 'synced',
+          ownership: 'adopted',
+          collectionInterval: 60,
+          monitorHost: null,
+          monitorPort: null,
+          lastError: null,
+        },
+      },
+      {
+        id: 52,
+        name: 'sw-snmp-only',
+        host: '192.0.2.52',
+        snmp_port: 161,
+        ssh_port: 22,
+        vendor: 'huawei',
+        snmpVersion: 2,
+        status: 'online',
+        collection_enabled: true,
+        hasSnmpCredential: true,
+        hasSshCredential: false,
+        last_check_at: null,
+        hertzbeat: {
+          monitorId: 702,
+          app: 'huawei_switch',
+          syncStatus: 'synced',
+          ownership: 'adopted',
+          collectionInterval: 60,
+          monitorHost: null,
+          monitorPort: null,
+          lastError: null,
+        },
+      },
+    ];
+    authFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/network-devices') return response(devices);
+      if (url === '/api/monitoring/hertzbeat/capabilities') {
+        return response({ configured: true, managedInventory: true, uiOrigin: 'http://127.0.0.1:1157' });
+      }
+      if (url.endsWith('/monitoring-summary')) return response({ items: [] });
+      return response({});
+    });
+
+    const element = document.createElement('network-devices-page') as any;
+    document.body.append(element);
+    await settle(element);
+
+    const tableRoot = () => element.querySelector('resource-metrics-table').shadowRoot;
+    await vi.waitFor(() => expect(tableRoot().querySelectorAll('tbody tr').length).toBe(2));
+    const rows = [...tableRoot().querySelectorAll('tbody tr')];
+    expect(rows[0].querySelector('.resource-name-cell')?.textContent).toContain('待补凭据');
+    expect(rows[0].querySelector('.resource-name-cell')?.textContent).not.toContain('已导入');
+    expect(rows[1].querySelector('.resource-name-cell')?.textContent).not.toContain('待补凭据');
+    expect(rows[1].querySelector('.resource-name-cell')?.textContent).not.toContain('已导入');
+  });
 });

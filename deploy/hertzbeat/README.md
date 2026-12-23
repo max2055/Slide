@@ -18,7 +18,7 @@ Slide 详情页原生渲染核心 KPI 摘要，并提供跳转链接在新标签
 ## 纳管与绑定
 
 - 在 Slide 新建、编辑或删除数据库、服务器、网络设备时，绑定元数据（`hertzbeat_monitor_id`、`hertzbeat_app`、`hertzbeat_owner_key`、`hertzbeat_sync_status` 等）直接保存在对应资源表，并同步推送到 HertzBeat。
-- 已存在于 HertzBeat 的监控任务可在三类资源列表页通过 **「从 HertzBeat 导入」** 进行新建认领或关联认领（关联瞬间不覆盖远端密码）。
+- 已存在于 HertzBeat 的监控任务可在 **「系统设置 → HertzBeat 集成 → 未纳管监控导入」** 进行新建认领、关联认领（关联瞬间不覆盖远端密码）或清理远端残留任务。
 - 支持的 9 类 HertzBeat 应用模板：`mysql`、`postgresql`、`oracle`、`dm`、`linux`、`ubuntu`、`centos`、`huawei_switch`、`snmp_if_mib`。
 
 ## 告警规则绑定
@@ -133,8 +133,8 @@ volumes:
 | `mysql` | 修复 `performance.qps` 与 `status.qps` 的反转公式 `uptime / questions` 为 `(uptime != null && uptime > 0 && questions != null) ? (questions / uptime) : null`（`uptime <= 0` 或缺失时返回空值而非除零或伪造 `0`），中文标注为「平均每秒查询数（开机至今均值）」（并修正 `status.qps` 原 `en-US` 误写 `Com Insert`）；修正 `innodb_buffer_hit_rate` 中文「命中数」→「InnoDB 缓冲池命中率（累计）」；将 MySQL 8+ 已移除的 `cache`（`priority: 80`）与底层 `handler`（`priority: 81`）设为 `visible: false`；为累计计数器补充「（累计）」；整理可见组 `priority`；内嵌 `database_size`（90）、`session_snapshot`（92）、`workload_rank`（93）。 |
 | `postgresql` | 修正 `state.blks_read` / `state.blks_hit` 单位 `blocks per second` → `blocks`；移除 `activity.running` 误标单位 `sbc`；修正 `buffer.written_directly_by_backend` 中文「后台写入到数据文件」→「后端进程直接写入（累计）」；为累计计数器与累计命中率补充「（累计）」；整理可见组 `priority`；内嵌 `database_size`（90）、`instance_uptime`（91）、`session_snapshot`（92）、`workload_rank`（93）。 |
 | `oracle` | `performance.qps` 实际查询 `gv$sysmetric` 的 `I/O Requests per Second`，保持字段名 `qps` 兼容并将中文/单位修正为「每秒 I/O 请求数」/ `iops`；`performance.mbps`（`I/O Megabytes per Second`）单位 `mbps` → `MB/s`；`cache_hit_ratio` 两项补充单位 `%`；`tablespace.bytes` 中文「字节数」→「大小」（保持 `unit: MB`）；`wait.*`（`v$active_session_history.time_waited`）单位 `ms` → `us` 并标注「（累计）」；`slow_query.per_secs` 中文「每秒执行数」→「平均执行耗时」，`cpu_secs` →「CPU 耗时（累计）」，其余累计列补充「（累计）」；修正 `users` 原 `ja-JP` 误写；整理 `priority`；内嵌 `instance_uptime`（91）、`session_snapshot`（92）、`workload_rank`（93）。 |
-| `dm` | 原生 `basic` / `status` / `thread` 无公式或单位错误；内嵌 `database_size`（90）、`instance_uptime`（91）、`session_snapshot`（92）、`workload_rank`（93），避免全量导入时丢失摘要与运行快照组。 |
-| `linux` / `ubuntu` / `centos` | 修正 `memory`、`disk_free`、`interface` 容量/流量单位 `Mb` → `MB`；修正 `disk.write_rate`（`vmstat 1 1` 第 16 列实为 CPU `wa`）中文/单位为「I/O 等待占比（开机至今均值）」/ `%`；为 `cpu.interrupt` / `context_switch`、`disk.block_read` / `block_write`（`vmstat 1 1` 首行开机均值）标注「（开机至今均值）」；为 `interface.receive_bytes` / `transmit_bytes` 标注「（累计）」；将 `disk_free` 调至 `priority: 3`（位于 `disk` 与 `interface` 之前）。 |
+| `dm` | 原生 `basic` 补充 `VERSION`（经 `SYS."V$VERSION"` 首行 `BANNER` 采集数据库版本）；`status` / `thread` 无公式或单位错误；内嵌 `database_size`（90）、`instance_uptime`（91）、`session_snapshot`（92）、`workload_rank`（93），避免全量导入时丢失摘要与运行快照组。 |
+| `linux` / `ubuntu` / `centos` | `basic` 改用 `parseType: oneRow` 并优先读取 `/etc/os-release` 发行版名称（回退 `/etc/redhat-release` 与 `uname -r`）作为 `version`；修正 `memory`、`disk_free`、`interface` 容量/流量单位 `Mb` → `MB`；修正 `disk.write_rate`（`vmstat 1 1` 第 16 列实为 CPU `wa`）中文/单位为「I/O 等待占比（开机至今均值）」/ `%`；为 `cpu.interrupt` / `context_switch`、`disk.block_read` / `block_write`（`vmstat 1 1` 首行开机均值）标注「（开机至今均值）」；为 `interface.receive_bytes` / `transmit_bytes` 标注「（累计）」；将 `disk_free` 调至 `priority: 3`（位于 `disk` 与 `interface` 之前）。 |
 | `huawei_switch` | **仅**修正 `interfaces.speed`（`ifSpeed / 1000 / 1000`）单位 `MB/s` → `Mbps`，并为 `in_octets` / `out_octets` / `in_discards` / `in_errors` / `out_discards` / `out_errors` 补充「（累计）」。**未修改 `params`**（保留 `community` / `authPassphrase` / `privPassphrase` 的 `type=1` 文本定义）；请与 `#1192` 第 6 项（`huawei_switch` `PUT /api/monitor` 复验）分开应用与验证。 |
 
 其他说明：
