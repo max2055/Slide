@@ -37,8 +37,11 @@ const checkCiAt = process.argv.indexOf('--check-ci');
 if (checkCiAt >= 0) {
   const ciPath = process.argv[checkCiAt + 1];
   if (!ciPath) throw new Error('--check-ci requires a workflow path');
-  const workflow = readFileSync(resolve(root, ciPath), 'utf8');
-  for (const required of ['agent-core:', 'recovery-qualification:', 'bootstrap-upgrade', 'failover', 'backup-restore', 'stability']) {
+  const workflow = [
+    readFileSync(resolve(root, ciPath), 'utf8'),
+    readFileSync(resolve(root, 'scripts/qualification/run-recovery-group.sh'), 'utf8'),
+  ].join('\n');
+  for (const required of ['pnpm --filter agent-core test', 'recovery-qualification:', 'bootstrap-upgrade', 'failover', 'backup-restore', 'stability']) {
     if (!workflow.includes(required)) throw new Error(`qualification CI gate missing: ${required}`);
   }
   console.log('qualification CI gates valid');
@@ -58,8 +61,11 @@ const runtimeCoverage = [
 for (const [id, file, command] of runtimeCoverage) {
   if (!existsSync(resolve(root, file)) || !command) throw new Error(`runtime qualification missing: ${id}`);
 }
-const runtimeCi = readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8');
-for (const command of ['run-agent-runtime.sh --mode deterministic', 'run-agent-runtime.sh --mode mysql', 'playwright test agent-runtime.spec.ts']) {
+const runtimeCi = [
+  readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8'),
+  readFileSync(resolve(root, 'scripts/qualification/run-browser-qualification.sh'), 'utf8'),
+].join('\n');
+for (const command of ['run-agent-runtime.sh --mode deterministic', 'run-agent-runtime.sh --mode mysql', 'agent-runtime.spec.ts']) {
   if (!runtimeCi.includes(command)) throw new Error(`runtime CI gate missing: ${command}`);
 }
 if (validate) console.log('runtime qualification A1–A8 commands mapped (provider/soak/rollout need separate evidence)');

@@ -7,7 +7,7 @@ case "$mode" in --full|--integration|--api|--api-worker|--rollout|--rollout-stan
 rollout_args=(pnpm --filter slide-api exec tsx ../../tests/qualification/investigation-rollout.ts)
 if [[ "$mode" == --rollout-standard ]]; then
   if [[ "$#" != 1 ]]; then echo '--rollout-standard does not take additional arguments' >&2; exit 64; fi
-  if [[ "${CI_SCOPE_BASELINE:-}" != 1 ]]; then rollout_args+=(--standard); fi
+  rollout_args+=(--standard)
 fi
 if [[ "$mode" == --api-worker ]]; then
   shift

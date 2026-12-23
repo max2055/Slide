@@ -178,7 +178,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (![2, 4].includes(args.length) || args[0] !== '--base' || (args.length === 4 && args[2] !== '--head')) throw new Error();
       base = args[1]; head = args[3];
     }
-    const result = scanRepository({ base, head, knownValues, batch: process.env.CI_BENCHMARK_LEGACY !== 'true' });
+    const result = scanRepository({ base, head, knownValues, batch: true });
     // Structured output contains positions and fingerprints only, never matches.
     console.log(JSON.stringify(result, null, 2));
     process.exitCode = result.findings.length ? 1 : 0;

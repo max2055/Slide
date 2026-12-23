@@ -27,7 +27,7 @@ function fixture(work) {
     work({ directory, qualification, run: (group, fullApi, fast = '', overrides = {}) => spawnSync('bash', [script, group], {
       cwd: directory, encoding: 'utf8', timeout: 10_000,
       env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, RECOVERY_FULL_API: fullApi, SLIDE_CI_LATENCY_FAST: fast,
-        CI_SCOPE_REUSE_API_QUALIFICATION: '', CI_SCOPE_BASELINE: '', ...overrides },
+        CI_SCOPE_REUSE_API_QUALIFICATION: '', ...overrides },
     }) });
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
@@ -66,7 +66,6 @@ test('only the enabled full API handoff transfers the bounded queue scenario', (
   assert.match(optimized.stdout, /^environment stability --reuse-api-bounded-queue$/m);
   assert.deepEqual(completed(optimized), ['backup-restore', 'stability']);
   for (const runLocal of [
-    run('stability', 'true', '1', { ...reuse, CI_SCOPE_BASELINE: '1' }),
     run('stability', 'true', ''),
     run('stability', 'false', '1', reuse),
   ]) {

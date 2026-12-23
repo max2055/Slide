@@ -114,7 +114,7 @@ async function main() {
   const filesPath = resolve(output, 'file-inventory.json');
   const budgetFast = process.env.SLIDE_CI_API_BUDGET_FAST === '1';
   const workerStrategy = process.env.CI_API_WORKER_STRATEGY ?? 'optimized';
-  const reuseQualification = process.env.CI_SCOPE_REUSE_API_QUALIFICATION === '1' && process.env.CI_SCOPE_BASELINE !== '1';
+  const reuseQualification = process.env.CI_SCOPE_REUSE_API_QUALIFICATION === '1';
   if (reuseQualification && (!budgetFast || legCount !== qualificationLegCount)) {
     throw new Error(`API qualification reuse requires the full ${qualificationLegCount}-leg API schedule`);
   }

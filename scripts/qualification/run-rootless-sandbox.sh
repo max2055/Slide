@@ -5,7 +5,7 @@ set -euo pipefail
 security_commands=(release:security-gate)
 if [[ "${1:-}" == --runtime-only && "$#" == 1 ]]; then
   security_commands=(security:deployment security:sandbox)
-  if [[ "${CI_SCOPE_REUSE_API_QUALIFICATION:-}" == 1 && "${CI_SCOPE_BASELINE:-}" != 1 ]]; then
+  if [[ "${CI_SCOPE_REUSE_API_QUALIFICATION:-}" == 1 ]]; then
     echo 'Full API qualification owns security:test; retaining deployment and real sandbox checks.'
   else
     security_commands=(security:test "${security_commands[@]}")
@@ -71,11 +71,9 @@ sudo apt-get update -qq
 sudo apt-get install -y uidmap dbus-user-session slirp4netns docker-ce-rootless-extras
 # Once host packages are installed, the stock daemon can pull and initialize
 # the nonce database while the separate rootless daemon is being started.
-if [[ "${CI_BENCHMARK_LEGACY:-false}" != true ]]; then
-  "${fixture_docker[@]}" run --detach --pull=always --name "$mysql_container" \
-    -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -p 127.0.0.1::3306 mysql:8.4 > "$out/nonce-startup.log" 2>&1 &
-  nonce_start_pid=$!
-fi
+"${fixture_docker[@]}" run --detach --pull=always --name "$mysql_container" \
+  -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -p 127.0.0.1::3306 mysql:8.4 > "$out/nonce-startup.log" 2>&1 &
+nonce_start_pid=$!
 sudo loginctl enable-linger "$(id -un)"
 sudo mkdir -p /etc/systemd/system/user@.service.d
 printf '[Service]\nDelegate=yes\n' | sudo tee /etc/systemd/system/user@.service.d/slide-qualification.conf >/dev/null
