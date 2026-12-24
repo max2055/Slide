@@ -14,7 +14,7 @@ metadata: {}
 2. 调用 `get_instance_summary`（或 `query_metrics` 的 `mode='inventory'`）查看实例基础属性与监控绑定概况。
 3. 先调用 `query_metrics` 并传入 `mode='discover'` 发现该实例在 HertzBeat 下实际可用的指标 ID；不要硬编码旧版指标名称。
 4. 使用 `discover` 返回的 `metric_ids`（或省略 `metric_ids` 读取核心指标）调用 `query_metrics`（`mode='realtime'`）或 `get_resource_observations` 获取最新观测值与采样时间。
-5. 调用 `list_active_alerts` 查看是否存在活跃告警；若发现异常或监控缺口，调用 `diagnose_resource` 或 `get_evidence_bundle` 获取更完整的只读证据包。
+5. 调用 `list_active_alerts` 查看是否存在活跃告警；若发现异常或监控缺口，调用 `diagnose_resource` 或 `get_resource_observations` 获取更完整的只读观测证据。
 
 ## Evidence Rules
 

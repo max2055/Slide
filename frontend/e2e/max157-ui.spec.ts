@@ -96,10 +96,10 @@ async function capture(page: Page, name: string) {
 }
 for (const width of [1440, 1280, 390]) for (const theme of width === 1440 ? ['light'] : ['dark', 'light']) {
   const tag = width === 1440 ? [] : ['@visual-compat'];
-  test(`R2 six product pages at ${width}px ${theme}`, { tag }, async ({page}) => {
+  test(`R2 five product pages at ${width}px ${theme}`, { tag }, async ({page}) => {
     const errors: string[]=[];page.on('pageerror',error => { errors.push(error.message); console.error('Acceptance page error:',error.message); });
     await page.setViewportSize({width,height:width === 1440 ? 900 : 950});await fixture(page,'normal',theme);
-    const pages = [['source','/settings/platform/source','source-settings'],['profiles','/settings/ai/profiles','investigation-profiles-page'],['policies','/settings/ai/policies','investigation-governance-page'],['budget','/settings/ai/budget','investigation-governance-page'],['usage','/settings/ai/usage','investigation-governance-page'],['diagnosis','/resource-diagnosis?resourceType=instance&resourceId=1','resource-diagnosis-page']];
+    const pages = [['source','/settings/platform/source','source-settings'],['profiles','/settings/ai/profiles','investigation-profiles-page'],['policies','/settings/ai/policies','investigation-governance-page'],['budget','/settings/ai/budget','investigation-governance-page'],['usage','/settings/ai/usage','investigation-governance-page']];
     for (const [name,path,selector] of pages) {
       await page.goto(path);await expect(page.locator('html')).toHaveAttribute('data-theme-mode',theme);await expect(page.locator(selector).getByRole('heading').first()).toBeVisible();
       await expect(page.locator(selector).locator('app-data-table').first()).toBeVisible();
@@ -107,10 +107,6 @@ for (const width of [1440, 1280, 390]) for (const theme of width === 1440 ? ['li
       if(name === 'profiles') {
         const button=page.getByRole('button',{name:'查看资源调查 V1 预置详情 →',exact:true});await button.click();
         await expect(page.locator('app-dialog').filter({has:page.locator('dialog[open]')})).toContainText('执行限制');await capture(page,`profile-dialog-${width}-${theme}`);
-        await page.keyboard.press('Escape');await expect(button).toBeFocused();
-      }
-      if(name === 'diagnosis') {
-        const button=page.getByRole('button',{name:'查看证据 evidence-0'});await button.click();await expect(page.locator('app-dialog').filter({has:page.locator('dialog[open]')})).toContainText('观测时间');
         await page.keyboard.press('Escape');await expect(button).toBeFocused();
       }
     }
@@ -133,14 +129,11 @@ test('snapshot large list uses bounded paging, filters, deep links and metadata 
   await capture(page,'source-detail-1440-light-controlled');
   const meta=view.getByRole('button',{name:'版本元数据',exact:true});await meta.click();await expect(view.locator('app-dialog').filter({has:page.locator('dialog[open]')})).toContainText(manifest.commitSha);await page.keyboard.press('Escape');await expect(meta).toBeFocused();
 });
-for (const mode of ['empty','failed','forbidden','loading','conflict','unknown','running','truncated']) test(`controlled state ${mode}`,async ({page}) => {
+for (const mode of ['empty','failed','forbidden','loading','conflict']) test(`controlled state ${mode}`,async ({page}) => {
   await fixture(page,mode);
-  const path=['unknown','running','truncated'].includes(mode)?`/resource-diagnosis?resourceType=instance&resourceId=1${mode==='truncated'?'':'&analysisId=42'}`:mode==='conflict'?'/settings/ai/budget':'/settings/ai/usage';
+  const path=mode==='conflict'?'/settings/ai/budget':'/settings/ai/usage';
   await page.goto(path);
-  if(mode==='unknown') { await expect(page.locator('[data-task-status]')).toContainText('结果未知');await expect(page.getByRole('button',{name:'开始只读诊断',exact:true})).toBeDisabled(); }
-  else if(mode==='running') await expect(page.locator('[data-task-status]')).toContainText('运行中');
-  else if(mode==='truncated') await expect(page.getByRole('status').filter({hasText:'返回证据已截断'})).toBeVisible();
-  else if(mode==='loading') await expect(page.getByRole('status').filter({hasText:'正在加载调查设置'})).toBeVisible();
+  if(mode==='loading') await expect(page.getByRole('status').filter({hasText:'正在加载调查设置'})).toBeVisible();
   else if(mode==='conflict') await expect(page.getByRole('alert')).toContainText('冲突');
   else if(mode==='empty') await expect(page.getByText('暂无持久用量',{exact:true})).toBeVisible();
   else await expect(page.getByRole('alert')).toBeVisible();

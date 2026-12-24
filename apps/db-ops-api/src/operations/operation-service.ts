@@ -1,7 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import type { Operation, OperationEvent, OperationState } from './types.js';
-import { createRecoveryBinding, recoveryPolicyKey } from './recovery-policy.js';
-import type { ResourceRef } from '../resources/types.js';
 
 interface QueryExecutor { query<T = any>(sql: string, values?: unknown[]): Promise<[T, unknown?]>; }
 interface Transaction extends QueryExecutor { beginTransaction(): Promise<void>; commit(): Promise<void>; rollback(): Promise<void>; release(): void; }
@@ -111,17 +109,7 @@ export class PersistentOperationService {
     );
     if (!row || (retry && row.id !== id)) throw new Error('Operation insert failed');
     if (row.id === id) {
-      let metadata: Record<string, unknown> | undefined = retry ? { previousOperationId: retry.id } : undefined;
-      const ref = { type: row.resource_type, id: Number(row.resource_id) } as ResourceRef;
-      if (['instance', 'server', 'network_device'].includes(ref.type) && Number.isSafeInteger(ref.id) && ref.id > 0) {
-        const [policies] = await connection.query<any[]>('SELECT config_value FROM system_config WHERE config_key = ? LIMIT 1', [recoveryPolicyKey(ref)]);
-        if (policies[0]) {
-          try {
-            const binding = createRecoveryBinding(policies[0].config_value, Number(row.actor_id), ref, row.command_type);
-            if (binding) metadata = { ...metadata, recoveryBinding: binding };
-          } catch { metadata = { ...metadata, recoveryBindingUnavailable: 'RECOVERY_POLICY_INVALID' }; }
-        }
-      }
+      const metadata: Record<string, unknown> | undefined = retry ? { previousOperationId: retry.id } : undefined;
       await this.append(connection, id, null, 'queued', 'CREATED', input.actorId, metadata);
     }
     return this.map(row);

@@ -2,15 +2,11 @@ import { SystemEventWorkflow } from '../../../apps/db-ops-api/src/investigations
 import { platformLogs } from '../../../apps/db-ops-api/src/platform/structured-log-evidence-adapter.js';
 import { registerResourceRoutes } from '../../../apps/db-ops-api/src/resources/resource-routes.js';
 import { registerInstanceListRoutes } from '../../../apps/db-ops-api/src/instance-list-routes.js';
-import { registerEvidenceRoutes } from '../../../apps/db-ops-api/src/evidence/evidence-api.js';
-import { registerEvidenceEvaluationRoutes } from '../../../apps/db-ops-api/src/evidence/evidence-evaluation-api.js';
 import { registerSourceRoutes } from '../../../apps/db-ops-api/src/platform/source-routes.js';
 import { registerNetworkDeviceRoutes } from '../../../apps/db-ops-api/src/network-devices/network-device-routes.js';
 import { serverDatabaseService } from '../../../apps/db-ops-api/src/server-database-service.js';
 import { requirePermission } from '../../../apps/db-ops-api/src/auth/require-permission.js';
 import { registerHertzBeatEventRoutes } from '../../../apps/db-ops-api/src/monitoring/hertzbeat/events-routes.js';
-import { registerEventReadRoutes } from '../../../apps/db-ops-api/src/alert-event-access.js';
-import { canReadResource } from '../../../apps/db-ops-api/src/resources/resource-service.js';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -40,9 +36,6 @@ import { MysqlWorkflowStore, WorkerRuntime } from '../../../apps/db-ops-api/src/
 import { JobRegistry } from '../../../apps/db-ops-api/src/workflows/job-registry.js';
 import { createInvestigationWorkflowHandler } from '../../../apps/db-ops-api/src/investigations/workflow-handler.js';
 import { ToolRegistry, type LLMProvider } from '../../../packages/agent-core/src/index.js';
-import { DatabaseAlertBridge, type DatabaseAlertSource } from '../../../apps/db-ops-api/src/investigations/alert-bridge.js';
-import { LegacyAnalysisBridge } from '../../../apps/db-ops-api/src/investigations/legacy-analysis-bridge.js';
-import { registerAnalysisBridgeRoutes, type AlertInvestigationBridge } from '../../../apps/db-ops-api/src/investigations/bridge-routes.js';
 import { provisionInvestigationServiceIdentity } from '../../../apps/db-ops-api/src/investigations/authorization.js';
 import { createSystemComposition, type SystemComposition } from '../../../apps/db-ops-api/src/investigations/system-composition.js';
 import { registerSystemEventRoutes, SystemEventReader } from '../../../apps/db-ops-api/src/investigations/system-event-routes.js';
@@ -53,7 +46,7 @@ import { SourceManagementService } from '../../../apps/db-ops-api/src/platform/s
 import { createOperationsComposition } from '../../../apps/db-ops-api/src/operations/composition.js';
 
 /** Real SQL/JWT/HTTP/WS/runtime; only provider/target tool data are synthetic. */
-export async function startInvestigationServer(optionsInput: { attentionPilot?: boolean; databaseAlertPilot?: boolean; systemPilot?: boolean; systemAutomatic?: boolean; resourcePilot?: boolean; uiAcceptance?: boolean; syntheticPromptTokens?: number; realProvider?: LLMProvider; tls?: { key: Buffer; cert: Buffer } } = {}) {
+export async function startInvestigationServer(optionsInput: { attentionPilot?: boolean; systemPilot?: boolean; systemAutomatic?: boolean; resourcePilot?: boolean; uiAcceptance?: boolean; syntheticPromptTokens?: number; realProvider?: LLMProvider; tls?: { key: Buffer; cert: Buffer } } = {}) {
   const port = Number(process.env.T06_TEST_MYSQL_PORT);
   if (!port) throw new Error('T06_TEST_MYSQL_PORT is required: use an isolated MySQL 8.4 fixture, never production');
   const fastFixture = process.env.SLIDE_CI_FIXTURE_FAST === '1';
@@ -151,42 +144,6 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
       system = await createSystemComposition(() => pool,{contexts,configuration:{enabled:true,automatic:optionsInput.systemAutomatic !== false,serviceUserId:systemServiceId},
         source:new SourceManagementService(() => pool),budget:{...investigationBudgetConfiguration(),domain:'t06-synthetic',prices:{input:100,cachedInput:50,output:200}}});
     }
-    const bridgeFlags = { manual: !!optionsInput.databaseAlertPilot, opsAuto: !!optionsInput.databaseAlertPilot, legacy: !!optionsInput.databaseAlertPilot };
-    let pilotServiceId = 0;
-    if (optionsInput.databaseAlertPilot) {
-      await pool.query("INSERT IGNORE INTO permissions (code,name,resource,action) VALUES ('ai:manage','AI manage','ai','manage')");
-      await pool.query("INSERT INTO roles (id,name) VALUES (102,'t08-human-ai')");
-      await pool.query("INSERT INTO role_permissions (role_id,permission_id) SELECT 102,id FROM permissions WHERE code IN ('ai:manage','ai:view')");
-      await pool.query('INSERT INTO user_roles (user_id,role_id) VALUES (101,102),(102,102)');
-      const c = await pool.getConnection();
-      try { pilotServiceId = await provisionInvestigationServiceIdentity(c as never, 't08-browser'); } finally { c.release(); }
-      await pool.query('INSERT INTO user_roles (user_id,role_id) VALUES (?,101)',[pilotServiceId]);
-      await pool.query("INSERT INTO instance_permissions (user_id,instance_id,access_level) VALUES (?,101,'read-only')",[pilotServiceId]);
-    }
-    const pilotBridge = new DatabaseAlertBridge(() => pool, contexts, authorization, bridge, () => bridgeFlags,
-      () => ({ configured: !!pilotServiceId, serviceUserId: pilotServiceId, instanceIds: [101], serverIds: optionsInput.resourcePilot ? [101] : [], networkDeviceIds: optionsInput.resourcePilot ? [101] : [], policyId: 'database-alert-pilot', policyVersion: 1 }),
-      () => ({ ...investigationBudgetConfiguration(), domain: 't06-synthetic' }));
-    const rca: AlertInvestigationBridge & {
-      analyzeAlert(alertId: number, trigger?: 'manual' | 'auto', actor?: any): Promise<any>;
-    } = {
-      async analyzeAlert(alertId: number, trigger: 'manual' | 'auto' = 'auto', actor?: any) {
-        const [rows] = await pool.query('SELECT * FROM alerts WHERE id = ? LIMIT 1', [alertId]);
-        const alert = rows[0] as DatabaseAlertSource | undefined;
-        if (!alert) return { success: false, error: `告警 ${alertId} 不存在` };
-        const subjectType = alert.network_device_id ? 'network_device' : alert.server_id ? 'server' : 'instance';
-        const subjectId = alert.network_device_id ?? alert.server_id ?? alert.instance_id;
-        if (!subjectId) return { success: false, error: '告警无有效资源主体，无法分析' };
-        if (trigger === 'manual' && (!actor || !canReadResource(actor, { type: subjectType, id: Number(subjectId) }))) {
-          return { success: false, error: 'INVESTIGATION_NOT_FOUND' };
-        }
-        return pilotBridge.dispatch(alert, trigger, actor, async () => ({
-          success: false,
-          status: 'suppressed',
-          error: 'SLIDE_MONITORING_CUTOVER',
-        }));
-      },
-    };
-    const legacy = new LegacyAnalysisBridge(() => pool, authorization, bridge);
     const tools = new ToolRegistry();
     if (!optionsInput.resourcePilot) tools.register({ name: 'get_instance_summary', description: 'Synthetic readonly resource', parameters: { type: 'object', properties: { instance_id: { type: 'number' } } },
       readOnly: true, concurrencySafe: true, exclusive: false,
@@ -295,7 +252,6 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
     if (!wsServer.address()) await new Promise<void>(r => wsServer.once('listening', r));
     const verify = createVerifyToken(secret, contexts);
     if (optionsInput.attentionPilot) {
-      await registerEventReadRoutes(app, verify);
       registerHertzBeatEventRoutes(app, verify);
       const operations = createOperationsComposition(() => pool, { jwtSecret: secret });
       await operations.registerWorkspaceAttentionRoute(app, verify);
@@ -307,23 +263,8 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
       app.get('/fixture/system-400',async (_r:any,reply:any) => reply.code(400).send({}));
       app.get('/fixture/system-403',async (_r:any,reply:any) => reply.code(403).send({}));
     }
-    await registerInvestigationRoutes(app, verify, bridge, bridge.observationServices(), legacy);
+    await registerInvestigationRoutes(app, verify, bridge, bridge.observationServices());
     await registerInvestigationFeedbackRoutes(app, verify);
-    await registerAnalysisBridgeRoutes(app, verify, legacy, () => bridgeFlags, rca);
-    if (optionsInput.databaseAlertPilot) {
-      app.get('/api/alerts', { preHandler: verify }, async (request: any) => {
-        // Synthetic source rows, real SQL/HTTP. Tests never fake admission.
-        const [items] = await pool.query('SELECT *, level AS severity FROM alerts WHERE instance_id=101 OR server_id=101 OR network_device_id=101 ORDER BY id');
-        return { items, total: items.length, critical: items.length, unread: items.length };
-      });
-      app.get('/api/alerts/:id', { preHandler: verify }, async (request: any, reply: any) => {
-        const id = Number(request.params.id);
-        if (!Number.isSafeInteger(id) || id <= 0) return reply.code(400).send({ error: 'INVALID_ID' });
-        const [rows] = await pool.query('SELECT *, level AS severity FROM alerts WHERE id=?', [id]);
-        return rows[0] ?? reply.code(404).send({ error: 'NOT_FOUND' });
-      });
-      app.get('/api/ai/analysis', { preHandler: verify }, async () => []);
-    }
     if (optionsInput.resourcePilot) {
       // Formal network routes/storage/permission handlers. No SSH/SNMP target calls.
       await registerNetworkDeviceRoutes(app,verify);
@@ -341,7 +282,7 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
     }
     if (optionsInput.uiAcceptance) {
       await registerInstanceListRoutes(app,verify);
-      await registerResourceRoutes(app,verify); await registerEvidenceRoutes(app,verify); await registerEvidenceEvaluationRoutes(app,verify);
+      await registerResourceRoutes(app,verify);
       await registerSourceRoutes(app,verify,new SourceManagementService(() => pool));
     }
     await registerInvestigationProfileRoutes(app, verify);
@@ -425,12 +366,9 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
           '/agent-ws': { target: `http://127.0.0.1:${wsServer.address().port}`, ws: true, changeOrigin: true } } } });
     await vite.listen();
     const address = vite.httpServer!.address() as { port: number };
-    const currentOwner = optionsInput.databaseAlertPilot ? await contexts.loadActiveActor(101) : owner;
-    const currentViewer = optionsInput.databaseAlertPilot ? await contexts.loadActiveActor(102) : viewer;
-    return { url: `${optionsInput.tls ? 'https' : 'http'}://127.0.0.1:${address.port}`, pool, bridge, stream, contexts, owner: currentOwner, viewer: currentViewer, adapter, workerErrors, observationErrors, close, runFixtureJob,
-      bridgeFlags, rca, alertBridge: pilotBridge,
+    return { url: `${optionsInput.tls ? 'https' : 'http'}://127.0.0.1:${address.port}`, pool, bridge, stream, contexts, owner, viewer, adapter, workerErrors, observationErrors, close, runFixtureJob,
       system,systemServiceId,apiUrl,setSystemFailureStatus: (status: number) => { systemFailureStatus = status; },promptObservations,systemConsumption,ownerPassword,
-      token: (actor = currentOwner) => signAccessToken(actor, secret), counts: () => ({ toolCalls, providerCalls }),
+      token: (actor = owner) => signAccessToken(actor, secret), counts: () => ({ toolCalls, providerCalls }),
       governanceStorage: (available: boolean) => governanceAvailable = available,
       disconnectObservers: () => { for (const peer of wsServer.clients) peer.close(1012, 'fixture reconnect'); },
       delaySnapshot: (id: string) => {

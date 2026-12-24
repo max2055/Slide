@@ -74,20 +74,6 @@ class FakeOperationPool {
 }
 
 describe('PersistentOperationService', () => {
-  it('snapshots configured recovery in the create transaction and retains it on reuse', async () => {
-    const pool = new FakeOperationPool();
-    pool.policy = { schemaVersion: 1, version: 1, enabled: true, commandTypes: ['write'], metricId: 'cpu', source: 'collector', max: 80, windowSeconds: 60, maxSampleGapSeconds: 30 };
-    const service = new PersistentOperationService(() => pool as any);
-    const input = { actorId: 7, origin: 'api', resource: { type: 'instance', id: '12' }, commandType: 'write', risk: 'low' as const, idempotencyKey: 'same', correlationId: 'corr' };
-    await service.create(input);
-    const snapshot = JSON.parse(pool.events[0][5]).recoveryBinding;
-    expect(snapshot).toMatchObject({ actorId: 7, resource: { type: 'instance', id: 12 }, commandType: 'write', policyVersion: 1, max: 80 });
-    pool.policy = { ...(pool.policy as object), version: 2, max: 100 };
-    await service.create({ ...input, recoveryBinding: { max: 200 } } as any);
-    expect(pool.events).toHaveLength(1); expect(pool.policyReads).toBe(1);
-    expect(JSON.parse(pool.events[0][5]).recoveryBinding).toEqual(snapshot);
-    expect(pool.commits).toBe(2);
-  });
   it('persists idempotency and events in committed transactions', async () => {
     const pool = new FakeOperationPool();
     const service = new PersistentOperationService(() => pool as any);

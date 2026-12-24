@@ -136,27 +136,10 @@ test('real resource overview/navigation, database help and diagnosis evidence/re
   await expect(metrics.locator('app-dialog[title="数据库大小：支持范围与统计口径"]')).toContainText('MySQL 统计采集账号可见的非系统库表与索引的估算空间');
   await capture(page, 'database-help-1280-dark'); await page.keyboard.press('Escape'); await expect(help).toBeFocused();
   await capture(page, 'database-1280-dark');
-  await page.goto(`${env.url}/resource-diagnosis?resourceType=instance&resourceId=101`);
-  const view = page.locator('resource-diagnosis-page');
-  const evidence = await page.request.get(`${env.apiUrl}/api/resources/instance/101/evidence`, {
-    headers: { Authorization: `Bearer ${env.token(actor)}` },
-  });
-  expect(evidence.status()).toBe(200);
-  expect(await evidence.json()).toMatchObject({ facts: [], gaps: expect.arrayContaining(['NO_EVIDENCE_IN_WINDOW']) });
-  await expect(view.getByText('暂无证据', { exact: true })).toBeVisible();
-  await expect(view).toContainText('没有证据不能证明资源正常');
-  await expect(view).not.toContainText('92.4');
-  await capture(page, 'diagnosis-1280-dark');
-  await view.getByRole('tab', { name: '当前证据' }).focus(); await page.keyboard.press('ArrowRight');
-  await expect(view.getByRole('tab', { name: '规则评估' })).toHaveAttribute('aria-selected', 'true');
-  await view.getByRole('button', { name: /获取关联证据/ }).click(); await expect(view.getByRole('link', { name: '切换诊断 →' })).toBeVisible();
-  await capture(page, 'diagnosis-relations-1280-dark');
-  await view.getByRole('link', { name: '切换诊断 →' }).click(); await expect(page).toHaveURL(/resourceType=server/);
-  await view.getByRole('button', { name: /返回 合成资源/ }).click(); await expect(page).toHaveURL(/resourceType=instance/);
   expect(env.counts()).toEqual({ toolCalls: 0, providerCalls: 0 });
 });
 
-test('live reader permissions filter resources, retain evidence browsing and revoke Profile detail', async ({ page }) => {
+test('live reader permissions filter resources and revoke Profile detail', async ({ page }) => {
   await login(page, 'light', reader); await page.goto(`${env.url}/dashboard`);
   await expect(page.getByRole('link', { name: '数据库', exact: true })).toHaveCount(0);
   await expect(page.locator('dashboard-page')).not.toContainText('合成资源');
@@ -164,10 +147,6 @@ test('live reader permissions filter resources, retain evidence browsing and rev
   await page.reload(); await expect(page.getByRole('link', { name: '资源概览', exact: true })).toHaveClass(/active/);
   await page.goto(`${env.url}/attention`); await expect(page).toHaveURL(/\/events/); await expect(page.locator('dashboard-page')).toHaveCount(0);
   await page.goBack(); await expect(page.locator('dashboard-page')).toBeVisible();
-  await page.goto(`${env.url}/resource-diagnosis?resourceType=server&resourceId=101`);
-  const view = page.locator('resource-diagnosis-page');
-  await expect(view).toContainText('服务器受控夹具'); await expect(view.getByRole('button', { name: '开始只读诊断' })).toHaveCount(0);
-  await expect(view.getByRole('tab', { name: '当前证据' })).toBeVisible(); await capture(page, 'diagnosis-readonly-1280-light');
   await page.goto(`${env.url}/settings/ai/profiles`); const profiles = page.locator('investigation-profiles-page');
   await profiles.getByRole('button', { name: '查看资源调查 V1 预置详情 →', exact: true }).click();
   await expect(profiles.locator('app-dialog')).toContainText('执行限制'); await page.keyboard.press('Escape');
@@ -183,12 +162,12 @@ const pageLayouts = [
   ...(scopeBaseline ? [] : [{ ...desktopViewport, theme: 'light' }]),
   ...(includeLegacyViewports ? [1280, 390].flatMap(width => ['dark', 'light'].map(theme => ({ width, height: 950, theme }))) : []),
 ];
-for (const { width, height, theme } of pageLayouts) test(`real profiles/governance/source/diagnosis pages ${width}px ${theme}`, async ({ page }) => {
+for (const { width, height, theme } of pageLayouts) test(`real profiles/governance/source pages ${width}px ${theme}`, async ({ page }) => {
   await login(page, theme); await page.setViewportSize({ width, height });
   for (const [name, path, selector] of [
     ['profiles', '/settings/ai/profiles', 'investigation-profiles-page'], ['policies', '/settings/ai/policies', 'investigation-governance-page'],
     ['budget', '/settings/ai/budget', 'investigation-governance-page'], ['usage', '/settings/ai/usage', 'investigation-governance-page'],
-    ['source', '/settings/platform/source', 'source-manifest'], ['diagnosis', '/resource-diagnosis?resourceType=instance&resourceId=101', 'resource-diagnosis-page'],
+    ['source', '/settings/platform/source', 'source-manifest'],
   ]) {
     await page.goto(env.url + path); await expect(page.locator('html')).toHaveAttribute('data-theme-mode', theme);
     await expect.poll(() => page.locator(selector).evaluate((e: any) => e.loading)).toBe(false);

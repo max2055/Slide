@@ -7,9 +7,9 @@ const fetchMock = vi.mocked(authFetch);
 const capacity = { total_size_gb: 10, top_tables: [] };
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 function page() { const el = new InstanceDetailPage() as any; el.instanceId = 1; el.activeTab = 'capacity'; return el; }
-function content(el: any, diagnosis = false) {
+function content(el: any) {
   const root = document.createElement('div');
-  render(diagnosis ? el._renderDiagnosisHistory() : el._renderCapacity(), root, { host: el });
+  render(el._renderCapacity(), root, { host: el });
   return root;
 }
 function assertNoCapacityHistoryCalls() {
@@ -47,25 +47,19 @@ describe('instance detail capacity and diagnosis history', () => {
     expect(content(el).textContent).toContain([401, 403].includes(status) ? '无权读取容量明细' : `HTTP ${status}`);
     expect(content(el).textContent).not.toContain('暂无容量数据');
     expect(content(el).querySelector('button')?.textContent).toContain('重试');
-    await el.loadDiagnosisHistory();
-    expect(content(el, true).textContent).toContain(`HTTP ${status}`);
-    expect(content(el, true).querySelector('button')?.textContent).toContain('重试');
   });
 
-  it('network failures are visible and retries recover both reads', async () => {
+  it('network failures are visible and retries recover capacity reads', async () => {
     fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
-    const el = page(); await el.loadTabData(); await el.loadDiagnosisHistory();
+    const el = page(); await el.loadTabData();
     assertNoCapacityHistoryCalls();
     expect(content(el).textContent).toContain('网络或服务');
-    expect(content(el, true).textContent).toContain('网络或服务');
-    fetchMock.mockImplementation(async url => String(url).includes('/analysis/history') ? response({ records: [] }) : response(capacity));
+    fetchMock.mockResolvedValue(response(capacity));
     content(el).querySelector('button')!.click();
-    content(el, true).querySelector('button')!.click();
-    await vi.waitFor(() => { expect(el.capacityLoading).toBe(false); expect(el.diagnosisHistoryLoading).toBe(false); });
+    await vi.waitFor(() => { expect(el.capacityLoading).toBe(false); });
     assertNoCapacityHistoryCalls();
     expect(content(el).textContent).toContain('10.00 GiB');
     expect(content(el).textContent).not.toContain('失败');
-    expect(el.diagnosisHistoryError).toBe('');
   });
 
   it('keeps a verified detail visible when current total is unknown without faking 0', async () => {
@@ -96,21 +90,21 @@ describe('instance detail capacity and diagnosis history', () => {
     expect(el.capacityError).toBe('');
   });
 
-  it.each(['loadCapacity', 'loadDiagnosisHistory'])('%s ignores superseded and different-instance responses', async method => {
+  it('loadCapacity ignores superseded and different-instance responses', async () => {
     let finish!: (r: Response) => void;
     fetchMock
       .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
-      .mockImplementation(async () => method === 'loadCapacity' ? response(capacity) : response({ records: [] }));
-    const el = page(); const pending = el[method]();
-    await el[method](); finish(response({}, 500)); await pending;
+      .mockImplementation(async () => response(capacity));
+    const el = page(); const pending = el.loadCapacity();
+    await el.loadCapacity(); finish(response({}, 500)); await pending;
     assertNoCapacityHistoryCalls();
-    expect(method === 'loadCapacity' ? el.capacityError : el.diagnosisHistoryError).toBe('');
+    expect(el.capacityError).toBe('');
     fetchMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    const other = el[method](); el.instanceId = 2; el.contextVersion++; el._resetEvidence();
+    const other = el.loadCapacity(); el.instanceId = 2; el.contextVersion++; el._resetEvidence();
     finish(response({}, 403)); await other;
     assertNoCapacityHistoryCalls();
-    expect(el.capacity).toBeNull(); expect(el.diagnosisHistory).toEqual([]);
-    expect(el.capacityError).toBe(''); expect(el.diagnosisHistoryError).toBe('');
+    expect(el.capacity).toBeNull();
+    expect(el.capacityError).toBe('');
   });
 
   it('guides a HertzBeat-bound database to the history tab without requesting retired /capacity/history', async () => {

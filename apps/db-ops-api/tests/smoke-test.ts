@@ -181,60 +181,9 @@ const ROUTES: TestCase[] = [
   },
   { method: "GET", path: "/api/notification/records", name: "Notif records", auth: true },
 
-  // ── AI analysis ──
-  {
-    method: "POST",
-    path: "/api/ai/analysis",
-    name: "Create AI analysis",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400],
-  },
-  { method: "GET", path: "/api/ai/analysis", name: "List AI analyses", auth: true },
-  { method: "GET", path: "/api/ai/analysis/1", name: "Get AI analysis 1", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/ai/analysis/1/status", name: "AI analysis status", auth: true, expect: [200, 404] },
-
-  // ── Capacity predictions ──
-  {
-    method: "GET",
-    path: "/api/ai/capacity/predict?instanceId=1&metric=cpu_usage&days=30",
-    name: "Capacity predict",
-    auth: true,
-    expect: [200, 404],
-  },
-  {
-    method: "GET",
-    path: "/api/ai/capacity/predict/all?instanceId=1",
-    name: "Capacity predict all",
-    auth: true,
-    expect: [200, 404],
-  },
-
   // ── Logs ──
   { method: "GET", path: "/api/logs?instanceId=1", name: "Query logs", auth: true, expect: [200, 404] },
   { method: "GET", path: "/api/logs/stats?instanceId=1", name: "Log stats", auth: true, expect: [200, 404] },
-  {
-    method: "POST",
-    path: "/api/logs/analyze",
-    name: "Analyze logs",
-    auth: true,
-    body: { logIds: [1], instanceId: 1 },
-    expect: [200, 400, 404],
-  },
-  { method: "GET", path: "/api/logs/analysis/1", name: "Log analysis result", auth: true, expect: [200, 404] },
-
-  // ── Schema ──
-  {
-    method: "POST",
-    path: "/api/schema/collect/1",
-    name: "Collect schema",
-    auth: true,
-    expect: [200, 404],
-  },
-  { method: "GET", path: "/api/schema/snapshots/1", name: "Schema snapshots", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/schema/snapshot/1", name: "Schema snapshot", auth: true, expect: [200, 404] },
-  { method: "POST", path: "/api/schema/changes/1", name: "Detect schema changes", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/schema/table/1/test_table", name: "Schema table detail", auth: true, expect: [200, 404] },
 
   // ── Indexes ──
   {

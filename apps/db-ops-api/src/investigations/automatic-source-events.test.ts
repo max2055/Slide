@@ -43,7 +43,7 @@ async function setup(options: {
     results: { list: async () => ({ items: [] }) }, evidence: {} };
   const app = Fastify();
   await registerInvestigationRoutes(app, async request => { Object.assign(request, { user: caller }); },
-    bridge as unknown as InvestigationSessionBridge, observation as never, { read: async () => null } as never);
+    bridge as unknown as InvestigationSessionBridge, observation as never);
   return { app, read: () => app.inject({ url: `/api/investigations/${id}` }), execute, live };
 }
 

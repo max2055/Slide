@@ -107,7 +107,6 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
     'discover_database_endpoints',
     'get_instance_connection',
     'slide_record_feedback',
-    'record_evidence_decision',
     'slide_check_status',
   ]) {
     expect(registry.get(nonConcurrent)?.concurrencySafe, `registry:${nonConcurrent}`).toBe(false);
@@ -117,7 +116,6 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
     'list_database_instances',
     'query_metrics',
     'query_tier2_monitor',
-    'evaluate_evidence',
     'slide_list_unclaimed_monitors',
     'slide_get_hertzbeat_config',
     'slide_get_alert_rule_bindings',

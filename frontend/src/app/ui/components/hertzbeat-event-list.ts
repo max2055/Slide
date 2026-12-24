@@ -14,7 +14,7 @@ import { inferBasePath } from '../app-settings.ts';
 import {
   hertzBeatEventsPath, hertzBeatEventUrl, hertzBeatResourceLabel, hertzBeatStatuses, hertzBeatSyncNotice,
   initialEventCursor, monitoringEventTitle, readEventFeed, readHertzBeatEventPage, type EventFeedRow, type EventKind,
-  type EventListStatus, type EventSourceMode, type HertzBeatEvent,
+  type EventListStatus, type HertzBeatEvent,
 } from '../controllers/monitoring-events-api.js';
 import './app-card.js';
 import './app-badge.js';
@@ -24,7 +24,7 @@ import './app-notice.js';
 
 const pageSize = 25;
 const groupFilters = [
-  { value: 'open', label: '活跃事件' }, { value: 'resolved', label: '已解决 / 已关闭' }, { value: 'other', label: '历史未归类' },
+  { value: 'open', label: '活跃事件' }, { value: 'resolved', label: '已解决 / 已关闭' },
 ] as const;
 const severityText = { emergency: '紧急', critical: '严重', warning: '警告', info: '提示' };
 const mappingMessages = { monitor_unverified: '源任务待核对', binding_changed: '绑定已变化', rule_unmapped: '规则待关联' };
@@ -46,8 +46,6 @@ export class HertzBeatEventList extends LitElement {
   @property({ attribute: false }) kind: EventKind = 'alert';
   @property({ attribute: false }) eventId = 0;
   @property({ attribute: false }) status: EventListStatus = 'open';
-  @property({ attribute: false }) source: EventSourceMode = 'hertzbeat';
-  @property({ attribute: false }) allowArchive = false;
   @property({ attribute: false }) returnTo = '';
   @property({ attribute: false }) canManage = false;
   @property({ attribute: false }) canInvestigate = false;
@@ -108,7 +106,7 @@ export class HertzBeatEventList extends LitElement {
     super.connectedCallback();
     window.addEventListener(SESSION_EXPIRED_EVENT, this.invalidate);
     this.timer = window.setInterval(() => {
-      if (!this.busy && !this.launching && this.source !== 'archive' && document.visibilityState === 'visible') void this.load(false);
+      if (!this.busy && !this.launching && document.visibilityState === 'visible') void this.load(false);
     }, 30_000);
   }
 
@@ -120,7 +118,7 @@ export class HertzBeatEventList extends LitElement {
   }
 
   protected override updated(changes: Map<string, unknown>) {
-    if (changes.has('kind') || changes.has('eventId') || changes.has('canManage') || changes.has('status') || changes.has('source')) {
+    if (changes.has('kind') || changes.has('eventId') || changes.has('canManage') || changes.has('status')) {
       this.offset = 0;
       this.cursors = [initialEventCursor];
       this.unmapped = false;
@@ -180,7 +178,7 @@ export class HertzBeatEventList extends LitElement {
         const page = await readHertzBeatEventPage({ kind: 'unmapped' }, pageSize, this.offset, requestSignal);
         if (current()) this.mappingPage = page;
       } else {
-        const page = await readEventFeed({ kind: this.kind, status: this.status, source: this.source },
+        const page = await readEventFeed({ kind: this.kind, status: this.status },
           pageSize, this.cursors.at(-1)!, requestSignal);
         if (current()) {
           this.page = page;
@@ -189,7 +187,7 @@ export class HertzBeatEventList extends LitElement {
       }
     } catch {
       if (current() && !signal.signal.aborted) {
-        this.error = this.source === 'archive' ? '历史归档读取失败，请稍后重试。' : '监控告警读取失败，显示的状态有待核对。';
+        this.error = '监控告警读取失败，显示的状态有待核对。';
       }
     } finally {
       if (current()) this.busy = false;
@@ -286,7 +284,7 @@ export class HertzBeatEventList extends LitElement {
   }
 
   private eventFeedTable(records: EventFeedRow[]) {
-    const history = this.kind === 'alert' && (this.status === 'resolved' || this.source === 'archive');
+    const history = this.kind === 'alert' && this.status === 'resolved';
     const columns = [
       { key: 'title', label: this.kind === 'group' ? '事件' : '告警' }, { key: 'state', label: '状态', width: '13%' },
       ...(records.some(record => record.target !== '—') ? [{ key: 'target', label: '资源', width: '14%' }] : []),
@@ -382,18 +380,12 @@ export class HertzBeatEventList extends LitElement {
 
   override render() {
     const page = this.page;
-    const archive = this.source === 'archive';
     const source = this.unmapped ? this.mappingPage : page?.hertzbeat;
-    const filters = this.kind === 'group'
-      ? archive ? groupFilters : groupFilters.filter(filter => filter.value !== 'other')
-      : [];
+    const filters = this.kind === 'group' ? groupFilters : [];
     const label = this.kind === 'group' ? '事件' : '告警';
-    const emptyTitle = this.unmapped ? '暂无待关联告警' : archive
-      ? this.kind === 'group'
-        ? ({ open: '暂无活跃归档事件', resolved: '暂无已结束归档事件', other: '暂无未归类归档事件' } as const)[this.status]
-        : '暂无历史归档告警'
+    const emptyTitle = this.unmapped ? '暂无待关联告警'
       : this.kind === 'group'
-        ? ({ open: '暂无活跃事件', resolved: '暂无已结束事件', other: '暂无未归类事件' } as const)[this.status]
+        ? ({ open: '暂无活跃事件', resolved: '暂无已结束事件' } as const)[this.status]
         : this.status === 'resolved' ? '暂无已恢复告警' : '暂无未恢复告警';
     const previous = this.unmapped ? this.offset > 0 : this.cursors.length > 1;
     const next = this.unmapped ? Boolean(this.mappingPage?.nextOffset) : Boolean(page?.more);
@@ -415,16 +407,6 @@ export class HertzBeatEventList extends LitElement {
           <app-card class="feed-card" ?data-paginated=${previous || next}>
             <div class="feed-toolbar" slot="header">
               <div class="actions">
-                ${this.allowArchive && !this.unmapped ? html`<div class="actions" role="group" aria-label="记录来源">
-                  ${([
-                    { value: 'hertzbeat', label: '当前监控' },
-                    { value: 'archive', label: '历史归档' },
-                  ] as const).map(item => html`
-                    <button type="button" class=${this.source === item.value ? 'btn-primary' : 'btn'}
-                      aria-pressed=${String(this.source === item.value)}
-                      @click=${() => this.dispatchEvent(new CustomEvent('event-list-source', { detail: item.value }))}>${item.label}</button>
-                  `)}
-                </div>` : nothing}
                 ${filters.length ? html`<div class="actions" role="group" aria-label="事件状态筛选">
                   ${filters.map(({ value, label }) => html`
                     <button type="button" class=${this.status === value ? 'btn-primary' : 'btn'}
@@ -434,24 +416,22 @@ export class HertzBeatEventList extends LitElement {
                 </div>` : !this.unmapped && page?.rows.length ? html`
                   <span class="feed-count">${page.total !== undefined ? `共 ${page.total} 条${label}` : `本页 ${page.rows.length} 条${label}`}</span>
                 ` : nothing}
-                ${!archive && this.canManage && this.kind === 'alert' && this.status === 'open' && (this.unmapped || source?.enabled)
+                ${this.canManage && this.kind === 'alert' && this.status === 'open' && (this.unmapped || source?.enabled)
                   ? html`<button class="btn" aria-pressed=${String(this.unmapped)} @click=${() => {
                     this.unmapped = !this.unmapped; this.offset = 0; this.cursors = [initialEventCursor]; void this.load(true);
                   }}>${this.unmapped ? '返回已关联告警' : '待关联告警'}</button>` : nothing}
               </div>
               <button class="btn btn-refresh" ?disabled=${this.busy} @click=${() => void this.load(false)}>刷新</button>
             </div>
-            ${archive
-              ? html`<div class="feed-notice"><app-notice severity="info">以下为迁移前的 Slide 历史归档记录（只读），当前实时监控请切回「当前监控」查看。</app-notice></div>` : nothing}
-            ${!archive && this.status !== 'other' && hertzBeatSyncNotice(source)
+            ${hertzBeatSyncNotice(source)
               ? html`<div class="feed-notice"><app-notice severity="warning">${hertzBeatSyncNotice(source)}</app-notice></div>` : nothing}
-            ${!archive && source?.enabled === false
+            ${source?.enabled === false
               ? html`<div class="feed-notice"><app-notice severity="warning" role="alert">监控告警暂不可用。</app-notice></div>` : nothing}
             ${page?.errors.map(error => html`<div class="feed-notice"><app-notice role="alert" severity="warning">${error}</app-notice></div>`)}
             ${this.unmapped && this.mappingPage?.items.length ? this.recordTable(this.mappingPage.items, false)
               : page?.rows.length ? this.eventFeedTable(page.rows)
               : this.busy ? html`<div class="feed-state" role="status">正在读取${label}…</div>`
-              : !this.error && !page?.errors.length && (archive || source?.enabled !== false) && (this.mappingPage || page)
+              : !this.error && !page?.errors.length && source?.enabled !== false && (this.mappingPage || page)
                 ? html`<app-empty-state title=${emptyTitle}></app-empty-state>` : nothing}
             ${previous || next ? html`<nav class="actions pagination" slot="footer" aria-label="${label}分页">
               <button class="btn" ?disabled=${!previous || this.busy} @click=${() => paginate('previous')}>上一页</button>

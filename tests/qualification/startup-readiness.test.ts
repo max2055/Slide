@@ -177,7 +177,13 @@ async function verifyDatabaseRecovery(env: NodeJS.ProcessEnv, pool: ReturnType<t
   const dbLossPort = await freePort();
   const dbLoss = start({ ...env, DB_USER: 'w07_worker', DB_PASSWORD: 'qualification-worker-password', PORT: String(dbLossPort), AGENT_WS_PORT: String(await freePort()) });
   await waitFor(async () => (await probe(dbLossPort)).code === 200, 'database-loss candidate ready');
+  await waitFor(async () => {
+    const [queued] = await pool.query<any[]>("SELECT id FROM workflow_jobs WHERE job_type = 'report.schedule' AND state = 'queued' LIMIT 1");
+    return queued.length === 1;
+  }, 'next report schedule queued');
   await pool.query("REVOKE UPDATE ON db_ops_ai_qualification_w07.workflow_jobs FROM 'w07_worker'@'%'");
+  // Make the queued report.schedule job immediately due so claim() attempts UPDATE on the next 1s tick.
+  await pool.query("UPDATE workflow_jobs SET available_at = NOW() - INTERVAL 1 SECOND WHERE job_type = 'report.schedule' AND state IN ('queued', 'retry')");
   await waitFor(async () => dbLoss.output().includes('WORKFLOW_TICK_FAILED'), 'dispatch denied while control database is healthy');
   const [controlAlive] = await pool.query<any[]>('SELECT owner_id FROM worker_leases WHERE expires_at > NOW()');
   assert.equal(controlAlive.length, 1);

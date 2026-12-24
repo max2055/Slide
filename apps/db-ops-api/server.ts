@@ -24,8 +24,6 @@ import { hertzBeatConfigService } from './src/monitoring/hertzbeat/config-servic
 import { createHertzBeatIntegrationIncidentTracker } from './src/monitoring/hertzbeat/integration-incidents.js';
 import { hertzBeatRuntime } from './src/monitoring/hertzbeat/runtime.js';
 import { registerHertzBeatEventRoutes } from './src/monitoring/hertzbeat/events-routes.js';
-import { registerAlertListRoute } from './src/alert-list-route.js';
-import { registerArchivedEventCutoverRoutes, registerEventReadRoutes } from './src/alert-event-access.js';
 import { readHertzBeatReceiptConfig, registerHertzBeatReceiptIngest } from './src/monitoring/hertzbeat/delivery-receipts.js';
 import { createHertzBeatSyncTriggerScheduler, registerHertzBeatSyncTriggerRoute } from './src/monitoring/hertzbeat/sync-trigger.js';
 import { SLIDE_MONITORING_CUTOVER } from './src/monitoring/hertzbeat/cutover.js';
@@ -113,7 +111,6 @@ import { registerInvestigationFeedbackRoutes } from './src/investigations/feedba
 import { registerInvestigationRoutes } from './src/investigations/routes.js';
 import { registerInvestigationProfileRoutes } from './src/investigations/profile-routes.js';
 import { registerInvestigationGovernanceRoutes } from './src/investigations/governance-routes.js';
-import { registerAnalysisBridgeRoutes } from './src/investigations/bridge-routes.js';
 import { registerChatRoutes } from './src/chat-routes.js';
 import { reportService } from './src/report-service.js';
 import { getReportAccessScope } from './src/report-access.js';
@@ -124,15 +121,6 @@ import { ReportType } from './src/report-database-service.js';
 import { reportExporter } from './src/report-exporter.js';
 import { notificationDatabaseService } from './src/notification-database-service.js';
 import { notificationService } from './src/notification-service.js';
-import { schemaService } from './src/schema-service.js';
-import { schemaDatabaseService } from './src/schema-database-service.js';
-import { analysisDispatchStore } from './src/analysis/analysis-runtime.js';
-import { registerAnalysisDispatchHandler } from './src/analysis/analysis-dispatch-handler.js';
-import { authorizeAnalysisRequest, analysisConfigurationVersion } from './src/analysis/analysis-identity.js';
-import { createAnalysisRecoveryJob, registerAnalysisRecoveryHandler } from './src/analysis/analysis-recovery-schedule.js';
-import { aiAnalysisDatabaseService } from './src/ai-analysis-database-service.js';
-import { analysisAccessSql, canReadAnalysis } from './src/analysis/analysis-access.js';
-import { aiAnalysisConfigService } from './src/ai-analysis-config-service.js';
 import { getAgentGreeting } from './src/agent-service.js';
 import { scoringConfigService } from './src/scoring-config-service.js';
 import { brandingConfigService } from './src/branding-config-service.js';
@@ -182,8 +170,6 @@ import { agentManagementService } from './src/agent-management-service.js';
 import { startSessionCleanup, stopSessionCleanup } from './src/session-cleanup.js';
 import { startWorkflowJobCleanup, stopWorkflowJobCleanup } from './src/workflows/workflow-job-cleanup.js';
 import { loadPredefinedSkills, skillRegistry } from './src/skills/loader.js';
-import { promptManager } from './src/prompts/prompt-manager.js';
-import { optimizePromptContent } from './src/prompts/optimize.js';
 import { SERVER_HAS_HISTORICAL_REPORTS, SERVER_HISTORICAL_REPORT_DELETE_ERROR, serverDatabaseService } from './src/server-database-service.js';
 import { serverReportService } from './src/server-report-service.js';
 import { serverDiagnosticService } from './src/server-diagnostic-service.js';
@@ -195,8 +181,6 @@ import { agentSecurityPolicyService } from './src/security/agent-security-policy
 import { registerNetworkDeviceRoutes } from './src/network-devices/network-device-routes.js';
 import { configBackupScheduler } from './src/network-devices/config-backup-scheduler.js';
 import { registerResourceRoutes } from './src/resources/resource-routes.js';
-import { registerEvidenceRoutes } from './src/evidence/evidence-api.js';
-import { registerEvidenceEvaluationRoutes } from './src/evidence/evidence-evaluation-api.js';
 import { registerPlatformStatusRoutes } from './src/platform/platform-status-service.js';
 import { installPlatformObservation } from './src/platform/platform-observation-service.js';
 import { registerSourceRoutes } from './src/platform/source-routes.js';
@@ -363,7 +347,6 @@ async function start() {
       { name: 'hertzbeat-events', stop: () => hertzBeatSyncTrigger.stop() },
       { name: 'session-cleanup', stop: () => stopSessionCleanup() },
       { name: 'workflow-job-cleanup', stop: () => stopWorkflowJobCleanup() },
-      { name: 'prompt-watch', stop: () => promptManager.stopWatch() },
       { name: 'config-backup', stop: () => configBackupScheduler.stop() },
       { name: 'cron', stop: () => cronManager?.stop() },
       { name: 'agent-engine', stop: () => disposeAgentEngine() },
@@ -429,9 +412,6 @@ async function start() {
     console.warn('⚠️ 加载技能失败:', (err as Error).message);
   }
 
-  // 加载 AI 分析提示词（支持 PROMPT_VERSION 切换）
-  await promptManager.initialize();
-
   // 初始化 LLM 服务（加载已启用的提供商）
   await llmService.initialize();
 
@@ -482,7 +462,6 @@ async function start() {
   await registerInvestigationGovernanceRoutes(fastify, verifyToken);
   await registerSystemEventRoutes(fastify, verifyToken, new SystemEventReader(() => dbConnection.getPool()),
     new SystemEventWorkflow(() => dbConnection.getPool(), undefined, undefined, undefined, () => systemComposition!.collectionActive()));
-  await registerAnalysisBridgeRoutes(fastify, verifyToken);
   await registerAgentToolApprovalRoutes(fastify, verifyToken);
   await registerAgentSecurityRoutes(fastify, verifyToken);
   await registerNetworkDeviceRoutes(fastify, verifyToken);
@@ -496,13 +475,10 @@ async function start() {
   registerRuntimeSettingsRoutes(fastify, verifyToken);
   registerHertzBeatInventoryRoutes(fastify, verifyToken);
   registerHertzBeatTier2Routes(fastify, verifyToken);
-  await registerResourceRoutes(fastify, verifyToken, undefined, undefined, readHertzBeatOverview);
+  await registerResourceRoutes(fastify, verifyToken, undefined, readHertzBeatOverview);
   const hertzBeatReceiptConfig = readHertzBeatReceiptConfig();
   registerHertzBeatEventRoutes(fastify, verifyToken, () => resolveHertzBeatEventOptions(), undefined, hertzBeatReceiptConfig,
     process.env.SLIDE_HERTZBEAT_RECEIPTS_READ === 'true');
-  await registerAlertListRoute(fastify, verifyToken);
-  await registerEventReadRoutes(fastify, verifyToken);
-  await registerArchivedEventCutoverRoutes(fastify, verifyToken);
   if (hertzBeatReceiptConfig) {
     registerHertzBeatReceiptIngest(
       fastify,
@@ -530,8 +506,6 @@ async function start() {
       : recovery.state === 'standby' ? 'not_listening' : 'unknown',
   }));
   await registerSourceRoutes(fastify, verifyToken);
-  await registerEvidenceRoutes(fastify, verifyToken);
-  await registerEvidenceEvaluationRoutes(fastify, verifyToken);
   await registerInstanceHostRoutes(fastify, {
     verifyToken,
     service: instanceHostService,
@@ -1258,123 +1232,6 @@ async function start() {
       };
     } catch (error: any) {
       reply.code(500).send({ error: '获取 Agent 状态失败：' + error.message });
-    }
-  });
-
-  // ========== 提示词管理 API ==========
-
-  // GET /api/ai/prompts — 列出所有提示词类型和版本
-  fastify.get('/api/ai/prompts', { preHandler: [verifyToken, requirePermission('ai:view')] }, async (_request, reply) => {
-    try {
-      const types = promptManager.getAllTypes();
-      return { ok: true, types };
-    } catch (error: any) {
-      reply.code(500).send({ error: '获取提示词列表失败：' + error.message });
-    }
-  });
-
-  // GET /api/ai/prompts/:type — 获取单个类型的版本信息
-  fastify.get('/api/ai/prompts/:type', { preHandler: [verifyToken, requirePermission('ai:view')] }, async (request, reply) => {
-    try {
-      const { type } = request.params as { type: string };
-      const info = promptManager.getTypeInfo(type);
-      if (!info) return reply.code(404).send({ error: '提示词类型不存在' });
-      return { ok: true, ...info };
-    } catch (error: any) {
-      reply.code(500).send({ error: '获取提示词失败：' + error.message });
-    }
-  });
-
-  // POST /api/ai/prompts/:type/switch — 切换活跃版本
-  fastify.post('/api/ai/prompts/:type/switch', { preHandler: [verifyToken, requirePermission('ai:manage')] }, async (request, reply) => {
-    try {
-      const { type } = request.params as { type: string };
-      const { version } = request.body as { version: number };
-      if (!Number.isSafeInteger(version) || version < 1) return reply.code(400).send({ error: '版本号无效' });
-      const info = promptManager.getTypeInfo(type);
-      if (!info) return reply.code(404).send({ error: '提示词类型不存在' });
-      const exists = await promptManager.setActiveVersion(type, version);
-      if (!exists) return reply.code(404).send({ error: `版本 v${version} 不存在` });
-      return { ok: true, activeVersion: version };
-    } catch (error: any) {
-      request.log.error({ code: 'PROMPT_VERSION_SWITCH_FAILED' }, 'Prompt activation could not be saved');
-      return reply.code(500).send({ error: '切换版本失败，请重试' });
-    }
-  });
-
-  // PUT /api/ai/prompts/:type/versions/:version — 更新版本内容
-  fastify.put('/api/ai/prompts/:type/versions/:version', { preHandler: [verifyToken, requirePermission('ai:manage')] }, async (request, reply) => {
-    try {
-      const { type, version: versionStr } = request.params as { type: string; version: string };
-      const version = parseInt(versionStr, 10);
-      const { content } = request.body as { content: string };
-      if (!content) return reply.code(400).send({ error: '内容不能为空' });
-      const ok = await promptManager.setVersionContent(type, version, content);
-      if (!ok) return reply.code(404).send({ error: '版本不存在' });
-      return { ok: true, type, version, length: content.length };
-    } catch (error: any) {
-      reply.code(500).send({ error: '保存提示词失败：' + (error.code || error.message), detail: error.message });
-    }
-  });
-
-  // POST /api/ai/prompts/:type/versions — 创建新版本
-  fastify.post('/api/ai/prompts/:type/versions', { preHandler: [verifyToken, requirePermission('ai:manage')] }, async (request, reply) => {
-    try {
-      const { type } = request.params as { type: string };
-      const { content } = request.body as { content: string };
-      if (!content) return reply.code(400).send({ error: '内容不能为空' });
-      const result = await promptManager.createVersion(type, content);
-      return { ok: true, ...result, type };
-    } catch (error: any) {
-      reply.code(500).send({ error: '创建版本失败：' + (error.code || error.message), detail: error.message });
-    }
-  });
-
-  // POST /api/ai/prompts/:type/optimize — AI 辅助优化提示词
-  fastify.post('/api/ai/prompts/:type/optimize', { preHandler: [verifyToken, requirePermission('ai:manage')] }, async (request, reply) => {
-    try {
-      const { type } = request.params as { type: string };
-      const { version, focus } = request.body as { version?: number; focus?: string };
-
-      const info = promptManager.getTypeInfo(type);
-      if (!info) return reply.code(404).send({ error: '提示词类型不存在' });
-
-      const v = version ?? info.activeVersion;
-      const currentContent = promptManager.getVersionContent(type, v);
-      if (!currentContent) return reply.code(404).send({ error: '版本内容不存在' });
-
-      const displayType = { 'fault-diagnosis': '故障诊断', 'alert-rca': '告警根因分析', 'topsql-analysis': 'SQL 优化' }[type] || type;
-
-      const optimizePrompt = `你是一个 AI 提示词优化专家。请分析下面这条用于指导 AI Agent 执行${displayType}任务的提示词，给出优化建议。
-
-## 需要保持的要点
-- 面向 AI Agent（不是人）的指令
-- 必须包含可用的工具列表和工具说明
-- 必须包含执行流程
-- 必须要求最后调用 slide_complete_analysis 保存结果
-- 输出 Markdown 格式要求
-
-## 当前提示词
-\`\`\`markdown
-${currentContent}
-\`\`\`
-
-${focus ? `## 优化重点\n${focus}\n` : ''}
-## 要求
-1. 分析当前提示词的不足（具体指出哪些地方可以改进）
-2. 给出优化后的完整提示词（直接可用）
-3. 用一句话说明优化要点`;
-
-      const optimizedContent = await optimizePromptContent(optimizePrompt);
-
-      return {
-        ok: true,
-        analysis: optimizedContent,
-        type,
-        currentVersion: v,
-      };
-    } catch (error: any) {
-      reply.code(error.name === 'TimeoutError' ? 408 : 500).send({ error: 'AI 优化失败：' + error.message });
     }
   });
 
@@ -2818,42 +2675,14 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // Dashboard: AI analysis & formal investigation daily count (DASH-03 / D-15)
+  // Dashboard: formal investigation daily count (DASH-03 / D-15)
   fastify.get('/api/dashboard/ai-stats', { preHandler: [verifyToken] }, async (request, reply) => {
     try {
       const pool = dbConnection.getPool();
       if (!pool) return reply.code(500).send({ error: '数据库未连接' });
 
       const actor = (request as any).user;
-      const access = analysisAccessSql(actor);
-      const scopeSql = ` AND ${access.sql}`;
-
-      const [rows] = await pool.execute(
-        `SELECT COUNT(*) as cnt, analysis_type
-         FROM ai_analysis
-         WHERE created_at >= CURDATE()
-         ${scopeSql}
-         GROUP BY analysis_type
-         UNION ALL
-         SELECT COUNT(*) as cnt, NULL as analysis_type
-         FROM ai_analysis
-         WHERE created_at >= CURDATE()
-         ${scopeSql}`,
-        [...access.params, ...access.params],
-      ) as any;
-
-      let legacy_analysis_today_total = 0;
       const breakdown: Record<string, number> = {};
-
-      for (const r of rows) {
-        if (r.analysis_type === null) {
-          legacy_analysis_today_total = Number(r.cnt);
-        } else {
-          const count = Number(r.cnt);
-          if (count > 0) breakdown[r.analysis_type] = count;
-        }
-      }
-
       const by_profile: Record<string, number> = {};
       const by_lifecycle: Record<string, number> = {};
       const by_problem_status: Record<string, number> = {};
@@ -2877,10 +2706,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
                  WHERE im.investigation_id = i.id AND im.user_id = ?
                    AND (im.expires_at IS NULL OR im.expires_at > NOW())
                ))
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM investigation_legacy_analysis_links il
-               WHERE il.investigation_id = i.id
              )`,
           [actorKind, actor.userId, actorKind, actor.userId],
         ) as any;
@@ -2954,7 +2779,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
       }
 
       return reply.send({
-        today_total: legacy_analysis_today_total + investigations_today_total,
+        today_total: investigations_today_total,
         breakdown,
         investigations: {
           today_total: investigations_today_total,
@@ -2962,7 +2787,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
           by_lifecycle,
           by_problem_status,
         },
-        legacy_analysis_today_total,
+        legacy_analysis_today_total: 0,
         last_updated: new Date().toISOString(),
       });
     } catch (error: any) {
@@ -3649,236 +3474,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     },
   });
 
-  // ========== AI 分析 API ==========
-
-  // 提交 AI 分析请求（旧版故障诊断/TopSQL/RCA/容量预测编排已并入正式调查 investigations/）
-  fastify.post('/api/ai/analysis', {
-    preHandler: [verifyToken, requirePermission('ai:manage')],
-    handler: async (_request, reply) => reply.code(410).send({
-      error: 'LEGACY_AI_ANALYSIS_RETIRED',
-      message: '旧版 AI 分析派发已并入正式调查体系，请通过 /api/investigations 发起调查；历史记录仍可只读查看。',
-    }),
-  });
-
-  // 轮询分析状态
-  fastify.get('/api/ai/analysis/status/:id', {
-    preHandler: [verifyToken, requirePermission('ai:view')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const record = await aiAnalysisDatabaseService.getAnalysisById(Number(id));
-        if (!record) {
-          return reply.code(404).send({ ok: false, error: '分析记录不存在' });
-        }
-        if (!canReadAnalysis((request as any).user, record)) {
-          return reply.code(404).send({ ok: false, error: '分析记录不存在' });
-        }
-        return reply.send({
-          ok: true,
-          record: {
-            id: record.id,
-            analysis_type: record.analysis_type,
-            instance_id: record.instance_id,
-            status: record.status,
-            created_at: record.created_at,
-            updated_at: record.updated_at,
-            result: record.result,
-            error_message: record.error_message,
-            duration_ms: record.duration_ms,
-          }
-        });
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 获取分析历史记录
-  fastify.get('/api/ai/analysis/history', {
-    preHandler: [verifyToken, requirePermission('ai:view')],
-    handler: async (request, reply) => {
-      try {
-        const { instance_id, analysis_type, target_type, server_id, network_device_id, limit } = request.query as {
-          instance_id?: string;
-          analysis_type?: string;
-          target_type?: string;
-          server_id?: string;
-          network_device_id?: string;
-          limit?: string;
-        };
-        const filters: Record<string, any> = {};
-        if (instance_id) filters.instance_id = parseInt(instance_id);
-        if (analysis_type) filters.analysis_type = analysis_type;
-        if (target_type) filters.target_type = target_type;
-        if (server_id) filters.server_id = Number(server_id);
-        if (network_device_id) filters.network_device_id = Number(network_device_id);
-        if (limit) filters.limit = parseInt(limit);
-        const records = await aiAnalysisDatabaseService.getAnalysisList(filters, (request as any).user);
-        return { ok: true, records };
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 轮询分析状态（旧路径，保留兼容）
-  fastify.get('/api/ai/analysis/:id/status', {
-    preHandler: [verifyToken, requirePermission('ai:view')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const analysis = await aiAnalysisDatabaseService.getAnalysisById(Number(id));
-        if (!analysis) {
-          return reply.code(404).send({ error: '分析记录不存在' });
-        }
-        if (!canReadAnalysis((request as any).user, analysis)) {
-          return reply.code(404).send({ error: '分析记录不存在' });
-        }
-        return reply.send({
-          id: analysis.id,
-          status: analysis.status,
-          analysis_type: analysis.analysis_type,
-          instance_id: analysis.instance_id,
-          created_at: analysis.created_at,
-          completed_at: analysis.completed_at,
-          error_message: analysis.error_message,
-        });
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 获取最近的已完成诊断（按 instance_id + analysis_type）
-  fastify.get('/api/ai/analysis/recent', {
-    preHandler: [verifyToken, requirePermission('ai:view')],
-    handler: async (request, reply) => {
-      try {
-        const { instance_id, analysis_type, limit = '5' } = request.query as any;
-        if (!instance_id || !analysis_type) {
-          return reply.code(400).send({ error: '缺少必要参数：instance_id, analysis_type' });
-        }
-        if (!hasInstanceAccess((request as any).user, Number(instance_id), 'read-only')) {
-          return reply.code(403).send({ error: '无权访问该实例' });
-        }
-        const analyses = await aiAnalysisDatabaseService.getAnalysisList({
-          instance_id: Number(instance_id),
-          analysis_type,
-          status: 'completed',
-          limit: Number(limit),
-        }, (request as any).user);
-        reply.send(analyses);
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // Frozen evidence requires the exact current actor/authorization scope.
-  fastify.get('/api/ai/analysis/:id/evidence', {
-    preHandler: [verifyToken, requirePermission('ai:view')],
-    handler: async (request, reply) => {
-      const snapshot = await aiAnalysisDatabaseService.getEvidenceSnapshot(Number((request.params as any).id), (request as any).user);
-      if (!snapshot) return reply.code(404).send({ error: 'ANALYSIS_EVIDENCE_NOT_FOUND' });
-      return reply.send(snapshot);
-    },
-  });
-
-  // 获取完整分析结果
-  fastify.get('/api/ai/analysis/:id', {
-    preHandler: [verifyToken, requirePermission('ai:view')],
-    handler: async (request, reply) => {
-      try {
-        const { id } = request.params as any;
-        const analysis = await aiAnalysisDatabaseService.getAnalysisById(Number(id));
-        if (!analysis) {
-          return reply.code(404).send({ error: '分析记录不存在' });
-        }
-        if (!canReadAnalysis((request as any).user, analysis)) {
-          return reply.code(404).send({ error: '分析记录不存在' });
-        }
-        return reply.send(analysis);
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 获取分析列表（带过滤）
-  fastify.get('/api/ai/analysis', {
-    preHandler: [verifyToken, requirePermission('ai:view')],
-    handler: async (request, reply) => {
-      try {
-        const { analysis_type, target_type, instance_id, server_id, network_device_id, status, related_id, page = '1', limit = '20' } = request.query as any;
-        const analyses = await aiAnalysisDatabaseService.getAnalysisList({
-          analysis_type: analysis_type || undefined,
-          target_type: target_type || undefined,
-          instance_id: instance_id ? Number(instance_id) : undefined,
-          server_id: server_id ? Number(server_id) : undefined,
-          network_device_id: network_device_id ? Number(network_device_id) : undefined,
-          status: status || undefined,
-          related_id: related_id ? Number(related_id) : undefined,
-          limit: Number(limit),
-          offset: (Number(page) - 1) * Number(limit),
-        }, (request as any).user);
-        return reply.send(analyses);
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 删除分析记录（旧版 AI 分析写路径已退役，历史记录保持只读兼容）
-  fastify.delete('/api/ai/analysis/:id', {
-    preHandler: [verifyToken, requirePermission('ai:manage')],
-    handler: async (_request, reply) => reply.code(410).send({
-      error: 'LEGACY_AI_ANALYSIS_RETIRED',
-      message: '旧版 AI 分析写与删除入口已退役，历史分析记录保持只读可查，请使用 /api/investigations。',
-    }),
-  });
-
-  // 重新分析（旧版 AI 分析派发已退役，请使用 /api/investigations）
-  fastify.post('/api/ai/analysis/:id/reanalyze', {
-    preHandler: [verifyToken, requirePermission('ai:manage')],
-    handler: async (_request, reply) => reply.code(410).send({
-      error: 'LEGACY_AI_ANALYSIS_RETIRED',
-      message: '旧版重新分析入口已并入正式调查体系，请通过 /api/investigations 发起或继续调查。',
-    }),
-  });
-
-  // 获取自动分析配置
-  fastify.get('/api/ai/config', {
-    preHandler: [verifyToken, requirePermission('ai:view')],
-    handler: async (request, reply) => {
-      try {
-        const config = await aiAnalysisConfigService.getConfig();
-        return reply.send(config);
-      } catch (error: any) {
-        return reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
-  // 保存自动分析配置（旧版自动分析配置写路径已退役，请使用 /api/investigations 与告警策略）
-  fastify.put('/api/ai/config', {
-    preHandler: [verifyToken, requirePermission('ai:manage')],
-    handler: async (_request, reply) => reply.code(410).send({
-      error: 'LEGACY_AI_ANALYSIS_RETIRED',
-      message: '旧版自动 AI 分析配置写入已退役，历史配置仍可只读查看，请通过正式调查与告警策略管理。',
-    }),
-  });
-
-  // 容量预测（已随 HertzBeat 监控切换退役）
-  fastify.get('/api/ai/capacity/predict', {
-    preHandler: [verifyToken, requirePermission('capacity:view')],
-    handler: async (_request, reply) => reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER }),
-  });
-
-  fastify.get('/api/ai/capacity/predict/all', {
-    preHandler: [verifyToken, requirePermission('capacity:view')],
-    handler: async (_request, reply) => reply.code(410).send({ error: SLIDE_MONITORING_CUTOVER }),
-  });
-
   // ========== 日志分析 API ==========
 
   fastify.get('/api/logs/availability', {
@@ -3971,49 +3566,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     }
   });
 
-  // 手动触发日志 AI 分析（旧版日志分析写入 ai_analysis 已退役，请通过 /api/investigations 发起调查）
-  fastify.post('/api/logs/analyze', {
-    preHandler: [verifyToken, requirePermission('log:manage')],
-    handler: async (request, reply) => {
-      const body = (request.body ?? {}) as { logIds?: unknown; instanceId?: unknown };
-      const { logIds, instanceId } = body;
-      if (!Array.isArray(logIds) || logIds.length === 0 || logIds.length > 100
-        || !logIds.every((id) => Number.isSafeInteger(id) && (id as number) > 0)) {
-        return reply.code(400).send({ error: 'logIds 必须为最多 100 个正整数' });
-      }
-      if (!instanceId || !Number.isInteger(instanceId) || (instanceId as number) <= 0) {
-        return reply.code(400).send({ error: '缺少必要参数：instanceId（正整数）' });
-      }
-      if (!hasInstanceAccess((request as any).user, instanceId as number, 'read-only')) {
-        return reply.code(403).send({ error: '无权访问该实例' });
-      }
-      return reply.code(410).send({
-        error: 'LEGACY_AI_ANALYSIS_RETIRED',
-        message: '旧版日志 AI 分析派发已并入正式调查体系，请通过 /api/investigations 发起调查；历史分析结果仍可只读查看。',
-      });
-    },
-  });
-
-  // 查询 AI 分析结果
-  fastify.get('/api/logs/analysis/:analysisId', {
-    preHandler: [verifyToken, requirePermission('log:view')],
-    handler: async (request, reply) => {
-      try {
-        const { analysisId } = request.params as any;
-        const analysis = await aiAnalysisDatabaseService.getAnalysisById(Number(analysisId));
-        if (!analysis) {
-          return reply.code(404).send({ error: '分析记录不存在' });
-        }
-        if (analysis.instance_id && !hasInstanceAccess((request as any).user, Number(analysis.instance_id), 'read-only')) {
-          return reply.code(404).send({ error: '分析记录不存在' });
-        }
-        return reply.send(analysis);
-      } catch (error: any) {
-        reply.code(500).send({ error: error.message });
-      }
-    }
-  });
-
   // ========== 实例表结构直接查询（已退役：数据库直连仅在 AI 调查中提供）==========
 
   fastify.get('/api/database/instances/:id/tables', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
@@ -4026,90 +3578,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
 
   fastify.get('/api/database/instances/:id/tables/:tableName/indexes', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
     return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-  });
-
-  // ========== 表结构管理 API ==========
-
-  // 触发快照采集（持续 schema_snapshots 采集与历史 diff 写入已退役，按需使用实时表结构接口）
-  fastify.post('/api/schema/collect/:instanceId', {
-    preHandler: [verifyToken, requirePermission('schema:manage'), requireInstanceAccess()],
-    handler: async (_request, reply) => reply.code(410).send({
-      success: false,
-      error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED',
-      message: '持续表结构快照采集已退役，请按需使用实时表结构接口（/api/database/instances/:id/schema-objects）；已有历史快照仍可只读查看。',
-    }),
-  });
-
-  // 获取快照时间列表
-  fastify.get('/api/schema/snapshots/:instanceId', {
-    preHandler: [verifyToken, requirePermission('schema:view'), requireInstanceAccess()],
-    handler: async (request, reply) => {
-      try {
-        const { instanceId } = request.params as any;
-        const times = await schemaDatabaseService.getSnapshotTimes(Number(instanceId));
-        return reply.send(times);
-      } catch {
-        return reply.code(500).send({ error: 'SCHEMA_READ_FAILED' });
-      }
-    }
-  });
-
-  // 获取最新快照详情（所有表列信息）
-  fastify.get('/api/schema/snapshot/:instanceId', {
-    preHandler: [verifyToken, requirePermission('schema:view'), requireInstanceAccess()],
-    handler: async (request, reply) => {
-      try {
-        const { instanceId } = request.params as any;
-        const tableList = await schemaDatabaseService.getTableList(Number(instanceId));
-        return reply.send({ tables: tableList });
-      } catch {
-        return reply.code(500).send({ error: 'SCHEMA_READ_FAILED' });
-      }
-    }
-  });
-
-  // 获取变更检测列表
-  fastify.get('/api/schema/changes/:instanceId', {
-    preHandler: [verifyToken, requirePermission('schema:view'), requireInstanceAccess()],
-    handler: async (request, reply) => {
-      try {
-        const { instanceId } = request.params as any;
-        const result = await schemaService.detectChanges(Number(instanceId));
-        if ('hint' in result) {
-          return reply.send({ changes: [], hint: result.hint });
-        }
-        return reply.send({ changes: result });
-      } catch {
-        return reply.code(500).send({ error: 'SCHEMA_READ_FAILED' });
-      }
-    }
-  });
-
-  // 触发变更检测（POST — 历史表结构 diff 写入已退役）
-  fastify.post('/api/schema/changes/:instanceId', {
-    preHandler: [verifyToken, requirePermission('schema:manage'), requireInstanceAccess()],
-    handler: async (_request, reply) => reply.code(410).send({
-      success: false,
-      error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED',
-      message: '表结构历史快照变更检测触发已退役，请按需使用实时表结构接口；历史快照与已有变更记录仍可只读查看。',
-    }),
-  });
-
-  // 获取表详情
-  fastify.get('/api/schema/table/:instanceId/:tableName', {
-    preHandler: [verifyToken, requirePermission('schema:view'), requireInstanceAccess()],
-    handler: async (request, reply) => {
-      try {
-        const { instanceId, tableName } = request.params as any;
-        const detail = await schemaService.getTableDetail(Number(instanceId), tableName);
-        if ('error' in detail) {
-          return reply.code(404).send({ error: detail.error });
-        }
-        return reply.send(detail);
-      } catch {
-        return reply.code(500).send({ error: 'SCHEMA_READ_FAILED' });
-      }
-    }
   });
 
   registerIndexRoutes(fastify, {
@@ -4136,8 +3604,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   resumeAgentEngine();
   await initializeLeaderConnections(startup);
   await startup.assertOwned();
-  if (process.env.PROMPT_HOT_RELOAD !== 'false') promptManager.startWatch();
-  await startup.assertOwned();
   startSessionCleanup();
   startWorkflowJobCleanup({ assertOwned: () => startup.assertOwned(), signal: startup.signal });
   // 初始化 Agent Engine 并启动 WS 传输层
@@ -4151,12 +3617,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   notificationWorkflowStore = workflowStore;
   const workflowRegistry = new JobRegistry();
   if (!systemComposition) throw new Error('SYSTEM_COMPOSITION_NOT_INITIALIZED');
-  await startup.step(() => analysisDispatchStore.assertSchema());
-  await startup.step(() => analysisDispatchStore.recoverLegacy());
-  await startup.step(() => analysisDispatchStore.recover());
-  registerAnalysisDispatchHandler(workflowRegistry, { store: analysisDispatchStore, engine: getAgentEngine,
-    authorize: authorizeAnalysisRequest, configurationVersion: analysisConfigurationVersion });
-  registerAnalysisRecoveryHandler(workflowRegistry, analysisDispatchStore, job => workflowStore.enqueue(job));
   const enqueueReportSchedule = async (availableAt = new Date()) => {
     await workflowStore.enqueue(createReportScheduleJob(availableAt));
   };
@@ -4181,8 +3641,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   stopWorkflow = async () => await workflowRuntime.shutdown();
   await startup.assertOwned();
   await startup.step(() => enqueueReportSchedule());
-  await startup.assertOwned();
-  await startup.step(() => workflowStore.enqueue(createAnalysisRecoveryJob()));
 
   // Config backups remain a separate workflow.
   await startup.assertOwned();

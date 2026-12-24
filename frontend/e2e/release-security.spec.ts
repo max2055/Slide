@@ -423,31 +423,21 @@ test('approval cancellation and retry respect retired SQL execution boundary and
   }
 });
 
-test('AI analysis result renders malicious structured and Markdown payloads as inert content', async ({ page }) => {
+test('Markdown sanitization renders malicious payloads as inert content', async ({ page }) => {
   await page.goto('/dashboard');
   const result = await page.evaluate(async () => {
     (window as any).__qualificationXss = 0;
-    await import('/src/app/ui/views/ai-analysis-result.ts');
-    const structured = document.createElement('ai-analysis-result') as any;
-    structured.result = {
-      summary: '<img src=x onerror="window.__qualificationXss = 1">',
-      nested: { payload: '<script>window.__qualificationXss = 2</script>' },
-    };
-    document.body.appendChild(structured);
-    await structured.updateComplete;
-    const markdown = document.createElement('ai-analysis-result') as any;
-    markdown.result = { schemaVersion: 1, displayMarkdown: '<img src=x onerror="window.__qualificationXss = 3">' };
-    document.body.appendChild(markdown);
-    await markdown.updateComplete;
+    const { toSanitizedMarkdownHtml } = await import('/src/app/ui/markdown.ts');
+    const host = document.createElement('div');
+    host.innerHTML = toSanitizedMarkdownHtml('<img src=x onerror="window.__qualificationXss = 1">\n<script>window.__qualificationXss = 2</script>\nSafe text');
+    document.body.appendChild(host);
     return {
       xss: (window as any).__qualificationXss,
-      structuredImages: structured.shadowRoot?.querySelectorAll('img').length ?? -1,
-      markdownImages: markdown.shadowRoot?.querySelectorAll('img').length ?? -1,
-      structuredText: structured.shadowRoot?.textContent ?? '',
+      images: host.querySelectorAll('img,script').length,
+      text: host.textContent ?? '',
     };
   });
   expect(result.xss).toBe(0);
-  expect(result.structuredImages).toBe(0);
-  expect(result.markdownImages).toBe(0);
-  expect(result.structuredText).toContain('<img src=x onerror=');
+  expect(result.images).toBe(0);
+  expect(result.text).toContain('Safe text');
 });

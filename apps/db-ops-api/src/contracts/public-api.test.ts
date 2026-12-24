@@ -54,18 +54,6 @@ describe('generated public API contract', () => {
     expect(document.components.schemas.QueueObservation.properties.quality).toBeDefined();
     expect(buildClientTypes()).toContain('export interface QueueObservation');
   });
-  it('documents archived event transition retirement and retains recovery request schema', () => {
-    const document = buildOpenApiDocument() as any;
-    for (const action of ['investigate', 'resolve', 'verify-recovery', 'close']) {
-      const op = document.paths[`/api/alerts/events/{id}/${action}`]?.post;
-      expect(op?.deprecated).toBe(true);
-      expect(op?.responses).not.toHaveProperty('200');
-      expect(op?.responses['409']?.content?.['application/json']?.schema?.properties?.error?.const).toBe('SLIDE_MONITORING_CUTOVER');
-    }
-    expect(document.paths['/api/alerts/events/{id}/verify-recovery'].post.description).toContain('manual');
-    expect(document.paths['/api/alerts/events/{id}/close'].post.description).toContain('confirmation');
-    expect(document.components.schemas.EventRecoveryConfirmationRequest.properties.reason).toMatchObject({ type: 'string', minLength: 1, maxLength: 1024, pattern: '\\S' });
-  });
   it('accepts actual health and adapter capability responses', () => {
     expect(Value.Check(HealthResponseSchema, { status: 'ok', timestamp: new Date().toISOString() })).toBe(true);
     expect(Value.Check(AdapterCapabilitiesResponseSchema, { adapters: listAdapterCapabilities() })).toBe(true);
@@ -105,15 +93,6 @@ describe('generated public API contract', () => {
     const document = buildOpenApiDocument() as any;
     expect(Object.keys(document.paths).sort()).toEqual([
       '/api/adapters/capabilities',
-      '/api/ai/analysis/{id}/evidence',
-      '/api/ai/analysis/{id}/investigation',
-      '/api/alerts/events/investigations',
-      '/api/alerts/events/{id}/close',
-      '/api/alerts/events/{id}/investigate',
-      '/api/alerts/events/{id}/investigation',
-      '/api/alerts/events/{id}/resolve',
-      '/api/alerts/events/{id}/verify-recovery',
-      '/api/alerts/{id}/investigation',
       '/api/cron/jobs/{id}',
       '/api/cron/jobs/{id}/run',
       '/api/cron/jobs/{id}/runs',
@@ -194,19 +173,12 @@ describe('generated public API contract', () => {
       '/api/resources/{kind}/{id}/hertzbeat/metrics',
       '/api/resources/{kind}/{id}/hertzbeat/metrics/query',
       '/api/resources/{type}/{id}/diagnose',
-      '/api/resources/{type}/{id}/diagnose-agent',
       '/api/resources/{type}/{id}/observations',
       '/api/resources/{type}/{id}/overview',
       '/api/servers/{id}/collect-diagnostics',
       '/api/servers/{id}/diagnostics',
       '/api/servers/{id}/instances',
     ]);
-    const eventInvestigation = document.paths['/api/alerts/events/{id}/investigation'].get;
-    const eventInvestigations = document.paths['/api/alerts/events/investigations'].get;
-    expect(eventInvestigation.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/EventInvestigationResponse');
-    expect(eventInvestigations.parameters[0]).toMatchObject({ name: 'ids', explode: false, schema: { minItems: 1, maxItems: 20, uniqueItems: true } });
-    expect(eventInvestigations.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/EventInvestigationsResponse');
-    expect(buildClientTypes()).toContain('export type EventInvestigationsResponse');
     const integrationIncidents = document.paths['/api/monitoring/hertzbeat/integration-incidents'].get;
     expect(integrationIncidents.security).toEqual([{ bearerAuth: [] }]);
     expect(integrationIncidents.responses['200'].content['application/json'].schema.$ref)

@@ -26,10 +26,7 @@ export const UTILITY_TABS = ["health-center", "feedback", "settings"] as const;
 
 export type Tab =
   | "operations-knowledge"
-  | "resource-diagnosis"
   | "agents"
-  | "ai-settings"
-  | "prompt-settings"
   | "agent-sessions"
   | "agent-skills"
   | "agent-tools"
@@ -37,7 +34,6 @@ export type Tab =
   | "chat"
   | "attention"
   | "investigations"
-  | "config"
   | "cron-jobs"
   | "health-center"
   | "feedback"
@@ -51,14 +47,11 @@ export type Tab =
   | "more-monitors"
   | "more-monitor-detail"
   | "alerts"
-  | "schema"
   | "indexes"
   | "reports"
   | "events"
   | "users"
   | "llm-config"
-  | "llm-usage"
-  | "overview"
   | "rbac"
   | "sql-console"
   | "approval"
@@ -69,10 +62,7 @@ export type Tab =
 
 const TAB_PATHS: Record<Tab, string> = {
   "operations-knowledge": "/operations-knowledge",
-  "resource-diagnosis": "/resource-diagnosis",
   agents: "/agents",
-  "ai-settings": "/ai-settings",
-  "prompt-settings": "/prompt-settings",
   "agent-sessions": "/agent-sessions",
   "agent-skills": "/agent-skills",
   "agent-tools": "/agent-tools",
@@ -86,7 +76,6 @@ const TAB_PATHS: Record<Tab, string> = {
   chat: "/chat",
   attention: "/attention",
   investigations: "/workbench",
-  config: "/config",
   "cron-jobs": "/cron-jobs",
   "health-center": "/health",
   feedback: "/feedback",
@@ -95,14 +84,11 @@ const TAB_PATHS: Record<Tab, string> = {
   "instances-db": "/instances-db",
   servers: "/servers",
   alerts: "/alerts",
-  schema: "/schema",
   indexes: "/indexes",
   reports: "/reports",
   events: "/events",
   users: "/users",
   "llm-config": "/llm-config",
-  "llm-usage": "/llm-usage",
-  overview: "/overview",
   "rbac": "/rbac",
   "sql-console": "/sql-console",
   "approval": "/approval",
@@ -135,7 +121,6 @@ export const TAB_REQUIRED_PERMISSIONS: Partial<Record<Tab, string>> = {
   'alerts': 'alert:view',
   'reports': 'report:view',
   'events': 'alert:view',
-  'ai-settings': 'ai:view',
   'agent-sessions': 'ai:view',
   'agent-skills': 'ai:view',
   'agent-tools': 'ai:view',
@@ -149,7 +134,6 @@ export const TAB_REQUIRED_PERMISSIONS: Partial<Record<Tab, string>> = {
   'more-monitors': 'metric:view',
   'more-monitor-detail': 'metric:view',
   'sql-console': 'instance:query',
-  'schema': 'schema:view',
   'approval': 'approval:view',
   'audit-center': 'audit:view',
   'cron-jobs': 'cron:view',
@@ -243,12 +227,8 @@ export function inferBasePathFromPathname(pathname: string): string {
 export function iconForTab(tab: Tab): IconName {
   switch (tab) {
     case "operations-knowledge": return "file-code";
-    case "resource-diagnosis":
-      return "search";
     case "agents":
       return "bot";
-    case "ai-settings":
-      return "sparkles";
     case "agent-sessions":
     case "agent-skills":
     case "agent-tools":
@@ -283,8 +263,6 @@ export function iconForTab(tab: Tab): IconName {
       return "monitor";
     case "alerts":
       return "bell";
-    case "schema":
-      return "layout-grid";
     case "indexes":
       return "search";
     case "reports":
@@ -315,7 +293,7 @@ export function iconForTab(tab: Tab): IconName {
 }
 
 export function titleForTab(tab: Tab) {
-  return t(`tabs.${tab === "config" ? "settings" : tab}`);
+  return t(`tabs.${tab}`);
 }
 
 export function subtitleForTab(tab: Tab) {

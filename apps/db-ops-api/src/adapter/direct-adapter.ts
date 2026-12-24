@@ -70,8 +70,6 @@ import {
 } from '../auth/actor-context.js';
 import { validateChatSendV2 } from './protocol-v2.js';
 import { agentRunService, type AgentRun } from './agent-run-service.js';
-import { completeAnalysisTool } from '../tools/generated/slide-self-mgmt/complete_analysis.js';
-import { normalizeToolResult } from '../tools/types.js';
 import { isActorFacingTool, isDeclarativelyReadOnlyTool } from '../tools/security-catalog.js';
 import {
   ActorConcurrencyLimiter,
@@ -95,28 +93,6 @@ function isPendingReadOnlyBatch(checkpoint: Record<string, unknown>, pending: un
       && call.function?.name === tool.name && call.function.arguments === tool.arguments
       && isActorFacingTool(tool.name) && isDeclarativelyReadOnlyTool(tool.name);
   });
-}
-
-function analysisCompletionTools(analysisId?: number, completion?: InvokeOptions['completeAnalysis']): ToolRegistry {
-  const tools = new ToolRegistry();
-  if (!Number.isSafeInteger(analysisId) || Number(analysisId) <= 0) return tools;
-  tools.register({
-    name: completeAnalysisTool.name,
-    description: completeAnalysisTool.description,
-    parameters: completeAnalysisTool.parameters as ToolSchema['parameters'],
-    readOnly: false,
-    concurrencySafe: false,
-    exclusive: false,
-    scope: completeAnalysisTool.scope,
-    execute: async (args: Record<string, unknown>) => {
-      if (Number(args.analysisId) !== analysisId) {
-        return normalizeToolResult({ success: false, errorCode: 'ANALYSIS_BINDING_MISMATCH', error: 'Analysis target denied' }, completeAnalysisTool.name);
-      }
-      const result = completion ? await completion(args.envelope) : await completeAnalysisTool.handler({ ...args, analysisId });
-      return normalizeToolResult({ ...result, ...(!result.success ? { errorCode: result.error } : {}) }, completeAnalysisTool.name);
-    },
-  });
-  return tools;
 }
 
 // ── Helper: maps Hook tool events to ChatEvent ──
@@ -2004,9 +1980,8 @@ export class DirectAdapter implements IAgentEngine {
       const runner = this.providerForPurpose || options?.beforeProviderRequest ? new AgentRunner(guardedChatProvider(provider)) : this.runner;
       const result = await runner.run({
         initialMessages: messages,
-        // A generic background invoke receives no tools. Analysis runs receive
-        // one completion tool bound to the operator-created analysis record.
-        tools: analysisCompletionTools(options?.analysisId, options?.completeAnalysis),
+        // Generic background invokes receive no tools.
+        tools: new ToolRegistry(),
         model: provider.getDefaultModel(),
         ...runtimeSpec(policy),
         onRuntimeEvent: recordRuntimeEvent,
@@ -2041,7 +2016,7 @@ ${result.finalContent || ''}`
       const isCompletedOneShotBackground = result.stopReason === 'completed'
         && !session.metadata.runtime_checkpoint
         && !(this.sessionSubscribers.get(sessionKey)?.size)
-        && (options?.analysisId !== undefined || options?.purpose === 'sql_audit' || options?.purpose === 'sql_approval' || options?.purpose === 'topsql_analysis' || options?.purpose === 'alert_rca' || options?.purpose === 'fault_diagnosis' || options?.purpose === 'resource_diagnosis');
+        && (options?.purpose === 'sql_audit' || options?.purpose === 'sql_approval' || options?.purpose === 'topsql_analysis' || options?.purpose === 'alert_rca' || options?.purpose === 'fault_diagnosis' || options?.purpose === 'resource_diagnosis');
       if (isCompletedOneShotBackground && typeof this.sessionManager.deleteSession === 'function') {
         await this.sessionManager.deleteSession(sessionKey);
       } else {

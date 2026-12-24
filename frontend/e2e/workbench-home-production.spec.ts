@@ -946,20 +946,6 @@ test('review #1176 regressions: offline fail-closed, scope drift guard, 503 draf
   await expect(page.locator('.investigation-detail-title')).toBeVisible();
   expect(runStarts).toBe(0);
 
-  // 6. Scenario E (P1-3): /resource-diagnosis -> 开始只读诊断 passes real parseEntryContext and saves draft
-  draftMode = 'fresh';
-  await page.goto('/resource-diagnosis?resourceType=instance&resourceId=7');
-  await expect(page.locator('resource-diagnosis-page')).toBeVisible();
-  await page.locator('resource-diagnosis-page').getByRole('button', { name: '开始只读诊断', exact: true }).click();
-  await expect(page).toHaveURL(/\/workbench\?entry=/);
-  const diagEntry = page.locator('investigation-entry');
-  await expect(diagEntry).toContainText('mysql-prod-1');
-  await expect(diagEntry.getByRole('link', { name: '返回来源', exact: true })).toHaveAttribute('href', /\/resource-diagnosis\?/);
-  await expect(diagEntry.getByRole('button', { name: '保存并开始分析', exact: true })).toBeEnabled();
-  await diagEntry.getByRole('button', { name: '仅保存草案（不调模型）', exact: true }).click();
-  await expect(page).toHaveURL(new RegExp(`investigation=${DIAG_DRAFT_ID}`));
-  await expect(page.locator('.investigation-detail-title')).toBeVisible();
-
   expect(tracker.legacyCalls).toEqual([]);
   expect(pageErrors).toEqual([]);
 });

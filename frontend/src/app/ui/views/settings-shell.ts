@@ -20,16 +20,13 @@ import "./investigation-profiles.ts";
 import "./investigation-governance.ts";
 import "./llm-config.ts";
 import "./feishu-notification-settings.ts";
-import "./ai-settings.ts";
 import "./hertzbeat-settings.ts";
 import "./runtime-settings.ts";
 import "./agent-sessions.ts";
-import "./legacy-runtime-logs.ts";
 import "./agent-skills.ts";
 import "./agent-tools.ts";
 import "./agent-security-policy.ts";
 import "./agent-sandbox-status.ts";
-import "./prompt-settings.ts";
 import "./scoring-settings.ts";
 import "./session-settings.ts";
 import "./branding-settings.ts";
@@ -440,14 +437,11 @@ export class SettingsShell extends LitElement {
       case "source": return html`<source-settings></source-settings>`;
       case "branding": return html`<branding-settings></branding-settings>`;
       case "notifications": return html`<feishu-notification-settings></feishu-notification-settings>`;
-      case "analysis": return this.activeView === "scoring"
-        ? html`<scoring-settings-page></scoring-settings-page>`
-        : html`<ai-settings-page></ai-settings-page>`;
+      case "analysis": return html`<scoring-settings-page></scoring-settings-page>`;
       case "hertzbeat": return html`<hertzbeat-settings-page .permissions=${this.permissions}></hertzbeat-settings-page>`;
       case "models": return html`<llm-config-page .activeTab=${this.activeView}>
         ${this.renderContentTabs(settingsItemById("models"))}
       </llm-config-page>`;
-      case "prompts": return html`<prompt-settings-page .permissions=${this.permissions}></prompt-settings-page>`;
       case "profiles": return html`<investigation-profiles-page></investigation-profiles-page>`;
       case "policies":
       case "budget":

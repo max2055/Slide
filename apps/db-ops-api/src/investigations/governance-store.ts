@@ -2,7 +2,14 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { ActorContextService, ActorAuthenticationError, type ActorContext } from '../auth/actor-context.js';
 import { isValidInvestigationServiceIdentity } from '../auth/investigation-service-identity.js';
 import { hasPermission } from '../auth/require-permission.js';
-import { DEFAULT_CONFIG } from '../ai-analysis-config-service.js';
+
+const DEFAULT_CONFIG = {
+  enabled: true,
+  severityLevels: ['critical', 'error', 'warning'] as string[],
+  timeWindowStart: '00:00',
+  timeWindowEnd: '23:59',
+  instanceWhitelist: [] as number[],
+};
 import { freezeInvestigationCaller } from './authorization.js';
 import {
   MysqlInvestigationBudgetLedger, AUTOMATIC_ALERT_RESERVE_TOKENS, domainPolicyMatches, parseStoredDomainPolicy,

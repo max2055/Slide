@@ -12,7 +12,7 @@ Perform interactive root cause analysis for infrastructure and database alerts u
 
 1. Call `list_active_alerts` (with optional `severity`, `since`, `limit`) to inspect firing HertzBeat alerts and identify the affected resource and trigger time.
 2. Call `list_resources` or `get_instance_summary` to confirm the affected resource identity (`resourceType`, `resourceId`) and basic metadata.
-3. Call `get_evidence_bundle` or `diagnose_resource` (and `get_resource_relations` if cross-resource impact is suspected) to inspect structured evidence, correlated events, and explicit data gaps.
+3. Call `diagnose_resource` or `get_resource_observations` (and `get_resource_relations` if cross-resource impact is suspected) to inspect structured evidence, correlated events, and explicit data gaps.
 4. Call `query_metrics` with `mode='discover'` first to discover the actual HertzBeat metric IDs available for the affected resource, then query snapshots and trends with `query_metrics` (`mode='realtime'` and `mode='history'`, using discovered `metric_ids` or core defaults) or `get_resource_observations`.
 5. For authorized database contention or session investigations, optionally use `read_mysql_activity`, `read_postgres_activity`, or Oracle ASH/AWR tools.
 

@@ -28,41 +28,11 @@ async function login(page: Page, permissions = manager.permissions) {
     localStorage.setItem('slide.control.settings.v1:default', JSON.stringify({ locale: 'zh-CN', themeMode: 'light' }));
   }, { token: env.token(manager), permissions });
 }
-const notice = (page: Page) => page.locator('[data-legacy-route]');
 const usage = (page: Page) => page.locator('investigation-governance-page');
-
-for (const route of ['config', 'llm-usage']) {
-  test(`direct /${route}, refresh, keyboard and back/forward preserve a usable page`, async ({ page }, info) => {
-    await login(page);
-    await page.goto(`${env.url}/${route}?bookmark=old`);
-    await expect(notice(page)).toContainText('已停用');
-    await page.reload();
-    await expect(notice(page)).toBeVisible();
-    const link = notice(page).getByRole('link');
-    await link.focus();
-    await expect(link).toBeFocused();
-    await page.keyboard.press('Enter');
-    await expect(page.locator('settings-shell')).toBeVisible();
-    await expect(page).toHaveURL(route === 'config' ? /\/settings\/platform\/branding/ : /\/settings\/ai\/usage/);
-    await page.goBack();
-    await expect(notice(page)).toContainText('已停用');
-    await expect(page).toHaveURL(new RegExp(`/${route}\\?bookmark=old$`));
-    await page.goForward();
-    await expect(page.locator('settings-shell')).toBeVisible();
-    await page.goBack();
-    await page.screenshot({ path: info.outputPath(`${route}-desktop.png`), fullPage: true, animations: 'disabled' });
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.evaluate(() => { document.documentElement.dataset.themeMode = 'dark'; document.documentElement.dataset.theme = 'claw-dark'; });
-    await expect(notice(page)).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await page.screenshot({ path: info.outputPath(`${route}-mobile-dark.png`), fullPage: true, animations: 'disabled' });
-  });
-}
 
 test('usage destination: real empty/data/unknown/failure, controlled loading, live SQL denial', async ({ page }, info) => {
   await login(page);
-  await page.goto(`${env.url}/llm-usage`);
-  await notice(page).getByRole('link').click();
+  await page.goto(`${env.url}/settings/ai/usage`);
   await expect(usage(page)).toContainText('暂无持久用量');
   await page.screenshot({ path: info.outputPath('usage-real-empty.png'), fullPage: true, animations: 'disabled' });
 
@@ -109,8 +79,7 @@ test('usage destination: real empty/data/unknown/failure, controlled loading, li
   // Startup fetches live permissions when no cache exists. The preceding 403
   // verifies server enforcement even while the old caller cache still grants access.
   await page.addInitScript(() => localStorage.removeItem('permissions'));
-  await page.goto(`${env.url}/llm-usage`);
-  await expect(notice(page)).toContainText('当前账号无权访问调查 Token 用量');
-  await expect(notice(page).getByRole('link')).toHaveCount(0);
+  await page.goto(`${env.url}/settings/ai/usage`);
+  await expect(page.locator('settings-shell app-empty-state[title="无权访问"]')).toBeVisible();
   await page.screenshot({ path: info.outputPath('usage-real-denied.png'), fullPage: true, animations: 'disabled' });
 });

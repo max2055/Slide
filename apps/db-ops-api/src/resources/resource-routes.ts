@@ -1,12 +1,9 @@
 import { ActorAuthenticationError } from '../auth/actor-context.js';
-import { hasPermission } from '../auth/require-permission.js';
 import { PolicyError } from './policy-primitives.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import type { ResourceOverviewMonitoringReader } from '../monitoring/hertzbeat/monitoring-summary.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { resourceDiagnosticService, type ResourceDiagnosticService } from './resource-diagnostic-service.js';
-import { resourceAgentDiagnosisService, type ResourceAgentDiagnosisService } from './resource-agent-diagnosis-service.js';
-import { canReadResource } from './resource-service.js';
 import type { ResourceRef, ResourceType } from './types.js';
 
 const RESOURCE_TYPES = new Set<ResourceType>(['instance', 'server', 'network_device']);
@@ -23,12 +20,6 @@ function actor(request: any): ActorContext {
   return request.user as ActorContext;
 }
 
-function hasAiPermission(actor: ActorContext, permission: 'ai:view' | 'ai:manage'): boolean {
-  // Keep the administrator fallback consistent with requirePermission.
-  return actor.username.toLowerCase() === 'admin' || actor.roles.includes('admin')
-    || hasPermission(new Set(actor.permissions), permission);
-}
-
 function errorStatus(error: unknown): number {
   if (error instanceof ActorAuthenticationError) return 401;
   if (error instanceof PolicyError) return error.status;
@@ -43,7 +34,6 @@ export async function registerResourceRoutes(
   fastify: FastifyInstance,
   verifyToken: preHandlerHookHandler,
   service: ResourceDiagnosticService = resourceDiagnosticService,
-  agentDiagnosis: ResourceAgentDiagnosisService = resourceAgentDiagnosisService,
   readMonitoring?: ResourceOverviewMonitoringReader,
 ): Promise<void> {
   const preHandler = [verifyToken];
@@ -107,34 +97,5 @@ export async function registerResourceRoutes(
     } catch (error) {
       return reply.code(errorStatus(error)).send({ error: error instanceof Error ? error.message : 'RESOURCE_DIAGNOSIS_FAILED' });
     }
-  });
-
-  fastify.get('/api/resources/:type/:id/analyses/:analysisId', { preHandler }, async (request, reply) => {
-    const params = request.params as Record<string, unknown>;
-    const ref = parseRef(params);
-    const analysisId = typeof params.analysisId === 'string' && /^[1-9]\d*$/.test(params.analysisId) ? Number(params.analysisId) : NaN;
-    if (!ref || !Number.isSafeInteger(analysisId)) return reply.code(400).send({ error: 'ANALYSIS_ID_INVALID' });
-    const currentActor = actor(request);
-    if (!hasAiPermission(currentActor, 'ai:view')) return reply.code(403).send({ error: 'AI_RESULT_FORBIDDEN' });
-    try { return reply.send(await agentDiagnosis.result(currentActor, ref, analysisId)); }
-    catch (error) { return reply.code(errorStatus(error)).send({ error: errorStatus(error) === 500 ? 'ANALYSIS_READ_FAILED' : (error as Error).message }); }
-  });
-
-  // 旧版跨资源 AI 诊断写路径已并入正式调查体系，禁止继续向 ai_analysis 写入新记录；
-  // 历史分析结果仍通过上方 GET /api/resources/:type/:id/analyses/:analysisId 只读查看。
-  fastify.post('/api/resources/:type/:id/diagnose-agent', { preHandler }, async (request, reply) => {
-    const ref = parseRef(request.params as Record<string, unknown>);
-    if (!ref) return reply.code(400).send({ error: 'RESOURCE_REF_INVALID' });
-    const currentActor = actor(request);
-    if (!hasAiPermission(currentActor, 'ai:manage')) {
-      return reply.code(403).send({ error: 'AI_DIAGNOSIS_FORBIDDEN' });
-    }
-    if (!canReadResource(currentActor, ref)) {
-      return reply.code(403).send({ error: 'RESOURCE_FORBIDDEN' });
-    }
-    return reply.code(410).send({
-      error: 'LEGACY_AI_ANALYSIS_RETIRED',
-      message: '旧版资源 AI 诊断写入口已并入正式调查体系，请通过 /workbench 或 /api/investigations 发起只读调查。',
-    });
   });
 }

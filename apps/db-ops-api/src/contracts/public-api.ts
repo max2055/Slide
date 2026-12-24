@@ -7,7 +7,6 @@ import { InvestigationSchemas } from '../investigations/contracts.js';
 import { InvestigationProfileSchemas } from '../investigations/profile-contracts.js';
 import { InvestigationGovernanceSchemas } from '../investigations/governance-contracts.js';
 import { InvestigationObservationSchemas } from '../investigations/observation-contracts.js';
-import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.js';
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
 
 import {
@@ -371,17 +370,6 @@ export const ResourceMetricsSummaryResponseSchema = Type.Object({
     network_device: Type.Object({ metrics: Type.Record(Type.String(), ResourceMetricAggregateSchema) }, { additionalProperties: false }),
   }, { additionalProperties: false }),
 }, { $id: 'ResourceMetricsSummaryResponse', additionalProperties: false });
-export const AnalysisEvidenceSnapshotSchema = Type.Object({
-  schemaVersion: Type.Literal(1), id: Type.String(), hash: Type.String(), collectedAt: Type.String(),
-  subject: Type.Object({ type: Type.Union([Type.Literal('instance'), Type.Literal('server'), Type.Literal('network_device')]), id: Type.Integer({ minimum: 1 }) }),
-  authorizationVersion: Type.String(), data: Type.Unknown(),
-  gaps: Type.Array(Type.Object({ code: Type.String(), scope: Type.Optional(Type.String()) })),
-}, { $id: 'AnalysisEvidenceSnapshot', additionalProperties: false });
-export const ResourceAgentDiagnosisResponseSchema = Type.Object({
-  success: Type.Boolean(), analysisId: Type.Optional(Type.Integer({ minimum: 1 })),
-  status: Type.Optional(Type.Union([Type.Literal('queued'), Type.Literal('cached'), Type.Literal('unknown')])),
-  error: Type.Optional(Type.String()),
-}, { $id: 'ResourceAgentDiagnosisResponse', additionalProperties: false });
 
 const AdapterCapabilitiesSchema = Type.Partial(Type.Object({
   connect: CapabilityStateSchema,
@@ -748,14 +736,9 @@ export const PublicApiSchemas = {
   ...InvestigationHttpSchemas,
   ...InvestigationFeedbackSchemas,
   ...InvestigationWorkflowSchemas,
-  ...InvestigationBridgeSchemas,
   ...SystemHttpSchemas,
   QueueObservation: QueueObservationSchema,
   PlatformObservations: PlatformObservationsSchema,
-  EventResolveRequest: Type.Object({ resolution_notes: Type.String() }, { $id: 'EventResolveRequest', additionalProperties: false }),
-  EventRecoveryConfirmationRequest: Type.Object({ reason: Type.String({ minLength: 1, maxLength: 1024, pattern: '\\S', description: 'Manual inspection basis/result/reason; trimmed before storage. No automatic metric verification.' }) }, { $id: 'EventRecoveryConfirmationRequest', additionalProperties: false }),
-  EventTransitionResult: Type.Object({ success: Type.Boolean(), error: Type.Optional(Type.String()) }, { $id: 'EventTransitionResult', additionalProperties: false }),
-  AnalysisEvidenceSnapshot: AnalysisEvidenceSnapshotSchema,
   CronRunAccepted: Type.Object({
     runId: Type.String(), jobId: Type.Integer(), status: Type.Union(['queued','running','success','partial','failed','unknown','cancelled'].map(value => Type.Literal(value))), message: Type.String(),
   }, { $id: 'CronRunAccepted', additionalProperties: false }),
@@ -845,7 +828,6 @@ export const PublicApiSchemas = {
   ResourceSingleOverviewResponse: ResourceSingleOverviewResponseSchema,
   ResourceMetricAggregate: ResourceMetricAggregateSchema,
   ResourceMetricsSummaryResponse: ResourceMetricsSummaryResponseSchema,
-  ResourceAgentDiagnosisResponse: ResourceAgentDiagnosisResponseSchema,
   DatabaseInstance: DatabaseInstanceSchema,
   DatabaseInstancesResponse: DatabaseInstancesResponseSchema,
   InstanceRemovalResponse: InstanceRemovalResponseSchema,
@@ -907,7 +889,6 @@ export type ResourceOverviewResponse = Static<typeof ResourceOverviewResponseSch
 export type ResourceSingleOverviewResponse = Static<typeof ResourceSingleOverviewResponseSchema>;
 export type ResourceMetricAggregate = Static<typeof ResourceMetricAggregateSchema>;
 export type ResourceMetricsSummaryResponse = Static<typeof ResourceMetricsSummaryResponseSchema>;
-export type ResourceAgentDiagnosisResponse = Static<typeof ResourceAgentDiagnosisResponseSchema>;
 export type DatabaseInstance = Static<typeof DatabaseInstanceSchema>;
 export type InstanceHostRole = Static<typeof InstanceHostRoleSchema>;
 export type InstanceHostMapping = Static<typeof InstanceHostMappingSchema>;

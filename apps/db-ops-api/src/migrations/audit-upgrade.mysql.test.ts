@@ -7,9 +7,7 @@ import mysql from 'mysql2/promise';
 import { describe, expect, it, vi } from 'vitest';
 import { loadMigrations, MigrationRunner } from './runner.js';
 import { dbConnection } from '../db-connection.js';
-import { aiAnalysisDatabaseService } from '../ai-analysis-database-service.js';
 import { reportDatabaseService } from '../report-database-service.js';
-import { AnalysisDispatchStore } from '../analysis/analysis-dispatch-store.js';
 import { CronRunStore } from '../cron/cron-run-store.js';
 
 // Only run inside run-environment.sh's own disposable container. No .env loading.
@@ -63,18 +61,13 @@ describe.skipIf(!container)('W14 audited baseline upgrade and snapshot rollback'
       expect(upgradedLedger).toHaveLength(migrations.length);
       expect(upgradedLedger.filter(row => row.migration_id >= '105_').every(row => row.status === 'completed')).toBe(true);
       restorePool = vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool).mockRestore;
-      const analysis = new AnalysisDispatchStore(() => pool!);
-      await analysis.assertSchema();
       // Migration never invents paid execution provenance or durable ownership.
-      expect(await aiAnalysisDatabaseService.getAnalysisById(42)).toMatchObject({ status: 'completed', result: { summary: 'old completed result' } });
+      const rows = async (sql: string) => (await pool!.query<mysql.RowDataPacket[]>(sql))[0];
+      expect((await rows('SELECT id,status,result FROM ai_analysis WHERE id=42'))[0]).toMatchObject({ status: 'completed', result: { summary: 'old completed result' } });
       const report = await reportDatabaseService.getReportById(42);
       expect(report).toMatchObject({ status: 'completed', content: 'old report content', data: { old: true } });
-      await analysis.recoverLegacy(); await analysis.recoverLegacy();
       await new CronRunStore().recover(); await new CronRunStore().recover();
-      expect(await aiAnalysisDatabaseService.getAnalysisById(43)).toMatchObject({ status: 'unknown', result: { summary: 'old uncertain result' } });
-      expect(await aiAnalysisDatabaseService.getAnalysisById(44)).toMatchObject({ status: 'unknown', result: null });
       expect(await reportDatabaseService.getReportById(42)).toEqual(report);
-      const rows = async (sql: string) => (await pool!.query<mysql.RowDataPacket[]>(sql))[0];
       expect((await rows('SELECT enabled,identity_status,owner_user_id FROM cron_jobs WHERE id=4242'))[0]).toMatchObject({ enabled: 0, identity_status: 'owner-required', owner_user_id: null });
       expect((await rows('SELECT status,run_id,result_summary FROM cron_job_logs WHERE job_id=4242'))[0]).toMatchObject({ status: 'success', run_id: null, result_summary: 'old runner ended' });
       expect(await rows('SELECT state,report_id,workflow_job_id,staged_report_id FROM report_schedule_occurrences ORDER BY occurrence_at')).toEqual([

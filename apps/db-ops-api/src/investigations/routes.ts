@@ -9,7 +9,6 @@ import { InvestigationSessionBridge } from './session-bridge.js';
 import { resolveInvestigationProfile } from './profiles.js';
 import { InvestigationStoreError, type InvestigationAcceptance, type InvestigationList } from './store.js';
 import { InvestigationCreateRequestSchema, InvestigationRequestSchema, InvestigationPatchRequestSchema } from './http-contracts.js';
-import { LegacyAnalysisBridge } from './legacy-analysis-bridge.js';
 import { automaticSourceEventIds } from './automatic-source-events.js';
 import { purgeExpiredHertzBeatSnapshotSamples, readHertzBeatInvestigationSource } from '../monitoring/hertzbeat/events-investigations.js';
 
@@ -108,8 +107,7 @@ export function buildLastRequestReconciliation(
  * executor registration, Run state owner, or secondary enqueue path. */
 export async function registerInvestigationRoutes(app: FastifyInstance, verifyToken: preHandlerHookHandler,
   bridge = new InvestigationSessionBridge(() => dbConnection.getPool()),
-  observation = bridge.observationServices(),
-  legacy = new LegacyAnalysisBridge(() => dbConnection.getPool(), undefined, bridge)): Promise<void> {
+  observation = bridge.observationServices()): Promise<void> {
   await registerInvestigationEntryRoutes(app, verifyToken, bridge);
   // Read expiry is immediate; unattended SQL purge is bounded and independently
   // removes raw bodies while preserving all historical metadata/hash bindings.
@@ -213,7 +211,6 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
       ? snapshot.runs.find(run => run.requestId === record.activeRequestId)
       : snapshot.runs.at(-1);
     const canOperate = await workflow.canOperate(actor, id);
-    const legacyAnalysis = await legacy.read(actor, id);
     const sourceEventIds = await automaticSourceEventIds(actor, record);
     let lastRequestReconciliation: LastRequestReconciliation | null = null;
     const targetRequestId = record.activeRequestId ?? run?.requestId ?? null;
@@ -240,7 +237,7 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
     const latestRetest = typeof workflow.latestRetest === 'function'
       ? await workflow.latestRetest(actor, id, record.scopeVersion)
       : null;
-    return { ...record, canOperate, legacyAnalysis, ...(sourceEventIds.length ? { sourceEventIds } : {}),
+    return { ...record, canOperate, ...(sourceEventIds.length ? { sourceEventIds } : {}),
       ...(hertzBeatSource ? { hertzBeatSource } : {}),
       ...(latestRetest ? { latestRetest } : {}),
       ...(lastRequestReconciliation ? { lastRequestReconciliation } : {}),
@@ -268,12 +265,10 @@ export async function registerInvestigationRoutes(app: FastifyInstance, verifyTo
     return observation.results.list(actor, uuid((request.params as { id: string }).id), query.before === undefined ? undefined : Number(query.before), query.limit === undefined ? 20 : Number(query.limit));
   });
   route('PATCH', '/api/investigations/:id', async (request, _reply, actor) => {
-    if (await legacy.read(actor, uuid((request.params as { id: string }).id))) throw new InvestigationStoreError('INVESTIGATION_OPERATION_FORBIDDEN');
     if (!Value.Check(InvestigationPatchRequestSchema, request.body)) throw invalid();
     return bridge.storeFor(actor).patch(principal(actor), uuid((request.params as { id: string }).id), request.body);
   });
   route('POST', '/api/investigations/:id/runs', async (request, reply, actor) => {
-    if (await legacy.read(actor, uuid((request.params as { id: string }).id))) throw new InvestigationStoreError('INVESTIGATION_OPERATION_FORBIDDEN');
     const idempotencyKey = key(request);
     if (!Value.Check(InvestigationRequestSchema, request.body)) throw invalid();
     return reply.code(202).send(accepted(await bridge.admit(actor, { ...request.body, idempotencyKey,

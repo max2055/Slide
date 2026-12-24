@@ -194,15 +194,12 @@ describe('agent tool security catalog', () => {
         network: 'internal', credentials: 'none',
       });
     }
-    expect(getToolSecurityDefinition('record_evidence_decision')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'none',
-      permissions: [], requiredInstanceLevel: 'read-only',
-      approval: 'never', network: 'none', credentials: 'none',
-    });
   });
 
-  it('keeps completion internal and retires legacy subagent delegation tools', () => {
-    expect(getToolSecurityDefinition('slide_complete_analysis')?.audience).toBe('internal');
+  it('keeps completion internal and retires legacy subagent delegation and evidence tools', () => {
+    expect(getToolSecurityDefinition('slide_complete_cron')?.audience).toBe('internal');
+    expect(getToolSecurityDefinition('slide_complete_analysis')).toBeUndefined();
+    expect(getToolSecurityDefinition('record_evidence_decision')).toBeUndefined();
     expect(getToolSecurityDefinition('spawn_subagent')).toBeUndefined();
     expect(getToolSecurityDefinition('access_subagent')).toBeUndefined();
   });

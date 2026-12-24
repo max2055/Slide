@@ -5,7 +5,6 @@ import { ActorContextService } from '../auth/actor-context.js';
 import { createVerifyToken } from '../auth-middleware.js';
 import { InvestigationAuthorization } from './authorization.js';
 import { InvestigationSessionBridge, investigationBudgetConfiguration } from './session-bridge.js';
-import { LegacyAnalysisBridge } from './legacy-analysis-bridge.js';
 import { registerInvestigationRoutes } from './routes.js';
 import { taskExecutionConfiguration } from './execution-allocation.js';
 import { InvestigationExecutor } from './executor.js';
@@ -26,7 +25,7 @@ process.once('message', async (input: any) => {
     if(input.taskExecution) taskExecutionConfiguration(input.taskExecution,input.domain,budget.policy);
     const bridge=new InvestigationSessionBridge(()=>pool!,authorization,budget);
     app=Fastify();
-    await registerInvestigationRoutes(app,createVerifyToken(input.secret,contexts),bridge,bridge.observationServices(),new LegacyAnalysisBridge(()=>pool!,authorization,bridge));
+    await registerInvestigationRoutes(app,createVerifyToken(input.secret,contexts),bridge,bridge.observationServices());
     const url=await app.listen({host:'127.0.0.1',port:0});
     let sends=0,handlers=0;
     const executor=new InvestigationExecutor({pool:()=>pool!,authorization,budget,runtimeContext:{contextWindowTokens:16000,maxTokens:4096},

@@ -51,7 +51,7 @@ async function waitFor(work: () => Promise<boolean>, seconds = 30) {
 }
 
 try {
-  env = await startInvestigationServer({ databaseAlertPilot: true, systemPilot: true });
+  env = await startInvestigationServer({ systemPilot: true });
   const [database] = await env.pool.query('SELECT DATABASE() AS name, VERSION() AS version');
   assert.match(database[0].name, /^t06_workspace_\d+_[a-f0-9]+$/);
   report.environment.mysqlVersion = database[0].version;
@@ -96,50 +96,6 @@ try {
     const reservations = await count('SELECT COUNT(*) AS n FROM investigation_budget_ledger WHERE request_id=?', [receipt.requestId]);
     assert.equal(requests, 1); assert.equal(runs, 1); assert.equal(reservations, 1);
     return { original, receipt, duplicates, concurrency: 8, requests, runs, reservations, delivery: stats(timings) };
-  });
-
-  await check('cohort and old/new flags: accepted owner survives rollback, new alert suppressed', async () => {
-    const ids: number[] = [];
-    for (const metric of ['t12_cohort', 't12_outside']) {
-      const [row] = await env!.pool.query("INSERT INTO alerts(instance_id,target_type,alert_type,level,title,message,metric_name) VALUES(101,'instance','performance','critical',?,'frozen readonly CPU',?)", [metric, metric]);
-      ids.push(row.insertId);
-    }
-    const admitted: any = await env!.rca.analyzeAlert(ids[0], 'auto');
-    assert(admitted.investigationId);
-    env!.bridgeFlags.opsAuto = false; env!.bridgeFlags.manual = false;
-    const repeated: any = await env!.rca.analyzeAlert(ids[0], 'auto');
-    assert.equal(repeated.investigationId, admitted.investigationId);
-    assert.equal(await count('SELECT COUNT(*) AS n FROM ai_analysis WHERE related_id=?', [ids[0]]), 0);
-    await waitFor(async () => await count('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [admitted.investigationId]) === 1);
-    // Flag off is confirmed at the bridge port, without invoking the legacy model lane.
-    const [outside] = await env!.pool.query('SELECT * FROM alerts WHERE id=?', [ids[1]]);
-    const providerCallsBefore = env!.counts().providerCalls;
-    let legacyAdmissions = 0;
-    const bridgeResult = await env!.alertBridge.dispatch(outside[0], 'auto', undefined, async c => {
-      legacyAdmissions++;
-      const [row]: any = await c.query("INSERT INTO ai_analysis(analysis_type,target_type,instance_id,related_id,trigger_type,status) VALUES('alert_rca','instance',101,?,'auto','pending')", [ids[1]]);
-      return { success: true, analysisId: row.insertId, status: 'pending' };
-    });
-    // Disabling automatic analysis suppresses the alert; it never falls back
-    // to the legacy automatic lane. Both lanes and paid providers stay at 0.
-    assert.equal(bridgeResult.success, false);
-    assert.equal(bridgeResult.status, 'suppressed');
-    assert.equal(bridgeResult.error, 'AUTO_ANALYSIS_LANE_DISABLED');
-    assert.equal(bridgeResult.analysisId, undefined);
-    assert.equal(legacyAdmissions, 0);
-    assert.equal(await count('SELECT COUNT(*) AS n FROM ai_analysis WHERE related_id=?', [ids[1]]), 0);
-    assert.equal(await count('SELECT COUNT(*) AS n FROM investigation_alert_owners WHERE alert_id=?', [ids[1]]), 0);
-    const outsidePaidRequests = env!.counts().providerCalls - providerCallsBefore;
-    assert.equal(outsidePaidRequests, 0);
-    env!.bridgeFlags.opsAuto = true; env!.bridgeFlags.manual = true;
-    const restored: any = await env!.rca.analyzeAlert(ids[0], 'auto');
-    assert.equal(restored.investigationId, admitted.investigationId);
-    await waitFor(async () => await count('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?', [admitted.investigationId]) === 1);
-    const paidOwnerCount = await count('SELECT COUNT(*) AS n FROM investigation_alert_owners WHERE alert_id=?', [ids[0]]);
-    assert.equal(paidOwnerCount, 1);
-    return { cohort: [101], flagHistory: ['true', 'false', 'true'], investigationId: admitted.investigationId,
-      paidOwnerCount, legacyAdmissions, outsidePaidRequests, outsideLegacyAnalysis: 0,
-      suppression: { status: bridgeResult.status, error: bridgeResult.error, analysisId: bridgeResult.analysisId } };
   });
 
   await check('bounded evidence retention preserves hashes and results', async () => {

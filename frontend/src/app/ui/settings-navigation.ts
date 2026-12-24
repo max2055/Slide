@@ -33,7 +33,6 @@ export type SettingsPageId =
   | "policies"
   | "budget"
   | "usage"
-  | "prompts"
   | "sessions"
   | "runtime"
   | "capabilities"
@@ -57,13 +56,10 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     items: [
       {
         id: "analysis",
-        label: "分析策略",
+        label: "评分权重",
         path: "/settings/monitoring/analysis",
         icon: "bar-chart",
-        views: [
-          { id: "automatic", label: "自动分析", requiredPermission: "ai:view" },
-          { id: "scoring", label: "评分权重", requiredPermission: "scoring:view" },
-        ],
+        requiredPermission: "scoring:view",
       },
       {
         id: "hertzbeat",
@@ -85,7 +81,6 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
           { id: "scenes", label: "场景分配", requiredPermission: "llm:view" },
         ],
       },
-      { id: "prompts", label: "提示词管理", path: "/settings/ai/prompts", icon: "book", requiredPermission: "ai:view" },
       { id: "profiles", label: "调查 Profiles", path: "/settings/ai/profiles", icon: "bot", requiredPermission: "ai:view" },
       { id: "policies", label: "调查策略", path: "/settings/ai/policies", icon: "bookmark", requiredPermissions: ['ai:view'] },
       { id: "budget", label: "有效预算", path: "/settings/ai/budget", icon: "gauge", requiredPermissions: ['ai:view', 'config:manage'] },
@@ -140,10 +135,8 @@ type LegacySettingsTarget = { pageId: SettingsPageId; view?: string };
 
 export const LEGACY_SETTINGS_PATHS: Readonly<Record<string, LegacySettingsTarget>> = {
   "/system": { pageId: "branding" },
-  "/ai-settings": { pageId: "analysis", view: "automatic" },
-  "/scoring-settings": { pageId: "analysis", view: "scoring" },
+  "/scoring-settings": { pageId: "analysis" },
   "/llm-config": { pageId: "models" },
-  "/prompt-settings": { pageId: "prompts" },
   "/agent-sessions": { pageId: "sessions" },
   "/agent-skills": { pageId: "capabilities", view: "skills" },
   "/agent-tools": { pageId: "capabilities", view: "tools" },
@@ -153,10 +146,8 @@ export const LEGACY_SETTINGS_PATHS: Readonly<Record<string, LegacySettingsTarget
   "/rbac": { pageId: "users", view: "roles" },
   "/settings/branding": { pageId: "branding" },
   "/settings/feishu-notification": { pageId: "notifications" },
-  "/settings/scoring-settings": { pageId: "analysis", view: "scoring" },
-  "/settings/ai-settings": { pageId: "analysis", view: "automatic" },
+  "/settings/scoring-settings": { pageId: "analysis" },
   "/settings/llm-config": { pageId: "models" },
-  "/settings/prompt-settings": { pageId: "prompts" },
   "/settings/agent-sessions": { pageId: "sessions" },
   "/settings/agent-skills": { pageId: "capabilities", view: "skills" },
   "/settings/agent-tools": { pageId: "capabilities", view: "tools" },

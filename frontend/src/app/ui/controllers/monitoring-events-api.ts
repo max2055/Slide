@@ -1,7 +1,12 @@
 import { authFetch } from '../../../api/index.js';
 import { alertLevelLabel } from '../alert-levels.js';
 import { workspaceReturnTo } from '../workbench-routing.ts';
-import { eventDetailUrl, eventDisplayTitle, eventStatusLabels, readEventId, type QueueEvent } from './event-investigation-api.js';
+
+export function readEventId(value: string | number | null): number {
+  if (!/^[1-9]\d*$/.test(String(value))) return 0;
+  const id = Number(value);
+  return Number.isSafeInteger(id) ? id : 0;
+}
 
 export const hertzBeatEventsPath = '/api/monitoring/hertzbeat/events';
 export const hertzBeatIntegrationIncidentsPath = '/api/monitoring/hertzbeat/integration-incidents';
@@ -68,8 +73,7 @@ export class IntegrationIncidentReadError extends Error {
   }
 }
 export type AlertListStatus = 'open' | 'resolved';
-export type EventListStatus = AlertListStatus | 'other';
-export type EventSourceMode = 'hertzbeat' | 'archive';
+export type EventListStatus = AlertListStatus;
 
 type ResourceType = 'instance' | 'server' | 'network_device';
 export interface EventWindow {
@@ -134,37 +138,16 @@ export const hertzBeatStatuses: Record<HertzBeatEvent['status'], string> = {
   firing: '告警中', resolved: '已恢复', unknown: '待核对', pending: '待核对',
 };
 
-interface SlideEvent extends Omit<QueueEvent, 'status'> {
-  status: string | null;
-  description?: string;
-  message?: string;
-  level?: string;
-  resolved_at?: string | null;
-  alert_count?: number;
-  instance_id?: number | null;
-  server_id?: number | null;
-  server_name?: string | null;
-  network_device_id?: number | null;
-  network_device_name?: string | null;
-}
-
-const alertStatusLabels: Record<string, string> = {
-  unread: '未读', read: '已读', acknowledged: '已确认', resolved: '已恢复', closed: '已关闭',
-};
-const statusFilters = {
-  alert: { open: 'unread,read,acknowledged', resolved: 'resolved', other: '' },
-  group: { open: 'open,investigating,handled', resolved: 'resolved,closed', other: 'other' },
-};
-export const initialEventCursor = { hertzbeat: 0, slide: 0 };
+export const initialEventCursor = { hertzbeat: 0 };
 type EventCursor = typeof initialEventCursor;
-type FeedOptions = { kind: EventKind; status?: EventListStatus; window?: EventWindow; source?: EventSourceMode };
+type FeedOptions = { kind: EventKind; status?: EventListStatus; window?: EventWindow };
 class EventFeedReadError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
 export type EventFeedRow = {
   key: string;
-  source: 'hertzbeat' | 'slide';
+  source: 'hertzbeat';
   id: number;
   title: string;
   startedAt: number;
@@ -175,7 +158,7 @@ export type EventFeedRow = {
   target: string;
   severity: string;
   memberCount?: number;
-  hertzbeat?: HertzBeatEvent;
+  hertzbeat: HertzBeatEvent;
 };
 
 export function hertzBeatEventUrl(item: HertzBeatEvent, status?: EventListStatus, origin?: string) {
@@ -200,38 +183,6 @@ function hertzBeatFeedRow(item: HertzBeatEvent, status?: EventListStatus): Event
   };
 }
 
-function slideFeedRow(item: SlideEvent, kind: EventKind, status?: EventListStatus, archive = false): EventFeedRow {
-  const id = readEventId(item.id);
-  const startedAt = Date.parse(item.created_at);
-  const state = item.status === null ? '' : item.status;
-  if (!id || !Number.isFinite(startedAt) || typeof item.title !== 'string' || typeof state !== 'string') {
-    throw Error('Slide 历史事件记录无效。');
-  }
-  const target = item.server_name || item.network_device_name || item.instance_name
-    || (item.server_id ? `服务器 #${item.server_id}` : item.network_device_id ? `网络设备 #${item.network_device_id}`
-      : item.instance_id ? `数据库 #${item.instance_id}` : '—');
-  const level = item.level || item.severity;
-  const listQuery = new URLSearchParams({ view: 'aggregate' });
-  if (archive) listQuery.set('eventSource', 'archive');
-  if (status === 'resolved' || status === 'other') listQuery.set('eventList', status);
-  const list = listQuery.toString() !== 'view=aggregate' ? `/events?${listQuery}` : undefined;
-  const alertDetail = new URLSearchParams({
-    view: archive ? 'history' : status === 'resolved' || state === 'resolved' ? 'history' : 'active',
-    alertId: String(id),
-  });
-  if (archive) alertDetail.set('eventSource', 'archive');
-  const labels = kind === 'group' ? eventStatusLabels : alertStatusLabels;
-  return {
-    key: `slide:${kind}:${id}`, source: 'slide', id, title: eventDisplayTitle({ ...item, status: state }), startedAt,
-    endedAt: item.resolved_at && Number.isFinite(Date.parse(item.resolved_at)) ? Date.parse(item.resolved_at) : null,
-    description: item.description || item.message,
-    href: kind === 'group' ? eventDetailUrl(id, list) : '/events?' + alertDetail,
-    status: kind === 'group' && state === 'reviewed' ? '已审阅（历史）'
-      : Object.hasOwn(labels, state) ? labels[state] : `未归类（${state || '空状态'}）`,
-    target, severity: level ? alertLevelLabel(level) : '—', memberCount: item.alert_count,
-  };
-}
-
 function setWindow(query: URLSearchParams, window: EventWindow) {
   query.set('resource', `${window.resource.type}:${window.resource.id}`);
   query.set('from', window.from);
@@ -241,7 +192,7 @@ function setWindow(query: URLSearchParams, window: EventWindow) {
 export async function readHertzBeatEventPage(options: Omit<FeedOptions, 'kind'> & { kind: EventKind | 'unmapped' }, limit: number, offset: number, signal: AbortSignal) {
   const { kind, status, window } = options;
   const query = new URLSearchParams({ kind, limit: String(limit), offset: String(offset) });
-  if (status && status !== 'other') query.set(kind === 'group' ? 'groupStatus' : 'status', status);
+  if (status) query.set(kind === 'group' ? 'groupStatus' : 'status', status);
   if (window) setWindow(query, window);
   const response = await authFetch(`${hertzBeatEventsPath}?${query}`, { signal, cache: 'no-store' });
   if (!response.ok) throw new EventFeedReadError(response.status, `监控告警读取失败（${response.status}）。`);
@@ -321,46 +272,10 @@ export async function readHertzBeatIntegrationIncidents(
   return page;
 }
 
-async function readSlidePage({ kind, status, window, source }: FeedOptions, limit: number, offset: number, signal: AbortSignal) {
-  const archive = source === 'archive';
-  const path = kind === 'group' || window ? '/api/alerts/events' : '/api/alerts';
-  const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-  if (status && !(archive && kind === 'alert')) {
-    const filter = statusFilters[kind][status];
-    if (filter) query.set('status', filter);
-  }
-  if (window) setWindow(query, window);
-  const response = await authFetch(path + '?' + query, { signal, cache: 'no-store' });
-  if (!response.ok) throw new EventFeedReadError(response.status, `Slide 历史归档读取失败（${response.status}）。`);
-  const page = await response.json() as { items: SlideEvent[]; total: number };
-  if (!Array.isArray(page?.items) || !validTotal(page.total)) throw Error('Slide 历史事件响应无效。');
-  return { items: page.items.map(item => slideFeedRow(item, window ? 'group' : kind, status, archive)), total: page.total };
-}
-
 export async function readEventFeed(options: FeedOptions, limit: number, cursor: EventCursor, signal: AbortSignal) {
-  if (options.source === 'archive') {
-    const [source] = await Promise.allSettled([
-      cursor.slide <= 100_000 ? readSlidePage(options, limit, cursor.slide, signal) : undefined,
-    ]);
-    const accessDenied = (source.status === 'rejected'
-      && source.reason instanceof EventFeedReadError && [401, 403].includes(source.reason.status))
-      || Boolean(options.window && source.status === 'rejected'
-        && source.reason instanceof EventFeedReadError && source.reason.status === 404);
-    if (accessDenied) return { rows: [], more: null, errors: ['无权读取历史归档或访问权限已变更。'], hertzbeat: undefined, total: undefined, accessDenied };
-    if (source.status === 'rejected') {
-      const message = source.reason instanceof Error && source.reason.message ? source.reason.message : '历史归档读取失败。';
-      return { rows: [], more: null, errors: [message], hertzbeat: undefined, total: undefined, accessDenied: false };
-    }
-    const page = source.value;
-    const rows = page?.items ?? [];
-    const nextOffset = page && cursor.slide + rows.length < page.total ? cursor.slide + rows.length : null;
-    const more = nextOffset !== null && rows.length > 0 ? { hertzbeat: 0, slide: nextOffset } : null;
-    return { rows, more, errors: [], hertzbeat: undefined, total: page?.total, accessDenied: false };
-  }
-  const sourceOptions = options.status === 'other' ? { ...options, status: 'open' as const } : options;
   const [source] = await Promise.allSettled([
     cursor.hertzbeat <= 100_000
-      ? readHertzBeatEventPage(sourceOptions, limit, cursor.hertzbeat, signal) : undefined,
+      ? readHertzBeatEventPage(options, limit, cursor.hertzbeat, signal) : undefined,
   ]);
   const hertzbeat = source.status === 'fulfilled' ? source.value : undefined;
   const accessDenied = (source.status === 'rejected'
@@ -368,11 +283,11 @@ export async function readEventFeed(options: FeedOptions, limit: number, cursor:
     || Boolean(options.window && source.status === 'rejected'
       && source.reason instanceof EventFeedReadError && source.reason.status === 404);
   if (accessDenied) return { rows: [], more: null, errors: ['无权读取事件或访问权限已变更。'], accessDenied };
-  const rows = (hertzbeat?.items.map(item => hertzBeatFeedRow(item, sourceOptions.status)) ?? [])
+  const rows = (hertzbeat?.items.map(item => hertzBeatFeedRow(item, options.status)) ?? [])
     .sort((a, b) => b.startedAt - a.startedAt).slice(0, limit);
   const errors = source.status === 'rejected'
     ? [source.reason instanceof Error && source.reason.message ? source.reason.message : '事件读取失败。'] : [];
-  const more = hertzbeat?.nextOffset != null ? { hertzbeat: hertzbeat.nextOffset, slide: 0 } : null;
+  const more = hertzbeat?.nextOffset != null ? { hertzbeat: hertzbeat.nextOffset } : null;
   const total = hertzbeat?.total;
   return { rows, more, errors, hertzbeat, total, accessDenied };
 }

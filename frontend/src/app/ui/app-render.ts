@@ -8,7 +8,6 @@ import { getSafeLocalStorage } from "./local-storage.ts";
 import { refreshChatAvatar } from "./app-chat.ts";
 import { ACCESS_EXPIRED_MESSAGE } from "./direct-gateway.ts";
 import { shouldRenderLoginGate } from "./auth-gate.ts";
-import { canAccessSettingsItem, settingsItemById } from "./settings-navigation.ts";
 
 import { renderChatComposerSelectors, renderChatControls, renderChatMobileToggle, renderChatSessionSelect } from "./app-render.helpers.ts";
 import {
@@ -31,7 +30,6 @@ import { icons } from "../../icons.js";
 import { normalizeBasePath, TAB_GROUPS, TAB_REQUIRED_PERMISSIONS, UTILITY_TABS, subtitleForTab, titleForTab } from "./navigation.ts";
 import { agentLogoUrl } from "./views/agents-utils.ts";
 import { chatSessionHost } from "./chat-session-state.ts";
-import "./views/legacy-runtime-logs.ts";
 import { renderChat } from "./views/chat.ts";
 import { renderLoginGate } from "./views/login-gate.ts";
 import {
@@ -88,14 +86,11 @@ const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknow
   reports: () => import("./views/reports.ts"),
   "audit-center": () => import("./views/audit-center.ts"),
   "health-center": () => Promise.all([import("./views/platform-status.ts"), import("./views/health-center.ts"), import("./views/platform-observations.ts")]),
-  "resource-diagnosis": () => import("./views/resource-diagnosis.ts"),
   feedback: () => import("./views/feedback-page.ts"),
-  schema: () => import("./views/schema-management.ts"),
   indexes: () => import("./views/index-management.ts"),
   docs: () => import("./views/docs-viewer.ts"),
   settings: () => import("./views/settings-shell.ts"),
   "llm-config": () => import("./views/llm-config.ts"),
-  "ai-settings": () => import("./views/ai-settings.ts"),
   "scoring-settings": () => import("./views/scoring-settings.ts"),
   "agent-sessions": () => import("./views/agent-sessions.ts"),
   "agent-skills": () => import("./views/agent-skills.ts"),
@@ -186,9 +181,7 @@ export function renderApp(state: AppViewState) {
   const assistantAvatarUrl = resolveAssistantAvatarUrl(state);
   const chatAvatarUrl = state.chatAvatarUrl ?? assistantAvatarUrl ?? null;
   const basePath = normalizeBasePath(state.basePath ?? "");
-  const legacyUsage = state.tab === "llm-usage";
   const legacyPermissions = state.userPermissions ?? loadPermissionsFromStorage();
-  const canViewUsage = canAccessSettingsItem(settingsItemById("usage")!, legacyPermissions);
   const resolveSelectedAgentId = () =>
     state.agentsSelectedId ??
     state.agentsList?.defaultId ??
@@ -451,29 +444,6 @@ export function renderApp(state: AppViewState) {
               </div>
             </section>`
           : nothing}
-        ${state.tab === "config" || legacyUsage
-          ? html`<section data-legacy-route aria-label="旧入口说明">
-              <app-empty-state
-                icon="info"
-                title=${legacyUsage ? "旧版 LLM 用量页面已停用" : "旧版配置页面已停用"}
-                description=${legacyUsage
-                  ? "调查 Token 用量已在设置中心提供，仅统计调查持久账本，不代表全部模型调用。"
-                  : "当前平台使用设置中心管理各项配置，请从设置中心选择需要的设置。"}
-              ></app-empty-state>
-              <div class="empty-state-actions">
-                ${!legacyUsage || canViewUsage
-                  ? html`<a class="btn" href=${`${basePath}${legacyUsage ? "/settings/ai/usage" : "/settings"}`}>
-                      ${legacyUsage ? "查看调查 Token 用量" : "打开设置中心"}
-                    </a>`
-                  : html`<p class="muted" role="status">${legacyPermissions === null
-                      ? "正在确认访问权限，请稍后再试。"
-                      : "当前账号无权访问调查 Token 用量，请联系管理员。"}</p>`}
-              </div>
-            </section>`
-          : nothing}
-        ${state.tab === "overview"
-          ? html`<legacy-runtime-logs .basePath=${basePath}></legacy-runtime-logs>`
-          : nothing}
         ${state.tab === "sessions"
           ? lazyRender(lazySessions, (m) =>
               m.renderSessions({
@@ -687,9 +657,6 @@ export function renderApp(state: AppViewState) {
         ${state.tab === "instance-detail"
           ? html`<instance-detail-page></instance-detail-page>`
           : nothing}
-        ${state.tab === "schema"
-          ? html`<schema-management-page></schema-management-page>`
-          : nothing}
         ${state.tab === "indexes"
           ? html`<index-management-page></index-management-page>`
           : nothing}
@@ -698,9 +665,6 @@ export function renderApp(state: AppViewState) {
           : nothing}
         ${state.tab === "llm-config"
           ? html`<llm-config-page></llm-config-page>`
-          : nothing}
-        ${state.tab === "ai-settings"
-          ? html`<ai-settings-page></ai-settings-page>`
           : nothing}
         ${state.tab === "scoring-settings"
           ? html`<scoring-settings-page></scoring-settings-page>`
@@ -716,9 +680,6 @@ export function renderApp(state: AppViewState) {
           : nothing}
         ${state.tab === "cron-jobs"
           ? html`<cron-jobs-settings></cron-jobs-settings>`
-          : nothing}
-        ${state.tab === "resource-diagnosis"
-          ? html`<resource-diagnosis-page></resource-diagnosis-page>`
           : nothing}
         ${state.tab === "health-center"
           ? html`<platform-status-page></platform-status-page>`
