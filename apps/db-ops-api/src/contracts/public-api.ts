@@ -162,19 +162,15 @@ export const NetworkDeviceSnmpV2CredentialSchema = Type.Object({
   community: Type.String({ minLength: 1, maxLength: 512 }),
 }, { $id: 'NetworkDeviceSnmpV2Credential', additionalProperties: false });
 export const NetworkDeviceSnmpCredentialUnionSchema = Type.Union([NetworkDeviceSnmpCredentialSchema, NetworkDeviceSnmpV2CredentialSchema], { $id: 'NetworkDeviceSnmpCredentialUnion' });
-export const NetworkDeviceSshCredentialSchema = Type.Union([Type.Object({
-  credentialType: Type.Literal('password'),
+const SshCredentialCommon = {
   username: Type.String({ minLength: 1, maxLength: 255 }),
-  credentialValue: Type.String({ minLength: 1, maxLength: 512 }),
   sshTrustMode: Type.Optional(Type.Union([Type.Literal('pinned'), Type.Literal('insecure'), Type.Literal('pending')])),
   hostKeyFingerprint: Type.Optional(Type.String({ pattern: '^SHA256:[A-Za-z0-9+/]{43}$' })),
-}, { additionalProperties: false }), Type.Object({
-  credentialType: Type.Literal('key'),
-  username: Type.String({ minLength: 1, maxLength: 255 }),
-  credentialValue: Type.String({ minLength: 1, maxLength: 8192 }),
-  sshTrustMode: Type.Optional(Type.Union([Type.Literal('pinned'), Type.Literal('insecure'), Type.Literal('pending')])),
-  hostKeyFingerprint: Type.Optional(Type.String({ pattern: '^SHA256:[A-Za-z0-9+/]{43}$' })),
-}, { additionalProperties: false })], { $id: 'NetworkDeviceSshCredential' });
+};
+export const NetworkDeviceSshCredentialSchema = Type.Union([
+  Type.Object({ credentialType: Type.Literal('password'), ...SshCredentialCommon, credentialValue: Type.String({ minLength: 1, maxLength: 512 }) }, { additionalProperties: false }),
+  Type.Object({ credentialType: Type.Literal('key'), ...SshCredentialCommon, credentialValue: Type.String({ minLength: 1, maxLength: 8192 }) }, { additionalProperties: false }),
+], { $id: 'NetworkDeviceSshCredential' });
 export const NetworkDeviceTestConnectionRequestSchema = Type.Object({
   host: Type.String({ minLength: 1 }),
   mode: Type.Optional(Type.Union([Type.Literal('snmp'), Type.Literal('ssh')])),
@@ -443,16 +439,16 @@ export const InstanceHostRoleSchema = Type.Union([
   Type.Literal('unknown'),
 ], { $id: 'InstanceHostRole' });
 
-export const InstanceHostMappingSchema = Type.Object({
+const InstanceHostMappingFields = {
   serverId: Type.Integer({ minimum: 1 }),
   role: InstanceHostRoleSchema,
   notes: Type.Optional(Type.Union([Type.String({ maxLength: 500 }), Type.Null()])),
-}, { $id: 'InstanceHostMapping', additionalProperties: false });
+};
+
+export const InstanceHostMappingSchema = Type.Object(InstanceHostMappingFields, { $id: 'InstanceHostMapping', additionalProperties: false });
 
 export const InstanceHostSchema = Type.Object({
-  serverId: Type.Integer({ minimum: 1 }),
-  role: InstanceHostRoleSchema,
-  notes: Type.Optional(Type.Union([Type.String({ maxLength: 500 }), Type.Null()])),
+  ...InstanceHostMappingFields,
   host: Type.String(),
   port: Type.Integer({ minimum: 1, maximum: 65535 }),
   label: Type.Union([Type.String(), Type.Null()]),
@@ -463,9 +459,7 @@ export const InstanceHostSchema = Type.Object({
 }, { $id: 'InstanceHost', additionalProperties: false });
 
 export const HostedInstanceSchema = Type.Object({
-  serverId: Type.Integer({ minimum: 1 }),
-  role: InstanceHostRoleSchema,
-  notes: Type.Optional(Type.Union([Type.String({ maxLength: 500 }), Type.Null()])),
+  ...InstanceHostMappingFields,
   instanceId: Type.Integer({ minimum: 1 }),
   name: Type.String(),
   dbType: DatabaseTypeSchema,
@@ -632,6 +626,13 @@ export const HostEvidenceGapSchema = Type.Object({
   reason: Type.String(),
 }, { $id: 'HostEvidenceGap', additionalProperties: false });
 
+const EvidenceSectionFields = {
+  source: Type.Array(Type.String()),
+  collectedAt: Type.String(),
+  quality: EvidenceQualityValueSchema,
+  reason: Type.Optional(Type.String()),
+};
+
 export const LinuxHostEvidenceSchema = Type.Object({
   schemaVersion: Type.Literal(1),
   serverId: Type.Integer({ minimum: 1 }),
@@ -639,34 +640,10 @@ export const LinuxHostEvidenceSchema = Type.Object({
   expiresAt: Type.String(),
   quality: EvidenceQualityValueSchema,
   truncated: Type.Boolean(),
-  metrics: Type.Object({
-    source: Type.Array(Type.String()),
-    collectedAt: Type.String(),
-    quality: EvidenceQualityValueSchema,
-    reason: Type.Optional(Type.String()),
-    values: Type.Record(Type.String(), Type.Union([Type.Number(), Type.String({ pattern: '^\\d+$' })])),
-  }, { additionalProperties: false }),
-  filesystems: Type.Object({
-    source: Type.Array(Type.String()),
-    collectedAt: Type.String(),
-    quality: EvidenceQualityValueSchema,
-    reason: Type.Optional(Type.String()),
-    items: Type.Array(FilesystemEvidenceValueSchema),
-  }, { additionalProperties: false }),
-  systemLogs: Type.Object({
-    source: Type.Array(Type.String()),
-    collectedAt: Type.String(),
-    quality: EvidenceQualityValueSchema,
-    reason: Type.Optional(Type.String()),
-    entries: Type.Array(JournalEvidenceSchema),
-  }, { additionalProperties: false }),
-  physicalFiles: Type.Object({
-    source: Type.Array(Type.String()),
-    collectedAt: Type.String(),
-    quality: EvidenceQualityValueSchema,
-    reason: Type.Optional(Type.String()),
-    items: Type.Array(PhysicalFileEvidenceSchema),
-  }, { additionalProperties: false }),
+  metrics: Type.Object({ ...EvidenceSectionFields, values: Type.Record(Type.String(), Type.Union([Type.Number(), Type.String({ pattern: '^\\d+$' })])) }, { additionalProperties: false }),
+  filesystems: Type.Object({ ...EvidenceSectionFields, items: Type.Array(FilesystemEvidenceValueSchema) }, { additionalProperties: false }),
+  systemLogs: Type.Object({ ...EvidenceSectionFields, entries: Type.Array(JournalEvidenceSchema) }, { additionalProperties: false }),
+  physicalFiles: Type.Object({ ...EvidenceSectionFields, items: Type.Array(PhysicalFileEvidenceSchema) }, { additionalProperties: false }),
   gaps: Type.Array(HostEvidenceGapSchema),
 }, { $id: 'LinuxHostEvidence', additionalProperties: false });
 

@@ -56,6 +56,72 @@ export interface DatabaseConnection {
 
 export type QueryReadIssue = 'not-connected' | 'source-unavailable' | 'source-forbidden' | 'read-failed';
 
+const CONN_ERROR_PATTERNS = [
+  'ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'PROTOCOL_CONNECTION_LOST',
+  'read ECONNRESET', 'Cannot enqueue', 'Connection lost', 'closed connection',
+  'ORA-03113', 'ORA-03135', 'ORA-00028', 'socket', 'not connected',
+] as const;
+
+type SchemaColumn = { name: string; type: string; nullable: boolean };
+type SchemaObjectEntry = { schema: string; tables: Array<{ name: string; columns: SchemaColumn[] }> };
+
+function createConnectionRecord(
+  id: number,
+  name: string,
+  config: DatabaseConfig,
+  db_type: string,
+  handles: Partial<DatabaseConnection> = {},
+): DatabaseConnection {
+  return {
+    id, name, config,
+    pool: null, pgClient: null, oracleConnection: null, oraclePool: null, dmConnection: null,
+    connected: true, db_type,
+    ...handles,
+  };
+}
+
+function buildSchemaTree(
+  columns: Iterable<{ s: string; t: string; c: string; type: string; nullable: boolean }>,
+  initialTables?: Iterable<{ s: string; t: string }>,
+): SchemaObjectEntry[] {
+  const schemaMap = new Map<string, Map<string, SchemaColumn[]>>();
+  if (initialTables) {
+    for (const { s, t } of initialTables) {
+      if (!schemaMap.has(s)) schemaMap.set(s, new Map());
+      schemaMap.get(s)!.set(t, []);
+    }
+  }
+  for (const col of columns) {
+    if (initialTables) {
+      schemaMap.get(col.s)?.get(col.t)?.push({ name: col.c, type: col.type, nullable: col.nullable });
+    } else {
+      if (!schemaMap.has(col.s)) schemaMap.set(col.s, new Map());
+      const tables = schemaMap.get(col.s)!;
+      if (!tables.has(col.t)) tables.set(col.t, []);
+      tables.get(col.t)!.push({ name: col.c, type: col.type, nullable: col.nullable });
+    }
+  }
+  return [...schemaMap].map(([schema, tables]) => ({
+    schema,
+    tables: [...tables].map(([name, cols]) => ({ name, columns: cols })),
+  }));
+}
+
+async function readCurrentSchema(conn: { execute: (...args: any[]) => Promise<any> }, autoCommit: boolean): Promise<string | null> {
+  const current = await conn.execute(
+    "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL",
+    [],
+    { maxRows: 1, autoCommit },
+  );
+  const firstRow = current?.rows?.[0];
+  const val = Array.isArray(firstRow) ? firstRow[0] : firstRow ? Object.values(firstRow)[0] : null;
+  return typeof val === 'string' && val.trim() ? val.trim() : null;
+}
+
+const quoteDoubleIdent = (name: string) => `"${name.replace(/"/g, '""')}"`;
+const extractStringCol = (rows: any[] | undefined, col: string): string[] =>
+  (rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r[col])).filter(Boolean);
+
 function classifyQuerySourceIssue(error: unknown): QueryReadIssue {
   const failure = error as { code?: unknown; errorNum?: number } | null;
   const code = typeof failure?.code === 'string' ? failure.code : undefined;
@@ -278,18 +344,7 @@ class DatabaseService {
         await pgClient.query('SELECT 1');
 
         await instanceAccessLifecycle.assertAvailable(id);
-        this.connections.set(id, {
-          id,
-          name,
-          config,
-          pool: null,
-          pgClient,
-          oracleConnection: null,
-          oraclePool: null,
-          dmConnection: null,
-          connected: true,
-          db_type: 'postgresql',
-        });
+        this.connections.set(id, createConnectionRecord(id, name, config, 'postgresql', { pgClient }));
 
         console.log(`✅ PostgreSQL 连接成功：${name} (${config.host}:${config.port})`);
         return true;
@@ -360,18 +415,10 @@ class DatabaseService {
         }
 
         await instanceAccessLifecycle.assertAvailable(id);
-        this.connections.set(id, {
-          id,
-          name,
-          config,
-          pool: null,
-          pgClient: null,
+        this.connections.set(id, createConnectionRecord(id, name, config, 'oracle', {
           oracleConnection: connection,
           oraclePool: pool,
-          dmConnection: null,
-          connected: true,
-          db_type: 'oracle',
-        });
+        }));
 
         console.log(`✅ Oracle 连接成功：${name} (${config.host}:${config.port})`);
         return true;
@@ -404,20 +451,11 @@ class DatabaseService {
         }
 
         await instanceAccessLifecycle.assertAvailable(id);
-        this.connections.set(id, {
-          id,
-          name,
-          config,
-          pool: null,
-          pgClient: null,
-          oracleConnection: null,
-          oraclePool: null,
+        this.connections.set(id, createConnectionRecord(id, name, config, 'dameng', {
           dmConnection,
           damengServerVersion: getDamengServerVersion(driverConnection),
           damengHandshakeAddress: target.address,
-          connected: true,
-          db_type: 'dameng',
-        });
+        }));
 
         console.log(`✅ 达梦数据库连接成功：${name} (${config.host}:${config.port})`);
         return true;
@@ -443,18 +481,7 @@ class DatabaseService {
         connection.release();
 
         await instanceAccessLifecycle.assertAvailable(id);
-        this.connections.set(id, {
-          id,
-          name,
-          config,
-          pool,
-          pgClient: null,
-          oracleConnection: null,
-          oraclePool: null,
-          dmConnection: null,
-          connected: true,
-          db_type: 'mysql',
-        });
+        this.connections.set(id, createConnectionRecord(id, name, config, 'mysql', { pool }));
 
         console.log(`✅ MySQL 连接成功：${name} (${config.host}:${config.port})`);
         return true;
@@ -578,21 +605,10 @@ class DatabaseService {
              WHERE TABLE_SCHEMA NOT IN ('information_schema','mysql','performance_schema','sys')
              ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION`
           );
-          const schemaMap = new Map<string, Map<string, Array<{ name: string; type: string; nullable: boolean }>>>();
-          for (const t of tables) {
-            if (!schemaMap.has(t.s)) schemaMap.set(t.s, new Map());
-            schemaMap.get(t.s)!.set(t.t, []);
-          }
-          for (const c of cols) {
-            const tables = schemaMap.get(c.s);
-            if (tables?.has(c.t)) {
-              tables.get(c.t)!.push({ name: c.c, type: c.type, nullable: c.n === 'YES' });
-            }
-          }
-          return [...schemaMap].map(([schema, tables]) => ({
-            schema,
-            tables: [...tables].map(([name, columns]) => ({ name, columns })),
-          }));
+          return buildSchemaTree(
+            cols.map((c: any) => ({ s: c.s, t: c.t, c: c.c, type: c.type, nullable: c.n === 'YES' })),
+            tables,
+          );
         } else if (conn.db_type === 'postgresql' && conn.pgClient) {
           const result = await conn.pgClient.query(
             `SELECT table_schema as s, table_name as t,
@@ -601,16 +617,9 @@ class DatabaseService {
              WHERE table_schema NOT IN ('pg_catalog','information_schema')
              ORDER BY table_schema, table_name, ordinal_position`
           );
-          const schemaMap = new Map<string, Map<string, Array<{ name: string; type: string; nullable: boolean }>>>();
-          for (const row of result.rows) {
-            if (!schemaMap.has(row.s)) schemaMap.set(row.s, new Map());
-            if (!schemaMap.get(row.s)!.has(row.t)) schemaMap.get(row.s)!.set(row.t, []);
-            schemaMap.get(row.s)!.get(row.t)!.push({ name: row.c, type: row.type, nullable: row.n === 'YES' });
-          }
-          return [...schemaMap].map(([schema, tables]) => ({
-            schema,
-            tables: [...tables].map(([name, columns]) => ({ name, columns })),
-          }));
+          return buildSchemaTree(
+            result.rows.map((r: any) => ({ s: r.s, t: r.t, c: r.c, type: r.type, nullable: r.n === 'YES' })),
+          );
         } else if (conn.db_type === 'dameng' && conn.dmConnection) {
           const result = await conn.dmConnection.execute(`
             SELECT owner as s, table_name as t, column_name as c, data_type as type, nullable as n
@@ -618,21 +627,9 @@ class DatabaseService {
             WHERE owner NOT IN ('SYS', 'SYSDBA', 'SYSAUDITOR')
             ORDER BY owner, table_name, column_id
           `);
-          const schemaMap = new Map<string, Map<string, Array<{ name: string; type: string; nullable: boolean }>>>();
-          for (const row of (result.rows || [])) {
-            const s = row[0] as string;
-            const t = row[1] as string;
-            const c = row[2] as string;
-            const type = row[3] as string;
-            const n = row[4] as string;
-            if (!schemaMap.has(s)) schemaMap.set(s, new Map());
-            if (!schemaMap.get(s)!.has(t)) schemaMap.get(s)!.set(t, []);
-            schemaMap.get(s)!.get(t)!.push({ name: c, type, nullable: n === 'Y' || n === 'YES' });
-          }
-          return [...schemaMap].map(([schema, tables]) => ({
-            schema,
-            tables: [...tables].map(([name, columns]) => ({ name, columns })),
-          }));
+          return buildSchemaTree(
+            (result.rows || []).map((row: any) => ({ s: row[0] as string, t: row[1] as string, c: row[2] as string, type: row[3] as string, nullable: row[4] === 'Y' || row[4] === 'YES' })),
+          );
         } else if (conn.db_type === 'oracle' && conn.oracleConnection) {
           const result = await conn.oracleConnection.execute(`
             SELECT owner as s, table_name as t, column_name as c, data_type as type, nullable as n
@@ -640,21 +637,9 @@ class DatabaseService {
             WHERE owner NOT IN ('SYS', 'SYSTEM', 'OUTLN', 'DBSNMP', 'XDB', 'APPQOSSYS', 'ORACLE_OCM', 'GSMADMIN_INTERNAL')
             ORDER BY owner, table_name, column_id
           `);
-          const schemaMap = new Map<string, Map<string, Array<{ name: string; type: string; nullable: boolean }>>>();
-          for (const row of (result.rows || [])) {
-            const s = String(row[0] || '');
-            const t = String(row[1] || '');
-            const c = String(row[2] || '');
-            const type = String(row[3] || '');
-            const n = String(row[4] || '');
-            if (!schemaMap.has(s)) schemaMap.set(s, new Map());
-            if (!schemaMap.get(s)!.has(t)) schemaMap.get(s)!.set(t, []);
-            schemaMap.get(s)!.get(t)!.push({ name: c, type, nullable: n === 'Y' || n === 'YES' });
-          }
-          return [...schemaMap].map(([schema, tables]) => ({
-            schema,
-            tables: [...tables].map(([name, columns]) => ({ name, columns })),
-          }));
+          return buildSchemaTree(
+            (result.rows || []).map((row: any) => ({ s: String(row[0] || ''), t: String(row[1] || ''), c: String(row[2] || ''), type: String(row[3] || ''), nullable: String(row[4] || '') === 'Y' || String(row[4] || '') === 'YES' })),
+          );
         }
         return null;
       } catch (error) {
@@ -745,16 +730,9 @@ class DatabaseService {
         try {
           if (selectedDatabase) {
             if (/[\0\r\n]/.test(selectedDatabase)) throw new Error('Schema 名称无效');
-            const current = await connection.execute(
-              "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL",
-              [],
-              { maxRows: 1, autoCommit: false },
-            );
-            const firstRow = current?.rows?.[0];
-            const currentVal = Array.isArray(firstRow) ? firstRow[0] : firstRow ? Object.values(firstRow)[0] : null;
-            restoreSchema = typeof currentVal === 'string' && currentVal.trim() ? currentVal.trim() : null;
+            restoreSchema = await readCurrentSchema(connection, false);
             if (!restoreSchema || restoreSchema.toUpperCase() !== selectedDatabase.toUpperCase()) {
-              await connection.execute(`ALTER SESSION SET CURRENT_SCHEMA = "${selectedDatabase.replace(/"/g, '""')}"`, [], { autoCommit: false });
+              await connection.execute(`ALTER SESSION SET CURRENT_SCHEMA = ${quoteDoubleIdent(selectedDatabase)}`, [], { autoCommit: false });
             }
           }
           const textPlan = await this.getOracleExplainPlan({ ...conn, oracleConnection: connection, oraclePool: undefined }, safeSql);
@@ -766,7 +744,7 @@ class DatabaseService {
           return { plan: { error: error.message }, db_type: 'oracle' };
         } finally {
           if (restoreSchema && selectedDatabase && restoreSchema.toUpperCase() !== selectedDatabase.toUpperCase()) {
-            await connection.execute(`ALTER SESSION SET CURRENT_SCHEMA = "${restoreSchema.replace(/"/g, '""')}"`, [], { autoCommit: false }).catch(() => undefined);
+            await connection.execute(`ALTER SESSION SET CURRENT_SCHEMA = ${quoteDoubleIdent(restoreSchema)}`, [], { autoCommit: false }).catch(() => undefined);
           }
           if (conn.oraclePool) await connection.close().catch(() => undefined);
         }
@@ -775,15 +753,8 @@ class DatabaseService {
         try {
           if (selectedDatabase) {
             if (/[\0\r\n]/.test(selectedDatabase)) throw new Error('Schema 名称无效');
-            const current = await conn.dmConnection.execute(
-              "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL",
-              [],
-              { maxRows: 1, autoCommit: true },
-            );
-            const firstRow = current?.rows?.[0];
-            const currentVal = Array.isArray(firstRow) ? firstRow[0] : firstRow ? Object.values(firstRow)[0] : null;
-            restoreSchema = typeof currentVal === 'string' && currentVal.trim() ? currentVal.trim() : null;
-            await conn.dmConnection.execute(`SET SCHEMA "${selectedDatabase.replace(/"/g, '""')}"`, [], { autoCommit: true });
+            restoreSchema = await readCurrentSchema(conn.dmConnection, true);
+            await conn.dmConnection.execute(`SET SCHEMA ${quoteDoubleIdent(selectedDatabase)}`, [], { autoCommit: true });
           }
           const textPlan = await this.getDamengExplainPlan(conn, safeSql);
           if (!textPlan || textPlan.startsWith('获取执行计划失败：') || textPlan.startsWith('执行计划仅支持')) {
@@ -794,7 +765,7 @@ class DatabaseService {
           return { plan: { error: error.message }, db_type: 'dameng' };
         } finally {
           if (restoreSchema) {
-            await conn.dmConnection.execute(`SET SCHEMA "${restoreSchema.replace(/"/g, '""')}"`, [], { autoCommit: true }).catch(() => undefined);
+            await conn.dmConnection.execute(`SET SCHEMA ${quoteDoubleIdent(restoreSchema)}`, [], { autoCommit: true }).catch(() => undefined);
           }
         }
       }
@@ -1061,21 +1032,18 @@ class DatabaseService {
       }
       if (conn.db_type === 'oracle' && conn.oracleConnection) {
         const res = await conn.oracleConnection.execute('SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME');
-        return (res.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.USERNAME)).filter(Boolean);
+        return extractStringCol(res.rows, 'USERNAME');
       }
       if (conn.db_type === 'dameng' && conn.dmConnection) {
         try {
-          const res = await conn.dmConnection.execute("SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' ORDER BY NAME");
-          return (res.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.NAME)).filter(Boolean);
+          return extractStringCol((await conn.dmConnection.execute("SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' ORDER BY NAME")).rows, 'NAME');
         } catch {
           // Non-DBA Dameng accounts lack SELECT on SYS.SYSOBJECTS ([-5504]); fall back to ALL_USERS / CURRENT_SCHEMA (S3-DM-02).
           try {
-            const res = await conn.dmConnection.execute('SELECT USERNAME AS NAME FROM ALL_USERS ORDER BY USERNAME');
-            const names = (res.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.NAME)).filter(Boolean);
+            const names = extractStringCol((await conn.dmConnection.execute('SELECT USERNAME AS NAME FROM ALL_USERS ORDER BY USERNAME')).rows, 'NAME');
             if (names.length > 0) return names;
           } catch { /* fall through to current schema */ }
-          const cur = await conn.dmConnection.execute("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS NAME FROM DUAL");
-          return (cur.rows || []).map((r: any) => String(Array.isArray(r) ? r[0] : r.NAME)).filter(Boolean);
+          return extractStringCol((await conn.dmConnection.execute("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS NAME FROM DUAL")).rows, 'NAME');
         }
       }
       return [];
@@ -1122,23 +1090,7 @@ class DatabaseService {
     try {
       return await fn(conn);
     } catch (error) {
-      // 判断是否为连接相关错误
-      const isConnError =
-        (error instanceof Error && (
-          error.message.includes('ECONNREFUSED') ||
-          error.message.includes('ETIMEDOUT') ||
-          error.message.includes('EHOSTUNREACH') ||
-          error.message.includes('PROTOCOL_CONNECTION_LOST') ||
-          error.message.includes('read ECONNRESET') ||
-          error.message.includes('Cannot enqueue') ||
-          error.message.includes('Connection lost') ||
-          error.message.includes('closed connection') ||
-          error.message.includes('ORA-03113') ||     // Oracle: end-of-file on communication channel
-          error.message.includes('ORA-03135') ||     // Oracle: connection lost contact
-          error.message.includes('ORA-00028') ||     // Oracle: your session has been killed
-          error.message.includes('socket') ||         // 通用 socket 错误
-          error.message.includes('not connected')     // pg: no connection
-        ));
+      const isConnError = error instanceof Error && CONN_ERROR_PATTERNS.some((p) => error.message.includes(p));
 
       if (!isConnError) {
         // 不是连接错误，如实记录并返回 null

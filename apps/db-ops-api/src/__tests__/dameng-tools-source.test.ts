@@ -43,7 +43,10 @@ describe('database-service.ts: getSchemaObjects dameng branch', () => {
 
   it('getSchemaObjects dameng 分支使用 row[0]..row[4] 构建 schemaMap', () => {
     const methodSection = dbServiceSource.match(/getSchemaObjects[\s\S]*?\n  \}\n\n/s);
-    const damengSection = methodSection![0].match(/conn\.db_type\s*===\s*'dameng'[\s\S]*?ALL_TAB_COLUMNS[\s\S]*?return \[\.\.\.schemaMap\]/);
+    const damengSection = methodSection![0].match(/conn\.db_type\s*===\s*'dameng'[\s\S]*?ALL_TAB_COLUMNS[\s\S]*?return buildSchemaTree\([\s\S]*?\);/);
     expect(damengSection).not.toBeNull();
+    expect(damengSection![0]).toContain('row[0]');
+    expect(damengSection![0]).toContain('row[4]');
+    expect(dbServiceSource).toContain('return [...schemaMap]');
   });
 });

@@ -57,8 +57,12 @@ export function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-export async function readBoundedBody(response: Response): Promise<string> {
-  if (!response.ok || !response.body) throw new Error('HERTZBEAT_READ_UNAVAILABLE');
+export async function cancelResponseBody(response: Response): Promise<void> {
+  if (response.body) await response.body.cancel().catch(() => undefined);
+}
+
+export async function readBoundedText(response: Response, maxBytes: number = maxHertzBeatResponseBytes): Promise<string | null> {
+  if (!response.body) return null;
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let size = 0;
@@ -68,12 +72,21 @@ export async function readBoundedBody(response: Response): Promise<string> {
       const { done, value } = await reader.read();
       if (done) return body + decoder.decode();
       size += value.byteLength;
-      if (size > maxHertzBeatResponseBytes) throw new Error('HERTZBEAT_RESPONSE_TOO_LARGE');
+      if (size > maxBytes) return null;
       body += decoder.decode(value, { stream: true });
     }
+  } catch {
+    return null;
   } finally {
     await reader.cancel().catch(() => undefined);
   }
+}
+
+export async function readBoundedBody(response: Response): Promise<string> {
+  if (!response.ok || !response.body) throw new Error('HERTZBEAT_READ_UNAVAILABLE');
+  const text = await readBoundedText(response, maxHertzBeatResponseBytes);
+  if (text === null) throw new Error('HERTZBEAT_RESPONSE_TOO_LARGE');
+  return text;
 }
 
 export function createHertzBeatReader(connection: HertzBeatConnection, request: typeof fetch = fetch, signal?: AbortSignal) {

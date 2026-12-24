@@ -880,76 +880,59 @@ async function start() {
     }
   });
 
-  // 创建
-  fastify.post('/api/llm/configs', { preHandler: [verifyToken, requirePermission('llm:manage')] }, async (request, reply) => {
+  const mutateLlmConfig = async (
+    request: any,
+    reply: any,
+    errorPrefix: string,
+    action: () => Promise<{ success: boolean; [key: string]: unknown } | null>,
+  ) => {
     try {
-      const data = request.body as any;
-      const bodyError = warnUnknown(data, ['name','displayName','deploymentType','apiKey','apiFormat','model','baseURL','modelsSupported','contextWindow','supportsFunctionCall','supportsVision','inputCostPer1k','outputCostPer1k','enabled','temperature','maxTokens','timeoutMs','rateLimitPerMinute','dailyQuota'], 'POST /api/llm/configs');
-      if (bodyError) return reply.code(400).send(bodyError);
-      const result = await llmDatabaseService.configureProvider(data)
+      const result = await action();
+      if (!result) return reply.code(404).send({ error: '提供商不存在' });
       if (!result.success) return reply.send(result);
       return reply.send({ ...result, ...await reloadOutcome(request.log, reloadChatProvider) });
     } catch (error: any) {
-      reply.code(500).send({ error: '创建 LLM 配置失败：' + error.message });
+      return reply.code(500).send({ error: `${errorPrefix}：${error.message}` });
     }
+  };
+
+  // 创建
+  fastify.post('/api/llm/configs', { preHandler: [verifyToken, requirePermission('llm:manage')] }, async (request, reply) => {
+    const data = request.body as any;
+    const bodyError = warnUnknown(data, ['name','displayName','deploymentType','apiKey','apiFormat','model','baseURL','modelsSupported','contextWindow','supportsFunctionCall','supportsVision','inputCostPer1k','outputCostPer1k','enabled','temperature','maxTokens','timeoutMs','rateLimitPerMinute','dailyQuota'], 'POST /api/llm/configs');
+    if (bodyError) return reply.code(400).send(bodyError);
+    return mutateLlmConfig(request, reply, '创建 LLM 配置失败', () => llmDatabaseService.configureProvider(data));
   });
 
   // 更新
   fastify.put('/api/llm/configs/:id', { preHandler: [verifyToken, requirePermission('llm:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const data = request.body as any;
-      const existing = await llmDatabaseService.getProviderById(Number(id));
-      if (!existing) return reply.code(404).send({ error: '提供商不存在' });
-      const result = await llmDatabaseService.configureProvider({ ...existing, ...data, id: Number(id) });
-      if (!result.success) return reply.send(result);
-      return reply.send({ ...result, ...await reloadOutcome(request.log, reloadChatProvider) });
-    } catch (error: any) {
-      reply.code(500).send({ error: '更新 LLM 配置失败：' + error.message });
-    }
+    const id = Number((request.params as any).id);
+    return mutateLlmConfig(request, reply, '更新 LLM 配置失败', async () => {
+      const existing = await llmDatabaseService.getProviderById(id);
+      return existing ? llmDatabaseService.configureProvider({ ...existing, ...(request.body as any), id }) : null;
+    });
   });
 
   // 删除
-  fastify.delete('/api/llm/configs/:id', { preHandler: [verifyToken, requirePermission('llm:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const provider = await llmDatabaseService.getProviderById(Number(id));
-      if (!provider) return reply.code(404).send({ error: '提供商不存在' });
-      const result = await llmDatabaseService.deleteProvider(provider.name);
-      if (!result.success) return reply.send(result);
-      return reply.send({ ...result, ...await reloadOutcome(request.log, reloadChatProvider) });
-    } catch (error: any) {
-      return reply.code(500).send({ error: '删除 LLM 配置失败：' + error.message });
-    }
-  });
+  fastify.delete('/api/llm/configs/:id', { preHandler: [verifyToken, requirePermission('llm:manage')] }, async (request, reply) =>
+    mutateLlmConfig(request, reply, '删除 LLM 配置失败', async () => {
+      const provider = await llmDatabaseService.getProviderById(Number((request.params as any).id));
+      return provider ? llmDatabaseService.deleteProvider(provider.name) : null;
+    }));
 
   // 启用/禁用
-  fastify.post('/api/llm/configs/:id/toggle', { preHandler: [verifyToken, requirePermission('llm:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const provider = await llmDatabaseService.getProviderById(Number(id));
-      if (!provider) return reply.code(404).send({ error: '提供商不存在' });
-      const result = await llmDatabaseService.toggleProvider(provider.name, !provider.enabled);
-      if (!result.success) return reply.send(result);
-      return reply.send({ ...result, ...await reloadOutcome(request.log, reloadChatProvider) });
-    } catch (error: any) {
-      reply.code(500).send({ error: '切换状态失败：' + error.message });
-    }
-  });
+  fastify.post('/api/llm/configs/:id/toggle', { preHandler: [verifyToken, requirePermission('llm:manage')] }, async (request, reply) =>
+    mutateLlmConfig(request, reply, '切换状态失败', async () => {
+      const provider = await llmDatabaseService.getProviderById(Number((request.params as any).id));
+      return provider ? llmDatabaseService.toggleProvider(provider.name, !provider.enabled) : null;
+    }));
 
   // 设为默认
-  fastify.post('/api/llm/configs/:id/default', { preHandler: [verifyToken, requirePermission('llm:manage')] }, async (request, reply) => {
-    try {
-      const { id } = request.params as any;
-      const provider = await llmDatabaseService.getProviderById(Number(id));
-      if (!provider) return reply.code(404).send({ error: '提供商不存在' });
-      const result = await llmDatabaseService.setDefaultProvider(provider.name);
-      if (!result.success) return reply.send(result);
-      return reply.send({ ...result, ...await reloadOutcome(request.log, reloadChatProvider) });
-    } catch (error: any) {
-      reply.code(500).send({ error: '设置默认失败：' + error.message });
-    }
-  });
+  fastify.post('/api/llm/configs/:id/default', { preHandler: [verifyToken, requirePermission('llm:manage')] }, async (request, reply) =>
+    mutateLlmConfig(request, reply, '设置默认失败', async () => {
+      const provider = await llmDatabaseService.getProviderById(Number((request.params as any).id));
+      return provider ? llmDatabaseService.setDefaultProvider(provider.name) : null;
+    }));
 
   await registerConnectionTestRoutes(fastify, verifyToken, requirePermission('llm:manage'), llmDatabaseService, llmService);
 
@@ -2795,43 +2778,25 @@ async function start() {
     }
   });
 
+  const retiredSource503 = async (_request: any, reply: any) => reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
+  const retiredCutover409 = async (_request: any, reply: any) => reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
+
   // 获取容量数据库明细（已退役：使用 HertzBeat 容量采样）
-  fastify.get('/api/database/instances/:id/capacity/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
-    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-  });
+  fastify.get('/api/database/instances/:id/capacity/databases', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, retiredSource503);
 
   // 手动触发容量采集（已退役：监控采集统一由 HertzBeat 承担）
   fastify.post('/api/database/instances/:id/capacity/collect', {
     preHandler: [verifyToken, requirePermission('instance:manage'), requireInstanceAccess('read-write')],
-    handler: async (_request, reply) => {
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    }
+    handler: retiredCutover409,
   });
 
   // ========== 采集任务管理 API（已退役：常态采集统一由 HertzBeat 承担）==========
 
-  // 启动采集任务
-  fastify.post('/api/collector/start', {
-    preHandler: [verifyToken, requirePermission('collector:manage'), requireUnrestrictedInstanceAccess(), requireWorker],
-    handler: async (_request, reply) => {
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    }
-  });
-
-  // 停止采集任务
-  fastify.post('/api/collector/stop', {
-    preHandler: [verifyToken, requirePermission('collector:manage'), requireUnrestrictedInstanceAccess(), requireWorker],
-    handler: async (_request, reply) => {
-      return reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER });
-    }
-  });
-
-  // 获取采集状态
+  fastify.post('/api/collector/start', { preHandler: [verifyToken, requirePermission('collector:manage'), requireUnrestrictedInstanceAccess(), requireWorker], handler: async (_req, reply) => reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER }) });
+  fastify.post('/api/collector/stop', { preHandler: [verifyToken, requirePermission('collector:manage'), requireUnrestrictedInstanceAccess(), requireWorker], handler: async (_req, reply) => reply.code(409).send({ error: SLIDE_MONITORING_CUTOVER }) });
   fastify.get('/api/collector/status', {
     preHandler: [verifyToken, requirePermission('collector:view')],
-    handler: async (_request, reply) => {
-      return reply.send({ source_contract: 'hertzbeat', enabled: false, running: false, tick_in_flight: false });
-    }
+    handler: async (_request, reply) => reply.send({ source_contract: 'hertzbeat', enabled: false, running: false, tick_in_flight: false }),
   });
 
   // ========== 报表管理 API ==========
@@ -3301,7 +3266,6 @@ async function start() {
         });
         if (configValidation.valid === false) return notificationConfigError(reply, configValidation);
         const config = configValidation.config;
-        // 验证 webhook_url 格式与 SSRF 防护（T-04-01）
         if (typeof config.webhook_url === 'string' && config.webhook_url) {
           if (!config.webhook_url.startsWith('http://') && !config.webhook_url.startsWith('https://')) {
             return reply.code(400).send({ error: 'webhook_url 必须以 http:// 或 https:// 开头' });
@@ -3352,7 +3316,6 @@ async function start() {
           if (configValidation.valid === false) return notificationConfigError(reply, configValidation);
           config = configValidation.config;
         }
-        // 验证 webhook_url 格式与 SSRF 防护（T-04-01）
         if (typeof config?.webhook_url === 'string' && config.webhook_url) {
           if (!config.webhook_url.startsWith('http://') && !config.webhook_url.startsWith('https://')) {
             return reply.code(400).send({ error: 'webhook_url 必须以 http:// 或 https:// 开头' });
@@ -3508,28 +3471,17 @@ async function start() {
     handler: async (request, reply) => {
       try {
         const { instanceId, level, startTime, endTime, limit, offset } = request.query as {
-          instanceId: string;
-          level?: string;
-          startTime?: string;
-          endTime?: string;
-          limit?: string;
-          offset?: string;
+          instanceId: string; level?: string; startTime?: string; endTime?: string; limit?: string; offset?: string;
         };
-
         if (!instanceId || isNaN(Number(instanceId)) || Number(instanceId) <= 0) {
           return reply.code(400).send({ error: '缺少必要参数：instanceId（正整数）' });
         }
         if (!hasInstanceAccess((request as any).user, Number(instanceId), 'read-only')) {
           return reply.code(403).send({ error: '无权访问该实例' });
         }
-
         const result = await databaseLogService.getLogs(Number(instanceId), {
-          level: level || undefined,
-          startTime: startTime || undefined,
-          endTime: endTime || undefined,
-          limit: limit ? Number(limit) : 50,
-          offset: offset ? Number(offset) : 0,
-          strict: true,
+          level: level || undefined, startTime: startTime || undefined, endTime: endTime || undefined,
+          limit: limit ? Number(limit) : 50, offset: offset ? Number(offset) : 0, strict: true,
         });
         return reply.send(result);
       } catch (error: any) {
@@ -3543,23 +3495,15 @@ async function start() {
     preHandler: [verifyToken, requirePermission('log:view')],
     handler: async (request, reply) => {
       try {
-        const { instanceId, hours } = request.query as {
-          instanceId: string;
-          hours?: string;
-        };
-
+        const { instanceId, hours } = request.query as { instanceId: string; hours?: string };
         if (!instanceId || isNaN(Number(instanceId)) || Number(instanceId) <= 0) {
           return reply.code(400).send({ error: '缺少必要参数：instanceId（正整数）' });
         }
         if (!hasInstanceAccess((request as any).user, Number(instanceId), 'read-only')) {
           return reply.code(403).send({ error: '无权访问该实例' });
         }
-
         const stats = await databaseLogService.getLogsStats(Number(instanceId), hours ? Number(hours) : 24);
-        if (!stats) {
-          return reply.code(500).send({ error: '获取日志统计失败' });
-        }
-        return reply.send(stats);
+        return stats ? reply.send(stats) : reply.code(500).send({ error: '获取日志统计失败' });
       } catch (error: any) {
         return reply.code(500).send({ error: error.message });
       }
@@ -3567,18 +3511,9 @@ async function start() {
   });
 
   // ========== 实例表结构直接查询（已退役：数据库直连仅在 AI 调查中提供）==========
-
-  fastify.get('/api/database/instances/:id/tables', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
-    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-  });
-
-  fastify.get('/api/database/instances/:id/tables/:tableName/describe', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
-    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-  });
-
-  fastify.get('/api/database/instances/:id/tables/:tableName/indexes', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, async (_request, reply) => {
-    return reply.code(503).send({ error: 'SOURCE_NOT_COLLECTED' });
-  });
+  fastify.get('/api/database/instances/:id/tables', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, retiredSource503);
+  fastify.get('/api/database/instances/:id/tables/:tableName/describe', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, retiredSource503);
+  fastify.get('/api/database/instances/:id/tables/:tableName/indexes', { preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only')] }, retiredSource503);
 
   registerIndexRoutes(fastify, {
     manage: [verifyToken, requirePermission('index:manage'), requireInstanceAccess()],
