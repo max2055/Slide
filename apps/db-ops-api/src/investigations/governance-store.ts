@@ -4,8 +4,8 @@ import { isValidInvestigationServiceIdentity } from '../auth/investigation-servi
 import { hasPermission } from '../auth/require-permission.js';
 
 const DEFAULT_CONFIG = {
-  enabled: false,
-  severityLevels: ['critical', 'error'] as string[],
+  enabled: true,
+  severityLevels: ['critical', 'error', 'warning'] as string[],
   timeWindowStart: '00:00',
   timeWindowEnd: '23:59',
   instanceWhitelist: [] as number[],
