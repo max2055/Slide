@@ -25,13 +25,12 @@ export async function databaseMonitoringApp(
   const pool = executor ?? dbConnection.getPool();
   if (!pool) throw new Error('PLATFORM_UNAVAILABLE');
   const [[row]] = await pool.execute(
-    'SELECT db_type, hertzbeat_sync_status, hertzbeat_monitor_id FROM database_instances WHERE id=?',
-    [id],
+    'SELECT db_type, hertzbeat_sync_status, hertzbeat_monitor_id FROM database_instances WHERE id=?', [id],
   ) as [RowDataPacket[]];
-  const has188 = row?.hertzbeat_sync_status !== undefined && row.hertzbeat_sync_status !== 'none';
-  const active188 = row?.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null;
-  if (row?.db_type === 'postgresql' && (activeOnly ? active188 : has188)) return 'postgresql';
-  if (row?.db_type === 'mysql' && (activeOnly ? active188 : has188)) return 'mysql';
+  const ready = activeOnly
+    ? row?.hertzbeat_sync_status === 'synced' && row.hertzbeat_monitor_id != null
+    : row?.hertzbeat_sync_status !== undefined && row.hertzbeat_sync_status !== 'none';
+  if (ready && (row?.db_type === 'postgresql' || row?.db_type === 'mysql')) return row.db_type;
 }
 
 export const databaseMonitoringOnly = async (id: number, executor?: Parameters<typeof databaseMonitoringApp>[1]) =>
