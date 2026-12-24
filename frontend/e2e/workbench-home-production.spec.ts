@@ -676,12 +676,12 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await capture1162(page, '07-detail-tab3-gap-1366x768');
 
-  // Hero「交接草案」auto-loading dialog (without operations:actions:view -> skips plans API, zero 404)
+  // Hero「交接草案」auto-loading dialog (loads workflow & feedback references with zero 404)
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.locator('.inv-hero-actions').getByRole('button', { name: '交接草案', exact: true }).click();
   const handoffDialog = page.locator('app-dialog[title="交接草案"]');
   await expect(handoffDialog).toContainText('orders 库存在长事务持有行锁');
-  await expect(handoffDialog).toContainText('当前账号无历史行动查看权限');
+  await expect(handoffDialog).toContainText('retest');
   await expect(handoffDialog).not.toContainText('记录不可访问');
   await capture1162(page, '08-detail-handoff-dialog-1440x900');
   await page.keyboard.press('Escape');
