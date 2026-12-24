@@ -1,10 +1,10 @@
-import { resolveSceneModel } from './llm/scene-routing.js';
-import { createServiceProviderClient } from './llm/provider-connection.js';
 /**
  * LLM 服务模块，按场景解析模型并追踪用量。
  */
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
+import { resolveSceneModel } from './llm/scene-routing.js';
+import { createServiceProviderClient } from './llm/provider-connection.js';
 import { llmDatabaseService, LLMProvider, ModelInfo } from './llm-database-service.js';
 
 export interface ChatMessage {
@@ -34,11 +34,9 @@ export interface ChatOptions {
   temperature?: number;
   maxTokens?: number;
   system?: string;
-  // 能力需求
   requiresFunctionCall?: boolean;
   requiresVision?: boolean;
   minContextWindow?: number;
-  // 追踪信息
   userId?: number | null;
   sessionId?: string;
   instanceId?: number | null;
@@ -52,19 +50,61 @@ export interface ProviderClient {
   config: LLMProvider;
 }
 
+interface PublicProviderSummary {
+  name: string;
+  display_name: string;
+  deployment_type: string;
+  default_model: string | null;
+  models_supported: ModelInfo[] | null;
+  context_window: number;
+  supports_function_call: boolean;
+  supports_vision: boolean;
+  enabled: boolean;
+  is_default: boolean;
+}
+
+function projectProvider(p: LLMProvider): PublicProviderSummary {
+  return {
+    name: p.name,
+    display_name: p.display_name,
+    deployment_type: p.deployment_type,
+    default_model: p.default_model,
+    models_supported: p.models_supported,
+    context_window: p.context_window,
+    supports_function_call: p.supports_function_call,
+    supports_vision: p.supports_vision,
+    enabled: p.enabled,
+    is_default: p.is_default,
+  };
+}
+
+function withSystemMessage(messages: ChatMessage[], system?: string): ChatMessage[] {
+  return system && !messages.some(m => m.role === 'system')
+    ? [{ role: 'system', content: system }, ...messages]
+    : [...messages];
+}
+
+function buildAnthropicPayload(
+  messages: ChatMessage[],
+  options: { model: string; temperature: number; maxTokens?: number; system?: string },
+) {
+  return {
+    model: options.model,
+    max_tokens: options.maxTokens || 2048,
+    temperature: options.temperature,
+    system: options.system || messages.find(m => m.role === 'system')?.content,
+    messages: messages.filter(m => m.role !== 'system') as Anthropic.Messages.MessageParam[],
+  };
+}
+
 export class LLMService {
   private providerClients: Map<string, ProviderClient> = new Map();
   private providers: Map<string, LLMProvider> = new Map();
   private defaultProviderName: string | null = null;
   private initialized = false;
 
-  /**
-   * 初始化服务（从数据库加载配置）
-   */
   async initialize(): Promise<boolean> {
-    // Build into a temporary set and swap only on success: a failed reload must
-    // keep the previous working clients. One bad Provider is isolated instead of
-    // taking the whole service down; using it later still fails explicitly.
+    // Build into a temporary set and swap only on success so a failed reload preserves working clients.
     const providers = new Map<string, LLMProvider>();
     const clients = new Map<string, ProviderClient>();
     let defaultProviderName: string | null = null;
@@ -96,26 +136,15 @@ export class LLMService {
     }
   }
 
-  /**
-   * 创建 Provider 客户端
-   */
   private async createClient(provider: LLMProvider): Promise<ProviderClient | null> {
     const apiKey = await llmDatabaseService.getProviderApiKey(provider.name, provider);
     return createServiceProviderClient(provider, apiKey);
   }
 
-  /**
-   * 重新加载 Provider 配置
-   */
   async reloadConfig(): Promise<void> {
-    // initialize() swaps only after a complete successful load, so the previous
-    // clients survive a failed reload.
     if (!await this.initialize()) throw new Error('LLM_CONFIGURATION_UNAVAILABLE');
   }
 
-  /**
-   * 动态添加/更新 Provider 配置
-   */
   async configureProvider(name: string): Promise<boolean> {
     this.providers.delete(name);
     this.providerClients.delete(name);
@@ -123,19 +152,11 @@ export class LLMService {
     try {
       const provider = await llmDatabaseService.getProviderByName(name);
       if (!provider || !provider.enabled) return false;
-
       const client = await this.createClient(provider);
       this.providers.set(name, provider);
-      if (client) {
-        this.providerClients.set(name, client);
-      } else {
-        this.providerClients.delete(name);
-      }
-
-      if (provider.is_default) {
-        this.defaultProviderName = name;
-      }
-
+      if (client) this.providerClients.set(name, client);
+      else this.providerClients.delete(name);
+      if (provider.is_default) this.defaultProviderName = name;
       return true;
     } catch (error) {
       console.error(`[LLM] 配置 ${name} 失败:`, error);
@@ -143,135 +164,90 @@ export class LLMService {
     }
   }
 
-  /**
-   * 获取可用的 Provider 列表（带能力信息）
-   */
-  getAvailableProviders(): Array<{
-    name: string;
-    display_name: string;
-    deployment_type: string;
-    default_model: string | null;
-    models_supported: ModelInfo[] | null;
-    context_window: number;
-    supports_function_call: boolean;
-    supports_vision: boolean;
-    enabled: boolean;
-    is_default: boolean;
-  }> {
-    return Array.from(this.providers.values()).map(p => ({
-      name: p.name,
-      display_name: p.display_name,
-      deployment_type: p.deployment_type,
-      default_model: p.default_model,
-      models_supported: p.models_supported,
-      context_window: p.context_window,
-      supports_function_call: p.supports_function_call,
-      supports_vision: p.supports_vision,
-      enabled: p.enabled,
-      is_default: p.is_default,
-    }));
+  getAvailableProviders(): PublicProviderSummary[] {
+    return Array.from(this.providers.values(), projectProvider);
   }
 
-  /**
-   * 通用 Chat 接口（带用量追踪）
-   */
-  async chatWithTracking(messages: ChatMessage[], options: ChatOptions): Promise<LLMResponse> {
-    const startTime = Date.now();
-    let provider: LLMProvider;
-    let client: ProviderClient;
-    let selectedModel: string;
+  private async resolveChatClient(options: ChatOptions): Promise<{
+    provider?: LLMProvider;
+    client?: ProviderClient;
+    selectedModel?: string;
+    error?: string;
+  }> {
     try {
       const resolved = await resolveSceneModel(llmDatabaseService, options.purpose, options, options);
-      provider = resolved.provider;
-      selectedModel = resolved.model;
-      const configured = await this.createClient(provider);
-      if (!configured) throw new Error('LLM 客户端未初始化');
-      client = configured;
+      const client = await this.createClient(resolved.provider);
+      if (!client) throw new Error('LLM 客户端未初始化');
+      return { provider: resolved.provider, client, selectedModel: resolved.model };
     } catch (error: any) {
-      return { success: false, error: error.message };
-    }
-    const providerName = provider.name;
-    options = { ...options, model: selectedModel };
-
-    try {
-      // 调用 LLM
-      const result = await this.callLLM(
-        client,
-        messages,
-        {
-          model: options.model || provider.default_model,
-          temperature: options.temperature ?? provider.temperature ?? 0.7,
-          maxTokens: options.maxTokens ?? provider.max_tokens,
-          system: options.system,
-        }
-      );
-
-      const duration_ms = Date.now() - startTime;
-
-      const input_tokens = result.usage?.input_tokens || 0;
-      const output_tokens = result.usage?.output_tokens || 0;
-
-      // 记录用量（仅记录 Token 与运行状态，不做货币折算）
-      if (options.sessionId) {
-        await llmDatabaseService.recordUsage({
-          provider_id: provider.id,
-          provider_name: provider.name,
-          model: result.model || provider.default_model || 'unknown',
-          user_id: options.userId,
-          session_id: options.sessionId,
-          instance_id: options.instanceId,
-          input_tokens,
-          output_tokens,
-          duration_ms,
-          status: result.success ? 'success' : 'error',
-          error_message: result.error || null,
-          purpose: options.purpose || null,
-        });
-      }
-
-      return {
-        ...result,
-        provider: providerName,
-        duration_ms,
-        usage: {
-          input_tokens,
-          output_tokens,
-          total_tokens: input_tokens + output_tokens,
-        },
-      };
-    } catch (error: any) {
-      const duration_ms = Date.now() - startTime;
-
-      // 记录失败
-      if (options.sessionId) {
-        await llmDatabaseService.recordUsage({
-          provider_id: provider.id,
-          provider_name: provider.name,
-          model: options.model || provider.default_model || 'unknown',
-          user_id: options.userId,
-          session_id: options.sessionId,
-          instance_id: options.instanceId,
-          input_tokens: 0,
-          output_tokens: 0,
-          duration_ms,
-          status: 'error',
-          error_message: error.message,
-          purpose: options.purpose || null,
-        });
-      }
-
-      return {
-        success: false,
-        error: error.message,
-        provider: providerName,
-        duration_ms,
-      };
+      return { error: error.message };
     }
   }
 
-  /**
-   * 兼容旧版 chat 接口
-   */
+  private async recordUsageIfSession(
+    provider: LLMProvider,
+    options: ChatOptions,
+    entry: { model: string; input_tokens: number; output_tokens: number; duration_ms: number; status: 'success' | 'error'; error_message: string | null },
+  ): Promise<void> {
+    if (!options.sessionId) return;
+    await llmDatabaseService.recordUsage({
+      provider_id: provider.id,
+      provider_name: provider.name,
+      user_id: options.userId,
+      session_id: options.sessionId,
+      instance_id: options.instanceId,
+      purpose: options.purpose || null,
+      ...entry,
+    });
+  }
+
+  async chatWithTracking(messages: ChatMessage[], options: ChatOptions): Promise<LLMResponse> {
+    const startTime = Date.now();
+    const resolved = await this.resolveChatClient(options);
+    if (resolved.error || !resolved.provider || !resolved.client) {
+      return { success: false, error: resolved.error };
+    }
+    const { provider, client, selectedModel } = resolved;
+    const mergedOptions = { ...options, model: selectedModel };
+
+    try {
+      const result = await this.callLLM(client, messages, {
+        model: mergedOptions.model || provider.default_model,
+        temperature: mergedOptions.temperature ?? provider.temperature ?? 0.7,
+        maxTokens: mergedOptions.maxTokens ?? provider.max_tokens,
+        system: mergedOptions.system,
+      });
+      const duration_ms = Date.now() - startTime;
+      const input_tokens = result.usage?.input_tokens || 0;
+      const output_tokens = result.usage?.output_tokens || 0;
+      await this.recordUsageIfSession(provider, mergedOptions, {
+        model: result.model || provider.default_model || 'unknown',
+        input_tokens,
+        output_tokens,
+        duration_ms,
+        status: result.success ? 'success' : 'error',
+        error_message: result.error || null,
+      });
+      return {
+        ...result,
+        provider: provider.name,
+        duration_ms,
+        usage: { input_tokens, output_tokens, total_tokens: input_tokens + output_tokens },
+      };
+    } catch (error: any) {
+      const duration_ms = Date.now() - startTime;
+      await this.recordUsageIfSession(provider, mergedOptions, {
+        model: mergedOptions.model || provider.default_model || 'unknown',
+        input_tokens: 0,
+        output_tokens: 0,
+        duration_ms,
+        status: 'error',
+        error_message: error.message,
+      });
+      return { success: false, error: error.message, provider: provider.name, duration_ms };
+    }
+  }
+
   async chat(
     messages: ChatMessage[],
     provider?: string,
@@ -279,240 +255,111 @@ export class LLMService {
     temperature = 0.7,
     maxTokens = 4096,
     system?: string,
-    onChunk?: (chunk: string) => Promise<void> | void
+    onChunk?: (chunk: string) => Promise<void> | void,
   ): Promise<LLMResponse> {
-    if (onChunk) {
-      // 流式模式
-      return this.chatWithStreaming(messages, {
-        provider,
-        model,
-        temperature,
-        maxTokens,
-        system,
-        onChunk,
-      });
-    }
-    return this.chatWithTracking(messages, {
-      provider,
-      model,
-      temperature,
-      maxTokens,
-      system,
-    });
+    const opts = { provider, model, temperature, maxTokens, system };
+    return onChunk
+      ? this.chatWithStreaming(messages, { ...opts, onChunk })
+      : this.chatWithTracking(messages, opts);
   }
 
-  /**
-   * 流式 Chat（支持增量输出）
-   */
   async chatWithStreaming(
     messages: ChatMessage[],
-    options: ChatOptions & {
-      onChunk: (chunk: string) => Promise<void> | void;
-    }
+    options: ChatOptions & { onChunk: (chunk: string) => Promise<void> | void },
   ): Promise<LLMResponse> {
     const startTime = Date.now();
-    let provider: LLMProvider;
-    let client: ProviderClient;
-    let selectedModel: string;
-    try {
-      const resolved = await resolveSceneModel(llmDatabaseService, options.purpose, options, options);
-      provider = resolved.provider;
-      selectedModel = resolved.model;
-      const configured = await this.createClient(provider);
-      if (!configured) throw new Error('LLM 客户端未初始化');
-      client = configured;
-    } catch (error: any) {
-      return { success: false, error: error.message };
+    const resolved = await this.resolveChatClient(options);
+    if (resolved.error || !resolved.provider || !resolved.client) {
+      return { success: false, error: resolved.error };
     }
-    const providerName = provider.name;
-    options = { ...options, model: selectedModel };
+    const { provider, client, selectedModel } = resolved;
+    const model = selectedModel || provider.default_model;
+    const common = { temperature: options.temperature ?? 0.7, maxTokens: options.maxTokens, system: options.system };
 
     try {
-      let content = '';
-      let usage: { input_tokens: number; output_tokens: number } | undefined;
-
-      // 调用流式 LLM
-      switch (client.type) {
-        case 'anthropic':
-          content = await this.callAnthropicStream(
-            client.client as Anthropic,
-            messages,
-            {
-              model: options.model || provider.default_model || 'claude-sonnet-4-6',
-              temperature: options.temperature ?? 0.7,
-              maxTokens: options.maxTokens,
-              system: options.system,
-            },
-            options.onChunk
-          );
-          break;
-        case 'openai':
-          content = await this.callOpenAIStream(
-            client.client as OpenAI,
-            messages,
-            {
-              model: options.model || provider.default_model || 'gpt-4o',
-              temperature: options.temperature ?? 0.7,
-              maxTokens: options.maxTokens,
-              system: options.system,
-            },
-            options.onChunk
-          );
-          break;
-        default:
-          return { success: false, error: `流式输出暂不支持 Provider: ${client.type}` };
+      let content: string;
+      if (client.type === 'anthropic') {
+        content = await this.callAnthropicStream(client.client as Anthropic, messages, { ...common, model: model || 'claude-sonnet-4-6' }, options.onChunk);
+      } else if (client.type === 'openai') {
+        content = await this.callOpenAIStream(client.client as OpenAI, messages, { ...common, model: model || 'gpt-4o' }, options.onChunk);
+      } else {
+        return { success: false, error: `流式输出暂不支持 Provider: ${client.type}` };
       }
 
-      const duration_ms = Date.now() - startTime;
-
-      // 流式 Token 估算（不做货币折算）
       const input_tokens = Math.ceil(messages.reduce((acc, m) => acc + m.content.length / 4, 0));
       const output_tokens = Math.ceil(content.length / 4);
-
       return {
         success: true,
         content,
         model: selectedModel,
-        provider: providerName,
-        duration_ms,
-        usage: {
-          input_tokens,
-          output_tokens,
-          total_tokens: input_tokens + output_tokens,
-        },
+        provider: provider.name,
+        duration_ms: Date.now() - startTime,
+        usage: { input_tokens, output_tokens, total_tokens: input_tokens + output_tokens },
       };
     } catch (error: any) {
-      return {
-        success: false,
-        error: error.message,
-        provider: providerName,
-      };
+      return { success: false, error: error.message, provider: provider.name };
     }
   }
 
-  /**
-   * 调用 LLM
-   */
   private async callLLM(
     client: ProviderClient,
     messages: ChatMessage[],
-    options: {
-      model?: string | null;
-      temperature?: number;
-      maxTokens?: number;
-      system?: string;
-      timeoutMs?: number;
-    }
-  ): Promise<{
-    success: boolean;
-    content?: string;
-    usage?: { input_tokens: number; output_tokens: number };
-    model?: string;
-    error?: string;
-  }> {
+    options: { model?: string | null; temperature?: number; maxTokens?: number; system?: string; timeoutMs?: number },
+  ): Promise<{ success: boolean; content?: string; usage?: LLMUsage; model?: string; error?: string }> {
     const model = options.model || client.config.default_model;
-
+    const temperature = options.temperature ?? 0.7;
     try {
       switch (client.type) {
         case 'anthropic':
-          return await this.callAnthropic(
-            client.client as Anthropic,
-            messages,
-            {
-              model: model || 'claude-sonnet-4-6',
-              temperature: options.temperature ?? 0.7,
-              maxTokens: options.maxTokens,
-              system: options.system,
-            }
-          );
+          return await this.callAnthropic(client.client as Anthropic, messages, {
+            model: model || 'claude-sonnet-4-6', temperature, maxTokens: options.maxTokens, system: options.system,
+          });
         case 'openai':
-          return await this.callOpenAI(
-            client.client as OpenAI,
-            messages,
-            {
-              model: model || 'gpt-4o',
-              temperature: options.temperature ?? 0.7,
-              maxTokens: options.maxTokens,
-              system: options.system,
-            }
-          );
+          return await this.callOpenAI(client.client as OpenAI, messages, {
+            model: model || 'gpt-4o', temperature, maxTokens: options.maxTokens, system: options.system,
+          });
         case 'ollama':
-          return await this.callOllama(
-            client.config,
-            messages,
-            {
-              model: model || 'qwen2.5-coder:32b',
-              temperature: options.temperature ?? 0.7,
-              maxTokens: options.maxTokens,
-              system: options.system,
-              timeoutMs: options.timeoutMs,
-            }
-          );
+          return await this.callOllama(client.config, messages, {
+            model: model || 'qwen2.5-coder:32b', temperature, maxTokens: options.maxTokens, system: options.system, timeoutMs: options.timeoutMs,
+          });
         default:
           return { success: false, error: `不支持的 Provider 类型：${client.type}` };
       }
     } catch (error: any) {
-      return {
-        success: false,
-        error: error.message || `${client.name} 调用失败`,
-      };
+      return { success: false, error: error.message || `${client.name} 调用失败` };
     }
   }
 
-  /**
-   * 调用 Anthropic（流式）
-   */
   private async callAnthropicStream(
     client: Anthropic,
     messages: ChatMessage[],
     options: { model: string; temperature: number; maxTokens?: number; system?: string },
-    onChunk: (chunk: string) => Promise<void> | void
+    onChunk: (chunk: string) => Promise<void> | void,
   ): Promise<string> {
-    const userMessages = messages.filter(m => m.role !== 'system');
-    const systemMessage = options.system || messages.find(m => m.role === 'system')?.content;
-
-    const stream = await client.messages.stream({
-      model: options.model,
-      max_tokens: options.maxTokens || 2048,
-      temperature: options.temperature,
-      system: systemMessage,
-      messages: userMessages as Anthropic.Messages.MessageParam[],
-    });
-
+    const stream = await client.messages.stream(buildAnthropicPayload(messages, options));
     let content = '';
     for await (const event of stream) {
       if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
-        const text = event.delta.text;
-        content += text;
-        await onChunk(text);
+        content += event.delta.text;
+        await onChunk(event.delta.text);
       }
     }
-
     return content;
   }
 
-  /**
-   * 调用 OpenAI 兼容接口（流式）
-   */
   private async callOpenAIStream(
     client: OpenAI,
     messages: ChatMessage[],
     options: { model: string; temperature: number; maxTokens?: number; system?: string },
-    onChunk: (chunk: string) => Promise<void> | void
+    onChunk: (chunk: string) => Promise<void> | void,
   ): Promise<string> {
-    const allMessages = [...messages];
-    if (options.system && !messages.some(m => m.role === 'system')) {
-      allMessages.unshift({ role: 'system', content: options.system });
-    }
-
     const stream = await client.chat.completions.create({
       model: options.model,
-      messages: allMessages as OpenAI.Chat.ChatCompletionMessageParam[],
+      messages: withSystemMessage(messages, options.system) as OpenAI.Chat.ChatCompletionMessageParam[],
       temperature: options.temperature,
       max_tokens: options.maxTokens,
       stream: true,
     });
-
     let content = '';
     for await (const chunk of stream) {
       const delta = chunk.choices[0]?.delta?.content;
@@ -521,198 +368,94 @@ export class LLMService {
         await onChunk(delta);
       }
     }
-
     return content;
   }
 
-  /**
-   * 调用 Anthropic
-   */
   private async callAnthropic(
     client: Anthropic,
     messages: ChatMessage[],
-    options: { model: string; temperature: number; maxTokens?: number; system?: string }
-  ): Promise<{
-    success: boolean;
-    content?: string;
-    usage: { input_tokens: number; output_tokens: number; total_tokens: number };
-    model?: string;
-    error?: string;
-  }> {
-    const userMessages = messages.filter(m => m.role !== 'system');
-    const systemMessage = options.system || messages.find(m => m.role === 'system')?.content;
-
-    const response = await client.messages.create({
-      model: options.model,
-      max_tokens: options.maxTokens || 2048,
-      temperature: options.temperature,
-      system: systemMessage,
-      messages: userMessages as Anthropic.Messages.MessageParam[],
-    });
-
+    options: { model: string; temperature: number; maxTokens?: number; system?: string },
+  ): Promise<{ success: boolean; content?: string; usage: LLMUsage; model?: string; error?: string }> {
+    const response = await client.messages.create(buildAnthropicPayload(messages, options));
+    const { input_tokens, output_tokens } = response.usage;
     return {
       success: true,
       content: response.content[0].type === 'text' ? response.content[0].text : '',
-      usage: {
-        input_tokens: response.usage.input_tokens,
-        output_tokens: response.usage.output_tokens,
-        total_tokens: response.usage.input_tokens + response.usage.output_tokens,
-      },
+      usage: { input_tokens, output_tokens, total_tokens: input_tokens + output_tokens },
       model: response.model,
     };
   }
 
-  /**
-   * 调用 OpenAI 兼容接口
-   */
   private async callOpenAI(
     client: OpenAI,
     messages: ChatMessage[],
-    options: { model: string; temperature: number; maxTokens?: number; system?: string }
-  ): Promise<{
-    success: boolean;
-    content?: string;
-    usage: { input_tokens: number; output_tokens: number; total_tokens: number };
-    model?: string;
-    error?: string;
-  }> {
-    const allMessages = [...messages];
-    if (options.system && !messages.some(m => m.role === 'system')) {
-      allMessages.unshift({ role: 'system', content: options.system });
-    }
-
+    options: { model: string; temperature: number; maxTokens?: number; system?: string },
+  ): Promise<{ success: boolean; content?: string; usage: LLMUsage; model?: string; error?: string }> {
     const response = await client.chat.completions.create({
       model: options.model,
-      messages: allMessages as OpenAI.Chat.ChatCompletionMessageParam[],
+      messages: withSystemMessage(messages, options.system) as OpenAI.Chat.ChatCompletionMessageParam[],
       temperature: options.temperature,
       max_tokens: options.maxTokens,
     });
-
+    const input_tokens = response.usage?.prompt_tokens || 0;
+    const output_tokens = response.usage?.completion_tokens || 0;
     return {
       success: true,
       content: response.choices[0].message.content || '',
-      usage: {
-        input_tokens: response.usage?.prompt_tokens || 0,
-        output_tokens: response.usage?.completion_tokens || 0,
-        total_tokens: (response.usage?.prompt_tokens || 0) + (response.usage?.completion_tokens || 0),
-      },
+      usage: { input_tokens, output_tokens, total_tokens: input_tokens + output_tokens },
       model: response.model,
     };
   }
 
-  /**
-   * 调用 Ollama
-   */
   private async callOllama(
     provider: LLMProvider,
     messages: ChatMessage[],
-    options: { model: string; temperature: number; maxTokens?: number; system?: string; timeoutMs?: number }
-  ): Promise<{
-    success: boolean;
-    content?: string;
-    usage: { input_tokens: number; output_tokens: number; total_tokens: number };
-    model?: string;
-    error?: string;
-  }> {
+    options: { model: string; temperature: number; maxTokens?: number; system?: string; timeoutMs?: number },
+  ): Promise<{ success: boolean; content?: string; usage: LLMUsage; model?: string; error?: string }> {
     const baseUrl = provider.api_base_url || 'http://localhost:11434';
-    const url = `${baseUrl}/api/chat`;
-
-    const allMessages = [...messages];
-    if (options.system && !messages.some(m => m.role === 'system')) {
-      allMessages.unshift({ role: 'system', content: options.system });
-    }
-
-    const response = await fetch(url, {
+    const response = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
       redirect: 'error',
       ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: options.model,
-        messages: allMessages,
+        messages: withSystemMessage(messages, options.system),
         stream: false,
-        options: {
-          temperature: options.temperature,
-          num_predict: options.maxTokens || 2048,
-        },
+        options: { temperature: options.temperature, num_predict: options.maxTokens || 2048 },
       }),
     });
-
-    if (!response.ok) {
-      throw new Error(`Ollama API 错误：${response.statusText}`);
-    }
-
+    if (!response.ok) throw new Error(`Ollama API 错误：${response.statusText}`);
     const result: any = await response.json();
-
+    const input_tokens = result.prompt_eval_count || 0;
+    const output_tokens = result.eval_count || 0;
     return {
       success: true,
       content: result.message?.content || '',
-      usage: {
-        input_tokens: result.prompt_eval_count || 0,
-        output_tokens: result.eval_count || 0,
-        total_tokens: (result.prompt_eval_count || 0) + (result.eval_count || 0),
-      },
+      usage: { input_tokens, output_tokens, total_tokens: input_tokens + output_tokens },
       model: result.model,
     };
   }
 
-  /**
-   * 测试连接
-   */
   async testConnection(provider?: string): Promise<LLMResponse> {
     const providerName = provider || this.defaultProviderName;
-    if (!providerName) {
-      return { success: false, error: '没有配置默认的 LLM 提供商' };
-    }
-
+    if (!providerName) return { success: false, error: '没有配置默认的 LLM 提供商' };
     const providerConfig = this.providers.get(providerName);
-    if (!providerConfig) {
-      return { success: false, error: `LLM 提供商 '${providerName}' 未配置` };
-    }
-
+    if (!providerConfig) return { success: false, error: `LLM 提供商 '${providerName}' 未配置` };
     const client = this.providerClients.get(providerName);
-    if (!client) {
-      return { success: false, error: `LLM 提供商 '${providerName}' 客户端未初始化` };
-    }
-
+    if (!client) return { success: false, error: `LLM 提供商 '${providerName}' 客户端未初始化` };
     try {
-      const result = await this.callLLM(
-        client,
-        [{ role: 'user', content: '请用一句话回复：你好' }],
-        {
-          model: providerConfig.default_model,
-          temperature: 0.7,
-          maxTokens: 20,
-        }
-      );
-
-      if (result.success) {
-        return {
-          success: true,
-          content: `连接成功！模型：${result.model || 'unknown'}`,
-          model: result.model,
-          provider: providerName,
-          usage: result.usage,
-        } as LLMResponse;
-      } else {
-        return {
-          success: false,
-          error: result.error,
-          provider: providerName,
-        } as LLMResponse;
-      }
+      const result = await this.callLLM(client, [{ role: 'user', content: '请用一句话回复：你好' }], {
+        model: providerConfig.default_model, temperature: 0.7, maxTokens: 20,
+      });
+      return result.success
+        ? { success: true, content: `连接成功！模型：${result.model || 'unknown'}`, model: result.model, provider: providerName, usage: result.usage }
+        : { success: false, error: result.error, provider: providerName };
     } catch (error: any) {
-      return {
-        success: false,
-        error: `连接测试异常：${error.message}`,
-        provider: providerName,
-      } as LLMResponse;
+      return { success: false, error: `连接测试异常：${error.message}`, provider: providerName };
     }
   }
 
-  /**
-   * 使用临时配置测试连接
-   */
   async testConnectionWithConfig(
     provider: string,
     apiKey: string,
@@ -721,10 +464,8 @@ export class LLMService {
     overrides?: { apiFormat?: string; deploymentType?: string; providerConfig?: LLMProvider },
   ): Promise<LLMResponse> {
     try {
-      // 创建临时客户端
       const providerInfo = overrides?.providerConfig || await llmDatabaseService.getProviderByName(provider);
       if (!providerInfo) return { success: false, error: `LLM 提供商 '${provider}' 未配置`, provider };
-      // 测试只使用内存中的草稿覆盖项，不修改数据库配置。
       const config: LLMProvider = {
         ...providerInfo,
         api_format: overrides?.apiFormat || providerInfo.api_format,
@@ -734,72 +475,26 @@ export class LLMService {
       };
       const client = createServiceProviderClient(config, apiKey, true);
       const testModel = client.config.default_model;
-
-      // 调用测试
-      const result = await this.callLLM(
-        client,
-        [{ role: 'user', content: '请用一句话回复：你好' }],
-        {
-          model: testModel,
-          temperature: 0.7,
-          maxTokens: 50,
-          timeoutMs: 15000,
-        }
-      );
-
-      if (result.success) {
-        return {
-          success: true,
-          content: `连接成功！模型：${result.model || testModel}`,
-          model: result.model,
-          provider: provider,
-          usage: result.usage,
-        } as LLMResponse;
-      } else {
-        return {
-          success: false,
-          error: 'LLM_TEST_CONNECTION_FAILED',
-          provider: provider,
-        } as LLMResponse;
-      }
+      const result = await this.callLLM(client, [{ role: 'user', content: '请用一句话回复：你好' }], {
+        model: testModel, temperature: 0.7, maxTokens: 50, timeoutMs: 15000,
+      });
+      return result.success
+        ? { success: true, content: `连接成功！模型：${result.model || testModel}`, model: result.model, provider, usage: result.usage }
+        : { success: false, error: 'LLM_TEST_CONNECTION_FAILED', provider };
     } catch {
-      return {
-        success: false,
-        error: 'LLM_TEST_CONNECTION_FAILED',
-        provider: provider,
-      } as LLMResponse;
+      return { success: false, error: 'LLM_TEST_CONNECTION_FAILED', provider };
     }
   }
 
-  /**
-   * 获取 Provider 配置（不含敏感信息）
-   */
-  getConfig(): Record<string, any> {
-    const config: Record<string, any> = {};
-    this.providers.forEach((value, key) => {
-      config[key] = {
-        name: value.name,
-        display_name: value.display_name,
-        deployment_type: value.deployment_type,
-        default_model: value.default_model,
-        models_supported: value.models_supported,
-        context_window: value.context_window,
-        supports_function_call: value.supports_function_call,
-        supports_vision: value.supports_vision,
-        enabled: value.enabled,
-        is_default: value.is_default,
-      };
-    });
+  getConfig(): Record<string, PublicProviderSummary> {
+    const config: Record<string, PublicProviderSummary> = {};
+    this.providers.forEach((value, key) => { config[key] = projectProvider(value); });
     return config;
   }
 
-  /**
-   * 检查服务是否已初始化
-   */
   isInitialized(): boolean {
     return this.initialized;
   }
 }
 
-// 全局单例
 export const llmService = new LLMService();

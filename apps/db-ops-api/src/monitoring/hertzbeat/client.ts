@@ -4,7 +4,7 @@ import {
   type CreateHertzBeatPinnedFetchOptions,
   type HertzBeatPinnedFetchHandle,
 } from './pinned-fetch.js';
-import { maxHertzBeatResponseBytes, object } from './transport.js';
+import { cancelResponseBody, maxHertzBeatResponseBytes, object, readBoundedText } from './transport.js';
 
 export type HertzBeatClientAuth =
   | { mode: 'password'; username: string; password: string }
@@ -109,33 +109,6 @@ function decodeJwtExpiryMs(jwt: string): number | null {
       : null;
   } catch {
     return null;
-  }
-}
-
-async function cancelBody(response: Response): Promise<void> {
-  if (response.body) {
-    await response.body.cancel().catch(() => undefined);
-  }
-}
-
-async function readBoundedText(response: Response, maxBytes: number = maxHertzBeatResponseBytes): Promise<string | null> {
-  if (!response.body) return null;
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let size = 0;
-  let body = '';
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return body + decoder.decode();
-      size += value.byteLength;
-      if (size > maxBytes) return null;
-      body += decoder.decode(value, { stream: true });
-    }
-  } catch {
-    return null;
-  } finally {
-    await reader.cancel().catch(() => undefined);
   }
 }
 
@@ -247,7 +220,7 @@ export class HertzBeatClient {
       });
       const mediaType = (response.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
       if (!response.ok || mediaType !== 'text/html') {
-        await cancelBody(response);
+        await cancelResponseBody(response);
         return false;
       }
       const text = await readBoundedText(response, SSO_BRIDGE_MAX_BYTES);
@@ -276,11 +249,11 @@ export class HertzBeatClient {
         body: JSON.stringify({ type: 0, identifier: this.auth.username, credential: this.auth.password }),
       });
       if (response.status === 401 || response.status === 403) {
-        await cancelBody(response);
+        await cancelResponseBody(response);
         return { kind: 'auth_failed' };
       }
       if (!response.ok) {
-        await cancelBody(response);
+        await cancelResponseBody(response);
         return { kind: 'upstream_unavailable', reason: `HTTP_${response.status}` };
       }
       const text = await readBoundedText(response);
@@ -394,7 +367,7 @@ export class HertzBeatClient {
         }
         const response = await this.getRequest()(url, init);
         if (response.status === 401) {
-          await cancelBody(response);
+          await cancelResponseBody(response);
           if (attempt === 0 && this.auth.mode === 'password') {
             const refreshed = await this.refreshIfMatches(usedToken);
             if (refreshed.kind !== 'found') return refreshed;
@@ -403,15 +376,15 @@ export class HertzBeatClient {
           return { kind: 'auth_failed' };
         }
         if (response.status === 403) {
-          await cancelBody(response);
+          await cancelResponseBody(response);
           return { kind: 'auth_failed' };
         }
         if (response.status === 404) {
-          await cancelBody(response);
+          await cancelResponseBody(response);
           return { kind: 'not_found' };
         }
         if (!response.ok) {
-          await cancelBody(response);
+          await cancelResponseBody(response);
           return { kind: 'upstream_unavailable', reason: `HTTP_${response.status}` };
         }
         const text = await readBoundedText(response, options.maxResponseBytes ?? maxHertzBeatResponseBytes);

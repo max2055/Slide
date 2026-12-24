@@ -73,20 +73,15 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
   const canReadUnmapped = (actor: ActorContext) => canReadEvent(actor, 'config:manage');
   const canReadPlatform = (actor: ActorContext, live: ActorContext) =>
     canReadEvent(actor, 'config:view') && canReadEvent(live, 'config:view');
-  const hasIntegrationIncidentPermission = (ctx: ActorContext) => {
+  const hasHumanPermission = (ctx: ActorContext, codes: readonly string[]) => {
     if (ctx.principalKind === 'service' || ctx.resourceBoundary) return false;
     const perms = new Set(ctx.permissions);
     return ctx.username.toLowerCase() === 'admin'
       || ctx.roles.includes('admin')
-      || ['config:view', 'alert:view', 'admin:*'].some((code) => hasPermission(perms, code));
+      || codes.some((code) => hasPermission(perms, code));
   };
-  const hasTier2Permission = (ctx: ActorContext) => {
-    if (ctx.principalKind === 'service' || ctx.resourceBoundary) return false;
-    const perms = new Set(ctx.permissions);
-    return ctx.username.toLowerCase() === 'admin'
-      || ctx.roles.includes('admin')
-      || ['metric:view', 'config:view', 'admin:*'].some((code) => hasPermission(perms, code));
-  };
+  const hasIntegrationIncidentPermission = (ctx: ActorContext) => hasHumanPermission(ctx, ['config:view', 'alert:view', 'admin:*']);
+  const hasTier2Permission = (ctx: ActorContext) => hasHumanPermission(ctx, ['metric:view', 'config:view', 'admin:*']);
   const canReadTier2 = (actor: ActorContext, live: ActorContext) =>
     hasTier2Permission(actor) && hasTier2Permission(live);
   const buildTier2Filter = (
@@ -303,39 +298,20 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
     preHandler: verify,
     bodyLimit: 1024,
     schema: {
-      response: {
-        200: HertzBeatIntegrationIncidentList,
-        400: ErrorResponseSchema,
-        401: ErrorResponseSchema,
-        403: ErrorResponseSchema,
-        503: ErrorResponseSchema,
-      },
+      response: { 200: HertzBeatIntegrationIncidentList, 400: ErrorResponseSchema, 401: ErrorResponseSchema, 403: ErrorResponseSchema, 503: ErrorResponseSchema },
     },
-    onRequest: async (_request, reply) => {
-      reply.header('Cache-Control', 'private, no-store');
-    },
+    onRequest: async (_request, reply) => { reply.header('Cache-Control', 'private, no-store'); },
     handler: async (request, reply) => {
       const actor = actorOf(request);
       if (!actor) return reply.code(401).send({ error: 'HERTZBEAT_AUTHENTICATION_REQUIRED' });
-      if (!hasIntegrationIncidentPermission(actor)) {
-        return reply.code(403).send({ error: 'HERTZBEAT_INCIDENT_ACCESS_REQUIRED' });
-      }
+      if (!hasIntegrationIncidentPermission(actor)) return reply.code(403).send({ error: 'HERTZBEAT_INCIDENT_ACCESS_REQUIRED' });
       const query = (request.query ?? {}) as Record<string, unknown>;
-      for (const key of Object.keys(query)) {
-        if (!allowedIncidentQueryKeys.has(key)) {
-          return reply.code(400).send({ error: 'HERTZBEAT_INCIDENT_QUERY_INVALID' });
-        }
-        if (query[key] !== undefined && typeof query[key] !== 'string') {
-          return reply.code(400).send({ error: 'HERTZBEAT_INCIDENT_QUERY_INVALID' });
-        }
-      }
       const rawStatus = (query.status ?? 'active') as string;
-      if (!(hertzBeatIntegrationIncidentStatusFilters as readonly string[]).includes(rawStatus)) {
+      if (Object.keys(query).some((k) => !allowedIncidentQueryKeys.has(k) || (query[k] !== undefined && typeof query[k] !== 'string'))
+        || !(hertzBeatIntegrationIncidentStatusFilters as readonly string[]).includes(rawStatus)) {
         return reply.code(400).send({ error: 'HERTZBEAT_INCIDENT_QUERY_INVALID' });
       }
-      const statusFilter = rawStatus as HertzBeatIntegrationIncidentStatusFilter;
-      let limit: number;
-      let offset: number;
+      let limit: number, offset: number;
       try {
         limit = pageInteger(query.limit, 20, 1, 50);
         offset = pageInteger(query.offset, 0, 0, 100_000);
@@ -349,34 +325,15 @@ export function registerHertzBeatEventRoutes(app: FastifyInstance, verify: preHa
         return await readInTransaction(pool, async (connection) => {
           const live = await access.locked(connection, actor, actor.requestId, true);
           if (!hasIntegrationIncidentPermission(live)) throw forbiddenIncident();
-          const page = await listIntegrationIncidents(connection, {
-            status: statusFilter,
-            limit,
-            offset,
-          });
+          const page = await listIntegrationIncidents(connection, { status: rawStatus as HertzBeatIntegrationIncidentStatusFilter, limit, offset });
           const final = await access.locked(connection, actor, actor.requestId, true);
           if (!hasIntegrationIncidentPermission(final)) throw forbiddenIncident();
-          return {
-            enabled: Boolean(opts),
-            sourceId: opts?.sourceId ?? null,
-            activeCount: page.activeCount,
-            resolvedCount: page.resolvedCount,
-            total: page.total,
-            items: page.items,
-            nextOffset: page.nextOffset,
-          };
+          return { enabled: Boolean(opts), sourceId: opts?.sourceId ?? null, ...page };
         });
       } catch (error) {
-        if (error instanceof ActorAuthenticationError) {
-          return reply.code(401).send({ error: 'HERTZBEAT_AUTHENTICATION_REQUIRED' });
-        }
-        if (error instanceof IntegrationIncidentRouteError) {
-          return reply.code(error.statusCode as 400 | 401 | 403 | 503).send({ error: error.code });
-        }
-        request.log.warn(
-          { code: 'HERTZBEAT_INCIDENT_UNAVAILABLE', requestId: request.id },
-          'HertzBeat integration incident request failed',
-        );
+        if (error instanceof ActorAuthenticationError) return reply.code(401).send({ error: 'HERTZBEAT_AUTHENTICATION_REQUIRED' });
+        if (error instanceof IntegrationIncidentRouteError) return reply.code(error.statusCode as 400 | 401 | 403 | 503).send({ error: error.code });
+        request.log.warn({ code: 'HERTZBEAT_INCIDENT_UNAVAILABLE', requestId: request.id }, 'HertzBeat integration incident request failed');
         return reply.code(503).send({ error: 'HERTZBEAT_INCIDENT_UNAVAILABLE' });
       }
     },

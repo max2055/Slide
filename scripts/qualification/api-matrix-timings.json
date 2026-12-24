@@ -265,7 +265,6 @@
     "src/security/agent-credentials-routes.test.ts": 2.4,
     "src/security/agent-tool-approval-submit.mysql.test.ts": 2.7,
     "src/security/agent-tool-approval-write-errors.test.ts": 2.0,
-    "src/security/agent-tool-idempotency-service.test.ts": 0.7,
     "src/security/ssh-trust.integration.test.ts": 34.8,
     "src/server-alert-business.mysql.test.ts": 0.6,
     "src/server-alert-isolation.mysql.test.ts": 0.1,
