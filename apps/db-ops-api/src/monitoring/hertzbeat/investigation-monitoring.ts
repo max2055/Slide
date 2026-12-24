@@ -29,6 +29,12 @@ type Selection = {
 
 const investigationAccess = { allowService: true } as const;
 
+function pickSeries<T>(items: readonly T[], seriesIndex: number | undefined) {
+  const sliced = seriesIndex === undefined ? items : items.slice(seriesIndex, seriesIndex + 1);
+  if (!sliced.length && items.length && seriesIndex !== undefined) throw new Error('SERIES_INDEX_UNAVAILABLE');
+  return { sliced, meta: seriesIndex !== undefined ? { totalSeries: items.length, seriesIndex } : {} };
+}
+
 export async function discoverInvestigationMetrics(actor: ActorContext, resource: ResourceRef, signal?: AbortSignal) {
   const { binding, reauthorize, reader } = await openBoundMetrics(resource, actor, signal, investigationAccess);
   await reader.assertBoundMonitor(binding);
@@ -39,94 +45,78 @@ export async function discoverInvestigationMetrics(actor: ActorContext, resource
 export async function readInvestigationMetrics(actor: ActorContext, resource: ResourceRef, selection: Selection = {}) {
   const { binding, reauthorize, reader } = await openBoundMetrics(resource, actor, selection.signal, investigationAccess);
   const definitions = describeHertzBeatMetrics(binding.app, binding.historyFromMs !== undefined);
-  const requested = selection.ids ? [...new Set(selection.ids)] : definitions.map(definition => definition.id);
+  const requested = selection.ids ? [...new Set(selection.ids)] : definitions.map(d => d.id);
   const selected = requested.slice(0, 8);
-  const maxAllowedLimit = selection.preserveRaw ? 10_000 : 100;
-  const rowLimit = Math.min(maxAllowedLimit, Math.max(1, selection.limit ?? (selection.window || selection.range ? 60 : 20)));
-  let rowsLeft = rowLimit;
+  let rowsLeft = Math.min(selection.preserveRaw ? 10_000 : 100, Math.max(1, selection.limit ?? (selection.window || selection.range ? 60 : 20)));
   let truncated = selected.length < requested.length;
   const metrics = [];
   for (const [index, id] of selected.entries()) {
     selection.signal?.throwIfAborted();
-    const definition = definitions.find(definition => definition.id === id);
-    if (!definition) {
-      metrics.push({ id, status: 'unsupported', reason: 'HERTZBEAT_METRIC_UNAVAILABLE' });
-      continue;
-    }
+    const definition = definitions.find(d => d.id === id);
+    if (!definition) { metrics.push({ id, status: 'unsupported', reason: 'HERTZBEAT_METRIC_UNAVAILABLE' }); continue; }
     if (rowsLeft === 0) { truncated = true; break; }
     try {
       if (selection.window || selection.range) {
-        const window = selection.window;
-        const from = window && Math.max(window.from, binding.historyFromMs ?? 0);
-        const clipped = window !== undefined && window.from !== from;
-        const result = window
-          ? await reader.evidence(binding, id, from!, window.to, reauthorize)
+        const win = selection.window;
+        const from = win && Math.max(win.from, binding.historyFromMs ?? 0);
+        const clipped = win !== undefined && win.from !== from;
+        const result = win
+          ? await reader.evidence(binding, id, from!, win.to, reauthorize)
           : await reader.query(binding, { operation: 'history', metricId: id, range: selection.range! }, reauthorize);
         if (!result || !('series' in result)) {
           metrics.push({ ...definition, status: 'unsupported', reason: 'HERTZBEAT_HISTORY_UNAVAILABLE' });
           continue;
         }
-        const totalSeries = result.series.length;
-        const series = selection.seriesIndex === undefined ? result.series : result.series.slice(selection.seriesIndex, selection.seriesIndex + 1);
-        if (!series.length && totalSeries && selection.seriesIndex !== undefined) throw new Error('SERIES_INDEX_UNAVAILABLE');
+        const { sliced: series, meta } = pickSeries(result.series, selection.seriesIndex);
         const budget = Math.max(1, Math.floor(rowsLeft / (selected.length - index)));
         const rawTotalPoints = series.reduce((sum, entry) => sum + entry.points.length, 0);
         let projected: Array<{ dimension?: string | null; points: Array<{ time: number; value: number | null }>; [key: string]: unknown }>;
         let omittedSeriesCount = 0;
         if (selection.preserveRaw && rawTotalPoints <= budget) {
-          // Exact raw preservation for baseline aggregation: bypass lossy projection
-          // completely when the raw series fits inside the requested point budget.
-          projected = series.map(entry => ({
-            ...entry,
-            points: entry.points,
-          }));
+          projected = series.map(entry => ({ ...entry, points: entry.points }));
           rowsLeft -= rawTotalPoints;
         } else {
-          const projectedResult = projectMetricSeries(series, {
-            maxTotalPoints: budget,
-            focus: selection.focus ?? 'balanced',
-            threshold: selection.threshold,
-            window: window ? { from: from!, to: window.to } : undefined,
+          const proj = projectMetricSeries(series, {
+            maxTotalPoints: budget, focus: selection.focus ?? 'balanced',
+            threshold: selection.threshold, window: win ? { from: from!, to: win.to } : undefined,
           });
-          rowsLeft -= projectedResult.totalOutputPoints;
-          if (projectedResult.truncated) truncated = true;
-          omittedSeriesCount = projectedResult.omittedSeriesCount;
-          projected = projectedResult.series;
+          rowsLeft -= proj.totalOutputPoints;
+          if (proj.truncated) truncated = true;
+          omittedSeriesCount = proj.omittedSeriesCount;
+          projected = proj.series;
         }
-        const hasSamples = projected.some(entry => entry.points.some(point => point.value !== null));
+        const hasSamples = projected.some(e => e.points.some(p => p.value !== null));
         const sampleStatus = result.status === 'available' ? !hasSamples ? 'empty' : clipped ? 'partial' : 'available' : result.status;
         const partial = sampleStatus === 'partial' && clipped;
-        metrics.push({ ...definition, status: sampleStatus, series: projected,
+        metrics.push({
+          ...definition, status: sampleStatus, series: projected, ...meta,
           ...(omittedSeriesCount > 0 ? { omittedSeriesCount } : {}),
           ...('coverage' in result ? { coverage: partial ? 'partial' : result.coverage } : {}),
           ...(partial ? { reason: 'HERTZBEAT_WINDOW_CLIPPED_TO_BINDING' } : 'reason' in result ? { reason: result.reason } : {}),
-          ...(selection.seriesIndex !== undefined ? { totalSeries, seriesIndex: selection.seriesIndex } : {}) });
+        });
       } else {
         const result = await reader.query(binding, { operation: 'latest', metricId: id }, reauthorize);
         if (!result || result.operation !== 'latest') throw unavailable();
-        const totalSeries = result.rows.length;
-        const candidates = selection.seriesIndex === undefined ? result.rows : result.rows.slice(selection.seriesIndex, selection.seriesIndex + 1);
-        if (!candidates.length && totalSeries && selection.seriesIndex !== undefined) throw new Error('SERIES_INDEX_UNAVAILABLE');
+        const { sliced: candidates, meta } = pickSeries(result.rows, selection.seriesIndex);
         const rows = candidates.slice(0, rowsLeft);
         rowsLeft -= rows.length;
         if (rows.length < candidates.length) truncated = true;
-        const status = result.status === 'available' && !rows.some(row => row.value !== null) ? 'empty' : result.status;
-        metrics.push({ ...definition, status, time: result.time, staleAfterMs: result.staleAfterMs, rows,
-          ...(selection.seriesIndex !== undefined ? { totalSeries, seriesIndex: selection.seriesIndex } : {}) });
+        const status = result.status === 'available' && !rows.some(r => r.value !== null) ? 'empty' : result.status;
+        metrics.push({ ...definition, status, time: result.time, staleAfterMs: result.staleAfterMs, rows, ...meta });
       }
     } catch (error) {
       if (error instanceof HertzBeatAccessChanged || selection.signal?.aborted) throw error;
-      const reason = error instanceof Error && error.message === 'SERIES_INDEX_UNAVAILABLE'
-        ? error.message : 'HERTZBEAT_SAMPLE_UNAVAILABLE';
-      metrics.push({ ...definition, status: 'unknown', reason });
+      metrics.push({ ...definition, status: 'unknown', reason: error instanceof Error && error.message === 'SERIES_INDEX_UNAVAILABLE' ? error.message : 'HERTZBEAT_SAMPLE_UNAVAILABLE' });
     }
   }
   if (!await reauthorize()) throw denied();
-  const status = !truncated && metrics.every(metric => metric.status === 'available') ? 'available'
-    : metrics.every(metric => metric.status === 'empty') ? 'empty' : 'partial';
-  return { ...tags, resource, monitorId: binding.monitorId, monitorRevision: binding.monitorRevision,
-    status, truncated, metrics, ...(selection.window ? { window: selection.window } : {}),
-    ...(selection.range ? { range: selection.range } : {}) };
+  const status = !truncated && metrics.every(m => m.status === 'available') ? 'available'
+    : metrics.every(m => m.status === 'empty') ? 'empty' : 'partial';
+  return {
+    ...tags, resource, monitorId: binding.monitorId, monitorRevision: binding.monitorRevision, status, truncated, metrics,
+    ...(selection.window ? { window: selection.window } : {}),
+    ...(selection.range ? { range: selection.range } : {}),
+  };
 }
 
 export async function readInvestigationAlerts(actor: ActorContext, options: {

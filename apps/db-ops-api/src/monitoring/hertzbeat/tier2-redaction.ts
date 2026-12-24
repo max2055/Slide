@@ -30,11 +30,7 @@ export function tokenizeKeyName(rawKey: string): string[] {
 }
 
 export function isSensitiveKeyToken(tokens: readonly string[]): boolean {
-  if (!tokens.includes('key')) return false;
-  if (tokens.length > 1 && BENIGN_KEY_SUFFIX_TOKENS.has(tokens[tokens.length - 1])) {
-    return false;
-  }
-  return true;
+  return tokens.includes('key') && !(tokens.length > 1 && BENIGN_KEY_SUFFIX_TOKENS.has(tokens[tokens.length - 1]));
 }
 
 function isSensitiveKvKey(rawKey: string): boolean {
@@ -42,101 +38,68 @@ function isSensitiveKvKey(rawKey: string): boolean {
   if (!compact) return false;
   if (COMPACT_SENSITIVE_CORE_RE.test(compact)) return true;
   const tokens = tokenizeKeyName(rawKey);
-  if (tokens.some((tok) => SENSITIVE_KV_TOKENS.has(tok))) return true;
-  return isSensitiveKeyToken(tokens);
+  return tokens.some((tok) => SENSITIVE_KV_TOKENS.has(tok)) || isSensitiveKeyToken(tokens);
 }
 
 export function isSensitiveTier2LabelKey(rawKey: string): boolean {
   const trimmed = rawKey.replace(CONTROL_CHARS_RE, '').trim();
-  if (!trimmed) return true;
-  if (trimmed.toLowerCase() === 'slide_owner') return true;
+  if (!trimmed || trimmed.toLowerCase() === 'slide_owner') return true;
   const compact = trimmed.replace(/[_.:-]/gu, '').toLowerCase();
   if (COMPACT_SENSITIVE_CORE_RE.test(compact) || COMPACT_SENSITIVE_LABEL_EXTRA_RE.test(compact)) return true;
   const tokens = tokenizeKeyName(trimmed);
-  if (tokens.some((tok) => SENSITIVE_KV_TOKENS.has(tok) || SENSITIVE_LABEL_EXTRA_TOKENS.has(tok))) return true;
-  return tokens.includes('key');
+  return tokens.some((tok) => SENSITIVE_KV_TOKENS.has(tok) || SENSITIVE_LABEL_EXTRA_TOKENS.has(tok)) || tokens.includes('key');
 }
 
-function sanitizeUrlToken(token: string): string {
-  let cleaned = token
-    .replace(SCHEME_USERINFO_RE, '://')
-    .replace(JDBC_USERINFO_RE, '$1');
+function sanitizeUrlToken(val: string): string {
+  const cleaned = val.replace(SCHEME_USERINFO_RE, '://').replace(JDBC_USERINFO_RE, '$1');
   const cutIdx = cleaned.search(/[?#;]/u);
-  if (cutIdx >= 0) {
-    cleaned = cleaned.slice(0, cutIdx);
-  }
-  return cleaned;
+  return cutIdx >= 0 ? cleaned.slice(0, cutIdx) : cleaned;
 }
+
+const stripUserinfo = (text: string): string => text
+  .replace(URL_TOKEN_RE, sanitizeUrlToken)
+  .replace(SCHEME_USERINFO_RE, '://')
+  .replace(JDBC_USERINFO_RE, '$1')
+  .replace(BARE_USERINFO_RE, '');
 
 function redactSemicolonSegments(text: string): string {
   if (!text.includes(';') || !text.includes('=')) return text;
-  return text
-    .split(';')
-    .map((segment) => {
-      const match = /^(\s*)([a-zA-Z0-9_.:-]{1,64})(\s*=\s*)(.+)$/u.exec(segment);
-      if (!match) return segment;
-      const [, leading, key, sep, value] = match;
-      if (!isSensitiveKvKey(key)) return segment;
-      if (value.trim() === '[REDACTED]') return segment;
-      return `${leading}${key}${sep}[REDACTED]`;
-    })
-    .join(';');
+  return text.split(';').map((segment) => {
+    const match = /^(\s*)([a-zA-Z0-9_.:-]{1,64})(\s*=\s*)(.+)$/u.exec(segment);
+    if (!match || !isSensitiveKvKey(match[2]) || match[4].trim() === '[REDACTED]') return segment;
+    return `${match[1]}${match[2]}${match[3]}[REDACTED]`;
+  }).join(';');
 }
 
 /**
- * Deny-by-default text sanitizer for all Tier 2 user-visible fields (`name`,
- * `labels[].value`, alert names, and text metric cells):
- * - Strips ASCII control chars.
- * - Strips URL/JDBC userinfo segments (including `,`/`;` inside JDBC passwords) and bare `:secret@` / `user:secret@` prefixes.
- * - Strips the entire `?query`, `#fragment`, and JDBC `;attr=val` tail from URL/JDBC tokens and relative-path queries.
- * - Redacts JSON, ODBC `;`-delimited, and quoted/unquoted key-value secrets via normalized key stems,
- *   plus standalone Basic auth credentials, bare JWTs, and `redactSensitiveText`.
+ * Deny-by-default text sanitizer for Tier 2 user-visible fields (`name`, `labels[].value`,
+ * alert names, text metric cells): strips control chars, URL/JDBC/bare userinfo and query tails,
+ * and redacts JSON, ODBC `;`-delimited, KV secrets, Basic auth, bare JWTs, and sensitive text.
  */
 export function sanitizeTier2DisplayText(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return '';
   let text = raw.replace(CONTROL_CHARS_RE, '').trim();
   if (!text) return '';
-
-  text = text.replace(URL_TOKEN_RE, (token) => sanitizeUrlToken(token));
-  text = text.replace(SCHEME_USERINFO_RE, '://');
-  text = text.replace(JDBC_USERINFO_RE, '$1');
-  text = text.replace(BARE_USERINFO_RE, '');
-  text = text.replace(RELATIVE_PATH_QUERY_RE, '$1');
-
-  text = text.replace(BASIC_AUTH_RE, '$1[REDACTED]');
-  text = text.replace(BARE_JWT_RE, '[REDACTED]');
-
-  text = redactJsonSensitiveValues(text, SENSITIVE_KV_KEY_MATCHER);
-
-  text = redactSemicolonSegments(text);
-
-  text = text.replace(KV_PAIR_RE, (full, prefix: string, key: string, sep: string, val: string) => {
-    if (!isSensitiveKvKey(key)) return full;
-    if (val === '[REDACTED]' || val === '"[REDACTED]"' || val === "'[REDACTED]'") return full;
-    if (val.startsWith('"') && val.endsWith('"')) return `${prefix}${key}${sep}"[REDACTED]"`;
-    if (val.startsWith("'") && val.endsWith("'")) return `${prefix}${key}${sep}'[REDACTED]'`;
-    return `${prefix}${key}${sep}[REDACTED]`;
-  });
-
+  text = stripUserinfo(text)
+    .replace(RELATIVE_PATH_QUERY_RE, '$1')
+    .replace(BASIC_AUTH_RE, '$1[REDACTED]')
+    .replace(BARE_JWT_RE, '[REDACTED]');
+  text = redactSemicolonSegments(redactJsonSensitiveValues(text, SENSITIVE_KV_KEY_MATCHER))
+    .replace(KV_PAIR_RE, (full, prefix: string, key: string, sep: string, val: string) => {
+      if (!isSensitiveKvKey(key) || val === '[REDACTED]' || val === '"[REDACTED]"' || val === "'[REDACTED]'") return full;
+      const q = val.startsWith('"') && val.endsWith('"') ? '"' : val.startsWith("'") && val.endsWith("'") ? "'" : '';
+      return `${prefix}${key}${sep}${q}[REDACTED]${q}`;
+    });
   text = redactSensitiveText(text).trim();
   return text.length > maxLen ? text.slice(0, maxLen) : text;
 }
 
-/**
- * Stricter deny-by-default sanitizer for `monitor.instance`: strips any URL/JDBC/bare userinfo
- * first, then truncates unconditionally at the first `?`, `#`, or `;` even when no scheme is present.
- */
+/** Stricter deny-by-default sanitizer for `monitor.instance`: strips userinfo and truncates at `?`, `#`, or `;`. */
 export function sanitizeTier2Instance(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return '';
-  let text = raw.replace(CONTROL_CHARS_RE, '').trim();
-  if (!text) return '';
-  text = text.replace(URL_TOKEN_RE, (token) => sanitizeUrlToken(token));
-  text = text.replace(SCHEME_USERINFO_RE, '://');
-  text = text.replace(JDBC_USERINFO_RE, '$1');
-  text = text.replace(BARE_USERINFO_RE, '');
+  const trimmed = raw.replace(CONTROL_CHARS_RE, '').trim();
+  if (!trimmed) return '';
+  const text = stripUserinfo(trimmed);
   const cutIdx = text.search(/[?#;]/u);
-  if (cutIdx >= 0) {
-    text = text.slice(0, cutIdx);
-  }
-  return sanitizeTier2DisplayText(text, maxLen);
+  return sanitizeTier2DisplayText(cutIdx >= 0 ? text.slice(0, cutIdx) : text, maxLen);
 }
