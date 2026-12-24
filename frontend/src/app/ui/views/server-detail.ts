@@ -26,59 +26,28 @@ import type { HertzBeatResourceSummary, HostedInstance, HostedInstancesResponse 
 import type { ServerDiagnosticEvidence, ServerDiagnosticGroup } from "../components/server-diagnostic-panel.js";
 
 interface ServerDetail {
-  id: number;
-  host: string;
-  port: number;
-  label: string | null;
-  environment?: string | null;
-  os_type: string;
-  os_version?: string | null;
-  credential_type: "password" | "key";
-  status: "online" | "offline" | "error" | "unreachable";
-  last_check_at: string | null;
-  collection_enabled: number;
-  created_at: string;
-  updated_at: string;
-  hertzbeat?: HertzBeatResourceSummary;
+  id: number; host: string; port: number; label: string | null; environment?: string | null;
+  os_type: string; os_version?: string | null; credential_type: "password" | "key";
+  status: "online" | "offline" | "error" | "unreachable"; last_check_at: string | null;
+  collection_enabled: number; created_at: string; updated_at: string; hertzbeat?: HertzBeatResourceSummary;
 }
 
-const serverDetailTabs = [
-  { key: "diagnostics", label: "诊断" },
-  { key: "related", label: "关联资源" },
-];
-const serverDetailTabKeys = ['metrics', ...serverDetailTabs.map(tab => tab.key)];
+const serverDetailTabs = [{ key: "diagnostics", label: "诊断" }, { key: "related", label: "关联资源" }];
+const serverDetailTabKeys = ['metrics', ...serverDetailTabs.map(t => t.key)];
 const diagnosticGroups: Array<{ key: ServerDiagnosticGroup | null; label: string }> = [
-  { key: null, label: "全部" },
-  { key: "network", label: "网络现场" },
-  { key: "processes", label: "进程" },
-  { key: "services", label: "服务" },
-  { key: "logs", label: "日志" },
+  { key: null, label: "全部" }, { key: "network", label: "网络现场" }, { key: "processes", label: "进程" },
+  { key: "services", label: "服务" }, { key: "logs", label: "日志" },
 ];
+const HOSTED_ROLE_LABELS: Record<string, string> = {
+  standalone: "独立节点", primary: "主节点", replica: "副本", shard: "分片", arbiter: "仲裁节点", unknown: "未知角色",
+};
 
 @customElement("server-detail")
 export class ServerDetailPage extends LitElement {
   static override styles = [sharedBtnStyles, resourceDetailHeaderStyles, sharedDetailViewStyles, css`
     .page { overflow-x: hidden; }
     .header { flex-wrap: wrap; margin-bottom: var(--space-md); }
-    .header-left .btn svg, .hosted-instance .btn-ghost svg { width: 16px; height: 16px; flex-shrink: 0; }
-    .title-copy { min-width: 0; }
-    .server-title { font-size: 24px; font-weight: 600; color: var(--text-strong); overflow-wrap: anywhere; }
-    .server-subtitle { font-size: var(--text-sm); color: var(--muted); margin-top: var(--space-xs); overflow-wrap: anywhere; }
-    .overview-grid { display: grid; grid-template-columns: 2fr 1fr; gap: var(--space-md); }
-    .overview-grid h2 { margin: 0; font-size: 16px; }
-    .overview-grid h3 { font-size: 14px; color: var(--text-strong); }
-    .overview-grid p { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
-    .overview-grid section + section { border-top: 1px solid var(--border); margin-top: var(--space-md); }
-    .overview-grid .btn { margin: var(--space-xs); }
-    .resource-meta { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-    @media (max-width: 800px) { .overview-grid { grid-template-columns: minmax(0, 1fr); } }
-    .status-grid, .config-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-md); }
-    .status-item, .config-item { padding: var(--space-md) 0; border-bottom: 1px solid var(--border); }
-    .status-item:last-child { border-bottom: none; }
-    .status-label, .config-label { font-size: var(--text-sm); color: var(--muted); margin-bottom: var(--space-xs); }
-    .status-value { font-size: var(--text-md); color: var(--text-strong); font-weight: 500; }
-    .config-value { font-size: var(--text-md); color: var(--text-strong); }
-    .hosted-card { display: block; margin-top: var(--space-lg); min-width: 0; }
+    .hosted-instance .btn-ghost svg, .rd-actions .btn svg { width: 16px; height: 16px; flex-shrink: 0; }
     .hosted-list, .hosted-skeleton { display: grid; gap: var(--space-sm); min-width: 0; }
     .hosted-instance { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: var(--space-md); min-width: 0; padding: var(--space-md) 0; border-bottom: 1px solid var(--border); }
     .hosted-instance:last-child { border-bottom: 0; }
@@ -87,23 +56,12 @@ export class ServerDetailPage extends LitElement {
     .hosted-meta { color: var(--muted); font-size: var(--text-xs); overflow-wrap: anywhere; }
     .hosted-badges { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-sm); flex-wrap: wrap; }
     .hosted-error { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-md); padding: var(--space-md); border: 1px solid var(--danger); border-radius: var(--radius-sm); background: var(--danger-subtle); color: var(--danger); font-size: var(--text-sm); overflow-wrap: anywhere; }
-    .hosted-skeleton-row { min-height: 52px; border-radius: var(--radius-sm); }
-    .skeleton { background: var(--skeleton, var(--border)); animation: pulse 1.5s ease-in-out infinite; }
-    .header-right .btn svg,.header-right .btn-primary svg { width:16px;height:16px;flex-shrink:0; }
-
+    .hosted-skeleton-row { min-height: 52px; border-radius: var(--radius-sm); background: var(--skeleton, var(--border)); animation: pulse 1.5s ease-in-out infinite; }
     @media (max-width: 600px) {
-      :host { max-width:100%;overflow-x:hidden; }
-      .header { align-items:flex-start; }
-      .header-left,.header-right { width:100%;min-width:0; }
-      .header-right { align-items:flex-start; }
-      .last-updated { width:100%; }
-      .status-grid,.config-grid { grid-template-columns:minmax(0, 1fr); }
-      .status-item,.config-item { min-width:0; }
-      .tabs { max-width:100%;flex-wrap:nowrap; }
-      .server-title { font-size:22px; }
-      .hosted-instance { grid-template-columns:minmax(0, 1fr);align-items:flex-start; }
-      .hosted-badges { justify-content:flex-start; }
-      .hosted-instance .btn-ghost { justify-self:start; }
+      :host { max-width: 100%; overflow-x: hidden; }
+      .hosted-instance { grid-template-columns: minmax(0, 1fr); align-items: flex-start; }
+      .hosted-badges { justify-content: flex-start; }
+      .hosted-instance .btn-ghost { justify-self: start; }
     }
   `];
 
@@ -125,10 +83,11 @@ export class ServerDetailPage extends LitElement {
   @state() private diagnosticsError: string | null = null;
   @state() private diagnosticsCollecting = false;
   @state() private diagnosticSection: ServerDiagnosticGroup | null = null;
+  @state() private monitoring: MonitoringSummary | null | undefined = undefined;
   private _navHandler: ((e: any) => void) | null = null;
   private contextVersion = 0;
   private monitoringRequest = 0;
-  @state() private monitoring: MonitoringSummary | null | undefined = undefined;
+
   private onPermissionsChanged = () => {
     ++this.contextVersion; ++this.monitoringRequest;
     this.server = null; this.monitoring = null; this.hostedInstances = []; this.diagnostics = null;
@@ -136,20 +95,22 @@ export class ServerDetailPage extends LitElement {
     this.loading = false; this.isRefreshing = false; this.diagnosticsCollecting = false; this.diagnosticsError = null;
     this.error = '权限或登录状态已变更，请重新打开资源。';
   };
+  private onPopState = () => {
+    const id = detailResourceId('server');
+    if (id !== null && id === this.serverId) syncDetailFromHistory(this, false, () => this.syncTabFromUrl(id));
+  };
+
   private async loadMonitoring(id: number, version: number) {
     const request = ++this.monitoringRequest;
     this.monitoring = undefined;
     const summary = await readMonitoringSummaries('server', [id]).catch(() => null);
-    if (request !== this.monitoringRequest || version !== this.contextVersion || id !== this.serverId) return;
-    this.monitoring = summary?.get(id) ?? null;
+    if (request === this.monitoringRequest && version === this.contextVersion && id === this.serverId) {
+      this.monitoring = summary?.get(id) ?? null;
+    }
   }
 
   override firstUpdated() {
-    this._navHandler = (e: any) => {
-      if (e.detail.tab === "server-detail" && e.detail.serverId != null) {
-        this.serverId = Number(e.detail.serverId);
-      }
-    };
+    this._navHandler = (e: any) => { if (e.detail.tab === "server-detail" && e.detail.serverId != null) this.serverId = Number(e.detail.serverId); };
     window.addEventListener("slide-navigate", this._navHandler);
     window.addEventListener('slide-permissions-loaded', this.onPermissionsChanged);
     window.addEventListener('slide-session-expired', this.onPermissionsChanged);
@@ -158,27 +119,11 @@ export class ServerDetailPage extends LitElement {
     if (id !== null) this.serverId = id;
   }
 
-  private syncTabFromUrl(id: number) {
-    const explicit = new URLSearchParams(location.search).get("detailTab");
-    if (explicit && ["network", "processes", "services", "logs"].includes(explicit)) {
-      this.activeTab = "diagnostics";
-      this.diagnosticSection = explicit as ServerDiagnosticGroup;
-      return;
-    }
-    if (explicit === "collection" || explicit === "live" || explicit === "history" || explicit === "overview") {
-      this.activeTab = "metrics";
-      return;
-    }
-    this.activeTab = normalizeDetailTab(readDetailTab("server", id, [...serverDetailTabKeys, 'live', 'history']));
-  }
-
   override willUpdate(changed: Map<string, unknown>): void {
     if (changed.has("serverId")) {
       const id = this.serverId;
-      if (id != null && Number.isInteger(id) && id > 0) {
-        this.syncTabFromUrl(id);
-        void this.loadServerContext(id);
-      } else { this.onPermissionsChanged(); this.error = '服务器 ID 无效'; }
+      if (id != null && Number.isInteger(id) && id > 0) { this.syncTabFromUrl(id); void this.loadServerContext(id); }
+      else { this.onPermissionsChanged(); this.error = '服务器 ID 无效'; }
     }
   }
 
@@ -188,29 +133,25 @@ export class ServerDetailPage extends LitElement {
     window.removeEventListener('slide-permissions-loaded', this.onPermissionsChanged);
     window.removeEventListener('slide-session-expired', this.onPermissionsChanged);
     window.removeEventListener('popstate', this.onPopState);
+    if (this._navHandler) { window.removeEventListener("slide-navigate", this._navHandler); this._navHandler = null; }
     super.disconnectedCallback();
-    if (this._navHandler) {
-      window.removeEventListener("slide-navigate", this._navHandler);
-      this._navHandler = null;
-    }
   }
 
-  private onPopState = () => {
-    const id = detailResourceId('server');
-    if (id !== null && id === this.serverId) {
-      syncDetailFromHistory(this, false, () => this.syncTabFromUrl(id));
+  private syncTabFromUrl(id: number) {
+    const explicit = new URLSearchParams(location.search).get("detailTab");
+    if (explicit && ["network", "processes", "services", "logs"].includes(explicit)) {
+      this.activeTab = "diagnostics"; this.diagnosticSection = explicit as ServerDiagnosticGroup; return;
     }
-  };
+    this.activeTab = explicit && ["collection", "live", "history", "overview"].includes(explicit)
+      ? "metrics" : normalizeDetailTab(readDetailTab("server", id, [...serverDetailTabKeys, 'live', 'history']));
+  }
 
   private async loadServerContext(id: number): Promise<void> {
     const version = ++this.contextVersion;
     this.isInspecting = false; this.inspectionError = "";
     this.server = null; this.hertzbeatBound = false; this.diagnostics = null; this.diagnosticsError = null;
-    this.diagnosticsCollecting = false; this.isRefreshing = false;
-    this.monitoring = undefined; ++this.monitoringRequest;
-    this.lastUpdated = null; this.detailReadError = '';
-    this.error = null;
-    this.loading = true;
+    this.diagnosticsCollecting = false; this.isRefreshing = false; this.monitoring = undefined; ++this.monitoringRequest;
+    this.lastUpdated = null; this.detailReadError = ''; this.error = null; this.loading = true;
     void this.loadHostedInstances(id, version);
     await this.loadServer(id, version);
     if (version === this.contextVersion) {
@@ -224,53 +165,33 @@ export class ServerDetailPage extends LitElement {
     try {
       const res = await authFetch(`/api/servers/${id}`);
       if (!current()) return;
-      if (res.ok) {
-        const server = await res.json();
-        if (current()) { this.server = server; this.lastUpdated = new Date(); }
-      }
-      else {
-        if (current()) this.error = res.status === 401 || res.status === 403 ? '无权读取服务器详情' : '获取服务器详情失败';
-      }
-    } catch (err: any) {
-      if (current()) this.error = err.message;
-    }
+      if (res.ok) { const server = await res.json(); if (current()) { this.server = server; this.lastUpdated = new Date(); } }
+      else if (current()) this.error = res.status === 401 || res.status === 403 ? '无权读取服务器详情' : '获取服务器详情失败';
+    } catch (err: any) { if (current()) this.error = err.message; }
   }
 
   private async loadHostedInstances(id: number, version = this.contextVersion): Promise<void> {
     const current = () => version === this.contextVersion && id === this.serverId;
-    this.hostedInstances = [];
-    this.hostedInstancesLoading = true;
-    this.hostedInstancesError = null;
+    this.hostedInstances = []; this.hostedInstancesLoading = true; this.hostedInstancesError = null;
     try {
       const response = await authFetch(`/api/servers/${id}/instances`);
       if (!current()) return;
-      if (!response.ok) {
-        throw new Error(response.status === 401 || response.status === 403
-          ? "没有权限查看该服务器托管的数据库实例"
-          : "托管数据库实例加载失败");
-      }
+      if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? "没有权限查看该服务器托管的数据库实例" : "托管数据库实例加载失败");
       const data: HostedInstancesResponse | null = await response.json();
       if (!current()) return;
-      if (!Array.isArray(data?.instances) || data.instances.some(instance =>
-        !instance || !Number.isSafeInteger(instance.instanceId) || instance.instanceId <= 0
-        || typeof instance.name !== "string" || typeof instance.dbType !== "string"
-      )) throw new Error("托管数据库实例返回格式异常");
-      this.hostedInstances = data.instances;
-    } catch (error) {
-      if (current()) {
-        this.hostedInstancesError = error instanceof Error ? error.message : "托管数据库实例加载失败";
+      if (!Array.isArray(data?.instances) || data.instances.some(i => !i || !Number.isSafeInteger(i.instanceId) || i.instanceId <= 0 || typeof i.name !== "string" || typeof i.dbType !== "string")) {
+        throw new Error("托管数据库实例返回格式异常");
       }
-    } finally {
-      if (current()) this.hostedInstancesLoading = false;
-    }
+      this.hostedInstances = data.instances;
+    } catch (err) {
+      if (current()) this.hostedInstancesError = err instanceof Error ? err.message : "托管数据库实例加载失败";
+    } finally { if (current()) this.hostedInstancesLoading = false; }
   }
 
   private async collectDiagnostics() {
     if (!this.serverId || !this.server || this.diagnosticsCollecting || !hasListPermission('servers:manage')) return;
-    const id = this.serverId, version = this.contextVersion;
-    const current = () => version === this.contextVersion && id === this.serverId;
-    this.diagnosticsCollecting = true;
-    this.diagnosticsError = null;
+    const id = this.serverId, version = this.contextVersion, current = () => version === this.contextVersion && id === this.serverId;
+    this.diagnosticsCollecting = true; this.diagnosticsError = null;
     try {
       const response = await authFetch(`/api/servers/${id}/collect-diagnostics`, { method: "POST" });
       if (!current()) return;
@@ -278,337 +199,137 @@ export class ServerDetailPage extends LitElement {
       if (!current()) return;
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          this.diagnostics = null;
-          throw new Error(response.status === 403 ? '没有采集诊断证据的权限' : '登录已失效');
+          this.diagnostics = null; throw new Error(response.status === 403 ? '没有采集诊断证据的权限' : '登录已失效');
         }
         throw new Error(body.error || "诊断采集失败");
       }
-      // POST already returns the collected evidence. The legacy GET may collect
-      // again on a cache miss, so neither navigation nor this action calls it.
       if (body.success !== true || !body.diagnostics || body.diagnostics.serverId !== id) throw new Error("诊断采集返回格式异常");
       this.diagnostics = body.diagnostics as ServerDiagnosticEvidence;
       showToast("诊断证据已更新", "success");
-    } catch (error) {
-      if (current()) {
-        this.diagnosticsError = error instanceof Error ? error.message : "诊断采集失败";
-        showToast(this.diagnosticsError, "error");
-      }
-    } finally {
-      if (current()) this.diagnosticsCollecting = false;
-    }
+    } catch (err) {
+      if (current()) { this.diagnosticsError = err instanceof Error ? err.message : "诊断采集失败"; showToast(this.diagnosticsError, "error"); }
+    } finally { if (current()) this.diagnosticsCollecting = false; }
   }
 
   private async refreshCurrentTab() {
     if (!this.serverId || this.isRefreshing) return;
-    this.isRefreshing = true;
-    this.detailReadError = '';
-    const serverId = this.serverId;
-    const version = this.contextVersion;
-    const current = () => version === this.contextVersion && serverId === this.serverId;
+    this.isRefreshing = true; this.detailReadError = '';
+    const serverId = this.serverId, version = this.contextVersion, current = () => version === this.contextVersion && serverId === this.serverId;
     const hostedRefresh = this.loadHostedInstances(serverId, version);
     try {
-      const serverRes = await authFetch(`/api/servers/${serverId}`);
+      const res = await authFetch(`/api/servers/${serverId}`);
       if (!current()) return;
-      if (!serverRes.ok) {
-        this.detailReadError = serverRes.status === 401 || serverRes.status === 403 ? '无权读取服务器详情' : '服务器详情读取失败';
-        if (serverRes.status === 401 || serverRes.status === 403) {
-          this.onPermissionsChanged();
-          this.error = this.detailReadError;
-        }
+      if (!res.ok) {
+        this.detailReadError = res.status === 401 || res.status === 403 ? '无权读取服务器详情' : '服务器详情读取失败';
+        if (res.status === 401 || res.status === 403) { this.onPermissionsChanged(); this.error = this.detailReadError; }
         return;
       }
-      const server = await serverRes.json();
+      const server = await res.json();
       if (!current()) return;
-      this.server = server;
-      this.lastUpdated = new Date();
-      // The legacy diagnostics GET collects on cache miss/expiry. A page refresh
-      // must retain its original evidence/time instead of triggering collection.
+      this.server = server; this.lastUpdated = new Date();
       await Promise.all([
         this.loadMonitoring(serverId, version),
         this.renderRoot.querySelector<HertzbeatKpiSummary>('hertzbeat-kpi-summary')?.refresh(true),
         this.renderRoot.querySelector<ResourceInvestigationLinks>('resource-investigation-links')?.refreshRecentEvents(),
       ]);
-    } catch {
-      if (current()) this.detailReadError = '服务器详情读取失败';
-    }
-    finally {
-      await hostedRefresh;
-      if (current()) this.isRefreshing = false;
-    }
+    } catch { if (current()) this.detailReadError = '服务器详情读取失败'; }
+    finally { await hostedRefresh; if (current()) this.isRefreshing = false; }
   }
 
-  private _goBack() { if (returnToResourceList('server')) return; if (returnToDashboard()) return;
-    window.dispatchEvent(new CustomEvent("slide-navigate", {
-      detail: { tab: "servers" },
-    }));
+  private _goBack() {
+    if (returnToResourceList('server') || returnToDashboard()) return;
+    window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "servers" } }));
   }
 
   private async _oneClickInspection() {
     if (!hasListPermission('servers:manage') || !this.serverId || !this.isConnected || this.isInspecting) return;
     const serverId = this.serverId, version = this.contextVersion;
     const current = () => this.isConnected && version === this.contextVersion && serverId === this.serverId;
-    this.isInspecting = true;
-    this.inspectionError = "";
+    this.isInspecting = true; this.inspectionError = "";
     try {
-      const res = await authFetch(`/api/servers/reports/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ server_id: serverId }),
+      const res = await authFetch('/api/servers/reports/generate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ server_id: serverId }),
       });
       if (!current()) return;
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        if (!current()) return;
-        throw new Error(err.error || '生成巡检报告失败');
-      }
+      if (!res.ok) { const err = await res.json().catch(() => ({})); if (!current()) return; throw new Error(err.error || '生成巡检报告失败'); }
       const receipt = await res.json().catch(() => null);
       if (!current()) return;
       const reportId = Number(receipt?.reportId ?? receipt?.id);
-      const validReportId = Number.isSafeInteger(reportId) && reportId > 0 ? reportId : undefined;
-      showToast(validReportId ? `巡检报告 #${validReportId} 已生成` : '巡检报告已生成', 'success');
-      window.dispatchEvent(new CustomEvent("slide-navigate", {
-        detail: validReportId ? { tab: "reports", reportId: validReportId } : { tab: "reports" },
-      }));
+      const validId = Number.isSafeInteger(reportId) && reportId > 0 ? reportId : undefined;
+      showToast(validId ? `巡检报告 #${validId} 已生成` : '巡检报告已生成', 'success');
+      window.dispatchEvent(new CustomEvent("slide-navigate", { detail: validId ? { tab: "reports", reportId: validId } : { tab: "reports" } }));
     } catch (err) {
-      if (current()) {
-        this.inspectionError = err instanceof Error ? err.message : '生成巡检报告失败';
-        showToast(this.inspectionError, 'error');
-      }
-    } finally {
-      if (current()) this.isInspecting = false;
-    }
-  }
-
-  private _viewInstance(instanceId: number) {
-    window.dispatchEvent(new CustomEvent("slide-navigate", {
-      detail: { tab: "instance-detail", id: instanceId },
-    }));
+      if (current()) { this.inspectionError = err instanceof Error ? err.message : '生成巡检报告失败'; showToast(this.inspectionError, 'error'); }
+    } finally { if (current()) this.isInspecting = false; }
   }
 
   private _setTab(rawTab: string, fromHistory = false) {
     const tab = normalizeDetailTab(rawTab);
-    selectDetailTab(this, this.activeTab, tab, () => {
-      this.activeTab = tab;
-    }, fromHistory);
+    selectDetailTab(this, this.activeTab, tab, () => { this.activeTab = tab; }, fromHistory);
   }
-
-  private async openDiagnosticsTab() {
-    this._setTab('diagnostics');
-    await this.updateComplete;
-    this.renderRoot.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
-  }
-
-  private _formatTimeAgo(date: Date | null): string {
-    return date ? date.toLocaleString('zh-CN') : '尚未成功读取';
-  }
-
-  private _statusBadgeVariant(status: string) {
-    switch (status) {
-      case "online": return "ok";
-      case "offline": return "muted";
-      case "error": return "danger";
-      case "unreachable": return "warn";
-      default: return "muted";
-    }
-  }
-
-  private _statusLabel(status: string) {
-    switch (status) {
-      case "online": return "在线";
-      case "offline": return "离线";
-      case "error": return "异常";
-      case "unreachable": return "不可达";
-      default: return status;
-    }
-  }
-
-  // ── Render ──
 
   override render() {
-    if (this.loading && !this.server) {
-      return html`<div class="page"><div class="loading loading-pulse">加载中...</div></div>`;
-    }
-    if (this.error) {
-      return html`<div class="page"><div class="loading" role="alert">${this.error}<button class="btn btn-refresh" @click=${() => this.serverId && this.loadServerContext(this.serverId)}>重试</button><button class="btn" @click=${this._goBack}>返回列表</button></div></div>`;
-    }
-    if (!this.server) {
-      return html`<div class="page"><div class="loading">服务器不存在</div></div>`;
-    }
-
-    const activeTab = normalizeDetailTab(this.activeTab);
-    const tabs = [{ key: 'metrics', label: '监控数据' }, ...serverDetailTabs];
-    const monitor = monitoringPresentation(this.monitoring);
-    const monitorLabel = monitor.label;
-    const canManage = hasListPermission('servers:manage');
-    const metaParts = [
-      `${this.server.host}:${this.server.port}`,
-      this.server.os_type || '',
-      this.server.os_version ? `版本 ${this.server.os_version}` : '',
-      monitor.sampleAt ? `最近有效样本 ${evidenceTime(monitor.sampleAt)}${monitor.sampleState === 'stale' ? ' · 已过期' : ''}` : '',
-    ].filter(Boolean);
-    return html`
-      <div class="page">
-        <div class="rd-header">
-          <div class="rd-header__top">
-            <div class="rd-header__identity">
-              <button class="rd-back-btn" type="button" @click=${this._goBack} title="返回列表" aria-label="返回列表">${icons['chevron-left']}</button>
-              <div class="rd-title-block">
-                <div class="rd-title-row">
-                  <h1 class="rd-title">${this.server.label || this.server.host}</h1>
-                  <app-badge title=${monitor.reason} variant=${monitor.variant}>${monitorLabel}</app-badge>
-                </div>
-                <div class="rd-meta">${metaParts.join(' · ')}</div>
-              </div>
-            </div>
-            <div class="rd-actions">
-              ${this.detailReadError ? html`<span class="rd-status-note" role="alert">${this.detailReadError}</span>` : nothing}
-              ${this.inspectionError ? html`<span class="rd-status-note" role="alert">${this.inspectionError}</span>` : nothing}
-              ${canManage ? html`
-                <button class="btn" aria-busy=${String(this.isInspecting)} @click=${() => this._oneClickInspection()} .disabled=${this.isInspecting}>${icons['clipboard']} ${this.isInspecting ? '生成巡检报告中…' : '生成巡检报告'}</button>
-              ` : nothing}
-              <button aria-busy=${String(this.isRefreshing)} title=${`详情读取时间：${this._formatTimeAgo(this.lastUpdated)}`} class="btn btn-refresh" @click=${this.refreshCurrentTab} .disabled=${this.isRefreshing}>刷新</button>
+    if (this.loading && !this.server) return html`<div class="page"><div class="loading loading-pulse">加载中...</div></div>`;
+    if (this.error) return html`<div class="page"><div class="loading" role="alert">${this.error}<button class="btn btn-refresh" @click=${() => this.serverId && this.loadServerContext(this.serverId)}>重试</button><button class="btn" @click=${this._goBack}>返回列表</button></div></div>`;
+    if (!this.server) return html`<div class="page"><div class="loading">服务器不存在</div></div>`;
+    const activeTab = normalizeDetailTab(this.activeTab), tabs = [{ key: 'metrics', label: '监控数据' }, ...serverDetailTabs];
+    const monitor = monitoringPresentation(this.monitoring), canManage = hasListPermission('servers:manage');
+    const metaParts = [`${this.server.host}:${this.server.port}`, this.server.os_type || '', this.server.os_version ? `版本 ${this.server.os_version}` : '', monitor.sampleAt ? `最近有效样本 ${evidenceTime(monitor.sampleAt)}${monitor.sampleState === 'stale' ? ' · 已过期' : ''}` : ''].filter(Boolean);
+    return html`<div class="page">
+      <div class="rd-header">
+        <div class="rd-header__top">
+          <div class="rd-header__identity">
+            <button class="rd-back-btn" type="button" @click=${this._goBack} title="返回列表" aria-label="返回列表">${icons['chevron-left']}</button>
+            <div class="rd-title-block">
+              <div class="rd-title-row"><h1 class="rd-title">${this.server.label || this.server.host}</h1><app-badge title=${monitor.reason} variant=${monitor.variant}>${monitor.label}</app-badge></div>
+              <div class="rd-meta">${metaParts.join(' · ')}</div>
             </div>
           </div>
-
-          <div class="rd-tabs-bar">
-            <div class="rd-tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="服务器详情页签">
-              ${repeat(tabs, tab => tab.key, t => html`
-                <button role="tab" aria-selected=${String(activeTab === t.key)} class="rd-tab ${activeTab === t.key ? "active" : ""}" @click=${() => { if (t.key !== activeTab) this._setTab(t.key); }}>
-                  ${t.label}
-                </button>
-              `)}
-            </div>
-            <resource-investigation-links .monitoringEvents=${true} resourceType="server" .resourceId=${this.serverId ?? this.server.id}></resource-investigation-links>
+          <div class="rd-actions">
+            ${this.detailReadError ? html`<span class="rd-status-note" role="alert">${this.detailReadError}</span>` : nothing}
+            ${this.inspectionError ? html`<span class="rd-status-note" role="alert">${this.inspectionError}</span>` : nothing}
+            ${canManage ? html`<button class="btn" aria-busy=${String(this.isInspecting)} @click=${() => this._oneClickInspection()} .disabled=${this.isInspecting}>${icons['clipboard']} ${this.isInspecting ? '生成巡检报告中…' : '生成巡检报告'}</button>` : nothing}
+            <button aria-busy=${String(this.isRefreshing)} title=${`详情读取时间：${this.lastUpdated ? this.lastUpdated.toLocaleString('zh-CN') : '尚未成功读取'}`} class="btn btn-refresh" @click=${this.refreshCurrentTab} .disabled=${this.isRefreshing}>刷新</button>
           </div>
         </div>
-
-        <hertzbeat-kpi-summary .resourceKind=${'server'} .resourceId=${this.serverId}
-          .active=${activeTab === 'metrics'}
-          .hertzbeat=${this.server.hertzbeat ?? null}
-          .canManage=${hasListPermission('servers:manage')}
-          @hertzbeat-binding=${(event: CustomEvent<boolean>) => { this.hertzbeatBound = event.detail; }}
-          @hertzbeat-updated=${(event: Event) => { event.preventDefault(); void this.refreshCurrentTab(); }}></hertzbeat-kpi-summary>
-        ${this._renderTabContent()}
+        <div class="rd-tabs-bar">
+          <div class="rd-tabs" @keydown=${detailTabKeydown} role="tablist" aria-label="服务器详情页签">
+            ${repeat(tabs, t => t.key, t => html`<button role="tab" aria-selected=${String(activeTab === t.key)} class="rd-tab ${activeTab === t.key ? "active" : ""}" @click=${() => { if (t.key !== activeTab) this._setTab(t.key); }}>${t.label}</button>`)}
+          </div>
+          <resource-investigation-links .monitoringEvents=${true} resourceType="server" .resourceId=${this.serverId ?? this.server.id}></resource-investigation-links>
+        </div>
       </div>
-    `;
+      <hertzbeat-kpi-summary .resourceKind=${'server'} .resourceId=${this.serverId} .active=${activeTab === 'metrics'} .hertzbeat=${this.server.hertzbeat ?? null} .canManage=${canManage} @hertzbeat-binding=${(e: CustomEvent<boolean>) => { this.hertzbeatBound = e.detail; }} @hertzbeat-updated=${(e: Event) => { e.preventDefault(); void this.refreshCurrentTab(); }}></hertzbeat-kpi-summary>
+      ${this.activeTab === "diagnostics" ? this._renderDiagnosticSection(canManage) : this.activeTab === "related" ? this._renderRelatedResources() : nothing}
+    </div>`;
   }
 
-  private _renderTabContent() {
-    switch (this.activeTab) {
-      case "diagnostics": return this._renderDiagnosticSection(this.diagnosticSection);
-      case "related": return this._renderRelatedResources();
-      default: return nothing;
-    }
-  }
-
-  private _renderDiagnosticSection(section: ServerDiagnosticGroup | null) {
-    const canCollect = hasListPermission('servers:manage');
-    return html`
-      <app-card>
-        <div slot="header" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-sm);width:100%;">
-          <span>服务器现场诊断证据（按需 SSH 快照）</span>
-          <button class="btn-primary btn-sm" type="button" @click=${this.collectDiagnostics} .disabled=${this.diagnosticsCollecting || !canCollect} title=${canCollect ? '主动采集诊断证据' : '需要服务器管理权限'}>
-            ${this.diagnosticsCollecting ? "采集中…" : "采集诊断证据"}
-          </button>
-        </div>
-        <div role="group" aria-label="诊断维度切换" style="display:flex;flex-wrap:wrap;gap:var(--space-xs);margin-bottom:var(--space-md);">
-          ${diagnosticGroups.map(group => html`
-            <button type="button" class=${group.key === section ? 'btn-primary btn-sm' : 'btn btn-sm'} aria-pressed=${String(group.key === section)}
-              @click=${() => { this.diagnosticSection = group.key; }}>${group.label}</button>
-          `)}
-        </div>
-        <server-diagnostic-panel
-          .evidence=${this.diagnostics}
-          .loading=${this.diagnosticsCollecting}
-          .error=${this.diagnosticsError}
-          .sectionFilter=${section}
-          .canCollect=${canCollect}
-        ></server-diagnostic-panel>
-      </app-card>
-    `;
+  private _renderDiagnosticSection(canCollect: boolean) {
+    return html`<app-card>
+      <div slot="header" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-sm);width:100%;">
+        <span>服务器现场诊断证据（按需 SSH 快照）</span>
+        <button class="btn-primary btn-sm" type="button" @click=${this.collectDiagnostics} .disabled=${this.diagnosticsCollecting || !canCollect} title=${canCollect ? '主动采集诊断证据' : '需要服务器管理权限'}>${this.diagnosticsCollecting ? "采集中…" : "采集诊断证据"}</button>
+      </div>
+      <div role="group" aria-label="诊断维度切换" style="display:flex;flex-wrap:wrap;gap:var(--space-xs);margin-bottom:var(--space-md);">
+        ${diagnosticGroups.map(g => html`<button type="button" class=${g.key === this.diagnosticSection ? 'btn-primary btn-sm' : 'btn btn-sm'} aria-pressed=${String(g.key === this.diagnosticSection)} @click=${() => { this.diagnosticSection = g.key; }}>${g.label}</button>`)}
+      </div>
+      <server-diagnostic-panel .evidence=${this.diagnostics} .loading=${this.diagnosticsCollecting} .error=${this.diagnosticsError} .sectionFilter=${this.diagnosticSection} .canCollect=${canCollect}></server-diagnostic-panel>
+    </app-card>`;
   }
 
   private _renderRelatedResources() {
-    return html`
-      <app-card>
-        <span slot="header">关联资源</span>
-        ${this._renderHostedInstances()}
-      </app-card>
-    `;
-  }
-
-  private _renderHostedInstances() {
-    if (this.hostedInstancesLoading) {
-      return html`
-        <div class="hosted-skeleton" aria-label="托管数据库实例加载中">
-          <div class="hosted-skeleton-row skeleton"></div>
-          <div class="hosted-skeleton-row skeleton"></div>
-        </div>
-      `;
-    }
-    if (this.hostedInstancesError) {
-      return html`
-        <div class="hosted-error" role="alert">
-          <span>${this.hostedInstancesError}</span>
-          <button class="btn" type="button" @click=${() => this.serverId && this.loadHostedInstances(this.serverId)}>重试</button>
-        </div>
-      `;
-    }
-    if (this.hostedInstances.length === 0) {
-      return html`
-        <app-empty-state
-          title="暂无托管实例"
-          description="当前服务器没有已知的数据库实例关联关系"
-          icon="database"
-        ></app-empty-state>
-      `;
-    }
-    return html`
-      <div class="hosted-list">
-        ${this.hostedInstances.map((instance) => html`
-          <div class="hosted-instance">
-            <div class="hosted-copy">
-              <span class="hosted-name">${instance.name}</span>
-              <span class="hosted-meta">${instance.dbType.toUpperCase()} · ${instance.environment || '未标注环境'} · ${instance.status}</span>
-            </div>
-            <div class="hosted-badges">
-              <app-badge variant="info">${this._roleLabel(instance.role)}</app-badge>
-              <app-badge variant=${this._healthVariant(instance.healthStatus)}>${instance.healthStatus}</app-badge>
-            </div>
-            <button
-              class="btn-ghost"
-              type="button"
-              data-instance-id=${instance.instanceId}
-              title="查看实例详情"
-              aria-label="查看 ${instance.name} 详情"
-              @click=${() => this._viewInstance(instance.instanceId)}
-            >${icons['chevron-right']}</button>
-          </div>
-        `)}
-      </div>
-    `;
-  }
-
-  private _healthVariant(status: string): "ok" | "danger" | "warn" | "muted" {
-    if (status === "healthy") return "ok";
-    if (status === "critical") return "danger";
-    if (status === "warning") return "warn";
-    return "muted";
-  }
-
-  private _roleLabel(role: string): string {
-    const labels: Record<string, string> = {
-      standalone: "独立节点",
-      primary: "主节点",
-      replica: "副本",
-      shard: "分片",
-      arbiter: "仲裁节点",
-      unknown: "未知角色",
-    };
-    return labels[role] || role;
+    const healthVariant = (s: string) => s === "healthy" ? "ok" : s === "critical" ? "danger" : s === "warning" ? "warn" : "muted";
+    return html`<app-card><span slot="header">关联资源</span>
+      ${this.hostedInstancesLoading ? html`<div class="hosted-skeleton" aria-label="托管数据库实例加载中"><div class="hosted-skeleton-row"></div><div class="hosted-skeleton-row"></div></div>`
+        : this.hostedInstancesError ? html`<div class="hosted-error" role="alert"><span>${this.hostedInstancesError}</span><button class="btn" type="button" @click=${() => this.serverId && this.loadHostedInstances(this.serverId)}>重试</button></div>`
+        : !this.hostedInstances.length ? html`<app-empty-state title="暂无托管实例" description="当前服务器没有已知的数据库实例关联关系" icon="database"></app-empty-state>`
+        : html`<div class="hosted-list">${this.hostedInstances.map(i => html`<div class="hosted-instance">
+          <div class="hosted-copy"><span class="hosted-name">${i.name}</span><span class="hosted-meta">${i.dbType.toUpperCase()} · ${i.environment || '未标注环境'} · ${i.status}</span></div>
+          <div class="hosted-badges"><app-badge variant="info">${HOSTED_ROLE_LABELS[i.role] || i.role}</app-badge><app-badge variant=${healthVariant(i.healthStatus)}>${i.healthStatus}</app-badge></div>
+          <button class="btn-ghost" type="button" data-instance-id=${i.instanceId} title="查看实例详情" aria-label="查看 ${i.name} 详情" @click=${() => window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "instance-detail", id: i.instanceId } }))}>${icons['chevron-right']}</button>
+        </div>`)}</div>`}
+    </app-card>`;
   }
 }
 
-if (!customElements.get("server-detail")) {
-  customElements.define("server-detail", ServerDetailPage);
-}
+if (!customElements.get("server-detail")) customElements.define("server-detail", ServerDetailPage);
