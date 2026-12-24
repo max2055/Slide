@@ -11,7 +11,6 @@ const script = resolve(import.meta.dirname, '../../../scripts/recovery/rotate-lo
 const require = createRequire(import.meta.url);
 
 // Execute the actual CLI orchestration with simulated I/O; real schema and
-// rollback coverage lives in rotate-lost-encryption-key.max316.mysql.test.ts.
 async function runRotation(backupExists: boolean, failure?: { at: string; error: object }) {
   const db = {
     query: vi.fn(async (sql: string) => {
