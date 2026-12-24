@@ -1,8 +1,5 @@
 /**
- * 审计日志系统
- *
- * 复用 upstream before-tool-call 审计日志模式
- * 记录所有危险操作和审批流程
+ * 审计日志系统 — 记录危险操作、审批流程、配置与访问变更及 SQL 执行历史
  */
 
 import { EventEmitter } from 'node:events';
@@ -10,11 +7,6 @@ import type { SystemRole } from '../auth/role-permissions.js';
 import type { ApprovalRequest } from '../auth/approval-flow.js';
 import type mysql from 'mysql2/promise';
 
-// ============== 审计日志类型定义 ==============
-
-/**
- * 审计事件类型
- */
 export type AuditEventType =
   | 'tool_call'
   | 'approval_request'
@@ -31,78 +23,41 @@ export type AuditEventType =
   | 'system_operation'
   | 'sql_execution';
 
-/**
- * 审计级别
- */
 export type AuditLevel = 'info' | 'warning' | 'error' | 'critical';
 
-/**
- * 审计日志条目
- */
 export interface AuditLogEntry {
-  /** 日志 ID */
   id: string;
-  /** 事件类型 */
   eventType: AuditEventType;
-  /** 审计级别 */
   level: AuditLevel;
-  /** 操作用户 ID */
   userId?: string;
-  /** 操作用户名 */
   username?: string;
-  /** 操作用户角色 */
   userRole?: SystemRole;
-  /** 操作类型/工具名称 */
   action: string;
-  /** 资源类型 */
   resourceType?: string;
-  /** 资源 ID */
   resourceId?: string;
-  /** 操作详情 */
   details?: Record<string, unknown>;
-  /** 审批请求 ID（如果有） */
   approvalRequestId?: string;
-  /** 客户端 IP */
   clientIp?: string;
-  /** 用户代理 */
   userAgent?: string;
-  /** 操作结果 */
   result: 'success' | 'failure' | 'pending';
-  /** 错误信息 */
   errorMessage?: string;
-  /** 时间戳 */
   timestamp: number;
 }
 
-/**
- * 审计日志查询参数
- */
 export interface AuditLogQuery {
-  /** 事件类型过滤 */
   eventType?: AuditEventType;
-  /** 用户 ID 过滤 */
   userId?: string;
-  /** 用户角色过滤 */
   userRole?: SystemRole;
-  /** 操作类型过滤 */
   action?: string;
-  /** 资源类型过滤 */
   resourceType?: string;
-  /** 时间范围开始 */
   startTime?: number;
-  /** 时间范围结束 */
   endTime?: number;
-  /** 结果过滤 */
   result?: 'success' | 'failure' | 'pending';
   requestCategory?: 'business' | 'background';
-  /** 资源 ID 过滤（用于 query-history 的 instance 过滤） */
   resourceId?: string;
   approvedSql?: { requestId: number; operationId: string };
-  /** 搜索文本（用于 SQL 文本模糊搜索） */
   search?: string;
-  /** 分页限制 */
   limit?: number;
-  /** 分页偏移 */
   offset?: number;
 }
 
@@ -112,23 +67,23 @@ const BACKGROUND_REQUEST_ACTIONS = [
   'PUT /api/user/preferences',
 ];
 
-/**
- * 审计日志处理器
- */
 export interface AuditLogHandler {
-  /** 写入日志 */
   write(entry: AuditLogEntry): Promise<void>;
-  /** 查询日志 */
   query(params: AuditLogQuery): Promise<{ entries: AuditLogEntry[]; total: number }>;
-  /** 导出日志 */
   export(params: AuditLogQuery): Promise<string>;
 }
 
-// ============== 内存审计日志存储 ==============
+// MySQL VARCHAR(512) counts characters; keep astral characters intact.
+function normalizeUserAgent(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : Array.from(value).slice(0, 512).join('');
+}
 
-/**
- * 内存审计日志存储（用于测试和原型）
- */
+function parseOptionalInt(value: string | undefined): number | null {
+  if (!value) return null;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
 export class MemoryAuditLogStore implements AuditLogHandler {
   private logs: AuditLogEntry[] = [];
   private events = new EventEmitter();
@@ -146,75 +101,38 @@ export class MemoryAuditLogStore implements AuditLogHandler {
 
   async query(params: AuditLogQuery): Promise<{ entries: AuditLogEntry[]; total: number }> {
     if (params.approvedSql) return { entries: [], total: 0 };
-    let filtered = [...this.logs];
+    const lowerSearch = params.search?.toLowerCase();
+    const selectBackground = params.requestCategory === 'background';
 
-    if (params.eventType) {
-      filtered = filtered.filter(log => log.eventType === params.eventType);
-    }
-
-    if (params.userId) {
-      filtered = filtered.filter(log => log.userId === params.userId);
-    }
-
-    if (params.userRole) {
-      filtered = filtered.filter(log => log.userRole === params.userRole);
-    }
-
-    if (params.action) {
-      filtered = filtered.filter(log => log.action === params.action);
-    }
-
-    if (params.resourceType) {
-      filtered = filtered.filter(log => log.resourceType === params.resourceType);
-    }
-
-    if (params.resourceId) {
-      filtered = filtered.filter(log => log.resourceId === params.resourceId);
-    }
-
-    if (params.startTime !== undefined) {
-      filtered = filtered.filter(log => log.timestamp >= params.startTime);
-    }
-
-    if (params.endTime !== undefined) {
-      filtered = filtered.filter(log => log.timestamp <= params.endTime);
-    }
-
-    if (params.result) {
-      filtered = filtered.filter(log => log.result === params.result);
-    }
-
-    if (params.requestCategory) {
-      const selectBackground = params.requestCategory === 'background';
-      filtered = filtered.filter(log =>
-        (log.eventType === 'system_operation' && BACKGROUND_REQUEST_ACTIONS.includes(log.action)) === selectBackground);
-    }
-
-    if (params.search) {
-      const lowerSearch = params.search.toLowerCase();
-      filtered = filtered.filter(log => [
-        log.eventType,
-        log.username,
-        log.userId,
-        log.action,
-        log.resourceType,
-        log.resourceId,
-        log.clientIp,
-        log.errorMessage,
-        log.details === undefined ? undefined : JSON.stringify(log.details),
-      ].some(value => String(value ?? '').toLowerCase().includes(lowerSearch)));
-    }
+    const filtered = this.logs.filter((log) => {
+      if (params.eventType && log.eventType !== params.eventType) return false;
+      if (params.userId && log.userId !== params.userId) return false;
+      if (params.userRole && log.userRole !== params.userRole) return false;
+      if (params.action && log.action !== params.action) return false;
+      if (params.resourceType && log.resourceType !== params.resourceType) return false;
+      if (params.resourceId && log.resourceId !== params.resourceId) return false;
+      if (params.startTime !== undefined && log.timestamp < params.startTime) return false;
+      if (params.endTime !== undefined && log.timestamp > params.endTime) return false;
+      if (params.result && log.result !== params.result) return false;
+      if (params.requestCategory) {
+        const isBackground = log.eventType === 'system_operation' && BACKGROUND_REQUEST_ACTIONS.includes(log.action);
+        if (isBackground !== selectBackground) return false;
+      }
+      if (lowerSearch) {
+        const haystack = [
+          log.eventType, log.username, log.userId, log.action,
+          log.resourceType, log.resourceId, log.clientIp, log.errorMessage,
+          log.details === undefined ? undefined : JSON.stringify(log.details),
+        ];
+        if (!haystack.some((v) => String(v ?? '').toLowerCase().includes(lowerSearch))) return false;
+      }
+      return true;
+    });
 
     filtered.sort((a, b) => b.timestamp - a.timestamp);
-
     const offset = params.offset ?? 0;
     const limit = params.limit ?? 100;
-    const total = filtered.length;
-
-    return {
-      entries: filtered.slice(offset, offset + limit),
-      total,
-    };
+    return { entries: filtered.slice(offset, offset + limit), total: filtered.length };
   }
 
   async export(params: AuditLogQuery): Promise<string> {
@@ -235,22 +153,8 @@ export class MemoryAuditLogStore implements AuditLogHandler {
   }
 }
 
-// MySQL VARCHAR(512) counts characters; keep astral characters intact.
-function normalizeUserAgent(value: string | undefined): string | undefined {
-  return value === undefined ? undefined : Array.from(value).slice(0, 512).join('');
-}
-
-// ============== 数据库审计日志存储 ==============
-
-/**
- * 数据库审计日志存储 — 持久化写入通用审计表和 SQL 执行历史表
- */
 export class DatabaseAuditLogStore implements AuditLogHandler {
-  private pool: mysql.Pool;
-
-  constructor(pool: mysql.Pool) {
-    this.pool = pool;
-  }
+  constructor(private pool: mysql.Pool) {}
 
   async write(entry: AuditLogEntry): Promise<void> {
     if (entry.eventType !== 'sql_execution') {
@@ -280,8 +184,6 @@ export class DatabaseAuditLogStore implements AuditLogHandler {
       );
       return;
     }
-    const userId = entry.userId ? (Number.isNaN(parseInt(entry.userId, 10)) ? null : parseInt(entry.userId, 10)) : null;
-    const instanceId = entry.resourceId ? (Number.isNaN(parseInt(entry.resourceId, 10)) ? null : parseInt(entry.resourceId, 10)) : null;
 
     await (this.pool as any).execute(
       `INSERT INTO sql_execution_history
@@ -289,40 +191,32 @@ export class DatabaseAuditLogStore implements AuditLogHandler {
         sql_text, status, duration_ms, row_count, error_message, ip_address, approval_request_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        userId,
+        parseOptionalInt(entry.userId),
         entry.username ?? null,
-        instanceId,
+        parseOptionalInt(entry.resourceId),
         entry.details?.instanceName ?? null,
         entry.details?.dbType ?? null,
         entry.details?.database ?? null,
         entry.details?.sql ? String(entry.details.sql).substring(0, 5000) : null,
-        entry.result === 'failure' ? 'error' : entry.result === 'success' ? 'success' : 'success',
+        entry.result === 'failure' ? 'error' : 'success',
         entry.details?.durationMs ?? 0,
         entry.details?.rowCount ?? 0,
         entry.details?.errorMessage ?? null,
         entry.clientIp ?? null,
         entry.approvalRequestId ? parseInt(entry.approvalRequestId, 10) : null,
-      ]
+      ],
     );
   }
 
   async query(filter: AuditLogQuery): Promise<{ entries: AuditLogEntry[]; total: number }> {
-    if (filter.eventType !== 'sql_execution') return await this.queryAuditEntries(filter);
+    if (filter.eventType !== 'sql_execution') return this.queryAuditEntries(filter);
     if (filter.requestCategory === 'background') return { entries: [], total: 0 };
+
     const conditions: string[] = [];
     const params: any[] = [];
-
-    if (filter.userId) {
-      const uid = Number.isNaN(parseInt(filter.userId, 10)) ? null : parseInt(filter.userId, 10);
-      if (uid !== null) {
-        conditions.push('h.user_id = ?');
-        params.push(uid);
-      }
-    }
-    if (filter.resourceId) {
-      conditions.push('h.instance_id = ?');
-      params.push(Number(filter.resourceId));
-    }
+    const uid = parseOptionalInt(filter.userId);
+    if (uid !== null) { conditions.push('h.user_id = ?'); params.push(uid); }
+    if (filter.resourceId) { conditions.push('h.instance_id = ?'); params.push(Number(filter.resourceId)); }
     if (filter.approvedSql) {
       conditions.push(`h.approval_request_id = ? AND EXISTS (
         SELECT 1 FROM sql_execution_intents i
@@ -341,39 +235,27 @@ export class DatabaseAuditLogStore implements AuditLogHandler {
       conditions.push('h.created_at <= FROM_UNIXTIME(?)');
       params.push(Math.floor(filter.endTime / 1000));
     }
-    if (filter.search) {
-      conditions.push('h.sql_text LIKE ?');
-      params.push(`%${filter.search}%`);
-    }
+    if (filter.search) { conditions.push('h.sql_text LIKE ?'); params.push(`%${filter.search}%`); }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-
-    const [countRows] = await this.pool.query(
-      `SELECT COUNT(*) as total FROM sql_execution_history h ${where}`,
-      params
-    ) as any;
+    const [countRows] = await this.pool.query(`SELECT COUNT(*) as total FROM sql_execution_history h ${where}`, params) as any;
     const total = Number(countRows[0]?.total ?? 0);
-
     const limit = Math.min(filter.limit ?? 50, 200);
     const offset = filter.offset ?? 0;
 
     const [rows] = await this.pool.query(
       `SELECT h.*, i.lifecycle_state AS instance_lifecycle_state FROM sql_execution_history h LEFT JOIN database_instances i ON i.id = h.instance_id ${where} ORDER BY h.id DESC LIMIT ? OFFSET ?`,
-      [...params, limit, offset]
+      [...params, limit, offset],
     ) as any;
 
     const entries: AuditLogEntry[] = (rows as any[]).map((row: any) => {
-      let timestamp: number;
-      if (row.created_at instanceof Date) {
-        timestamp = row.created_at.getTime();
-      } else if (typeof row.created_at === 'string') {
-        timestamp = new Date(row.created_at).getTime();
-      } else if (typeof row.created_at === 'number') {
-        timestamp = row.created_at;
-      } else {
-        timestamp = Date.now();
-      }
-
+      const timestamp = row.created_at instanceof Date
+        ? row.created_at.getTime()
+        : typeof row.created_at === 'string'
+          ? new Date(row.created_at).getTime()
+          : typeof row.created_at === 'number'
+            ? row.created_at
+            : Date.now();
       return {
         id: String(row.id),
         timestamp,
@@ -400,7 +282,6 @@ export class DatabaseAuditLogStore implements AuditLogHandler {
         },
       };
     });
-
     return { entries, total };
   }
 
@@ -421,9 +302,9 @@ export class DatabaseAuditLogStore implements AuditLogHandler {
     if (filter.resourceId) add('resource_id = ?', filter.resourceId);
     if (filter.result) add('result = ?', filter.result);
     if (filter.requestCategory) {
-      // Use byte comparisons to match the exact method and route even in a case-insensitive schema.
-      const actions = BACKGROUND_REQUEST_ACTIONS.map(() => '?').join(', ');
-      const background = `(CAST(event_type AS BINARY) = 'system_operation' AND CAST(action AS BINARY) IN (${actions}))`;
+      // Use byte comparisons to match exact method and route even in a case-insensitive schema.
+      const placeholders = BACKGROUND_REQUEST_ACTIONS.map(() => '?').join(', ');
+      const background = `(CAST(event_type AS BINARY) = 'system_operation' AND CAST(action AS BINARY) IN (${placeholders}))`;
       conditions.push(filter.requestCategory === 'background' ? background : `NOT ${background}`);
       params.push(...BACKGROUND_REQUEST_ACTIONS);
     }
@@ -431,20 +312,15 @@ export class DatabaseAuditLogStore implements AuditLogHandler {
     if (filter.endTime !== undefined) add('timestamp_ms <= ?', filter.endTime);
     if (filter.search) {
       const search = `%${filter.search}%`;
-      conditions.push(`(
-        event_type LIKE ? OR username LIKE ? OR user_id LIKE ? OR action LIKE ?
-        OR resource_type LIKE ? OR resource_id LIKE ? OR details_json LIKE ?
-        OR client_ip LIKE ? OR error_message LIKE ?
-      )`);
-      params.push(search, search, search, search, search, search, search, search, search);
+      const searchCols = ['event_type', 'username', 'user_id', 'action', 'resource_type', 'resource_id', 'details_json', 'client_ip', 'error_message'];
+      conditions.push(`(${searchCols.map((c) => `${c} LIKE ?`).join(' OR ')})`);
+      params.push(...searchCols.map(() => search));
     }
+
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
     const offset = Math.max(filter.offset ?? 0, 0);
-    const [countRows] = await (this.pool as any).query(
-      `SELECT COUNT(*) AS total FROM audit_log_entries ${where}`,
-      params,
-    );
+    const [countRows] = await (this.pool as any).query(`SELECT COUNT(*) AS total FROM audit_log_entries ${where}`, params);
     const [rows] = await (this.pool as any).query(
       `SELECT audit_log_entries.*, (SELECT lifecycle_state FROM database_instances
         WHERE id = CAST(audit_log_entries.resource_id AS UNSIGNED) AND audit_log_entries.resource_type
@@ -452,46 +328,56 @@ export class DatabaseAuditLogStore implements AuditLogHandler {
         FROM audit_log_entries ${where} ORDER BY timestamp_ms DESC, id DESC LIMIT ? OFFSET ?`,
       [...params, limit, offset],
     );
-    const entries = (rows as any[]).map((row): AuditLogEntry => ({
-      id: String(row.id),
-      eventType: row.event_type as AuditEventType,
-      level: row.level as AuditLevel,
-      userId: row.user_id ?? undefined,
-      username: row.username ?? undefined,
-      userRole: row.user_role ?? undefined,
-      action: row.action,
-      resourceType: row.resource_type ?? undefined,
-      resourceId: row.resource_id ?? undefined,
-      details: row.instance_lifecycle_state ? { ...(typeof row.details_json === 'string' ? JSON.parse(row.details_json) : row.details_json ?? {}), instanceLifecycleState: row.instance_lifecycle_state } : typeof row.details_json === 'string' ? JSON.parse(row.details_json) : row.details_json ?? undefined,
-      approvalRequestId: row.approval_request_id ?? undefined,
-      clientIp: row.client_ip ?? undefined,
-      userAgent: row.user_agent ?? undefined,
-      result: row.result,
-      errorMessage: row.error_message ?? undefined,
-      timestamp: Number(row.timestamp_ms),
-    }));
+    const entries = (rows as any[]).map((row): AuditLogEntry => {
+      const parsedDetails = typeof row.details_json === 'string' ? JSON.parse(row.details_json) : row.details_json ?? undefined;
+      return {
+        id: String(row.id),
+        eventType: row.event_type as AuditEventType,
+        level: row.level as AuditLevel,
+        userId: row.user_id ?? undefined,
+        username: row.username ?? undefined,
+        userRole: row.user_role ?? undefined,
+        action: row.action,
+        resourceType: row.resource_type ?? undefined,
+        resourceId: row.resource_id ?? undefined,
+        details: row.instance_lifecycle_state
+          ? { ...(parsedDetails ?? {}), instanceLifecycleState: row.instance_lifecycle_state }
+          : parsedDetails,
+        approvalRequestId: row.approval_request_id ?? undefined,
+        clientIp: row.client_ip ?? undefined,
+        userAgent: row.user_agent ?? undefined,
+        result: row.result,
+        errorMessage: row.error_message ?? undefined,
+        timestamp: Number(row.timestamp_ms),
+      };
+    });
     return { entries, total: Number(countRows[0]?.total ?? 0) };
   }
 }
 
-// ============== 审计日志管理器 ==============
-
-/**
- * 审计日志管理器
- */
 export class AuditLogManager {
-  private handler: AuditLogHandler;
-  private persistentStore?: AuditLogHandler;
   private events = new EventEmitter();
 
-  constructor(handler: AuditLogHandler, persistentStore?: AuditLogHandler) {
-    this.handler = handler;
-    this.persistentStore = persistentStore;
+  constructor(
+    private handler: AuditLogHandler,
+    private persistentStore?: AuditLogHandler,
+  ) {}
+
+  private async record(
+    eventType: AuditEventType,
+    fields: Omit<AuditLogEntry, 'id' | 'eventType' | 'timestamp'> & { id?: string },
+    emitEvent = true,
+  ): Promise<void> {
+    const entry: AuditLogEntry = {
+      ...fields,
+      id: fields.id ?? this.generateId(),
+      eventType,
+      timestamp: Date.now(),
+    };
+    await this.write(entry);
+    if (emitEvent) this.events.emit(`log:${eventType}`, entry);
   }
 
-  /**
-   * 记录工具调用
-   */
   async logToolCall(params: {
     userId?: string;
     username?: string;
@@ -502,9 +388,7 @@ export class AuditLogManager {
     errorMessage?: string;
     clientIp?: string;
   }): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'tool_call',
+    await this.record('tool_call', {
       level: this.determineLevel('tool_call', params.result),
       userId: params.userId,
       username: params.username,
@@ -515,20 +399,11 @@ export class AuditLogManager {
       result: params.result ?? 'success',
       errorMessage: params.errorMessage,
       clientIp: params.clientIp,
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:tool_call', entry);
+    });
   }
 
-  /**
-   * 记录审批请求
-   */
   async logApprovalRequest(request: ApprovalRequest): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'approval_request',
+    await this.record('approval_request', {
       level: this.determineLevel('approval_request', 'pending'),
       userId: request.requesterId,
       userRole: request.requesterRole,
@@ -537,71 +412,38 @@ export class AuditLogManager {
       details: request.operationParams,
       approvalRequestId: request.requestId,
       result: 'pending',
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:approval_request', entry);
+    });
   }
 
-  /**
-   * 记录审批批准
-   */
   async logApprovalApproved(request: ApprovalRequest, approverId: string, approverRole: SystemRole): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'approval_approved',
+    await this.record('approval_approved', {
       level: 'info',
       userId: approverId,
       userRole: approverRole,
       action: request.operationName,
       resourceType: 'operation',
-      details: {
-        originalRequester: request.requesterId,
-        approvalNote: request.approvalNote,
-      },
+      details: { originalRequester: request.requesterId, approvalNote: request.approvalNote },
       approvalRequestId: request.requestId,
       result: 'success',
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:approval_approved', entry);
+    });
   }
 
-  /**
-   * 记录审批拒绝
-   */
   async logApprovalRejected(request: ApprovalRequest, approverId: string, approverRole: SystemRole, reason: string): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'approval_rejected',
+    await this.record('approval_rejected', {
       level: 'warning',
       userId: approverId,
       userRole: approverRole,
       action: request.operationName,
       resourceType: 'operation',
-      details: {
-        originalRequester: request.requesterId,
-        rejectionReason: reason,
-      },
+      details: { originalRequester: request.requesterId, rejectionReason: reason },
       approvalRequestId: request.requestId,
       result: 'failure',
       errorMessage: reason,
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:approval_rejected', entry);
+    });
   }
 
-  /**
-   * 记录审批过期
-   */
   async logApprovalExpired(request: ApprovalRequest): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'approval_expired',
+    await this.record('approval_expired', {
       level: 'warning',
       userId: request.requesterId,
       userRole: request.requesterRole,
@@ -611,16 +453,9 @@ export class AuditLogManager {
       approvalRequestId: request.requestId,
       result: 'failure',
       errorMessage: '审批已过期',
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:approval_expired', entry);
+    });
   }
 
-  /**
-   * 记录权限拒绝
-   */
   async logPermissionDenied(params: {
     userId?: string;
     username?: string;
@@ -629,9 +464,7 @@ export class AuditLogManager {
     reason: string;
     clientIp?: string;
   }): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'permission_denied',
+    await this.record('permission_denied', {
       level: 'warning',
       userId: params.userId,
       username: params.username,
@@ -641,16 +474,9 @@ export class AuditLogManager {
       result: 'failure',
       errorMessage: params.reason,
       clientIp: params.clientIp,
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:permission_denied', entry);
+    });
   }
 
-  /**
-   * 记录配置变更
-   */
   async logConfigChange(params: {
     userId?: string;
     username?: string;
@@ -662,9 +488,7 @@ export class AuditLogManager {
     result?: 'success' | 'failure';
     errorMessage?: string;
   }): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'config_change',
+    await this.record('config_change', {
       level: params.result === 'failure' ? 'error' : 'info',
       userId: params.userId,
       username: params.username,
@@ -672,24 +496,14 @@ export class AuditLogManager {
       action: 'update_config',
       resourceType: 'config',
       resourceId: params.configKey,
-      details: {
-        oldValue: params.oldValue,
-        newValue: params.newValue,
-      },
+      details: { oldValue: params.oldValue, newValue: params.newValue },
       result: params.result ?? 'success',
       errorMessage: params.errorMessage,
       clientIp: params.clientIp,
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:config_change', entry);
+    });
   }
 
-  /**
-   * Record configuration-backup access using metadata only. Raw configuration,
-   * credentials, and transport details must never enter the audit payload.
-   */
+  /** Record configuration-backup access using metadata only (no raw config or credentials). */
   async logConfigBackupAccess(params: {
     auditId?: string;
     userId?: string;
@@ -701,9 +515,8 @@ export class AuditLogManager {
     sizeBytes?: number;
   }): Promise<void> {
     const failed = params.action === 'read_denied' || params.action === 'failed';
-    const entry: AuditLogEntry = {
-      id: params.auditId ?? this.generateId(),
-      eventType: 'config_backup_access',
+    await this.record('config_backup_access', {
+      id: params.auditId,
       level: failed ? 'warning' : 'info',
       userId: params.userId,
       action: `config_backup_${params.action}`,
@@ -717,16 +530,9 @@ export class AuditLogManager {
       },
       result: failed ? 'failure' : 'success',
       errorMessage: params.reason,
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:config_backup_access', entry);
+    });
   }
 
-  /**
-   * 记录用户变更
-   */
   async logUserChange(params: {
     userId?: string;
     username?: string;
@@ -736,9 +542,7 @@ export class AuditLogManager {
     details?: Record<string, unknown>;
     clientIp?: string;
   }): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'user_change',
+    await this.record('user_change', {
       level: this.determineLevel('user_change', 'success'),
       userId: params.userId,
       username: params.username,
@@ -749,16 +553,9 @@ export class AuditLogManager {
       details: params.details,
       result: 'success',
       clientIp: params.clientIp,
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:user_change', entry);
+    });
   }
 
-  /**
-   * 记录实例变更
-   */
   async logInstanceChange(params: {
     userId?: string;
     username?: string;
@@ -768,9 +565,7 @@ export class AuditLogManager {
     details?: Record<string, unknown>;
     clientIp?: string;
   }): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'instance_change',
+    await this.record('instance_change', {
       level: 'info',
       userId: params.userId,
       username: params.username,
@@ -781,16 +576,9 @@ export class AuditLogManager {
       details: params.details,
       result: 'success',
       clientIp: params.clientIp,
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:instance_change', entry);
+    });
   }
 
-  /**
-   * 记录登录事件
-   */
   async logLogin(params: {
     userId?: string;
     username: string;
@@ -800,9 +588,7 @@ export class AuditLogManager {
     clientIp?: string;
     userAgent?: string;
   }): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'login',
+    await this.record('login', {
       level: params.success ? 'info' : 'warning',
       userId: params.userId,
       username: params.username,
@@ -812,35 +598,18 @@ export class AuditLogManager {
       errorMessage: params.errorMessage,
       clientIp: params.clientIp,
       userAgent: normalizeUserAgent(params.userAgent),
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:login', entry);
+    });
   }
 
-  /**
-   * 记录登出事件
-   */
-  async logLogout(params: {
-    userId: string;
-    username: string;
-    clientIp?: string;
-  }): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'logout',
+  async logLogout(params: { userId: string; username: string; clientIp?: string }): Promise<void> {
+    await this.record('logout', {
       level: 'info',
       userId: params.userId,
       username: params.username,
       action: 'logout',
       result: 'success',
       clientIp: params.clientIp,
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:logout', entry);
+    });
   }
 
   /** Record an authenticated state-changing HTTP request without its body. */
@@ -856,18 +625,17 @@ export class AuditLogManager {
     clientIp?: string;
     userAgent?: string;
   }): Promise<void> {
+    const method = params.method.toUpperCase();
     const failed = params.statusCode >= 400;
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'system_operation',
+    await this.record('system_operation', {
       level: params.statusCode >= 500 ? 'error' : failed ? 'warning' : 'info',
       userId: params.userId,
       username: params.username,
-      action: `${params.method.toUpperCase()} ${params.route}`,
+      action: `${method} ${params.route}`,
       resourceType: params.resourceType,
       resourceId: params.resourceId,
       details: {
-        method: params.method.toUpperCase(),
+        method,
         route: params.route,
         statusCode: params.statusCode,
         ...(params.requestId ? { requestId: params.requestId } : {}),
@@ -876,65 +644,9 @@ export class AuditLogManager {
       errorMessage: failed ? `HTTP_${params.statusCode}` : undefined,
       clientIp: params.clientIp,
       userAgent: normalizeUserAgent(params.userAgent),
-      timestamp: Date.now(),
-    };
-
-    await this.write(entry);
-    this.events.emit('log:system_operation', entry);
+    });
   }
 
-  /**
-   * 查询审计日志
-   */
-  async query(params: AuditLogQuery): Promise<{ entries: AuditLogEntry[]; total: number }> {
-    if (this.persistentStore) {
-      return await this.persistentStore.query(params);
-    }
-    return await this.handler.query(params);
-  }
-
-  /**
-   * 导出审计日志
-   */
-  async export(params: AuditLogQuery): Promise<string> {
-    if (this.persistentStore) {
-      return await this.persistentStore.export(params);
-    }
-    return await this.handler.export(params);
-  }
-
-  /**
-   * 注册事件监听
-   */
-  on(event: string, handler: (...args: any[]) => void): void {
-    this.events.on(event, handler);
-  }
-
-  /**
-   * 根据事件类型和结果确定审计级别
-   */
-  private determineLevel(eventType: AuditEventType, result?: string): AuditLevel {
-    if (result === 'failure') {
-      return 'warning';
-    }
-
-    switch (eventType) {
-      case 'permission_denied':
-        return 'warning';
-      case 'approval_rejected':
-        return 'warning';
-      case 'approval_expired':
-        return 'warning';
-      case 'tool_call':
-        return result === 'failure' ? 'error' : 'info';
-      default:
-        return 'info';
-    }
-  }
-
-  /**
-   * 记录 SQL 执行审计
-   */
   async logSqlExecution(params: {
     userId: string;
     username: string;
@@ -949,9 +661,7 @@ export class AuditLogManager {
     ipAddress?: string;
     approvalRequestId?: number;
   }): Promise<void> {
-    const entry: AuditLogEntry = {
-      id: this.generateId(),
-      eventType: 'sql_execution',
+    await this.record('sql_execution', {
       level: params.status === 'error' ? 'error' : 'info',
       userId: params.userId,
       username: params.username,
@@ -968,17 +678,32 @@ export class AuditLogManager {
       },
       clientIp: params.ipAddress,
       approvalRequestId: params.approvalRequestId != null ? String(params.approvalRequestId) : undefined,
-      timestamp: Date.now(),
       result: params.status === 'success' ? 'success' : 'failure',
-    };
-    await this.write(entry);
+    }, false);
   }
 
-  /**
-   * 设置持久化存储（用于双写模式，在 server 初始化后注入）
-   */
+  async query(params: AuditLogQuery): Promise<{ entries: AuditLogEntry[]; total: number }> {
+    return (this.persistentStore ?? this.handler).query(params);
+  }
+
+  async export(params: AuditLogQuery): Promise<string> {
+    return (this.persistentStore ?? this.handler).export(params);
+  }
+
+  on(event: string, handler: (...args: any[]) => void): void {
+    this.events.on(event, handler);
+  }
+
   setPersistentStore(store: AuditLogHandler): void {
     this.persistentStore = store;
+  }
+
+  private determineLevel(eventType: AuditEventType, result?: string): AuditLevel {
+    if (result === 'failure') return 'warning';
+    if (eventType === 'permission_denied' || eventType === 'approval_rejected' || eventType === 'approval_expired') {
+      return 'warning';
+    }
+    return 'info';
   }
 
   private async write(entry: AuditLogEntry): Promise<void> {
@@ -988,63 +713,20 @@ export class AuditLogManager {
     }
   }
 
-  /**
-   * 生成日志 ID
-   */
   private generateId(): string {
-    const timestamp = Date.now().toString(36);
-    const random = Math.random().toString(36).substring(2, 8);
-    return `audit_${timestamp}_${random}`;
+    return `audit_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 8)}`;
   }
 }
-
-// ============== 全局实例 ==============
 
 export const memoryAuditLogStore = new MemoryAuditLogStore();
 export const auditLogManager = new AuditLogManager(memoryAuditLogStore);
 
-// ============== 辅助函数 ==============
+export const auditToolCall = (params: Parameters<AuditLogManager['logToolCall']>[0]) =>
+  auditLogManager.logToolCall(params);
 
-/**
- * 记录工具调用审计日志
- */
-export async function auditToolCall(params: {
-  userId?: string;
-  username?: string;
-  userRole?: SystemRole;
-  toolName: string;
-  toolParams?: Record<string, unknown>;
-  result?: 'success' | 'failure' | 'pending';
-  errorMessage?: string;
-  clientIp?: string;
-}): Promise<void> {
-  await auditLogManager.logToolCall(params);
-}
+export const auditPermissionDenied = (params: Parameters<AuditLogManager['logPermissionDenied']>[0]) =>
+  auditLogManager.logPermissionDenied(params);
 
-/**
- * 记录权限拒绝审计日志
- */
-export async function auditPermissionDenied(params: {
-  userId?: string;
-  username?: string;
-  userRole?: SystemRole;
-  action: string;
-  reason: string;
-  clientIp?: string;
-}): Promise<void> {
-  await auditLogManager.logPermissionDenied(params);
-}
+export const queryAuditLogs = (params: AuditLogQuery) => auditLogManager.query(params);
 
-/**
- * 查询审计日志
- */
-export async function queryAuditLogs(params: AuditLogQuery): Promise<{ entries: AuditLogEntry[]; total: number }> {
-  return await auditLogManager.query(params);
-}
-
-/**
- * 导出审计日志
- */
-export async function exportAuditLogs(params: AuditLogQuery): Promise<string> {
-  return await auditLogManager.export(params);
-}
+export const exportAuditLogs = (params: AuditLogQuery) => auditLogManager.export(params);

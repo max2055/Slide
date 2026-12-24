@@ -65,24 +65,6 @@ export interface RuntimeSettingsSnapshot {
   hasStoredOverrides: boolean;
 }
 
-export const RUNTIME_SETTING_KEYS: readonly RuntimeSettingKey[] = [
-  'memoryPipelineEnabled',
-  'memoryWorkspaceId',
-  'memoryRetrievalMaxCount',
-  'memoryRetrievalMaxTokens',
-  'agentLongChat',
-  'agentChatRunTimeoutMs',
-  'agentRunTimeoutMs',
-  'agentMaxIterations',
-  'agentLoopThreshold',
-  'llmTimeoutS',
-  'streamIdleTimeoutS',
-  'sessionRetentionDays',
-  'sessionMaxMessages',
-] as const;
-
-const ALLOWED_KEY_SET: ReadonlySet<string> = new Set(RUNTIME_SETTING_KEYS);
-
 export interface RuntimeSettingsExecutor {
   execute(sql: string, values?: unknown[]): Promise<[unknown, unknown]>;
 }
@@ -98,117 +80,82 @@ export class RuntimeSettingsError extends Error {
   }
 }
 
+type AgentOverrideKey = 'llmTimeoutS' | 'streamIdleTimeoutS' | 'loopGuardThreshold';
+
+type SettingSpec =
+  | { kind: 'bool'; envVar: string; defaultValue: boolean; dbEnvOverlay?: string }
+  | { kind: 'string'; envVar: string; defaultValue: string; maxLength: number }
+  | {
+    kind: 'int';
+    envVar: string;
+    defaultValue: number | null;
+    min: number;
+    max: number;
+    envMin?: number;
+    envMax?: number;
+    dbEnvOverlay?: string;
+    dbOverrideKey?: AgentOverrideKey;
+  };
+
+const SETTING_SPECS: Record<RuntimeSettingKey, SettingSpec> = {
+  memoryPipelineEnabled: { kind: 'bool', envVar: 'SLIDE_MEMORY_PIPELINE_ENABLED', defaultValue: false },
+  memoryWorkspaceId: { kind: 'string', envVar: 'SLIDE_MEMORY_WORKSPACE_ID', defaultValue: '', maxLength: MAX_MEMORY_WORKSPACE_ID_LENGTH },
+  memoryRetrievalMaxCount: { kind: 'int', envVar: 'SLIDE_MEMORY_RETRIEVAL_MAX_COUNT', defaultValue: DEFAULT_RETRIEVAL_LIMITS.maxCount, min: 0, max: 20 },
+  memoryRetrievalMaxTokens: { kind: 'int', envVar: 'SLIDE_MEMORY_RETRIEVAL_MAX_TOKENS', defaultValue: DEFAULT_RETRIEVAL_LIMITS.maxTokens, min: 0, max: 32_768 },
+  agentLongChat: { kind: 'bool', envVar: 'AGENT_RUNTIME_LONG_CHAT', defaultValue: false, dbEnvOverlay: 'AGENT_RUNTIME_LONG_CHAT' },
+  // Match runtime-policy.ts positive() lower bound (1ms) when reflecting legacy env values; DB overrides enforce >= 5_000ms.
+  agentChatRunTimeoutMs: { kind: 'int', envVar: 'AGENT_CHAT_RUN_TIMEOUT_MS', defaultValue: null, min: 5_000, max: MAX_AGENT_CHAT_TIMEOUT_MS, envMin: 1, envMax: 2_147_483_647, dbEnvOverlay: 'AGENT_CHAT_RUN_TIMEOUT_MS' },
+  agentRunTimeoutMs: { kind: 'int', envVar: 'AGENT_RUN_TIMEOUT_MS', defaultValue: null, min: 5_000, max: MAX_AGENT_RUN_TIMEOUT_MS, envMin: 1, envMax: 2_147_483_647, dbEnvOverlay: 'AGENT_RUN_TIMEOUT_MS' },
+  agentMaxIterations: { kind: 'int', envVar: 'AGENT_MAX_ITERATIONS', defaultValue: null, min: 1, max: MAX_AGENT_ITERATIONS, dbEnvOverlay: 'AGENT_MAX_ITERATIONS' },
+  agentLoopThreshold: { kind: 'int', envVar: 'AGENT_LOOP_THRESHOLD', defaultValue: null, min: 1, max: MAX_AGENT_LOOP_THRESHOLD, dbOverrideKey: 'loopGuardThreshold' },
+  llmTimeoutS: { kind: 'int', envVar: 'SLIDE_LLM_TIMEOUT_S', defaultValue: null, min: 1, max: MAX_LLM_TIMEOUT_S, dbOverrideKey: 'llmTimeoutS' },
+  streamIdleTimeoutS: { kind: 'int', envVar: 'SLIDE_STREAM_IDLE_TIMEOUT_S', defaultValue: null, min: 1, max: MAX_LLM_TIMEOUT_S, dbOverrideKey: 'streamIdleTimeoutS' },
+  sessionRetentionDays: { kind: 'int', envVar: 'SESSION_RETENTION_DAYS', defaultValue: DEFAULT_SESSION_RETENTION_DAYS, min: 1, max: MAX_SESSION_RETENTION_DAYS },
+  sessionMaxMessages: { kind: 'int', envVar: 'SESSION_MAX_MESSAGES', defaultValue: DEFAULT_SESSION_MAX_MESSAGES, min: MIN_SESSION_MESSAGES, max: MAX_SESSION_MESSAGES },
+};
+
+export const RUNTIME_SETTING_KEYS: readonly RuntimeSettingKey[] = Object.keys(SETTING_SPECS) as RuntimeSettingKey[];
+const ALLOWED_KEY_SET: ReadonlySet<string> = new Set(RUNTIME_SETTING_KEYS);
+
 function parseEnvInt(raw: string | undefined, min: number, max: number): number | undefined {
-  if (raw === undefined || raw === '') return undefined;
+  if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!/^\d+$/u.test(trimmed)) return undefined;
   const num = Number(trimmed);
   return Number.isSafeInteger(num) && num >= min && num <= max ? num : undefined;
 }
 
-function parseEnvBool(raw: string | undefined): boolean | undefined {
-  if (raw === 'true') return true;
-  if (raw === 'false') return false;
-  return undefined;
-}
-
-function resolveEnvAndDefaults(env: NodeJS.ProcessEnv): {
-  values: EffectiveRuntimeSettings;
-  sources: Record<RuntimeSettingKey, 'env' | 'default'>;
-} {
-  const memEnabledEnv = parseEnvBool(env.SLIDE_MEMORY_PIPELINE_ENABLED);
-  const memWsEnv = env.SLIDE_MEMORY_WORKSPACE_ID?.trim();
-  const memCountEnv = parseEnvInt(env.SLIDE_MEMORY_RETRIEVAL_MAX_COUNT, 0, 20);
-  const memTokensEnv = parseEnvInt(env.SLIDE_MEMORY_RETRIEVAL_MAX_TOKENS, 0, 32_768);
-
-  const longChatEnv = parseEnvBool(env.AGENT_RUNTIME_LONG_CHAT);
-  // Match runtime-policy.ts positive() lower bound (1ms) when reflecting legacy env values;
-  // validateSingleField still enforces >= 5_000ms for new DB overrides.
-  const chatTimeoutEnv = parseEnvInt(env.AGENT_CHAT_RUN_TIMEOUT_MS, 1, 2_147_483_647);
-  const runTimeoutEnv = parseEnvInt(env.AGENT_RUN_TIMEOUT_MS, 1, 2_147_483_647);
-  const maxIterEnv = parseEnvInt(env.AGENT_MAX_ITERATIONS, 1, MAX_AGENT_ITERATIONS);
-  const loopEnv = parseEnvInt(env.AGENT_LOOP_THRESHOLD, 1, MAX_AGENT_LOOP_THRESHOLD);
-  const llmTimeoutEnv = parseEnvInt(env.SLIDE_LLM_TIMEOUT_S, 1, MAX_LLM_TIMEOUT_S);
-  const idleTimeoutEnv = parseEnvInt(env.SLIDE_STREAM_IDLE_TIMEOUT_S, 1, MAX_LLM_TIMEOUT_S);
-
-  const retentionEnv = parseEnvInt(env.SESSION_RETENTION_DAYS, 1, MAX_SESSION_RETENTION_DAYS);
-  const maxMsgsEnv = parseEnvInt(env.SESSION_MAX_MESSAGES, MIN_SESSION_MESSAGES, MAX_SESSION_MESSAGES);
-
-  return {
-    values: {
-      memoryPipelineEnabled: memEnabledEnv ?? false,
-      memoryWorkspaceId: memWsEnv ?? '',
-      memoryRetrievalMaxCount: memCountEnv ?? DEFAULT_RETRIEVAL_LIMITS.maxCount,
-      memoryRetrievalMaxTokens: memTokensEnv ?? DEFAULT_RETRIEVAL_LIMITS.maxTokens,
-      agentLongChat: longChatEnv ?? false,
-      agentChatRunTimeoutMs: chatTimeoutEnv ?? null,
-      agentRunTimeoutMs: runTimeoutEnv ?? null,
-      agentMaxIterations: maxIterEnv ?? null,
-      agentLoopThreshold: loopEnv ?? null,
-      llmTimeoutS: llmTimeoutEnv ?? null,
-      streamIdleTimeoutS: idleTimeoutEnv ?? null,
-      sessionRetentionDays: retentionEnv ?? DEFAULT_SESSION_RETENTION_DAYS,
-      sessionMaxMessages: maxMsgsEnv ?? DEFAULT_SESSION_MAX_MESSAGES,
-    },
-    sources: {
-      memoryPipelineEnabled: memEnabledEnv !== undefined ? 'env' : 'default',
-      memoryWorkspaceId: memWsEnv ? 'env' : 'default',
-      memoryRetrievalMaxCount: memCountEnv !== undefined ? 'env' : 'default',
-      memoryRetrievalMaxTokens: memTokensEnv !== undefined ? 'env' : 'default',
-      agentLongChat: longChatEnv !== undefined ? 'env' : 'default',
-      agentChatRunTimeoutMs: chatTimeoutEnv !== undefined ? 'env' : 'default',
-      agentRunTimeoutMs: runTimeoutEnv !== undefined ? 'env' : 'default',
-      agentMaxIterations: maxIterEnv !== undefined ? 'env' : 'default',
-      agentLoopThreshold: loopEnv !== undefined ? 'env' : 'default',
-      llmTimeoutS: llmTimeoutEnv !== undefined ? 'env' : 'default',
-      streamIdleTimeoutS: idleTimeoutEnv !== undefined ? 'env' : 'default',
-      sessionRetentionDays: retentionEnv !== undefined ? 'env' : 'default',
-      sessionMaxMessages: maxMsgsEnv !== undefined ? 'env' : 'default',
-    },
-  };
-}
-
-function validateIntField(key: RuntimeSettingKey, raw: unknown, min: number, max: number): number {
-  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < min || raw > max) {
-    throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400, key);
+function resolveEnvValue(spec: SettingSpec, raw: string | undefined): { value: unknown; fromEnv: boolean } {
+  if (spec.kind === 'bool') {
+    const parsed = raw === 'true' ? true : raw === 'false' ? false : undefined;
+    return { value: parsed ?? spec.defaultValue, fromEnv: parsed !== undefined };
   }
-  return raw;
+  if (spec.kind === 'string') {
+    const trimmed = raw?.trim();
+    return { value: trimmed ?? spec.defaultValue, fromEnv: Boolean(trimmed) };
+  }
+  const parsed = parseEnvInt(raw, spec.envMin ?? spec.min, spec.envMax ?? spec.max);
+  return { value: parsed ?? spec.defaultValue, fromEnv: parsed !== undefined };
 }
 
 function validateSingleField(key: RuntimeSettingKey, raw: unknown): RuntimeSettingsOverrides[RuntimeSettingKey] {
-  switch (key) {
-    case 'memoryPipelineEnabled':
-    case 'agentLongChat':
-      if (typeof raw !== 'boolean') throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400, key);
-      return raw;
-    case 'memoryWorkspaceId': {
-      if (typeof raw !== 'string') throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400, key);
-      const trimmed = raw.trim();
-      if (trimmed.length > MAX_MEMORY_WORKSPACE_ID_LENGTH || /[\u0000-\u001f\u007f]/u.test(trimmed)) {
-        throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400, key);
-      }
-      return trimmed;
-    }
-    case 'memoryRetrievalMaxCount':
-      return validateIntField(key, raw, 0, 20);
-    case 'memoryRetrievalMaxTokens':
-      return validateIntField(key, raw, 0, 32_768);
-    case 'agentChatRunTimeoutMs':
-      return validateIntField(key, raw, 5_000, MAX_AGENT_CHAT_TIMEOUT_MS);
-    case 'agentRunTimeoutMs':
-      return validateIntField(key, raw, 5_000, MAX_AGENT_RUN_TIMEOUT_MS);
-    case 'agentMaxIterations':
-      return validateIntField(key, raw, 1, MAX_AGENT_ITERATIONS);
-    case 'agentLoopThreshold':
-      return validateIntField(key, raw, 1, MAX_AGENT_LOOP_THRESHOLD);
-    case 'llmTimeoutS':
-    case 'streamIdleTimeoutS':
-      return validateIntField(key, raw, 1, MAX_LLM_TIMEOUT_S);
-    case 'sessionRetentionDays':
-      return validateIntField(key, raw, 1, MAX_SESSION_RETENTION_DAYS);
-    case 'sessionMaxMessages':
-      return validateIntField(key, raw, MIN_SESSION_MESSAGES, MAX_SESSION_MESSAGES);
+  const spec = SETTING_SPECS[key];
+  if (spec.kind === 'bool') {
+    if (typeof raw !== 'boolean') throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400, key);
+    return raw;
   }
+  if (spec.kind === 'string') {
+    if (typeof raw !== 'string') throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400, key);
+    const trimmed = raw.trim();
+    if (trimmed.length > spec.maxLength || /[\u0000-\u001f\u007f]/u.test(trimmed)) {
+      throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400, key);
+    }
+    return trimmed;
+  }
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < spec.min || raw > spec.max) {
+    throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400, key);
+  }
+  return raw;
 }
 
 function parseStoredOverrides(raw: unknown): RuntimeSettingsOverrides {
@@ -219,7 +166,7 @@ function parseStoredOverrides(raw: unknown): RuntimeSettingsOverrides {
     const record = parsed as Record<string, unknown>;
     const result: RuntimeSettingsOverrides = {};
     for (const key of RUNTIME_SETTING_KEYS) {
-      if (!Object.hasOwn(record, key) || record[key] === null || record[key] === undefined) continue;
+      if (!Object.hasOwn(record, key) || record[key] == null) continue;
       try {
         (result as Record<string, unknown>)[key] = validateSingleField(key, record[key]);
       } catch {
@@ -233,20 +180,24 @@ function parseStoredOverrides(raw: unknown): RuntimeSettingsOverrides {
 }
 
 function buildSnapshot(overrides: RuntimeSettingsOverrides, env: NodeJS.ProcessEnv): RuntimeSettingsSnapshot {
-  const base = resolveEnvAndDefaults(env);
-  const effective: EffectiveRuntimeSettings = { ...base.values };
-  const sources: Record<RuntimeSettingKey, RuntimeSettingSource> = { ...base.sources };
+  const effective = {} as Record<string, unknown>;
+  const sources = {} as Record<RuntimeSettingKey, RuntimeSettingSource>;
   const cleanOverrides: RuntimeSettingsOverrides = {};
   for (const key of RUNTIME_SETTING_KEYS) {
+    const spec = SETTING_SPECS[key];
     if (Object.hasOwn(overrides, key) && overrides[key] !== undefined) {
       (cleanOverrides as Record<string, unknown>)[key] = overrides[key];
-      (effective as unknown as Record<string, unknown>)[key] = overrides[key];
+      effective[key] = overrides[key];
       sources[key] = 'db';
+    } else {
+      const resolved = resolveEnvValue(spec, env[spec.envVar]);
+      effective[key] = resolved.value;
+      sources[key] = resolved.fromEnv ? 'env' : 'default';
     }
   }
   return {
     overrides: cleanOverrides,
-    effective,
+    effective: effective as unknown as EffectiveRuntimeSettings,
     sources,
     hasStoredOverrides: Object.keys(cleanOverrides).length > 0,
   };
@@ -265,34 +216,20 @@ export function applyDbAgentEnvOverrides(
   overrides?: { llmTimeoutS?: number; streamIdleTimeoutS?: number; loopGuardThreshold?: number };
 } {
   let env: NodeJS.ProcessEnv | null = null;
-  const setEnv = (name: string, value: string) => {
-    if (!env) env = { ...baseEnv };
-    env[name] = value;
-  };
-  if (snapshot.sources.agentLongChat === 'db') {
-    setEnv('AGENT_RUNTIME_LONG_CHAT', snapshot.effective.agentLongChat ? 'true' : 'false');
+  const overrides: Partial<Record<AgentOverrideKey, number>> = {};
+  for (const key of RUNTIME_SETTING_KEYS) {
+    if (snapshot.sources[key] !== 'db') continue;
+    const spec = SETTING_SPECS[key];
+    const value = snapshot.effective[key];
+    if (value === null) continue;
+    if ('dbEnvOverlay' in spec && spec.dbEnvOverlay) {
+      if (!env) env = { ...baseEnv };
+      env[spec.dbEnvOverlay] = String(value);
+    }
+    if (spec.kind === 'int' && spec.dbOverrideKey && typeof value === 'number') {
+      overrides[spec.dbOverrideKey] = value;
+    }
   }
-  if (snapshot.sources.agentChatRunTimeoutMs === 'db' && snapshot.effective.agentChatRunTimeoutMs !== null) {
-    setEnv('AGENT_CHAT_RUN_TIMEOUT_MS', String(snapshot.effective.agentChatRunTimeoutMs));
-  }
-  if (snapshot.sources.agentRunTimeoutMs === 'db' && snapshot.effective.agentRunTimeoutMs !== null) {
-    setEnv('AGENT_RUN_TIMEOUT_MS', String(snapshot.effective.agentRunTimeoutMs));
-  }
-  if (snapshot.sources.agentMaxIterations === 'db' && snapshot.effective.agentMaxIterations !== null) {
-    setEnv('AGENT_MAX_ITERATIONS', String(snapshot.effective.agentMaxIterations));
-  }
-
-  const overrides: { llmTimeoutS?: number; streamIdleTimeoutS?: number; loopGuardThreshold?: number } = {};
-  if (snapshot.sources.llmTimeoutS === 'db' && snapshot.effective.llmTimeoutS !== null) {
-    overrides.llmTimeoutS = snapshot.effective.llmTimeoutS;
-  }
-  if (snapshot.sources.streamIdleTimeoutS === 'db' && snapshot.effective.streamIdleTimeoutS !== null) {
-    overrides.streamIdleTimeoutS = snapshot.effective.streamIdleTimeoutS;
-  }
-  if (snapshot.sources.agentLoopThreshold === 'db' && snapshot.effective.agentLoopThreshold !== null) {
-    overrides.loopGuardThreshold = snapshot.effective.agentLoopThreshold;
-  }
-
   return {
     env: env ?? baseEnv,
     ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
@@ -359,8 +296,7 @@ export class RuntimeSettingsService {
   }
 
   async getSnapshot(): Promise<RuntimeSettingsSnapshot> {
-    const overrides = await this.loadStoredStrict();
-    return buildSnapshot(overrides, this.envProvider());
+    return buildSnapshot(await this.loadStoredStrict(), this.envProvider());
   }
 
   /**
@@ -369,16 +305,40 @@ export class RuntimeSettingsService {
    */
   async resolveSafe(): Promise<RuntimeSettingsSnapshot> {
     const env = this.envProvider();
-    const executor = this.executorProvider();
-    if (!executor) {
-      return buildSnapshot({}, env);
-    }
+    if (!this.executorProvider()) return buildSnapshot({}, env);
     try {
-      const overrides = await this.loadStoredStrict();
-      return buildSnapshot(overrides, env);
+      return buildSnapshot(await this.loadStoredStrict(), env);
     } catch {
       return buildSnapshot(this.cache?.overrides ?? {}, env);
     }
+  }
+
+  private async commitOverrides(
+    executor: RuntimeSettingsExecutor,
+    next: RuntimeSettingsOverrides,
+    actorId?: number,
+  ): Promise<void> {
+    try {
+      if (Object.keys(next).length === 0) {
+        await executor.execute('DELETE FROM system_config WHERE config_key = ?', [RUNTIME_SETTINGS_CONFIG_KEY]);
+      } else {
+        await executor.execute(
+          `INSERT INTO system_config (config_key, config_value, value_type, description, updated_by)
+           VALUES (?, ?, 'json', ?, ?)
+           ON DUPLICATE KEY UPDATE
+             config_value = VALUES(config_value),
+             value_type = VALUES(value_type),
+             description = VALUES(description),
+             updated_by = VALUES(updated_by)`,
+          [RUNTIME_SETTINGS_CONFIG_KEY, JSON.stringify(next), CONFIG_DESCRIPTION, actorId ?? null],
+        );
+      }
+    } catch {
+      throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
+    }
+    this.cacheGeneration += 1;
+    this.cache = { overrides: next, expiresAt: this.now() + CACHE_TTL_MS };
+    this.notifyListeners();
   }
 
   /**
@@ -394,42 +354,34 @@ export class RuntimeSettingsService {
       throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400);
     }
     const record = body as Record<string, unknown>;
-    const unknownKeys = Object.keys(record).filter((k) => !ALLOWED_KEY_SET.has(k));
-    if (unknownKeys.length > 0) {
+    if (Object.keys(record).some((k) => !ALLOWED_KEY_SET.has(k))) {
       throw new RuntimeSettingsError('RUNTIME_SETTINGS_INVALID', 400);
     }
-    // Validate incoming field types and bounds before querying DB or mutating cache.
     const parsedIncoming = new Map<RuntimeSettingKey, RuntimeSettingsOverrides[RuntimeSettingKey] | null>();
     for (const key of RUNTIME_SETTING_KEYS) {
       if (!Object.hasOwn(record, key) || record[key] === undefined) continue;
-      const incoming = record[key];
-      parsedIncoming.set(key, incoming === null ? null : validateSingleField(key, incoming));
+      parsedIncoming.set(key, record[key] === null ? null : validateSingleField(key, record[key]));
     }
 
     return this.runSerialized(async () => {
       const executor = this.executorProvider();
       if (!executor) throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
 
-      const current = await this.loadStoredStrict(true);
-      const next: RuntimeSettingsOverrides = { ...current };
+      const next: RuntimeSettingsOverrides = { ...(await this.loadStoredStrict(true)) };
       const changedFields: RuntimeSettingKey[] = [];
-
       for (const [key, value] of parsedIncoming) {
         if (value === null) {
           if (Object.hasOwn(next, key)) {
             delete (next as Record<string, unknown>)[key];
             changedFields.push(key);
           }
-          continue;
-        }
-        if (next[key] !== value) {
+        } else if (next[key] !== value) {
           (next as Record<string, unknown>)[key] = value;
           changedFields.push(key);
         }
       }
 
-      const env = this.envProvider();
-      const candidate = buildSnapshot(next, env);
+      const candidate = buildSnapshot(next, this.envProvider());
       if (candidate.effective.memoryPipelineEnabled && !candidate.effective.memoryWorkspaceId.trim()) {
         throw new RuntimeSettingsError('MEMORY_WORKSPACE_ID_REQUIRED', 400, 'memoryWorkspaceId');
       }
@@ -441,33 +393,7 @@ export class RuntimeSettingsService {
       ) {
         throw new RuntimeSettingsError('AGENT_MAX_ITERATIONS_REQUIRES_LONG_CHAT', 400, 'agentMaxIterations');
       }
-
-      if (changedFields.length === 0) {
-        return { snapshot: candidate, changedFields };
-      }
-
-      try {
-        if (Object.keys(next).length === 0) {
-          await executor.execute('DELETE FROM system_config WHERE config_key = ?', [RUNTIME_SETTINGS_CONFIG_KEY]);
-        } else {
-          await executor.execute(
-            `INSERT INTO system_config (config_key, config_value, value_type, description, updated_by)
-             VALUES (?, ?, 'json', ?, ?)
-             ON DUPLICATE KEY UPDATE
-               config_value = VALUES(config_value),
-               value_type = VALUES(value_type),
-               description = VALUES(description),
-               updated_by = VALUES(updated_by)`,
-            [RUNTIME_SETTINGS_CONFIG_KEY, JSON.stringify(next), CONFIG_DESCRIPTION, actorId],
-          );
-        }
-      } catch {
-        throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
-      }
-
-      this.cacheGeneration += 1;
-      this.cache = { overrides: next, expiresAt: this.now() + CACHE_TTL_MS };
-      this.notifyListeners();
+      if (changedFields.length > 0) await this.commitOverrides(executor, next, actorId);
       return { snapshot: candidate, changedFields };
     });
   }
@@ -476,19 +402,8 @@ export class RuntimeSettingsService {
     return this.runSerialized(async () => {
       const executor = this.executorProvider();
       if (!executor) throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
-      const current = await this.loadStoredStrict(true);
-      const changedFields = Object.keys(current) as RuntimeSettingKey[];
-      if (changedFields.length === 0) {
-        return { snapshot: buildSnapshot({}, this.envProvider()), changedFields };
-      }
-      try {
-        await executor.execute('DELETE FROM system_config WHERE config_key = ?', [RUNTIME_SETTINGS_CONFIG_KEY]);
-      } catch {
-        throw new RuntimeSettingsError('RUNTIME_SETTINGS_UNAVAILABLE', 503);
-      }
-      this.cacheGeneration += 1;
-      this.cache = { overrides: {}, expiresAt: this.now() + CACHE_TTL_MS };
-      this.notifyListeners();
+      const changedFields = Object.keys(await this.loadStoredStrict(true)) as RuntimeSettingKey[];
+      if (changedFields.length > 0) await this.commitOverrides(executor, {});
       return { snapshot: buildSnapshot({}, this.envProvider()), changedFields };
     });
   }
