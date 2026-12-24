@@ -26,11 +26,9 @@ export const UTILITY_TABS = ["health-center", "feedback", "settings"] as const;
 
 export type Tab =
   | "operations-knowledge"
-  | "agents"
   | "agent-sessions"
   | "agent-skills"
   | "agent-tools"
-  | "sessions"
   | "chat"
   | "attention"
   | "investigations"
@@ -62,7 +60,6 @@ export type Tab =
 
 const TAB_PATHS: Record<Tab, string> = {
   "operations-knowledge": "/operations-knowledge",
-  agents: "/agents",
   "agent-sessions": "/agent-sessions",
   "agent-skills": "/agent-skills",
   "agent-tools": "/agent-tools",
@@ -72,7 +69,6 @@ const TAB_PATHS: Record<Tab, string> = {
   "network-device-detail": "/network-device-detail",
   "more-monitors": "/more-monitors",
   "more-monitor-detail": "/more-monitor-detail",
-  sessions: "/sessions",
   chat: "/chat",
   attention: "/attention",
   investigations: "/workbench",
@@ -227,8 +223,6 @@ export function inferBasePathFromPathname(pathname: string): string {
 export function iconForTab(tab: Tab): IconName {
   switch (tab) {
     case "operations-knowledge": return "file-code";
-    case "agents":
-      return "bot";
     case "agent-sessions":
     case "agent-skills":
     case "agent-tools":
@@ -269,8 +263,6 @@ export function iconForTab(tab: Tab): IconName {
       return "file-text";
     case "events":
       return "radio";
-    case "sessions":
-      return "clipboard";
     case "llm-config":
       return "brain";
     case "users":

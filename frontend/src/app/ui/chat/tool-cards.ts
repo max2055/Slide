@@ -1,5 +1,4 @@
 import { html, nothing } from "lit";
-import { extractCanvasFromText } from "../../src/chat/canvas-render.ts";
 import { resolveCanvasIframeUrl } from "../canvas-url.ts";
 import { resolveEmbedSandbox, type EmbedSandboxMode } from "../embed-sandbox.ts";
 import { icons } from "../../../icons.js";
@@ -85,10 +84,10 @@ function extractToolText(item: Record<string, unknown>): string | undefined {
 }
 
 export function extractToolPreview(
-  outputText: string | undefined,
-  toolName: string | undefined,
+  _outputText: string | undefined,
+  _toolName: string | undefined,
 ): ToolCard["preview"] | undefined {
-  return extractCanvasFromText(outputText, toolName);
+  return undefined;
 }
 
 function extractExplicitToolCallId(
@@ -917,82 +916,6 @@ export function renderExpandedToolCardContent(
             expanded: true,
             empty: true,
           })
-        : nothing}
-    </div>
-  `;
-}
-
-export function renderToolCardSidebar(
-  card: ToolCard,
-  onOpenSidebar?: (content: SidebarContent) => void,
-  canvasHostUrl?: string | null,
-  embedSandboxMode: EmbedSandboxMode = "scripts",
-) {
-  const display = resolveToolDisplay({ name: card.name, args: card.args });
-  const detail = formatToolDetail(display);
-  const preview = card.preview;
-  const hasText = Boolean(card.outputText?.trim());
-  const hasPreview = Boolean(preview);
-  const sidebarContent =
-    preview?.kind === "canvas"
-      ? buildPreviewSidebarContent(preview, card.outputText)
-      : buildSidebarContent(buildToolCardSidebarContent(card));
-  const actionContent = sidebarContent ?? buildSidebarContent(buildToolCardSidebarContent(card));
-  const canClick = Boolean(onOpenSidebar);
-  const handleClick = canClick ? () => onOpenSidebar?.(actionContent) : undefined;
-  const isShort = hasText && !hasPreview && (card.outputText?.length ?? 0) <= 240;
-  const showCollapsed = hasText && !hasPreview && !isShort;
-  const showInline = hasText && !hasPreview && isShort;
-  const isEmpty = !hasText && !hasPreview;
-
-  return html`
-    <div
-      class="chat-tool-card ${canClick ? "chat-tool-card--clickable" : ""}"
-      @click=${handleClick}
-      role=${canClick ? "button" : nothing}
-      tabindex=${canClick ? "0" : nothing}
-      @keydown=${canClick
-        ? (e: KeyboardEvent) => {
-            if (e.key !== "Enter" && e.key !== " ") {
-              return;
-            }
-            e.preventDefault();
-            handleClick?.();
-          }
-        : nothing}
-    >
-      <div class="chat-tool-card__header">
-        <div class="chat-tool-card__title">
-          <span class="chat-tool-card__icon">${icons[display.icon]}</span>
-          <span>${display.label}</span>
-        </div>
-        ${canClick
-          ? html`<span class="chat-tool-card__action"
-              >${hasText || hasPreview ? "View" : ""} ${icons['check']}</span
-            >`
-          : nothing}
-        ${isEmpty && !canClick && !card.phase
-          ? html`<span class="chat-tool-card__status">${icons['check']}</span>`
-          : nothing}
-      </div>
-      ${toolLifecycleLabel(card) ? html`<div class="chat-tool-card__status-text muted">${toolLifecycleLabel(card)}</div>` : nothing}
-      ${detail ? html`<div class="chat-tool-card__detail">${detail}</div>` : nothing}
-      ${isEmpty && !card.phase ? html`<div class="chat-tool-card__status-text muted">Completed</div>` : nothing}
-      ${preview
-        ? html`${renderToolPreview(preview, "chat_tool", {
-            onOpenSidebar,
-            rawText: card.outputText,
-            canvasHostUrl,
-            embedSandboxMode,
-          })}`
-        : nothing}
-      ${showCollapsed
-        ? html`<div class="chat-tool-card__preview mono">
-            ${getTruncatedPreview(card.outputText!)}
-          </div>`
-        : nothing}
-      ${showInline
-        ? html`<div class="chat-tool-card__inline mono">${card.outputText}</div>`
         : nothing}
     </div>
   `;

@@ -2,15 +2,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
 import { readHertzBeatListMetrics } from './hertzbeat-list-metrics.js';
-import { bulkSelection } from './metric-bulk-selection.js';
 import { ResourceMetricsTable } from './resource-metrics-table.js';
-import { collectionState, metricSummary, diskSummary } from './resource-metric-summary.js';
-import { collectionStatus } from './metric-test-fixtures.js';
-import { coverageAvailability } from './metric-api.js';
-const sample = (value: number | null = 0, state = 'available'): any => ({ profile: { columns: [] }, window: { from: '2026-09-20T00:00:00Z', to: '2026-09-20T00:01:00Z' }, metrics: [{ definition: { id: 'db.uptime_seconds', unit: 's' }, state, series: [{ dimensions: {}, buckets: [{ value: value == null ? null : { value }, unit: 's', quality: { status: 'good' }, coverage: 1, freshness: 'fresh' }] }] }] });
 const response = (data: unknown, status = 200) => ({ ok: status === 200, status, json: async () => data });
 const mount = async (count = 1) => { const el = new ResourceMetricsTable(); el.entries = Array.from({ length: count }, (_, i) => ({ id: i + 1, type: i % 2 ? null : 'MySQL', version: '8' })); document.body.append(el); await el.updateComplete; return el as any; };
-afterEach(() => { document.body.replaceChildren(); authFetch.mockReset(); bulkSelection.clear(); sessionStorage.clear(); history.replaceState({}, '', '/'); });
+afterEach(() => { document.body.replaceChildren(); authFetch.mockReset(); sessionStorage.clear(); history.replaceState({}, '', '/'); });
 it('loads always-visible HertzBeat version and metric columns only for associated resources in cutover mode', async () => {
   const time = Date.now() - 1000;
   const revision = '1'.repeat(64);
@@ -160,20 +155,6 @@ it('projects server interface metrics for both MB and legacy Mb units and reject
   const unsupported = await readHertzBeatListMetrics('server', 7, ['network'], new AbortController().signal);
   expect(unsupported.network).toEqual({ text: '未采集此项' });
 });
-it('distinguishes zero from missing and retains stale and partial evidence', () => {
-  expect(metricSummary(sample(), 'db.uptime_seconds')).toBe('0 天 0 小时');
-  expect(collectionState(sample())).toBe('available');
-  expect(collectionState(sample(null))).toBe('partial');
-  for (const state of ['not_configured', 'disabled', 'permission_denied', 'temporary_failure', 'capability_unknown']) expect(collectionState(sample(null, state))).toBe(state);
-  const stale = sample(); stale.metrics[0].series[0].buckets[0].freshness = 'stale';
-  expect(metricSummary(stale, 'db.uptime_seconds')).toContain('已过期');
-});
-it('does not turn counters into rates or unknown interfaces into healthy interfaces', () => {
-  const data = sample(123); data.metrics[0].definition.id = 'host.network.bytes_total'; data.metrics[0].series[0].buckets[0].unit = 'By';
-  expect(metricSummary(data, 'host.network.bytes_total')).toBe('等待速率计算');
-  data.metrics[0].definition.id = 'network.interface.oper_up'; data.metrics[0].series[0].buckets[0].value = null;
-  expect(metricSummary(data, 'network.interface.oper_up')).toContain('在线 0 / 1，离线 0，未知 1');
-});
 it('bounds visible-page monitoring summary batches and discards stale page responses', async () => {
   const time = Date.now() - 1000;
   let release!: (r: unknown) => void;
@@ -207,16 +188,9 @@ it('clears cached monitoring summaries immediately when permissions change and r
   expect(el.monitoring.get(1)).toBeNull();
 });
 
-it('disk maximum requires complete matching dimensions and sample windows', () => {
-  const data = sample(0); const used = data.metrics[0]; used.definition.id = 'host.filesystem.used_bytes'; used.series[0].dimensions = { mount: '/' }; const a = used.series[0].buckets[0]; a.unit = 'By'; a.window = data.window;
-  const size = structuredClone(used); size.definition.id = 'host.filesystem.size_bytes'; size.series[0].buckets[0].value.value = 100; data.metrics.push(size);
-  expect(diskSummary(data)).toContain('最高 0.0%');
-  size.series[0].buckets[0].window.to = '2026-09-20T00:02:00Z'; expect(diskSummary(data)).toContain('缺少同窗口完整容量');
-});
-
 it('combines search terms across metadata and ignores obsolete saved filters', async () => {
   sessionStorage.setItem('resource-list:instance', JSON.stringify({ filters: { type: 'PostgreSQL' }, collection: 'disabled', hiddenColumns: ['version'] }));
-  authFetch.mockResolvedValue(response(sample()));
+  authFetch.mockResolvedValue(response({ items: [] }));
   const el = await mount(25);
   el.search = 'mysql'; await el.updateComplete;
   expect(el.filtered).toHaveLength(13);
@@ -243,17 +217,6 @@ it('numbers filtered rows continuously across pages and keeps the number column 
   expect(el.shadowRoot.querySelector('app-dialog[title="列设置"]')).toBeNull();
 });
 
-it('marks capacity unsupported only when all providers reject the actual version', () => {
-  const status = collectionStatus(); const metric = { id: 'mysql.tables.estimated_allocated_bytes', semantic_version: '1.0.0' };
-  status.coverage = [{ metric, state: 'not_covered', reason: 'PACKAGE_NOT_COVERED' }];
-  const data: any = { packages: [{ compatibility: 'incompatible', coverage: [metric], checks: [{ attribute: 'db.version', status: 'unsupported' }] }] };
-  expect(coverageAvailability(status, data).coverage[0].state).toBe('unsupported');
-  data.packages[0].compatibility = 'unknown'; expect(coverageAvailability(status, data).coverage[0].state).toBe('not_covered');
-  data.packages[0].compatibility = 'compatible'; expect(coverageAvailability(status, data).coverage[0].state).toBe('not_covered');
-  expect(status.coverage[0].state).toBe('not_covered');
-});
-
-
 it('shows all HertzBeat columns by default with actions at the right and leaves uncollected version blank', async () => {
   authFetch.mockResolvedValue(response({}, 503));
   const el = await mount();
@@ -269,12 +232,10 @@ it('shows all HertzBeat columns by default with actions at the right and leaves 
 });
 
 it('uses an authorized HertzBeat sample time without reusing Slide collection success or attempt time', async () => {
-  const status = collectionStatus();
-  status.collection = { state: 'failed', in_flight: false, last_success_at: '2026-10-20T03:04:05Z', last_attempt_at: '2026-10-21T05:06:07Z' };
   const sampleAt = Date.parse('2026-10-21T05:00:00Z');
-  authFetch.mockImplementation(async (url: string) => url.endsWith('/status') ? response(status)
-    : url.endsWith('/monitoring-summary') ? response({ items: [{ id: 1, source: 'hertzbeat', task: 'up', sample: 'stale', sampleAt, alert: 'unknown' }] })
-      : response({}, 503));
+  authFetch.mockImplementation(async (url: string) => url.endsWith('/monitoring-summary')
+    ? response({ items: [{ id: 1, source: 'hertzbeat', task: 'up', sample: 'stale', sampleAt, alert: 'unknown' }] })
+    : response({}, 503));
   const el = await mount(); await vi.waitFor(() => expect(el.pending).toBe(false)); await el.updateComplete;
   const table = el.shadowRoot.querySelector('app-data-table'); await table.updateComplete;
   expect(table.querySelector('time')?.getAttribute('datetime')).toBe(new Date(sampleAt).toISOString());

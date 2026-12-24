@@ -1,12 +1,10 @@
-import { html, render } from 'lit';
+import { html } from 'lit';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SlideApp } from './app.ts';
 import { renderApp } from './app-render.ts';
 import type { AppViewState } from './app-view-state.ts';
-import { renderAgents } from './views/agents.ts';
 import { renderChat } from './views/chat.ts';
 
-vi.mock('./views/agents.ts', () => ({ renderAgents: vi.fn(() => html``) }));
 vi.mock('./views/chat.ts', () => ({
   renderChat: vi.fn(() => html``),
   clearChatViewCaches: vi.fn(),
@@ -65,33 +63,5 @@ describe('main app session identity', () => {
     state.tab = 'chat';
     renderApp(state);
     expect(vi.mocked(renderChat)).not.toHaveBeenCalled();
-  });
-
-  it('recomputes tools session ownership when session or selected Agent changes', async () => {
-    const state = createState();
-    state.tab = 'agents';
-    state.agentsPanel = 'tools';
-    const container = document.createElement('div');
-    for (const [key, selected, matches] of [
-      ['agent:main:main', 'main', true],
-      ['agent:ops:chat:history', 'main', false],
-      ['agent:ops:chat:history', 'ops', true],
-      [' AGENT:OPS:MAIN ', 'ops', true],
-      ['agent:main:main', 'ops', false],
-      ['main', 'main', false],
-      ['ops:main', 'ops', false],
-      ['agent:ops', 'ops', false],
-      ['', 'main', false],
-    ] as const) {
-      state.sessionKey = key;
-      state.agentsSelectedId = selected;
-      await vi.waitFor(() => {
-        render(renderApp(state), container);
-        expect(vi.mocked(renderAgents).mock.lastCall?.[0]).toMatchObject({
-          runtimeSessionKey: key,
-          runtimeSessionMatchesSelectedAgent: matches,
-        });
-      });
-    }
   });
 });

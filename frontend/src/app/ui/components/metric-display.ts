@@ -1,4 +1,18 @@
-import { metricName } from './resource-metric-summary.js';
+const metricNames: Record<string, string> = {
+  'mysql.processlist.count': '当前会话数', 'mysql.connections.limit': '最大连接数', 'mysql.transaction_commands.commit_total': '提交命令累计数',
+  'mysql.tables.estimated_allocated_bytes': 'MySQL 非系统库表与索引估算分配空间',
+  'postgresql.database.disk_bytes': 'PostgreSQL 当前数据库物理文件大小',
+  'oracle.datafiles.allocated_bytes': 'Oracle 永久数据文件已分配空间',
+  'dameng.datafiles.allocated_bytes': '达梦永久数据文件已分配空间',
+  'db.uptime_seconds': '数据库运行时长', 'host.filesystem.used_bytes': '文件系统已用空间',
+  'host.filesystem.size_bytes': '文件系统容量', 'host.network.bytes_total': '接口字节数',
+  'network.interface.oper_up': '接口运行状态',
+  'linux.cpu.user_system_percent': 'CPU 用户与系统使用率', 'linux.memory.used_percent': '内存使用率',
+  'linux.filesystem.used_ratio': '文件系统使用比例', 'mysql.queries.total': 'MySQL 累计语句数',
+  'mysql.queries.per_second': 'MySQL 每秒语句数', 'snmp.agent.uptime_seconds': '管理子系统运行时长',
+  'snmp.interface.admin_up': '接口管理状态', 'snmp.interface.speed_bits_per_second': '接口标称带宽',
+  'huawei.device.cpu_percent': '华为设备 CPU 使用率', 'huawei.device.memory_percent': '华为设备内存使用率',
+};
 
 // Presentation names retain the metric's scope and cumulative/snapshot meaning.
 // Unknown extensions keep their actual ID so they can still be identified.
@@ -51,7 +65,7 @@ const diagnosticNames: Record<string, string> = {
   'linux.block.io_time_ms_total': '块设备累计 I/O 活跃时间',
 };
 
-export const metricDisplayName = (id: string) => diagnosticNames[id] ?? metricName(id);
+export const metricDisplayName = (id: string) => diagnosticNames[id] ?? metricNames[id] ?? id;
 export const triggerRecoveryModes = {
   problem_expression: '问题条件转假即恢复',
   recovery_expression: '问题条件转假且满足独立恢复条件',

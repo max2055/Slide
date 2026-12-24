@@ -2,7 +2,7 @@ import { canonicalWorkspaceUrl } from "./workbench-routing.ts";
 import { DEFAULT_ACCENT_COLOR, accentForeground } from "./accent-color.ts";
 import { refreshChat } from "./app-chat.ts";
 import { scheduleChatScroll } from "./app-scroll.ts";
-import { loadAgents, type AgentsState } from "./controllers/agents.ts";
+import { type AgentsState } from "./controllers/agents.ts";
 import { loadSessions, type SessionsState } from "./controllers/sessions.ts";
 import {
   inferBasePathFromPathname,
@@ -172,24 +172,8 @@ export function getTabSelectionRevision(host: object): number {
   return tabSelectionRevisions.get(host) ?? 0;
 }
 
-async function refreshAgentsTab(host: SettingsHost, app: SettingsAppHost) {
-  await loadAgents(app);
-  const agentId =
-    host.agentsSelectedId ?? host.agentsList?.defaultId ?? host.agentsList?.agents?.[0]?.id;
-  if (!agentId) {
-    return;
-  }
-}
-
 export async function refreshActiveTab(host: SettingsHost) {
-  const app = host as unknown as SettingsAppHost;
   switch (host.tab) {
-    case "sessions":
-      await loadSessions(app);
-      return;
-    case "agents":
-      await refreshAgentsTab(host, app);
-      return;
     case "chat":
       await refreshChat(host as unknown as Parameters<typeof refreshChat>[0]);
       scheduleChatScroll(

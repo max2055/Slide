@@ -1,5 +1,4 @@
-import { subscribeBranding } from "../../src/branding.js";
-import { buildBuiltinChatCommands } from "../../src/auto-reply/commands-registry.shared.ts";
+import { getProductName, subscribeBranding } from "../../src/branding.js";
 import type { DirectGatewayClient } from "../direct-gateway.ts";
 import type { IconName } from "../../../icons.js";
 import { normalizeLowercaseStringOrEmpty } from "../string-coerce.ts";
@@ -274,22 +273,21 @@ function getArgChoices(arg: Record<string, unknown>): LocalArgChoice[] {
 }
 
 function buildLocalSlashCommands(): SlashCommandDef[] {
-  const builtins = buildBuiltinChatCommands()
-    .map((command) => ({
-      key: command.key,
-      name: command.textAliases[0]?.replace(/^\//u, "") ?? command.key,
-      aliases: command.textAliases,
-      description: command.description,
-      args: command.args?.map((arg) => ({
-        name: arg.name,
-        required: arg.required,
-        choices: Array.isArray(arg.choices) ? arg.choices : undefined,
-      })),
-      category: command.category,
-    }))
-    .map((command) => toSlashCommand(command, "local"))
-    .filter((command): command is SlashCommandDef => command !== null);
-  return [...builtins, ...UI_ONLY_COMMANDS];
+  const builtins: CommandLike[] = [
+    { key: "help", name: "help", aliases: ["/help"], description: "Show available commands.", category: "management" },
+    { key: "new", name: "new", aliases: ["/new"], description: "Start a new session.", args: [{ name: "model" }], category: "session" },
+    { key: "reset", name: "reset", aliases: ["/reset"], description: "Reset the current session.", args: [{ name: "model" }], category: "session" },
+    { key: "focus", name: "focus", aliases: ["/focus"], description: "Toggle focus mode.", category: "session" },
+    { key: "export-session", name: "export-session", aliases: ["/export-session", "/export"], description: "Export current session to Markdown.", category: "management" },
+    { key: "usage", name: "usage", aliases: ["/usage"], description: "Show current session token usage.", category: "management" },
+    { key: "agents", name: "agents", aliases: ["/agents"], description: "List configured agents.", category: "management" },
+    { key: "steer", name: "steer", aliases: ["/steer"], description: "Inject a message into the active run", category: "management" },
+    { key: "restart", name: "restart", aliases: ["/restart"], description: `Restart ${getProductName()}.`, category: "management" },
+  ];
+  return [
+    ...builtins.map((command) => toSlashCommand(command, "local")).filter((command): command is SlashCommandDef => command !== null),
+    ...UI_ONLY_COMMANDS,
+  ];
 }
 
 function buildReservedLocalSlashNames(): Set<string> {
