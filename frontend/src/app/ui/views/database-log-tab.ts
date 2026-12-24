@@ -1,6 +1,7 @@
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
+import { sharedDetailViewStyles } from "../../styles/shared-view-styles.ts";
 import { customElement, property, state } from "lit/decorators.js";
 import { nothing } from "lit-html";
 import { authFetch } from '../../../api/index.js';
@@ -36,244 +37,46 @@ interface LogStats {
 
 @customElement("database-log-tab")
 export class DatabaseLogTab extends LitElement {
-  static styles = [sharedFieldStyles, sharedBtnStyles, css`
-    :host {
-      display: block;
-    }
-
-    .page {
-      padding: 0;
-    }
-
-    .header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 16px;
-    }
-
-    .header h2 {
-      font-size: 18px;
-      font-weight: 600;
-      color: var(--text-strong);
-      margin: 0;
-    }
-
-    .header-actions {
-      display: flex;
-      gap: 8px;
-      align-items: center;
-    }
-
-    .stats-row { display:flex; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-md); font-size:12px; color:var(--muted); }
-    .stats-row strong { color:var(--text-strong); font-size:14px; }
-    .stats-row span { white-space:nowrap; }
-    .scope-note { font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
-    .header { flex-wrap:wrap; gap:var(--space-sm); }
-    .header h2 { font-size:16px; }
-    .header-actions { flex-wrap:wrap; }
-    .filter-bar input { min-width:0; max-width:100%; box-sizing:border-box; }
-    .table { min-width:680px; }
-    .table-container:focus-visible { outline:2px solid var(--accent); }
-    button.message-cell { display:block; width:100%; border:0; background:transparent; padding:0; text-align:left; color:var(--text); font:inherit; }
-    .pagination { flex-wrap:wrap; }
-
-    .filter-bar {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      margin-bottom: 16px;
-      flex-wrap: wrap;
-    }
-
-    .filter-bar label {
-      font-size: 13px;
-      color: var(--muted);
-    }
-
-    .filter-bar select, .filter-bar input {
-      padding: 6px 12px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      background: var(--card);
-      color: var(--text);
-      font-size: 13px;
-      outline: none;
-    }
-
-    .filter-bar select:focus, .filter-bar input:focus {
-      border-color: var(--border-strong);
-    }
-
-    .table-container {
-      overflow-x: auto;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-lg);
-      background: var(--card);
-    }
-
-    .table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 13px;
-    }
-
-    .table th {
-      padding: 8px 12px;
-      text-align: left;
-      font-size: 12px;
-      color: var(--muted);
-      border-bottom: 1px solid var(--border);
-      background: var(--bg-tertiary);
-      font-weight: 600;
-      white-space: nowrap;
-    }
-
-    .table td {
-      padding: 8px 12px;
-      border-bottom: 1px solid var(--border);
-      vertical-align: middle;
-    }
-
-    .table tbody tr {
-      transition: background 0.15s;
-    }
-
-    .table tbody tr:hover {
-      background: var(--bg-secondary);
-    }
-
-    .table tbody tr.selected {
-      background: var(--bg-secondary);
-    }
-
-    .level-badge {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 500;
-      white-space: nowrap;
-    }
-
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedDetailViewStyles, css`
+    :host { animation: none; }
+    .header { margin-bottom: 16px; padding-bottom: 0; border-bottom: 0; gap: var(--space-sm); }
+    .header h2 { font-size: 16px; font-weight: 600; color: var(--text-strong); margin: 0; }
+    .header-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .stats-row { display: flex; flex-wrap: wrap; gap: var(--space-sm); margin-bottom: var(--space-md); font-size: 12px; color: var(--muted); }
+    .stats-row strong { color: var(--text-strong); font-size: 14px; }
+    .stats-row span { white-space: nowrap; }
+    .scope-note { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+    .filter-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+    .filter-bar label { font-size: 13px; color: var(--muted); }
+    .filter-bar select, .filter-bar input { padding: 6px 12px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); color: var(--text); font-size: 13px; outline: none; }
+    .filter-bar input { min-width: 0; max-width: 100%; box-sizing: border-box; }
+    .filter-bar select:focus, .filter-bar input:focus { border-color: var(--border-strong); }
+    .table-container { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+    .table-container:focus-visible { outline: 2px solid var(--accent); }
+    .table { width: 100%; min-width: 680px; border-collapse: collapse; font-size: 13px; }
+    .table th { padding: 8px 12px; text-align: left; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--border); background: var(--bg-tertiary); font-weight: 600; white-space: nowrap; }
+    .table td { padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    .table tbody tr { transition: background 0.15s; }
+    .table tbody tr:hover, .table tbody tr.selected { background: var(--bg-secondary); }
+    .level-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500; white-space: nowrap; }
     .level-info { background: var(--info-subtle); color: var(--info); }
     .level-warning { background: var(--warn-subtle); color: var(--warn); }
     .level-error { background: var(--danger-subtle); color: var(--danger); }
     .level-critical { background: var(--danger-subtle); color: var(--danger); font-weight: 700; }
-
-    .pattern-tag {
-      display: inline-block;
-      padding: 1px 6px;
-      border-radius: var(--radius-sm);
-      font-size: 10px;
-      background: var(--bg-tertiary);
-      color: var(--muted);
-      margin-right: 4px;
-      white-space: nowrap;
-    }
-
-    .source-label {
-      font-size: 11px;
-      color: var(--muted);
-      white-space: nowrap;
-    }
-
-    .message-cell {
-      max-width: 400px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      cursor: pointer;
-    }
-
-    .message-cell:hover {
-      color: var(--text-strong);
-    }
-
-    .empty-state {
-      text-align: center;
-      padding: 60px 20px;
-      color: var(--muted);
-      font-size: 14px;
-    }
-
-    .empty-state .empty-icon {
-      font-size: 36px;
-      margin-bottom: 12px;
-      opacity: 0.5;
-    }
-
-    .loading {
-      text-align: center;
-      padding: 40px;
-      color: var(--muted);
-    }
-
-    .error {
-      text-align: center;
-      padding: 40px;
-      color: var(--danger);
-    }
-
-    .loading-state {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 10px;
-      padding: 24px;
-      color: var(--muted);
-      font-size: 14px;
-    }
-
-    .spinner {
-      width: 18px;
-      height: 18px;
-      border: 2px solid var(--border);
-      border-top-color: var(--accent);
-      border-radius: 50%;
-      animation: spin 0.8s linear infinite;
-    }
-
-    @keyframes spin {
-      to { transform: rotate(360deg); }
-    }
-
-    .expanded-row td {
-      padding: 12px 16px;
-      background: var(--bg-elevated);
-    }
-
-    .raw-content {
-      position: sticky;
-      left: var(--space-sm);
-      box-sizing: border-box;
-      max-width: calc(100vw - 64px);
-      font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
-      font-size: 12px;
-      white-space: pre-wrap;
-      word-break: break-all;
-      max-height: 300px;
-      overflow-y: auto;
-      color: var(--text);
-      background: var(--card);
-      padding: 12px;
-      border-radius: var(--radius-md);
-      border: 1px solid var(--border);
-    }
-
-    .pagination {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 12px;
-      margin-top: 16px;
-      padding: 12px;
-    }
-
-    .pagination-info {
-      font-size: 13px;
-      color: var(--muted);
-    }
+    .pattern-tag { display: inline-block; padding: 1px 6px; border-radius: var(--radius-sm); font-size: 10px; background: var(--bg-tertiary); color: var(--muted); margin-right: 4px; white-space: nowrap; }
+    .source-label { font-size: 11px; color: var(--muted); white-space: nowrap; }
+    .message-cell { max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+    .message-cell:hover { color: var(--text-strong); }
+    button.message-cell { display: block; width: 100%; border: 0; background: transparent; padding: 0; text-align: left; color: var(--text); font: inherit; }
+    .empty-state { text-align: center; padding: 60px 20px; color: var(--muted); font-size: 14px; }
+    .empty-state .empty-icon { font-size: 36px; margin-bottom: 12px; opacity: 0.5; }
+    .loading { display: block; min-height: 0; text-align: center; padding: 40px; }
+    .error { text-align: center; padding: 40px; color: var(--danger); }
+    .loading-state { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 24px; color: var(--muted); font-size: 14px; }
+    .expanded-row td { padding: 12px 16px; background: var(--bg-elevated); }
+    .raw-content { position: sticky; left: var(--space-sm); box-sizing: border-box; max-width: calc(100vw - 64px); font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; max-height: 300px; overflow-y: auto; color: var(--text); background: var(--card); padding: 12px; border-radius: var(--radius-md); border: 1px solid var(--border); }
+    .pagination { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 16px; padding: 12px; flex-wrap: wrap; }
+    .pagination-info { font-size: 13px; color: var(--muted); }
   `];
 
   @property({ type: Number }) instanceId!: number;

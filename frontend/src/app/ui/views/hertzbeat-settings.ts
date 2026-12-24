@@ -8,6 +8,7 @@ import {
   settingsManagementHeaderStyles,
   sharedSettingsPageStyles,
 } from '../../styles/shared-settings-page-styles.ts';
+import { sharedSettingsPanelStyles } from '../../styles/shared-view-styles.ts';
 import { permissionMatches } from '../settings-navigation.ts';
 import '../components/app-badge.ts';
 import '../components/app-card.js';
@@ -101,71 +102,20 @@ export class HertzbeatSettingsPage extends LitElement {
   @state() private errorMessage = '';
   @state() private testResult: HertzBeatTestResultDto | null = null;
 
-  static styles = [sharedSettingsPageStyles, settingsManagementHeaderStyles, sharedFieldStyles, sharedBtnStyles, css`
+  static styles = [sharedSettingsPageStyles, settingsManagementHeaderStyles, sharedFieldStyles, sharedBtnStyles, sharedSettingsPanelStyles, css`
     :host { color: var(--text); max-width: 64rem; }
     .page-header { margin-bottom: 0; }
-    .header-meta { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; }
-    .stack { display: grid; gap: var(--space-lg); }
-    .banner {
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--card);
-      color: var(--muted);
-      font-size: var(--text-sm);
-      line-height: 1.6;
-    }
-    .banner--error { border-color: var(--danger); color: var(--danger); }
-    .banner--ok { border-color: var(--accent); color: var(--text-strong); }
-    .field-grid { display: grid; gap: var(--space-md); }
-    .field-grid app-form-field { margin-bottom: 0; }
-    input:not([type="checkbox"]), select, textarea {
-      box-sizing: border-box;
-      width: 100%;
-      min-width: 0;
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--card);
-      color: var(--text-strong);
-      font: inherit;
-    }
+    .banner--error { background: var(--card); }
+    input:not([type="checkbox"]), select, textarea { box-sizing: border-box; width: 100%; min-width: 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); color: var(--text-strong); font: inherit; }
     input:not([type="checkbox"]), select { min-height: 2.5rem; }
     textarea { min-height: 5.5rem; resize: vertical; }
     input:focus, select:focus, textarea:focus { border-color: var(--accent); outline: 2px solid var(--accent-subtle); }
     input:disabled, select:disabled, textarea:disabled { opacity: 0.65; cursor: not-allowed; }
-    .toggle-row {
-      display: flex;
-      align-items: center;
-      gap: var(--space-sm);
-      min-height: 2.25rem;
-      cursor: pointer;
-      color: var(--text-strong);
-    }
-    .toggle-row input { width: 1rem; height: 1rem; flex: 0 0 auto; }
-    .toggle-row .inline-note { margin-top: 0; }
-    .inline-note { margin: var(--space-xs) 0 0; color: var(--muted); font-size: var(--text-xs); line-height: 1.5; }
     .inline-note--warn { color: var(--danger); }
-    details.advanced {
-      border-top: 1px solid var(--border);
-      padding-top: var(--space-md);
-    }
-    details.advanced summary {
-      cursor: pointer;
-      color: var(--text-strong);
-      font-size: var(--text-sm);
-      font-weight: 600;
-    }
-    details.advanced[open] summary {
-      margin-bottom: var(--space-md);
-    }
-    .actions {
-      display: flex;
-      align-items: center;
-      justify-content: flex-end;
-      gap: var(--space-sm);
-      flex-wrap: wrap;
-    }
+    details.advanced { border-top: 1px solid var(--border); padding-top: var(--space-md); }
+    details.advanced summary { cursor: pointer; color: var(--text-strong); font-size: var(--text-sm); font-weight: 600; }
+    details.advanced[open] summary { margin-bottom: var(--space-md); }
+    .actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-sm); flex-wrap: wrap; }
     .actions .btn, .actions .btn-primary { display: inline-flex; align-items: center; gap: var(--space-xs); }
     .actions svg, .header-meta svg { width: 1rem; height: 1rem; }
     .skeleton { min-height: 10rem; border-radius: var(--radius-md); background: var(--border); opacity: 0.35; }

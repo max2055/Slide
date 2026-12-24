@@ -2,6 +2,7 @@ import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { settingsManagementHeaderStyles } from "../../styles/shared-settings-page-styles.ts";
+import { sharedPageHostStyles, sharedResourceFormStyles, sharedTableStyles } from "../../styles/shared-view-styles.ts";
 import { customElement, state } from "lit/decorators.js";
 import "../components/app-dialog.js";
 import "../components/app-card.js";
@@ -53,189 +54,19 @@ const STATUS_LABELS: Record<string, string> = {
 
 @customElement("users-management")
 export class UsersManagement extends LitElement {
-  static styles = [sharedFieldStyles, sharedBtnStyles, settingsManagementHeaderStyles, css`
-    :host {
-      display: block;
-      animation: fade-in 0.25s var(--ease-out);
-    }
-
-    @keyframes fade-in {
-      from { opacity: 0; transform: translateY(8px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    .page {
-      padding: 0;
-    }
-
-    .table-container {
-      overflow-x: auto;
-    }
-
-    .table {
-      width: 100%;
-      border-collapse: separate;
-      border-spacing: 0;
-      font-size: 13px;
-    }
-
-    .table th {
-      position: sticky;
-      top: 0;
-      z-index: 3;
-      padding: 10px 14px;
-      text-align: left;
-      font-weight: 600;
-      font-size: 11px;
-      color: var(--muted);
-      background: var(--bg-elevated);
-      border-bottom: 1px solid var(--border);
-      white-space: nowrap;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-
-    .table td {
-      padding: 14px;
-      border-bottom: 1px solid var(--border);
-      color: var(--text);
-      vertical-align: middle;
-    }
-
-    .table tbody tr {
-      transition: background var(--duration-fast) ease;
-    }
-
-    .table tbody tr:hover {
-      background: var(--bg-hover);
-    }
-
-    .table tbody tr:last-child td {
-      border-bottom: none;
-    }
-
-    .role-badge {
-      display: inline-flex;
-      align-items: center;
-      padding: 3px 10px;
-      border-radius: var(--radius-sm);
-      font-size: 11px;
-      font-weight: 600;
-    }
-
-    .role-badge.admin {
-      background: rgba(239, 68, 68, 0.12);
-      color: var(--danger);
-    }
-
-    .role-badge.dba {
-      background: rgba(59, 130, 246, 0.12);
-      color: var(--info);
-    }
-
-    .role-badge.developer {
-      background: rgba(34, 197, 94, 0.12);
-      color: var(--ok);
-    }
-
-    .role-badge.analyst {
-      background: rgba(168, 85, 247, 0.12);
-      color: color-mix(in srgb, #a855f7 55%, var(--text-strong));
-    }
-
-    .role-badge.viewer {
-      background: rgba(139, 139, 145, 0.12);
-      color: var(--muted);
-    }
-
-    .role-badge.auditor {
-      background: rgba(245, 158, 11, 0.12);
-      color: var(--warn);
-    }
-
-
-    .actions {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-      justify-content: center;
-    }
-
-    .loading, .empty {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 300px;
-      color: var(--muted);
-    }
-
-    .permission-actions {
-      text-align: center;
-      padding: 0 var(--space-xl) var(--space-xl);
-    }
-
-    .error-msg {
-      color: var(--danger);
-      font-size: 13px;
-      padding: 12px 16px;
-      background: var(--danger-subtle);
-      border-radius: var(--radius-sm);
-      margin: 12px 16px;
-    }
-
-
-    .form-group {
-      display: grid;
-      gap: var(--space-xs);
-    }
-
-    .form-group label {
-      font-size: var(--text-sm);
-      font-weight: 600;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-
-    .form-group input,
-    .form-group select {
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      font-size: var(--text-base);
-      color: var(--text);
-      background: var(--card);
-      transition: all var(--duration-normal) var(--ease-out);
-    }
-
-    .form-group input[type="checkbox"] { width: auto; }
-
-    .form-group input:focus,
-    .form-group select:focus {
-      outline: none;
-      border-color: var(--accent);
-      box-shadow: 0 0 0 3px var(--accent-subtle);
-    }
-
-    .form-group input:disabled {
-      background: var(--bg-muted);
-      color: var(--muted);
-      cursor: not-allowed;
-    }
-
-    .form-error {
-      font-size: 12px;
-      color: var(--danger);
-      margin-top: 4px;
-    }
-
-    .save-error {
-      color: var(--danger);
-      font-size: 13px;
-      padding: 8px 12px;
-      background: var(--danger-subtle);
-      border-radius: var(--radius-sm);
-    }
+  static styles = [sharedFieldStyles, sharedBtnStyles, settingsManagementHeaderStyles, sharedPageHostStyles, sharedTableStyles, sharedResourceFormStyles, css`
+    .table th { padding: 10px 14px; }
+    .table td { padding: 14px; }
+    .role-badge { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: var(--radius-sm); font-size: var(--text-xs); font-weight: 600; }
+    .role-badge.admin { background: rgba(239, 68, 68, 0.12); color: var(--danger); }
+    .role-badge.dba { background: rgba(59, 130, 246, 0.12); color: var(--info); }
+    .role-badge.developer { background: rgba(34, 197, 94, 0.12); color: var(--ok); }
+    .role-badge.analyst { background: rgba(168, 85, 247, 0.12); color: color-mix(in srgb, #a855f7 55%, var(--text-strong)); }
+    .role-badge.viewer { background: rgba(139, 139, 145, 0.12); color: var(--muted); }
+    .role-badge.auditor { background: rgba(245, 158, 11, 0.12); color: var(--warn); }
+    .actions { gap: 6px; justify-content: center; }
+    .loading, .empty { min-height: 300px; }
+    .permission-actions { text-align: center; padding: 0 var(--space-xl) var(--space-xl); }
   `];
 
   @state() private users: UserInfo[] = [];

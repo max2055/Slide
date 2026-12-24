@@ -9,6 +9,7 @@ import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css, nothing } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedResourceToolbarStyles } from "../../styles/shared-resource-toolbar-styles.ts";
+import { sharedPageHostStyles, sharedResourceFormStyles } from "../../styles/shared-view-styles.ts";
 import { customElement, property, state } from "lit/decorators.js";
 import "../components/app-dialog.js";
 import "../components/app-form-field.js";
@@ -107,171 +108,13 @@ function canonicalOsKey(value: string | null | undefined): "kylin" | "rhel" | "c
 
 @customElement("servers-page")
 export class ServersPage extends LitElement {
-  static styles = [sharedFieldStyles, sharedBtnStyles, sharedResourceToolbarStyles, css`
-    :host {
-      display: block;
-      animation: fade-in 0.25s var(--ease-out);
-    }
-
-    @keyframes fade-in {
-      from { opacity: 0; transform: translateY(8px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    .page {
-      padding: 0;
-    }
-
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      overflow: hidden;
-    }
-
-    /* Form styles */
-    .form-input,
-    .form-select,
-    .form-textarea {
-      width: 100%;
-      box-sizing: border-box;
-      padding: var(--space-md) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      font-size: var(--text-base);
-      color: var(--text);
-      background: var(--card);
-      transition: all 0.15s ease;
-    }
-
-    .form-input:focus,
-    .form-select:focus,
-    .form-textarea:focus {
-      outline: none;
-      border-color: var(--accent);
-      box-shadow: 0 0 0 3px var(--accent-subtle);
-    }
-
-    .form-textarea {
-      resize: none;
-      min-height: 80px;
-    }
-
-    /* Override browser autofill light-blue background */
-    .form-input:-webkit-autofill,
-    .form-input:-webkit-autofill:hover,
-    .form-input:-webkit-autofill:focus {
-      -webkit-box-shadow: 0 0 0 30px var(--card, #fff) inset !important;
-      -webkit-text-fill-color: var(--text, #1a1a1e) !important;
-      caret-color: var(--text, #1a1a1e);
-      transition: background-color 5000s ease-in-out 0s;
-    }
-
-    .actions {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: var(--space-xs);
-      justify-content: center;
-    }
-
-    /* Loading state */
-    .loading {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 300px;
-      color: var(--muted);
-    }
-
-    /* Dialog form */
-    .form-grid {
-      display: grid;
-      gap: var(--space-md);
-      --app-form-field-label-width: 160px;
-    }
-
-    .form-row {
-      display: contents;
-    }
-
-    .form-grid app-form-field {
-      margin-bottom: 0;
-    }
-
-    .dialog-footer {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: var(--space-md);
-      padding: var(--space-lg) var(--space-xl);
-      border-top: 1px solid var(--border);
-    }
-
-    .dialog-footer-right {
-      display: flex;
-      gap: var(--space-md);
-      align-items: center;
-    }
-
-    .test-result {
-      margin-top: var(--space-sm);
-      padding: var(--space-md) var(--space-md);
-      border-radius: var(--radius-sm);
-      font-size: var(--text-base);
-      display: flex;
-      align-items: center;
-      gap: var(--space-sm);
-    }
-
-    .test-result.success {
-      background: var(--ok-subtle);
-      color: var(--ok);
-    }
-
-    .test-result.error {
-      background: var(--danger-subtle);
-      color: var(--danger);
-    }
-
-    details.advanced-monitor {
-      border-top: 1px solid var(--border);
-      padding-top: var(--space-md);
-      margin-top: var(--space-sm);
-    }
-    details.advanced-monitor summary {
-      cursor: pointer;
-      font-size: var(--text-sm);
-      font-weight: 600;
-      color: var(--text-strong);
-    }
-    details.advanced-monitor[open] summary {
-      margin-bottom: var(--space-md);
-    }
-    .monitor-note {
-      margin: var(--space-xs) 0 0;
-      font-size: var(--text-xs);
-      color: var(--muted);
-      line-height: 1.5;
-    }
-    .monitor-note--warn { color: var(--warn); }
-    .delete-option {
-      display: flex;
-      align-items: flex-start;
-      gap: var(--space-sm);
-      margin-top: var(--space-md);
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--bg-elevated);
-      text-align: left;
-      font-size: var(--text-sm);
-      color: var(--text);
-      cursor: pointer;
-    }
-    .delete-option input { margin-top: 3px; flex-shrink: 0; }
-    .delete-option small { display: block; color: var(--muted); font-size: var(--text-xs); margin-top: 2px; }
-
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedResourceToolbarStyles, sharedPageHostStyles, sharedResourceFormStyles, css`
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); justify-content: center; }
+    .loading { min-height: 300px; }
+    .form-grid { display: grid; gap: var(--space-md); --app-form-field-label-width: 160px; }
+    .form-grid app-form-field { margin-bottom: 0; }
+    .dialog-footer { justify-content: space-between; }
   `];
 
   @state() private _servers: ServerRow[] = [];

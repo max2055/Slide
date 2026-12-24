@@ -8,6 +8,7 @@ import type {
 } from '../../../api/generated/public-api.js';
 import { icons } from '../../../icons.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
+import { sharedSettingsPanelStyles } from '../../styles/shared-view-styles.ts';
 import { permissionMatches } from '../settings-navigation.ts';
 import '../components/app-badge.ts';
 import '../components/app-card.js';
@@ -102,78 +103,16 @@ export class HertzbeatUnclaimedImport extends LitElement {
   private openAbort: AbortController | null = null;
   private lastLoadKey = '';
 
-  static override styles = [sharedBtnStyles, css`
+  static override styles = [sharedBtnStyles, sharedSettingsPanelStyles, css`
     :host { display: block; min-width: 0; color: var(--text); }
-    .card-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: var(--space-sm);
-      flex-wrap: wrap;
-      width: 100%;
-    }
-    .card-head__left {
-      display: flex;
-      align-items: center;
-      gap: var(--space-sm);
-      flex-wrap: wrap;
-    }
-    .intro {
-      margin: 0 0 var(--space-md);
-      font-size: var(--text-sm);
-      color: var(--muted);
-      line-height: 1.6;
-    }
-    .note {
-      margin: 0;
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--bg-elevated);
-      font-size: var(--text-sm);
-      color: var(--muted);
-      line-height: 1.6;
-    }
-    .kind-list {
-      display: grid;
-      gap: var(--space-sm);
-    }
-    .kind-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: var(--space-md);
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--bg-elevated);
-      flex-wrap: wrap;
-    }
-    .kind-info {
-      display: grid;
-      gap: 2px;
-      min-width: 0;
-      flex: 1 1 220px;
-    }
-    .kind-title {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--space-xs);
-      flex-wrap: wrap;
-      font-size: var(--text-md);
-      font-weight: 600;
-      color: var(--text-strong);
-    }
-    .kind-hint {
-      font-size: var(--text-xs);
-      color: var(--muted);
-    }
-    .kind-actions {
-      display: flex;
-      align-items: center;
-      gap: var(--space-sm);
-      flex-shrink: 0;
-    }
+    .intro { margin: 0 0 var(--space-md); font-size: var(--text-sm); color: var(--muted); line-height: 1.6; }
+    .note { margin: 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); font-size: var(--text-sm); color: var(--muted); line-height: 1.6; }
+    .kind-list { display: grid; gap: var(--space-sm); }
+    .kind-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); flex-wrap: wrap; }
+    .kind-info { display: grid; gap: 2px; min-width: 0; flex: 1 1 220px; }
+    .kind-title { display: inline-flex; align-items: center; gap: var(--space-xs); flex-wrap: wrap; font-size: var(--text-md); font-weight: 600; color: var(--text-strong); }
+    .kind-hint { font-size: var(--text-xs); color: var(--muted); }
+    .kind-actions { display: flex; align-items: center; gap: var(--space-sm); flex-shrink: 0; }
     .count-badge::before { display: none; }
     .count-badge { font-variant-numeric: tabular-nums; }
   `];

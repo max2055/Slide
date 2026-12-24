@@ -7,6 +7,7 @@ import {
   settingsManagementHeaderStyles,
   sharedSettingsPageStyles,
 } from '../../styles/shared-settings-page-styles.ts';
+import { sharedSettingsPanelStyles } from '../../styles/shared-view-styles.ts';
 import { permissionMatches } from '../settings-navigation.ts';
 import '../components/app-badge.ts';
 import '../components/app-card.js';
@@ -123,71 +124,25 @@ export class RuntimeSettingsPage extends LitElement {
   private badInputs = new Set<NumField>();
   private loadSeq = 0;
 
-  static styles = [sharedSettingsPageStyles, settingsManagementHeaderStyles, sharedFieldStyles, sharedBtnStyles, css`
+  static styles = [sharedSettingsPageStyles, settingsManagementHeaderStyles, sharedFieldStyles, sharedBtnStyles, sharedSettingsPanelStyles, css`
     :host { color: var(--text); max-width: 56rem; }
     .page-header { margin-bottom: 0; }
-    .header-meta { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; }
-    .stack { display: grid; gap: var(--space-lg); }
+    .banner--error { background: var(--card); }
     .section-title { margin: 0 0 var(--space-xs); font-size: var(--text-base); font-weight: 600; color: var(--text-strong); }
     .section-desc { margin: 0 0 var(--space-md); font-size: var(--text-sm); color: var(--muted); }
-    .banner {
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--card);
-      color: var(--muted);
-      font-size: var(--text-sm);
-      line-height: 1.6;
-    }
-    .banner--error { border-color: var(--danger); color: var(--danger); }
-    .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-md); }
+    .field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     @media (max-width: 720px) { .field-grid { grid-template-columns: 1fr; } }
     .field-grid .span-2 { grid-column: 1 / -1; }
-    .field-grid app-form-field { margin-bottom: 0; }
     .field-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-xs); margin-bottom: var(--space-xs); font-size: var(--text-xs); color: var(--muted); }
     .field-head code { font-family: var(--font-mono, monospace); font-size: 0.72rem; }
     .field-head-right { display: inline-flex; align-items: center; gap: var(--space-xs); }
-    .btn-link {
-      border: none;
-      background: transparent;
-      color: var(--accent);
-      font: inherit;
-      font-size: var(--text-xs);
-      cursor: pointer;
-      padding: 0;
-    }
+    .btn-link { border: none; background: transparent; color: var(--accent); font: inherit; font-size: var(--text-xs); cursor: pointer; padding: 0; }
     .btn-link:hover { text-decoration: underline; }
     .btn-link:disabled { opacity: 0.5; cursor: not-allowed; text-decoration: none; }
-    input:not([type="checkbox"]) {
-      box-sizing: border-box;
-      width: 100%;
-      min-width: 0;
-      min-height: 2.5rem;
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--card);
-      color: var(--text-strong);
-      font: inherit;
-    }
+    input:not([type="checkbox"]) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 2.5rem; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); color: var(--text-strong); font: inherit; }
     input:focus { border-color: var(--accent); outline: 2px solid var(--accent-subtle); }
     input:disabled { opacity: 0.65; cursor: not-allowed; }
-    .toggle-row {
-      display: flex;
-      align-items: center;
-      gap: var(--space-sm);
-      min-height: 2.25rem;
-      cursor: pointer;
-      color: var(--text-strong);
-    }
-    .toggle-row input { width: 1rem; height: 1rem; flex: 0 0 auto; }
-    .actions {
-      display: flex;
-      align-items: center;
-      justify-content: flex-end;
-      gap: var(--space-sm);
-      flex-wrap: wrap;
-    }
+    .actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-sm); flex-wrap: wrap; }
     .skeleton { min-height: 10rem; border-radius: var(--radius-md); background: var(--border); opacity: 0.35; }
   `];
 
