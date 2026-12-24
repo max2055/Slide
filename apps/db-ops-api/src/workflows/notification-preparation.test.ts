@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import nodemailer from 'nodemailer';
 import * as https from 'node:https';
 import { NotificationService } from '../notification-service.js';
-import { notificationSuppressionReason } from '../maintenance-notification.js';
 import { exchangeMicrosoftSmtpRefreshToken } from '../smtp-oauth2.js';
 import { resolveOutboundTarget, OutboundPolicyError } from '../security/outbound-policy.js';
 import { JobRegistry } from './job-registry.js';
@@ -11,7 +10,6 @@ import { registerNotificationHandlers } from './notification-handlers.js';
 import type { DeliveryGate, DeliveryRequest } from './delivery-store.js';
 import type { NotificationTransition } from './notification-dispatch.js';
 
-vi.mock('../maintenance-notification.js', () => ({ notificationSuppressionReason: vi.fn(async () => null) }));
 vi.mock('../smtp-oauth2.js', () => ({ exchangeMicrosoftSmtpRefreshToken: vi.fn() }));
 vi.mock('../db-connection.js', () => ({
   dbConnection: { getPool: () => null }, decryptData: () => 'test-refresh-token',

@@ -1,4 +1,3 @@
-import { notificationSuppressionReason } from '../maintenance-notification.js';
 import type { JobRegistry } from './job-registry.js';
 import type { notificationDatabaseService as NotificationDatabase } from '../notification-database-service.js';
 import type { NotificationService } from '../notification-service.js';
@@ -72,10 +71,6 @@ export function registerNotificationHandlers(
       try {
         signal.throwIfAborted();
         const publish = async () => {
-          if (identity.kind === 'notification') {
-            const suppression = await notificationSuppressionReason(identity.sourceId, identity.transition?.at);
-            if (suppression) throw new Error(suppression);
-          }
           // One transport invocation only. SMTP and ordinary webhooks have no receiver deduplication contract.
           const sendSignal = claim.retryDeadline === undefined ? signal
             : AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, claim.retryDeadline - Date.now()))]);

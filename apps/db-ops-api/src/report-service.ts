@@ -23,17 +23,6 @@ export interface ReportOptions {
   topN?: number;
 }
 
-interface HealthMetrics {
-  cpu_usage: number;
-  memory_usage: number;
-  disk_usage: number;
-  connections: number;
-  qps: number;
-  tps: number;
-  health_score: number;
-  health_status: string;
-}
-
 const TEMPLATE_DIR = path.resolve(process.cwd(), 'src/templates/reports');
 
 type InstanceMetricReportType = Extract<ReportType, 'health' | 'performance' | 'capacity'>;
@@ -43,18 +32,6 @@ const metricReportLabels: Record<InstanceMetricReportType, string> = {
   performance: '性能指标快照报告',
   capacity: '容量指标快照报告',
 };
-
-function metricReportActor(instanceId: number): ActorContext {
-  return {
-    userId: 0,
-    username: 'metric-report-generator',
-    roles: [],
-    permissions: ['instance:view'],
-    instanceScopes: { [instanceId]: 'read-only' },
-    sessionVersion: 0,
-    requestId: `metric-report:instance:${instanceId}`,
-  };
-}
 
 function generateMonitoringHTML(title: string, instanceName: string, generatedAt: string, monitoring: ReportMonitoring): string {
   const escape = ejs.escapeXML;
@@ -86,135 +63,6 @@ async function assertReportInstanceAccess(instanceId: number, actor?: ActorConte
   const live = await actorContextService.revalidateActor(actor, actor.requestId);
   const ref = { resourceKind: 'instance' as const, resourceId: instanceId };
   if (!hasHertzBeatResourceGrant(actor, ref) || !hasHertzBeatResourceGrant(live, ref)) throw new PolicyError('POLICY_FORBIDDEN', 403);
-}
-
-/**
- * 健康报告回退 HTML（当模板文件缺失时使用）
- */
-function generateHealthFallbackHTML(
-  instanceName: string,
-  metrics: HealthMetrics,
-  generatedAt: string
-): string {
-  return `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8">
-  <title>健康检查报告 - ${instanceName}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 20px; }
-    h1 { color: #333; border-bottom: 2px solid #4CAF50; padding-bottom: 10px; }
-    .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin: 20px 0; }
-    .card { padding: 16px; border-radius: 8px; background: #f5f5f5; }
-    .card.ok { background: #e8f5e9; }
-    .card.warning { background: #fff3e0; }
-    .card.critical { background: #ffebee; }
-    .metric { font-size: 24px; font-weight: bold; }
-    .label { font-size: 12px; color: #666; }
-    table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-    th, td { padding: 10px; text-align: left; border-bottom: 1px solid #ddd; }
-    th { background: #f5f5f5; }
-  </style>
-</head>
-<body>
-  <h1>\u{1F3E5} 健康检查报告</h1>
-  <p><strong>实例:</strong> ${instanceName}</p>
-  <p><strong>生成时间:</strong> ${generatedAt}</p>
-
-  <div class="summary">
-    <div class="card ${metrics.health_score >= 80 ? 'ok' : metrics.health_score >= 60 ? 'warning' : 'critical'}">
-      <div class="label">健康评分</div>
-      <div class="metric">${metrics.health_score}</div>
-    </div>
-    <div class="card">
-      <div class="label">CPU 使用率</div>
-      <div class="metric">${metrics.cpu_usage.toFixed(1)}%</div>
-    </div>
-    <div class="card">
-      <div class="label">内存使用率</div>
-      <div class="metric">${metrics.memory_usage.toFixed(1)}%</div>
-    </div>
-    <div class="card">
-      <div class="label">磁盘使用率</div>
-      <div class="metric">${metrics.disk_usage.toFixed(1)}%</div>
-    </div>
-    <div class="card">
-      <div class="label">连接数</div>
-      <div class="metric">${metrics.connections}</div>
-    </div>
-    <div class="card">
-      <div class="label">QPS</div>
-      <div class="metric">${metrics.qps.toFixed(0)}</div>
-    </div>
-  </div>
-
-  <h2>详细指标</h2>
-  <table>
-    <tr><th>指标</th><th>值</th></tr>
-    <tr><td>CPU 使用率</td><td>${metrics.cpu_usage.toFixed(2)}%</td></tr>
-    <tr><td>内存使用率</td><td>${metrics.memory_usage.toFixed(2)}%</td></tr>
-    <tr><td>磁盘使用率</td><td>${metrics.disk_usage.toFixed(2)}%</td></tr>
-    <tr><td>连接数</td><td>${metrics.connections}</td></tr>
-    <tr><td>QPS</td><td>${metrics.qps.toFixed(2)}</td></tr>
-    <tr><td>TPS</td><td>${metrics.tps.toFixed(2)}</td></tr>
-  </table>
-</body>
-</html>`;
-}
-
-/**
- * 性能报告回退 HTML
- */
-function generatePerformanceFallbackHTML(
-  instanceName: string,
-  metrics: any,
-  generatedAt: string
-): string {
-  return `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8">
-  <title>性能分析报告 - ${instanceName}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 20px; }
-    h1 { color: #333; border-bottom: 2px solid #2196F3; padding-bottom: 10px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-    th, td { padding: 10px; text-align: left; border-bottom: 1px solid #ddd; }
-    th { background: #f5f5f5; }
-    .badge { padding: 4px 8px; border-radius: 4px; font-size: 12px; }
-    .badge.high { background: #ffebee; color: #c62828; }
-    .badge.medium { background: #fff3e0; color: #ef6c00; }
-  </style>
-</head>
-<body>
-  <h1>⚡ 性能分析报告</h1>
-  <p><strong>实例:</strong> ${instanceName}</p>
-  <p><strong>生成时间:</strong> ${generatedAt}</p>
-
-  <h2>当前性能指标</h2>
-  <table>
-    <tr><th>指标</th><th>值</th></tr>
-    <tr><td>QPS</td><td>${metrics.current?.qps?.toFixed(2) || 0}</td></tr>
-    <tr><td>TPS</td><td>${metrics.current?.tps?.toFixed(2) || 0}</td></tr>
-    <tr><td>连接数</td><td>${metrics.current?.connections || 0}</td></tr>
-  </table>
-
-  <h2>Top 慢查询</h2>
-  <table>
-    <tr><th>SQL</th><th>平均耗时 (ms)</th><th>执行次数</th><th>总耗时 (ms)</th></tr>
-    ${metrics.top_slow_queries?.map((q: any) => `
-      <tr>
-        <td><code>${q.sql_text?.substring(0, 50)}${q.sql_text?.length > 50 ? '...' : ''}</code></td>
-        <td>${q.avg_time_ms?.toFixed(2) || 0}</td>
-        <td>${q.execution_count || 0}</td>
-        <td>${q.total_time_ms?.toFixed(2) || 0}</td>
-      </tr>
-    `).join('') || '<tr><td colspan="4">暂无慢查询记录</td></tr>'}
-  </table>
-</body>
-</html>`;
 }
 
 /**
@@ -262,49 +110,6 @@ function generateSlowQueryFallbackHTML(
       </tr>
     `).join('')}
   </table>
-</body>
-</html>`;
-}
-
-/**
- * 容量报告回退 HTML
- */
-function generateCapacityFallbackHTML(
-  instanceName: string,
-  capacityData: any,
-  generatedAt: string
-): string {
-  return `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8">
-  <title>容量规划报告 - ${instanceName}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 20px; }
-    h1 { color: #333; border-bottom: 2px solid #9C27B0; padding-bottom: 10px; }
-    .summary { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; margin: 20px 0; }
-    .card { padding: 16px; border-radius: 8px; background: #f3e5f5; }
-    table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-    th, td { padding: 10px; text-align: left; border-bottom: 1px solid #ddd; }
-    th { background: #f5f5f5; }
-  </style>
-</head>
-<body>
-  <h1>\u{1F4C8} 容量规划报告</h1>
-  <p><strong>实例:</strong> ${instanceName}</p>
-  <p><strong>生成时间:</strong> ${generatedAt}</p>
-
-  <div class="summary">
-    <div class="card">
-      <div>磁盘使用率</div>
-      <div style="font-size: 24px; font-weight: bold;">${capacityData.disk_usage?.toFixed(1) || 0}%</div>
-    </div>
-    <div class="card">
-      <div>增长趋势</div>
-      <div style="font-size: 24px; font-weight: bold;">${capacityData.growth_trend || 'stable'}</div>
-    </div>
-  </div>
 </body>
 </html>`;
 }
@@ -531,73 +336,11 @@ class ReportService {
    * 获取回退 HTML（模板文件不存在时使用）
    */
   private async getFallbackHTML(templateName: string, context: Record<string, any>): Promise<string> {
-    switch (templateName) {
-      case 'health': return this.fallbackHealthHTML(context);
-      case 'performance': return this.fallbackPerformanceHTML(context);
-      case 'slow-query': return this.fallbackSlowQueryHTML(context);
-      case 'capacity': return this.fallbackCapacityHTML(context);
-      default: return `<h1>${context.title || 'Report'}</h1><p>Template not available</p>`;
+    if (templateName === 'slow-query') {
+      const { instanceName, slowQueries, generatedAt, dataNotice, dataSource } = context;
+      return generateSlowQueryFallbackHTML(instanceName, slowQueries, generatedAt, dataNotice, dataSource);
     }
-  }
-
-  /**
-   * 健康报告回退 HTML
-   */
-  private fallbackHealthHTML(context: Record<string, any>): string {
-    const { instanceName, metrics, generatedAt } = context;
-    return generateHealthFallbackHTML(instanceName, metrics, generatedAt);
-  }
-
-  /**
-   * 性能报告回退 HTML
-   */
-  private fallbackPerformanceHTML(context: Record<string, any>): string {
-    const { instanceName, metrics, generatedAt } = context;
-    return generatePerformanceFallbackHTML(instanceName, metrics, generatedAt);
-  }
-
-  /**
-   * 慢查询报告回退 HTML
-   */
-  private fallbackSlowQueryHTML(context: Record<string, any>): string {
-    const { instanceName, slowQueries, generatedAt, dataNotice, dataSource } = context;
-    return generateSlowQueryFallbackHTML(instanceName, slowQueries, generatedAt, dataNotice, dataSource);
-  }
-
-  /**
-   * 容量报告回退 HTML
-   */
-  private fallbackCapacityHTML(context: Record<string, any>): string {
-    const { instanceName, capacityData, generatedAt } = context;
-    return generateCapacityFallbackHTML(instanceName, capacityData, generatedAt);
-  }
-
-  /**
-   * 生成健康摘要
-   */
-  private generateHealthSummary(metrics: HealthMetrics): string {
-    const issues: string[] = [];
-
-    if (metrics.cpu_usage > 80) issues.push('CPU 使用率过高');
-    if (metrics.memory_usage > 85) issues.push('内存使用率过高');
-    if (metrics.disk_usage > 80) issues.push('磁盘使用率过高');
-    if (metrics.connections > 100) issues.push('连接数过多');
-
-    if (issues.length === 0) {
-      return '系统运行正常，未发现明显问题。';
-    } else {
-      return `发现 ${issues.length} 个潜在问题：${issues.join('，')}。建议及时检查。`;
-    }
-  }
-
-  /**
-   * 生成性能分析
-   */
-  private generatePerformanceAnalysis(metrics: any): string {
-    if (metrics.top_slow_queries?.length > 0) {
-      return `发现 ${metrics.top_slow_queries.length} 条慢查询，建议对 Top 3 慢查询进行优化。`;
-    }
-    return '未发现明显性能问题。';
+    return `<h1>${context.title || 'Report'}</h1><p>Template not available</p>`;
   }
 
   /**
@@ -612,15 +355,7 @@ class ReportService {
       return `平均执行时间 ${q.avg_time_ms.toFixed(0)}ms，建议分析执行计划`;
     });
   }
-
-  /**
-   * 生成容量预测
-   */
-  private generateCapacityForecast(capacityData: any): string {
-    return '基于当前增长趋势，预计存储容量可继续使用 30 天。';
-  }
 }
 
 // 单例
-let reportServiceInstance: ReportService | null = null;
 export const reportService = new ReportService();

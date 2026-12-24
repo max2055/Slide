@@ -436,48 +436,6 @@ export class ChatDatabaseService {
     };
   }
 
-  async getMessageWithParents(
-    actor: ActorContext,
-    messageId: string,
-    sessionId: string,
-    maxDepth = 10,
-  ): Promise<ChatMessageRecord[]> {
-    await this.authorizeSession(actor, sessionId, 'history');
-    const messages: ChatMessageRecord[] = [];
-    let currentParentId: string | null = messageId;
-    for (let depth = 0; currentParentId && depth < maxDepth; depth += 1) {
-      const [rows] = await this.authorityRead<RowDataPacket[]>(this.getPool(),
-        `SELECT cm.* FROM chat_messages cm
-         JOIN chat_sessions cs ON cs.session_id = cm.session_id
-         WHERE cm.message_id = ? AND cm.session_id = ?
-           AND ${this.accessPredicate('history')}`,
-        [currentParentId, sessionId, ...this.accessValues(actor, 'history')],
-      );
-      if (!rows[0]) break;
-      const message = this.mapMessageRow(rows[0]);
-      messages.unshift(message);
-      currentParentId = message.parent_id;
-    }
-    return messages;
-  }
-
-  async getMessageChildren(
-    actor: ActorContext,
-    parentId: string,
-    sessionId: string,
-  ): Promise<ChatMessageRecord[]> {
-    await this.authorizeSession(actor, sessionId, 'history');
-    const [rows] = await this.authorityRead<RowDataPacket[]>(this.getPool(),
-      `SELECT cm.* FROM chat_messages cm
-       JOIN chat_sessions cs ON cs.session_id = cm.session_id
-       WHERE cm.parent_id = ? AND cm.session_id = ?
-         AND ${this.accessPredicate('history')}
-       ORDER BY cm.created_at ASC, cm.id ASC`,
-      [parentId, sessionId, ...this.accessValues(actor, 'history')],
-    );
-    return rows.map((row) => this.mapMessageRow(row));
-  }
-
   async addMessage(actor: ActorContext, sessionId: string, message: NewChatMessage): Promise<number | undefined> {
     await this.authorizeSession(actor, sessionId, 'append');
     const [result] = await this.getPool().query<ResultSetHeader>(
@@ -541,30 +499,6 @@ export class ChatDatabaseService {
     return Number(result.insertId);
   }
 
-  async addMessageForMaintenance(sessionId: string, message: NewChatMessage): Promise<number | undefined> {
-    const [result] = await this.getPool().query<ResultSetHeader>(
-      `INSERT INTO chat_messages
-         (session_id, message_id, parent_id, role, content, related_tool, related_skill, metadata)
-       SELECT cs.session_id, ?, ?, ?, ?, ?, ?, ?
-       FROM chat_sessions cs WHERE cs.session_id = ?`,
-      [
-        message.messageId,
-        message.parentId ?? null,
-        message.role,
-        message.content,
-        message.relatedTool ?? null,
-        message.relatedSkill ?? null,
-        JSON.stringify({ ...message.metadata, messageParts: persistedMessageParts({ id: message.messageId, role: message.role, content: message.content,
-          runId: message.metadata?.canonicalRunId as string | undefined, turnId: message.metadata?.canonicalTurnId as string | undefined,
-          metadata: message.metadata, messageParts: message.metadata?.messageParts as import('@slide/agent-core').MessageParts | undefined }).messageParts }),
-        sessionId,
-      ],
-    );
-    if (result.affectedRows !== 1) throw new ChatSessionNotFoundError();
-    await this.updateSessionStats(this.getPool(), sessionId);
-    return Number.isFinite(Number(result.insertId)) && Number(result.insertId) > 0 ? Number(result.insertId) : undefined;
-  }
-
   private async updateSessionStats(
     executor: QueryExecutor,
     sessionId: string,
@@ -603,27 +537,6 @@ export class ChatDatabaseService {
        SET cs.metadata = JSON_SET(COALESCE(cs.metadata, JSON_OBJECT()), ${assignments.join(', ')})
        WHERE cs.session_id = ? AND ${this.accessPredicate('patch')}`,
       [...values, sessionId, ...this.accessValues(actor, 'patch')],
-    );
-    if (result.affectedRows !== 1) throw new ChatSessionNotFoundError();
-    return true;
-  }
-
-  async updateSessionTitle(actor: ActorContext, sessionId: string, title: string): Promise<boolean> {
-    const [result] = await this.getPool().query<ResultSetHeader>(
-      `UPDATE chat_sessions cs SET cs.title = ?
-       WHERE cs.session_id = ? AND ${this.accessPredicate('patch')}`,
-      [title, sessionId, ...this.accessValues(actor, 'patch')],
-    );
-    if (result.affectedRows !== 1) throw new ChatSessionNotFoundError();
-    return true;
-  }
-
-  async updateSessionStatus(actor: ActorContext, sessionId: string, status: string): Promise<boolean> {
-    const [result] = await this.getPool().query<ResultSetHeader>(
-      `UPDATE chat_sessions cs
-       SET cs.metadata = JSON_SET(COALESCE(cs.metadata, JSON_OBJECT()), '$.status', ?)
-       WHERE cs.session_id = ? AND ${this.accessPredicate('patch')}`,
-      [status, sessionId, ...this.accessValues(actor, 'patch')],
     );
     if (result.affectedRows !== 1) throw new ChatSessionNotFoundError();
     return true;

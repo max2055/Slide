@@ -66,18 +66,11 @@ describe('Dameng: removeConnection()', () => {
 });
 
 describe('Dameng: 调度器守卫使用 conn.dmConnection', () => {
-  it('getSlowQueries dameng 守卫使用 conn.dmConnection', () => {
-    // Find all matches
-    const matches = source.match(/conn\.db_type\s*===\s*'dameng'\s*&&\s*conn\.dmConnection/g);
-    expect(matches).not.toBeNull();
-    expect(matches!.length).toBeGreaterThanOrEqual(5);
-  });
-
-  it('checkHealth dameng 守卫使用 conn.dmConnection', () => {
-    expect(source).toMatch(/checkHealth[\s\S]*?conn\.db_type\s*===\s*'dameng'\s*&&\s*conn\.dmConnection/);
-  });
-
-  it('getExplainPlan dameng 守卫使用 conn.dmConnection', () => {
+  it('getExplainPlanJson dameng 守卫使用 conn.dmConnection', () => {
     expect(source).toMatch(/dbType\s*===\s*'dameng'\s*&&\s*conn\.dmConnection/);
+  });
+
+  it('getSchemaObjects dameng 守卫使用 conn.dmConnection', () => {
+    expect(source).toMatch(/getSchemaObjects[\s\S]*?conn\.db_type\s*===\s*'dameng'\s*&&\s*conn\.dmConnection/);
   });
 });

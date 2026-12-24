@@ -1,7 +1,6 @@
 import { actorContextService } from './auth/actor-context.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from './auth/actor-context.js';
-import { databaseStorageDiscoveryService } from './database-storage-discovery-service.js';
 import { databaseLogService } from './database-log-service.js';
 import { dbConnection } from './db-connection.js';
 import {
@@ -52,7 +51,6 @@ describe('strict diagnostic evidence reads', () => {
     const realtime = vi.spyOn(monitoring, 'readInvestigationMetrics').mockRejectedValue(new Error('REALTIME_METRICS_QUERY_FAILED'));
     vi.spyOn(monitoring, 'readInvestigationAlerts').mockResolvedValue({ source: 'hertzbeat', alerts: [], truncated: false, partial: false } as any);
     vi.spyOn(snapshots, 'readDatabaseSnapshot').mockResolvedValue({ rows: [], observedAt: Date.now() } as any);
-    vi.spyOn(databaseStorageDiscoveryService, 'discover').mockResolvedValue({ descriptors: [], gaps: [] });
     vi.spyOn(instanceHostService, 'listHosts').mockResolvedValue([]);
 
     const result = await instanceDiagnosticContextService.collect(actor, 7);

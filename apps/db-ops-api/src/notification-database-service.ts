@@ -1,6 +1,5 @@
 import { actorContextService,type ActorContext } from './auth/actor-context.js';
 import { canReadResource } from './resources/resource-service.js';
-import { publicMaintenanceTags } from './maintenance-public-tags.js';
 import { boundMetricSource } from './monitoring/hertzbeat/bound-metrics.js';
 import { configuredRules } from './monitoring/hertzbeat/events-sync.js';
 import { alertAssociationBlocked } from './monitoring/hertzbeat/events-source.js';
@@ -379,7 +378,7 @@ class NotificationDatabaseService {
         metric_name: row.metric_name,
         metric_value: row.metric_value,
         threshold_value: row.threshold_value,
-        tags: publicMaintenanceTags(row.tags),
+        tags: parsePublicAlertTags(row.tags),
         created_at: row.created_at,
         instance_name: row.instance_name,
         instance_host: row.instance_host,
@@ -432,7 +431,7 @@ class NotificationDatabaseService {
         metric_name: row.metric_name,
         metric_value: row.metric_value,
         threshold_value: row.threshold_value,
-        tags: publicMaintenanceTags(row.tags),
+        tags: parsePublicAlertTags(row.tags),
         created_at: row.created_at,
         instance_name: row.instance_name,
         instance_host: row.instance_host,
@@ -486,43 +485,6 @@ class NotificationDatabaseService {
       [alertId, channelId],
     ) as any;
     return Array.isArray(rows) && rows.length > 0;
-  }
-
-  async recordDeliveryAttempt(data: {
-    job_id: string; alert_id: number; channel_id: number; attempt_number: number;
-    status: 'started' | 'sent' | 'failed'; error_code?: string; error_message?: string;
-  }): Promise<void> {
-    const pool = this.getPool();
-    if (!pool) throw new Error('NOTIFICATION_AUDIT_UNAVAILABLE');
-    await pool.execute(
-      `INSERT INTO notification_delivery_attempts
-       (workflow_job_id, alert_id, channel_id, attempt_number, status, error_code, error_message, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, IF(? IN ('sent', 'failed'), NOW(), NULL))
-       ON DUPLICATE KEY UPDATE status = VALUES(status), error_code = VALUES(error_code),
-       error_message = VALUES(error_message), finished_at = VALUES(finished_at)`,
-      [data.job_id, data.alert_id, data.channel_id, data.attempt_number, data.status,
-       data.error_code ?? null, data.error_message?.slice(0, 1024) ?? null, data.status],
-    );
-  }
-
-  /**
-   * 标记告警为已处理（用于维护窗口抑制等场景）
-   */
-  async markAlertAsNotified(alertId: number): Promise<{ success: boolean; error?: string }> {
-    const pool = this.getPool();
-    if (!pool) return { success: false, error: '数据库未连接' };
-
-    try {
-      await pool.execute(
-        `INSERT INTO notification_records (alert_id, channel_id, status, sent_at)
-         VALUES (?, 0, 'suppressed', NOW())`,
-        [alertId]
-      );
-      return { success: true };
-    } catch (error: any) {
-      console.error('标记告警为已通知失败:', error);
-      return { success: false, error: error.message };
-    }
   }
 
   private static hasActorPermission(actor: ActorContext, permission: string): boolean {
@@ -810,40 +772,18 @@ class NotificationDatabaseService {
       throw Error('DELIVERY_QUERY_UNAVAILABLE');
     }
   }
+}
 
-  /**
-   * 检查告警风暴：同一实例+同一等级+同一指标在 5 分钟窗口内是否已推送
-   */
-  async hasRecentNotification(
-    instanceId: number | null,
-    level: string,
-    metricName: string | null,
-    windowMinutes: number = 5
-  ): Promise<boolean> {
-    const pool = this.getPool();
-    if (!pool) {
-      return false;
-    }
-
-    try {
-      const [rows] = await pool.execute(
-        `SELECT 1 FROM notification_records nr
-         JOIN alerts a ON nr.alert_id = a.id
-         WHERE a.instance_id <=> ?
-           AND a.level = ?
-           AND a.metric_name <=> ?
-           AND nr.sent_at IS NOT NULL
-           AND nr.sent_at > DATE_SUB(NOW(), INTERVAL ? MINUTE)
-         LIMIT 1`,
-        [instanceId, level, metricName, windowMinutes]
-      ) as any;
-
-      return rows.length > 0;
-    } catch (error) {
-      console.error('检查告警风暴失败:', error);
-      return false;
-    }
-  }
+function parsePublicAlertTags(raw: any) {
+  let tags: any;
+  try { tags = typeof raw === 'string' ? JSON.parse(raw) : raw; }
+  catch { return null; }
+  if (!tags || typeof tags !== 'object') return tags;
+  const { manual_silence_suppressed: _internalSilence, ...publicTags } = tags;
+  return {
+    ...publicTags,
+    ...(tags.maintenance ? { maintenance: { state: tags.maintenance.state, at: tags.maintenance.at } } : {}),
+  };
 }
 
 // 单例

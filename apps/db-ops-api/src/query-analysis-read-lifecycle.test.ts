@@ -58,7 +58,6 @@ afterEach(() => {
 
 it('R11 returns SOURCE_NOT_COLLECTED through asynchronous onSend and enforces instance scope', async () => {
   const { app, sent } = setup();
-  const analytics = vi.spyOn(databaseService, 'getQueryAnalytics');
   await registerQueryAnalysisRoutes(app, verifyToken);
   const url = resource + '/qan?limit=5';
   try {
@@ -67,7 +66,6 @@ it('R11 returns SOURCE_NOT_COLLECTED through asynchronous onSend and enforces in
     expect(response.json()).toEqual({ error: 'SOURCE_NOT_COLLECTED' });
     expect(sent).toHaveBeenLastCalledWith(JSON.stringify({ error: 'SOURCE_NOT_COLLECTED' }));
     expect((await app.inject({ url })).statusCode).toBe(403);
-    expect(analytics).not.toHaveBeenCalled();
   } finally { await app.close(); }
 });
 

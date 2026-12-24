@@ -97,14 +97,6 @@ describe('server instance authorization coverage', () => {
     expect(route.block).toContain('Number.isSafeInteger(id)');
   });
 
-  it('scopes maintenance windows to live resource authorization', () => {
-    expect(source).toContain('await registerMaintenanceRoutes(fastify, verifyToken)');
-    const maintenance = readFileSync(resolve(import.meta.dirname, '../maintenance-intervals.ts'), 'utf8');
-    expect(maintenance).toContain('canReadResource(await live(),ref)');
-    expect(maintenance).toContain('this.access(final,previous');
-    expect(maintenance).toContain('this.access(final,next');
-  });
-
   it('scopes approval lists, details, events, and single or batch review', () => {
     expect(routeBlocks('/api/approval/pending')[0]?.block).toContain('getAccessibleInstanceIds(');
     expect(routeBlocks('/api/approval/history')[0]?.block).toContain('getAccessibleInstanceIds(');

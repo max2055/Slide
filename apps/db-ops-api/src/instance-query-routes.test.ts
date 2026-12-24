@@ -27,7 +27,6 @@ async function appWithAccess(
 }
 describe('instance query routes serve HertzBeat snapshots and never fall back to direct DB reads', () => {
   it('preserves MySQL timer decimals and reads only the approved monitoring snapshot', async () => {
-    const fallback = vi.spyOn(databaseService, 'getSlowQueries');
     const observedAt = Date.parse('2026-12-10T03:00:00Z');
     const fingerprint = 'a'.repeat(64);
     vi.spyOn(snapshots, 'readDatabaseSnapshot').mockResolvedValue({ app: 'mysql', observedAt, rows: [
@@ -40,7 +39,6 @@ describe('instance query routes serve HertzBeat snapshots and never fall back to
       expect(response.statusCode).toBe(200);
       expect(response.headers['x-slide-query-source']).toBe('monitoring-mysql');
       expect(response.json()).toEqual([expect.objectContaining({ id: fingerprint, avg_time_ms: 1.25, total_time_ms: 2.5 })]);
-      expect(fallback).not.toHaveBeenCalled();
     } finally { await app.close(); }
   });
 
@@ -54,8 +52,6 @@ describe('instance query routes serve HertzBeat snapshots and never fall back to
     const sample = vi.spyOn(snapshots, 'readDatabaseSnapshot').mockImplementation(async (_id, kind) => {
       throw new Error(kind === 'sessions' ? 'SOURCE_NOT_BOUND' : kind === 'topsql' ? 'SOURCE_NOT_COLLECTED' : 'SOURCE_STALE');
     });
-    const legacy = [vi.spyOn(databaseService, 'getActiveSessions'), vi.spyOn(databaseService, 'getSlowQueries'),
-      vi.spyOn(databaseService, 'getCapacityInfo')];
     const schemaSpy = vi.spyOn(databaseService, 'getSchemaObjects').mockResolvedValue([{ schema: 'app', tables: [] }] as any);
     const app = await appWithAccess();
     try {
@@ -70,7 +66,6 @@ describe('instance query routes serve HertzBeat snapshots and never fall back to
       expect(schemaResp.json()).toEqual([{ schema: 'app', tables: [] }]);
       expect(schemaSpy).toHaveBeenCalledExactlyOnceWith(991, expect.any(Function));
       expect(sample.mock.calls.map(([, kind]) => kind)).toEqual(['sessions', 'topsql', 'capacity']);
-      for (const method of legacy) expect(method).not.toHaveBeenCalled();
     } finally { await app.close(); }
   });
 
