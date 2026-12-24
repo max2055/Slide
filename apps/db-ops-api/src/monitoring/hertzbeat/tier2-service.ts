@@ -47,6 +47,7 @@ import {
   tokenizeKeyName,
 } from './tier2-redaction.js';
 import { object } from './transport.js';
+import { awaitWithSignal, readThroughTtlCache, type TtlEntry } from './ttl-cache.js';
 
 export { isSensitiveTier2LabelKey, sanitizeTier2DisplayText, sanitizeTier2Instance };
 
@@ -113,11 +114,6 @@ export interface Tier2ParsedDefine {
   revision: string;
   groups: readonly Tier2ParsedGroup[];
   visibleGroups: readonly Tier2ParsedGroup[];
-}
-
-interface TtlEntry<T> {
-  value: T;
-  expiresAt: number;
 }
 
 interface ListSnapshot {
@@ -333,18 +329,6 @@ function toDisplayGroups(groups: readonly Tier2ParsedGroup[]): HertzBeatDisplayG
   }));
 }
 
-function pruneTtlMap<K, V>(map: Map<K, TtlEntry<V>>, currentTime: number, maxEntries: number): void {
-  if (map.size < maxEntries) return;
-  for (const [key, entry] of map) {
-    if (entry.expiresAt <= currentTime) map.delete(key);
-  }
-  while (map.size >= maxEntries) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-}
-
 function mapUpstreamFailure(
   result: Exclude<HertzBeatResult<unknown>, { kind: 'found' }>,
   allowNotFound = false,
@@ -377,28 +361,9 @@ export interface Tier2RuntimeSource {
   onChange?(listener: () => void): () => void;
 }
 
-function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    return Promise.reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
-}
+const domAbortError = () => new DOMException('Aborted', 'AbortError');
+const awaitWithAbort = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> =>
+  awaitWithSignal(promise, signal, domAbortError);
 
 function rebuildSummaryFromApps(apps: readonly HertzBeatTier2AppSummary[]): HertzBeatTier2Summary {
   const sortedApps = [...apps]
@@ -508,24 +473,43 @@ export class HertzBeatTier2Service {
     return active as ActiveHertzBeatRuntime & { client: HertzBeatClient };
   }
 
+  private readCached<V>(
+    values: Map<string, TtlEntry<V>>,
+    inFlight: Map<string, Promise<V>>,
+    key: string,
+    ttlMs: number,
+    load: () => Promise<V>,
+    options: { maxEntries?: number; signal?: AbortSignal } = {},
+  ): Promise<V> {
+    const generation = this.cacheGeneration;
+    return readThroughTtlCache({
+      values,
+      inFlight,
+      key,
+      ttlMs,
+      maxEntries: options.maxEntries,
+      now: this.now,
+      signal: options.signal,
+      fallbackAbortError: domAbortError,
+      isCurrent: () => this.cacheGeneration === generation,
+      wrapCached: (value) => value,
+      extractCacheable: (value) => ({ store: true, value }),
+      load,
+    });
+  }
+
   private async readSummaryFromRuntime(
     active: ActiveHertzBeatRuntime & { client: HertzBeatClient },
     signal?: AbortSignal,
   ): Promise<HertzBeatTier2Summary> {
     signal?.throwIfAborted();
     const platformIds = this.resolvePlatformProbeMonitorIds(active.sourceId);
-    const key = active.sourceId;
-    const currentTime = this.now();
-    const cached = this.summaryCache.get(key);
-    if (cached && cached.expiresAt > currentTime) {
-      return cached.value;
-    }
-    if (cached) this.summaryCache.delete(key);
-
-    let pending = this.summaryInFlight.get(key);
-    if (!pending) {
-      const generation = this.cacheGeneration;
-      pending = (async () => {
+    return this.readCached(
+      this.summaryCache,
+      this.summaryInFlight,
+      active.sourceId,
+      TIER2_SUMMARY_CACHE_TTL_MS,
+      async () => {
         const res = await active.client.summary();
         if (res.kind !== 'found') throw mapUpstreamFailure(res);
         let summary = buildTier2Summary(res.data.apps);
@@ -555,19 +539,10 @@ export class HertzBeatTier2Service {
           });
           summary = rebuildSummaryFromApps(adjustedApps);
         }
-        if (this.cacheGeneration === generation) {
-          this.summaryCache.set(key, { value: summary, expiresAt: this.now() + TIER2_SUMMARY_CACHE_TTL_MS });
-        }
         return summary;
-      })().finally(() => {
-        if (this.summaryInFlight.get(key) === pending) {
-          this.summaryInFlight.delete(key);
-        }
-      });
-      this.summaryInFlight.set(key, pending);
-      void pending.catch(() => undefined);
-    }
-    return awaitWithAbort(pending, signal);
+      },
+      { signal },
+    );
   }
 
   private async resolveDefine(
@@ -579,37 +554,20 @@ export class HertzBeatTier2Service {
     if (!isSafeHertzBeatAppName(app)) {
       throw new Tier2ActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
     }
-    const cacheKey = `${active.sourceId}|${app}`;
-    const currentTime = this.now();
-    const cached = this.defineCache.get(cacheKey);
-    if (cached && cached.expiresAt > currentTime) {
-      return cached.value;
-    }
-    if (cached) this.defineCache.delete(cacheKey);
-
-    let pending = this.defineInFlight.get(cacheKey);
-    if (!pending) {
-      const generation = this.cacheGeneration;
-      pending = (async () => {
+    return this.readCached(
+      this.defineCache,
+      this.defineInFlight,
+      `${active.sourceId}|${app}`,
+      APP_DEFINE_CACHE_TTL_MS,
+      async () => {
         const res = await active.client.getAppDefine(app);
         if (res.kind !== 'found') throw mapUpstreamFailure(res);
         const parsed = parseTier2AppDefine(res.data, app);
         if (!parsed) throw new Tier2ActionError(502, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
-        if (this.cacheGeneration === generation) {
-          const storedAt = this.now();
-          pruneTtlMap(this.defineCache, storedAt, TIER2_DEFINE_CACHE_MAX_ENTRIES);
-          this.defineCache.set(cacheKey, { value: parsed, expiresAt: storedAt + APP_DEFINE_CACHE_TTL_MS });
-        }
         return parsed;
-      })().finally(() => {
-        if (this.defineInFlight.get(cacheKey) === pending) {
-          this.defineInFlight.delete(cacheKey);
-        }
-      });
-      this.defineInFlight.set(cacheKey, pending);
-      void pending.catch(() => undefined);
-    }
-    return awaitWithAbort(pending, signal);
+      },
+      { maxEntries: TIER2_DEFINE_CACHE_MAX_ENTRIES, signal },
+    );
   }
 
   private async getScannedSnapshot(
@@ -621,18 +579,12 @@ export class HertzBeatTier2Service {
     signal?: AbortSignal,
   ): Promise<ListSnapshot> {
     signal?.throwIfAborted();
-    const cacheKey = `${active.sourceId}|${app ?? '*'}|${statusCode ?? '*'}`;
-    const currentTime = this.now();
-    const cached = this.listCache.get(cacheKey);
-    if (cached && cached.expiresAt > currentTime) {
-      return cached.value;
-    }
-    if (cached) this.listCache.delete(cacheKey);
-
-    let pending = this.listInFlight.get(cacheKey);
-    if (!pending) {
-      const generation = this.cacheGeneration;
-      pending = (async () => {
+    return this.readCached(
+      this.listCache,
+      this.listInFlight,
+      `${active.sourceId}|${app ?? '*'}|${statusCode ?? '*'}`,
+      TIER2_LIST_CACHE_TTL_MS,
+      async () => {
         const items: Tier2MonitorItem[] = [];
         const seenIds = new Set<number>();
         let truncated = false;
@@ -661,22 +613,10 @@ export class HertzBeatTier2Service {
           }
         }
         items.sort((left, right) => right.id - left.id);
-        const snapshot: ListSnapshot = { items, truncated };
-        if (this.cacheGeneration === generation) {
-          const storedAt = this.now();
-          pruneTtlMap(this.listCache, storedAt, TIER2_LIST_CACHE_MAX_ENTRIES);
-          this.listCache.set(cacheKey, { value: snapshot, expiresAt: storedAt + TIER2_LIST_CACHE_TTL_MS });
-        }
-        return snapshot;
-      })().finally(() => {
-        if (this.listInFlight.get(cacheKey) === pending) {
-          this.listInFlight.delete(cacheKey);
-        }
-      });
-      this.listInFlight.set(cacheKey, pending);
-      void pending.catch(() => undefined);
-    }
-    return awaitWithAbort(pending, signal);
+        return { items, truncated };
+      },
+      { maxEntries: TIER2_LIST_CACHE_MAX_ENTRIES, signal },
+    );
   }
 
   private async fetchTier2MonitorDetail(
@@ -1228,45 +1168,7 @@ export function buildTier2Summary(entries: readonly HertzBeatSummaryEntry[]): He
     }
   }
 
-  const apps = [...appsMap.values()].sort((a, b) => b.total - a.total || a.app.localeCompare(b.app));
-  const categoryMap = new Map<string, HertzBeatTier2CategorySummary>();
-  let total = 0;
-  let available = 0;
-  let unavailable = 0;
-  let paused = 0;
-
-  for (const appEntry of apps) {
-    total += appEntry.total;
-    available += appEntry.available;
-    unavailable += appEntry.unavailable;
-    paused += appEntry.paused;
-    const cat = categoryMap.get(appEntry.category);
-    if (cat) {
-      cat.total += appEntry.total;
-      cat.available += appEntry.available;
-      cat.unavailable += appEntry.unavailable;
-      cat.paused += appEntry.paused;
-    } else {
-      categoryMap.set(appEntry.category, {
-        category: appEntry.category,
-        total: appEntry.total,
-        available: appEntry.available,
-        unavailable: appEntry.unavailable,
-        paused: appEntry.paused,
-      });
-    }
-  }
-
-  const categories = [...categoryMap.values()].sort((a, b) => b.total - a.total || a.category.localeCompare(b.category));
-  return {
-    configured: true,
-    total,
-    available,
-    unavailable,
-    paused,
-    categories,
-    apps,
-  };
+  return rebuildSummaryFromApps([...appsMap.values()]);
 }
 
 export const hertzBeatTier2Service = new HertzBeatTier2Service();

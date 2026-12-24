@@ -15,6 +15,7 @@ import { createCredentialSshHostVerifier, normalizeOptionalSshHostKeyFingerprint
 import { normalizeServerOs } from './server-os-profile.js';
 import { hasActiveServerRelations } from './resources/resource-service.js';
 import sshSessionPool from './ssh-session-pool.js';
+import { withTransaction } from './db/query-helper.js';
 
 /** Revoke pooled and in-flight SSH sessions for a deleted or rotated server (#1188 F4). */
 export function revokeServerSshSessions(target: {
@@ -194,44 +195,29 @@ export interface ServerSshSessionTarget {
   host_key_fingerprint?: string | null;
 }
 
+const SERVER_BASE_COLUMNS = `id, host, port, label, os_type, credential_type,
+  credential_encrypted, host_key_fingerprint, ssh_trust_mode, status,
+  last_check_at, collection_enabled, created_at, updated_at`;
+const SERVER_FULL_COLUMNS = `${SERVER_BASE_COLUMNS}, environment,
+  hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
+  hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
+  hertzbeat_bound_at_ms, hertzbeat_last_error`;
+
 class ServerDatabaseService {
-  /**
-   * Get database connection pool
-   */
   private getPool(): mysql.Pool | null {
     return dbConnection.getPool();
   }
 
-  /**
-   * Check if database is connected
-   */
-  private isConnected(): boolean {
-    return dbConnection.isConnected();
-  }
-
-  /**
-   * Get all servers
-   */
   async getAllServers(options: { strict?: boolean } = {}): Promise<ServerRow[]> {
     const pool = this.getPool();
     if (!pool) {
       if (options.strict) throw new Error('SERVER_ENUMERATION_UNAVAILABLE');
       return [];
     }
-
     try {
       const [rows] = await pool.execute(
-        `SELECT id, host, port, label, os_type, credential_type,
-                credential_encrypted, host_key_fingerprint, ssh_trust_mode, status,
-                last_check_at, collection_enabled, created_at, updated_at, environment,
-                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
-                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
-                hertzbeat_bound_at_ms, hertzbeat_last_error
-         FROM servers
-         WHERE lifecycle_state <> 'deleted'
-         ORDER BY host`
+        `SELECT ${SERVER_FULL_COLUMNS} FROM servers WHERE lifecycle_state <> 'deleted' ORDER BY host`,
       ) as any;
-
       return rows as ServerRow[];
     } catch (error) {
       if (options.strict) throw new Error('SERVER_ENUMERATION_UNAVAILABLE', { cause: error });
@@ -240,57 +226,28 @@ class ServerDatabaseService {
     }
   }
 
-  /**
-   * Get server by ID
-   */
   async getServerById(id: number): Promise<ServerRow | null> {
     const pool = this.getPool();
-    if (!pool) {
-      return null;
-    }
-
+    if (!pool) return null;
     try {
       const [rows] = await pool.execute(
-        `SELECT id, host, port, label, os_type, credential_type,
-                credential_encrypted, host_key_fingerprint, ssh_trust_mode, status,
-                last_check_at, collection_enabled, created_at, updated_at, environment,
-                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
-                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
-                hertzbeat_bound_at_ms, hertzbeat_last_error
-         FROM servers
-         WHERE id = ? AND lifecycle_state <> 'deleted'`,
-        [id]
+        `SELECT ${SERVER_FULL_COLUMNS} FROM servers WHERE id = ? AND lifecycle_state <> 'deleted'`,
+        [id],
       ) as any;
-
-      if (Array.isArray(rows) && rows.length > 0) {
-        return rows[0] as ServerRow;
-      }
-      return null;
+      return Array.isArray(rows) && rows.length > 0 ? (rows[0] as ServerRow) : null;
     } catch (error) {
       console.error('获取服务器失败:', error);
       return null;
     }
   }
 
-  /**
-   * Get servers with collection enabled
-   */
   async getCollectionEnabledServers(): Promise<ServerRow[]> {
     const pool = this.getPool();
-    if (!pool) {
-      return [];
-    }
-
+    if (!pool) return [];
     try {
       const [rows] = await pool.execute(
-        `SELECT id, host, port, label, os_type, credential_type,
-                credential_encrypted, host_key_fingerprint, ssh_trust_mode, status,
-                last_check_at, collection_enabled, created_at, updated_at
-         FROM servers
-         WHERE collection_enabled = 1 AND lifecycle_state <> 'deleted'
-         ORDER BY host`
+        `SELECT ${SERVER_BASE_COLUMNS} FROM servers WHERE collection_enabled = 1 AND lifecycle_state <> 'deleted' ORDER BY host`,
       ) as any;
-
       return rows as ServerRow[];
     } catch (error) {
       console.error('获取启用采集的服务器列表失败:', error);
@@ -612,135 +569,72 @@ class ServerDatabaseService {
     }
 
     try {
-      const connection = await pool!.getConnection();
-      let reusable = false;
-      // One rollback attempt. mysql2 release() does not roll back, and the next
-      // BEGIN implicitly commits a session that still has an open transaction.
-      const destroyAfterFailedRollback = (cleanupError: unknown) => {
-        console.error('更新服务器回滚失败:', cleanupError);
-        try {
-          connection.destroy();
-        } catch (destroyError) {
-          console.error('更新服务器连接销毁失败:', destroyError);
-        }
-      };
-      const rollbackOrDestroy = async () => {
-        try {
-          await connection.rollback();
-          reusable = true;
-        } catch (cleanupError) {
-          destroyAfterFailedRollback(cleanupError);
-        }
-      };
-      try {
-        await connection.beginTransaction();
-        const result = await apply(connection);
-        if (result.success) {
-          await connection.commit();
-          reusable = true;
-          if (sshTargetToRevoke) revokeServerSshSessions(sshTargetToRevoke);
-          return result;
-        }
-        try {
-          await connection.rollback();
-          reusable = true;
-        } catch (cleanupError) {
-          destroyAfterFailedRollback(cleanupError);
-        }
-        return result;
-      } catch (error) {
-        if (!reusable) await rollbackOrDestroy();
-        throw error;
-      } finally {
-        if (reusable) connection.release();
-      }
+      const result = await withTransaction(
+        pool!,
+        (connection) => apply(connection),
+        {
+          shouldCommit: (res) => res.success,
+          onRollbackError: (err) => console.error('更新服务器回滚失败:', err),
+        },
+      );
+      if (result.success && sshTargetToRevoke) revokeServerSshSessions(sshTargetToRevoke);
+      return result;
     } catch (error) {
       return { success: false, error: updateClientError(error) };
     }
   }
 
-  /**
-   * Soft-delete a server (preserves tombstone for historical references while releasing host:port).
-   */
   async deleteServer(id: number, removedBy: number | null = null): Promise<{ success: boolean; error?: string }> {
     const pool = this.getPool();
-    if (!pool) {
-      return { success: false, error: '数据库未连接' };
-    }
+    if (!pool) return { success: false, error: '数据库未连接' };
 
-    const connection = await pool.getConnection();
+    let deletedServer: ServerSshSessionTarget | null = null;
     try {
-      await connection.beginTransaction();
-      const [servers] = await connection.execute(
-        "SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE",
-        [id],
-      ) as any;
-      if (!Array.isArray(servers) || servers.length === 0) {
-        await connection.rollback();
-        return { success: false, error: '服务器不存在' };
-      }
-      const deletedServer = servers[0];
-      if (await hasActiveServerRelations(connection, id)) {
-        await connection.rollback();
-        return { success: false, error: 'SERVER_HAS_INSTANCE_RELATIONS' };
-      }
-      // The server row lock is already held. Report writers take FOR SHARE on the
-      // same server row before inserting (checking lifecycle_state <> 'deleted'),
-      // so a concurrent report either commits before this lock (and is caught below)
-      // or observes lifecycle_state = 'deleted' after this transaction commits.
-      // fk_report_server_restrict remains ON DELETE RESTRICT against raw deletes.
-      const [reports] = await connection.execute(
-        'SELECT id FROM reports WHERE server_id = ? LIMIT 1 FOR UPDATE',
-        [id],
-      ) as any;
-      if (Array.isArray(reports) && reports.length > 0) {
-        await connection.rollback();
-        return { success: false, error: SERVER_HAS_HISTORICAL_REPORTS };
-      }
-      const actorId = typeof removedBy === 'number' && Number.isSafeInteger(removedBy) && removedBy > 0 ? removedBy : null;
-      const [result] = await connection.execute(
-        `UPDATE servers
-            SET lifecycle_state = 'deleted',
-                removal_requested_at = COALESCE(removal_requested_at, NOW(6)),
-                removed_at = NOW(6),
-                removed_by = ?,
-                credential_encrypted = '',
-                host_key_fingerprint = NULL,
-                ssh_trust_mode = NULL,
-                collection_enabled = 0,
-                hertzbeat_monitor_id = NULL,
-                hertzbeat_app = NULL,
-                hertzbeat_sync_status = 'none',
-                hertzbeat_owner_key = NULL,
-                hertzbeat_monitor_host = NULL,
-                hertzbeat_monitor_port = NULL,
-                hertzbeat_bound_at_ms = NULL,
-                hertzbeat_last_error = NULL
-          WHERE id = ? AND lifecycle_state <> 'deleted'`,
-        [actorId, id],
-      ) as any;
-      if (result.affectedRows === 0) {
-        await connection.rollback();
-        return { success: false, error: '服务器不存在' };
-      }
-      await connection.execute(
-        `UPDATE resource_capabilities SET state = 'unsupported', reason = 'SERVER_REMOVED',
-           valid_until = NOW(6) WHERE resource_type = 'server' AND resource_id = ?`,
-        [id],
+      const outcome = await withTransaction(
+        pool,
+        async (connection) => {
+          const [servers] = await connection.execute(
+            "SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE",
+            [id],
+          ) as any;
+          if (!Array.isArray(servers) || servers.length === 0) return { success: false, error: '服务器不存在' };
+          deletedServer = servers[0];
+          if (await hasActiveServerRelations(connection, id)) return { success: false, error: 'SERVER_HAS_INSTANCE_RELATIONS' };
+          const [reports] = await connection.execute('SELECT id FROM reports WHERE server_id = ? LIMIT 1 FOR UPDATE', [id]) as any;
+          if (Array.isArray(reports) && reports.length > 0) return { success: false, error: SERVER_HAS_HISTORICAL_REPORTS };
+
+          const actorId = typeof removedBy === 'number' && Number.isSafeInteger(removedBy) && removedBy > 0 ? removedBy : null;
+          const [result] = await connection.execute(
+            `UPDATE servers
+                SET lifecycle_state = 'deleted',
+                    removal_requested_at = COALESCE(removal_requested_at, NOW(6)),
+                    removed_at = NOW(6), removed_by = ?,
+                    credential_encrypted = '', host_key_fingerprint = NULL, ssh_trust_mode = NULL, collection_enabled = 0,
+                    hertzbeat_monitor_id = NULL, hertzbeat_app = NULL, hertzbeat_sync_status = 'none',
+                    hertzbeat_owner_key = NULL, hertzbeat_monitor_host = NULL, hertzbeat_monitor_port = NULL,
+                    hertzbeat_bound_at_ms = NULL, hertzbeat_last_error = NULL
+              WHERE id = ? AND lifecycle_state <> 'deleted'`,
+            [actorId, id],
+          ) as any;
+          if (result.affectedRows === 0) return { success: false, error: '服务器不存在' };
+          await connection.execute(
+            `UPDATE resource_capabilities SET state = 'unsupported', reason = 'SERVER_REMOVED',
+               valid_until = NOW(6) WHERE resource_type = 'server' AND resource_id = ?`,
+            [id],
+          );
+          await connection.execute('UPDATE report_configs SET enabled = 0 WHERE server_id = ? AND enabled = 1', [id]);
+          return { success: true };
+        },
+        { shouldCommit: (res) => res.success },
       );
-      await connection.execute('UPDATE report_configs SET enabled = 0 WHERE server_id = ? AND enabled = 1', [id]);
-      await connection.commit();
-      revokeServerSshSessions(deletedServer);
-      return { success: true };
+      if (outcome.success && deletedServer) revokeServerSshSessions(deletedServer);
+      return outcome;
     } catch (error: any) {
-      await connection.rollback().catch(() => undefined);
       if (error?.errno === 1451 || error?.code === 'ER_ROW_IS_REFERENCED_2') {
         return { success: false, error: SERVER_HAS_HISTORICAL_REPORTS };
       }
       console.error('删除服务器失败:', error);
       return { success: false, error: SERVER_DELETE_FAILED };
-    } finally {
-      connection.release();
     }
   }
 
@@ -812,83 +706,47 @@ class ServerDatabaseService {
     }
   }
 
-  /**
-   * Rotate SSH key for a server
-   */
   async rotateKey(
     serverId: number,
     newCredentialType: 'password' | 'key',
     newCredentialUsername: string,
-    newCredentialValue: string
+    newCredentialValue: string,
   ): Promise<{ success: boolean; message: string }> {
     const pool = this.getPool();
-    if (!pool) {
-      return { success: false, message: '数据库未连接' };
-    }
+    if (!pool) return { success: false, message: '数据库未连接' };
 
+    let targetToRevoke: ServerSshSessionTarget | null = null;
     try {
-      const connection = await pool.getConnection();
-      let reusable = false;
-      const destroyAfterFailedRollback = (cleanupError: unknown) => {
-        console.error('密钥轮换回滚失败:', cleanupError);
-        try {
-          connection.destroy();
-        } catch (destroyError) {
-          console.error('密钥轮换连接销毁失败:', destroyError);
-        }
-      };
-      const rollbackOrDestroy = async () => {
-        try {
-          await connection.rollback();
-          reusable = true;
-        } catch (cleanupError) {
-          destroyAfterFailedRollback(cleanupError);
-        }
-      };
-      try {
-        await connection.beginTransaction();
-        const [rows] = await connection.execute(
-          `SELECT id, host, port, credential_type, host_key_fingerprint
-             FROM servers
-            WHERE id = ? AND lifecycle_state <> 'deleted'
-            FOR UPDATE`,
-          [serverId]
-        ) as [any[], unknown];
-        const server = rows[0];
-        if (!server) {
-          await rollbackOrDestroy();
-          return { success: false, message: '服务器不存在' };
-        }
-
-        // Re-encrypt credentials with new key
-        const credentialPayload: Record<string, string> = { username: newCredentialUsername };
-        if (newCredentialType === 'password') {
-          credentialPayload.password = newCredentialValue;
-        } else {
-          credentialPayload.privateKey = newCredentialValue;
-        }
-        const encrypted = encryptData(JSON.stringify(credentialPayload));
-
-        // Credential rotation must not change the independently trusted host key.
-        const [updated] = await connection.execute(
-          `UPDATE servers SET credential_encrypted = ?, credential_type = ? WHERE id = ? AND lifecycle_state <> 'deleted'`,
-          [encrypted, newCredentialType, serverId]
-        ) as [{ affectedRows?: number }, unknown];
-        if (!updated?.affectedRows) {
-          await rollbackOrDestroy();
-          return { success: false, message: '服务器不存在' };
-        }
-        await connection.commit();
-        reusable = true;
-        revokeServerSshSessions(server);
-
-        return { success: true, message: '密钥轮换成功' };
-      } catch (error) {
-        if (!reusable) await rollbackOrDestroy();
-        throw error;
-      } finally {
-        if (reusable) connection.release();
-      }
+      const outcome = await withTransaction(
+        pool,
+        async (connection) => {
+          const [rows] = await connection.execute(
+            `SELECT id, host, port, credential_type, host_key_fingerprint
+             FROM servers WHERE id = ? AND lifecycle_state <> 'deleted' FOR UPDATE`,
+            [serverId],
+          ) as [any[], unknown];
+          const server = rows[0];
+          if (!server) return { success: false, message: '服务器不存在' };
+          const credentialPayload: Record<string, string> = {
+            username: newCredentialUsername,
+            [newCredentialType === 'password' ? 'password' : 'privateKey']: newCredentialValue,
+          };
+          const encrypted = encryptData(JSON.stringify(credentialPayload));
+          const [updated] = await connection.execute(
+            `UPDATE servers SET credential_encrypted = ?, credential_type = ? WHERE id = ? AND lifecycle_state <> 'deleted'`,
+            [encrypted, newCredentialType, serverId],
+          ) as [{ affectedRows?: number }, unknown];
+          if (!updated?.affectedRows) return { success: false, message: '服务器不存在' };
+          targetToRevoke = server;
+          return { success: true, message: '密钥轮换成功' };
+        },
+        {
+          shouldCommit: (res) => res.success,
+          onRollbackError: (err) => console.error('密钥轮换回滚失败:', err),
+        },
+      );
+      if (outcome.success && targetToRevoke) revokeServerSshSessions(targetToRevoke);
+      return outcome;
     } catch (error: any) {
       console.error('密钥轮换失败:', error);
       return { success: false, message: `密钥轮换失败：${error.message}` };

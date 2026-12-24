@@ -4,8 +4,9 @@
 import mysql from 'mysql2/promise';
 import bcrypt from 'bcrypt';
 import { createHash } from 'crypto';
-import { dbConnection, encryptData, decryptData } from './db-connection';
+import { dbConnection } from './db-connection';
 import { isInvestigationServiceIdentity } from './auth/investigation-service-identity.js';
+import { withTransaction } from './db/query-helper.js';
 
 export interface UserDeletionResult {
   success: boolean;
@@ -14,8 +15,6 @@ export interface UserDeletionResult {
 }
 
 function userDeletionFailure(error: unknown): UserDeletionResult {
-  // Let InnoDB enforce retention atomically, including audit inserts racing DELETE.
-  // Other RESTRICT references also require retaining the user's identity.
   if ((error as { code?: string })?.code === 'ER_ROW_IS_REFERENCED_2') {
     return {
       success: false,
@@ -30,7 +29,6 @@ export interface User {
   id: number;
   username: string;
   email: string | null;
-  // role field removed in Phase 84 — roles are now in user_roles table
   status: 'active' | 'inactive' | 'locked';
   last_login_at: Date | null;
   created_at: Date;
@@ -59,20 +57,28 @@ export interface ActionLog {
   created_at: Date;
 }
 
+const USER_PUBLIC_COLUMNS = 'id, username, email, status, last_login_at, created_at';
+
 export class AuthDatabaseService {
   constructor(private readonly poolProvider: () => mysql.Pool | null = () => dbConnection.getPool()) {}
-  /**
-   * 获取数据库连接池
-   */
+
   private getPool(): mysql.Pool | null {
     return this.poolProvider();
   }
 
-  /**
-   * 检查数据库是否已连接
-   */
-  private isConnected(): boolean {
-    return dbConnection.isConnected();
+  private async getActiveUser(column: 'username' | 'id', value: string | number): Promise<User | null> {
+    const pool = this.getPool();
+    if (!pool) return null;
+    try {
+      const [rows] = await pool.execute(
+        `SELECT ${USER_PUBLIC_COLUMNS} FROM users WHERE ${column} = ? AND status = "active"`,
+        [value],
+      ) as any;
+      return Array.isArray(rows) && rows.length > 0 ? (rows[0] as User) : null;
+    } catch (error) {
+      console.error('获取用户失败:', error);
+      return null;
+    }
   }
 
   private async mutateUserAndRevokeSessions(
@@ -84,120 +90,51 @@ export class AuthDatabaseService {
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
 
-    const connection = await pool.getConnection();
     try {
-      await connection.beginTransaction();
-      const [result] = await connection.execute(sql, values) as any;
-      if (Number(result.affectedRows) === 0) {
-        await connection.rollback();
-        return { success: false, error: '用户不存在' };
-      }
-      if (revokeSessions) {
-        await connection.execute(
-          'UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = ?',
-          [userId],
-        );
-      }
-      await connection.commit();
-      return { success: true };
+      return await withTransaction(
+        pool,
+        async (connection) => {
+          const [result] = await connection.execute(sql, values) as any;
+          if (Number(result.affectedRows) === 0) return { success: false, error: '用户不存在' };
+          if (revokeSessions) {
+            await connection.execute('UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = ?', [userId]);
+          }
+          return { success: true };
+        },
+        { shouldCommit: (res) => res.success },
+      );
     } catch (error: any) {
-      try {
-        await connection.rollback();
-      } catch {
-        // The mutation still reports failure if rollback also fails.
-      }
       return { success: false, error: error.message };
-    } finally {
-      connection.release();
     }
   }
 
-  /**
-   * 根据用户名获取用户
-   */
-  async getUserByUsername(username: string): Promise<User | null> {
-    const pool = this.getPool();
-    if (!pool) {
-      return null;
-    }
-
-    try {
-      const [rows] = await pool.execute(
-        'SELECT id, username, email, status, last_login_at, created_at FROM users WHERE username = ? AND status = "active"',
-        [username]
-      ) as any;
-
-      if (Array.isArray(rows) && rows.length > 0) {
-        return rows[0] as User;
-      }
-      return null;
-    } catch (error) {
-      console.error('获取用户失败:', error);
-      return null;
-    }
+  getUserByUsername(username: string): Promise<User | null> {
+    return this.getActiveUser('username', username);
   }
 
-  /**
-   * 根据 ID 获取用户
-   */
-  async getUserById(id: number): Promise<User | null> {
-    const pool = this.getPool();
-    if (!pool) {
-      return null;
-    }
-
-    try {
-      const [rows] = await pool.execute(
-        'SELECT id, username, email, status, last_login_at, created_at FROM users WHERE id = ? AND status = "active"',
-        [id]
-      ) as any;
-
-      if (Array.isArray(rows) && rows.length > 0) {
-        return rows[0] as User;
-      }
-      return null;
-    } catch (error) {
-      console.error('获取用户失败:', error);
-      return null;
-    }
+  getUserById(id: number): Promise<User | null> {
+    return this.getActiveUser('id', id);
   }
 
-  /**
-   * 验证用户密码（支持 bcrypt 和 SHA-256 向后兼容）
-   */
+  /** 验证用户密码（支持 bcrypt 和 SHA-256 向后兼容并平滑迁移）。 */
   async verifyPassword(username: string, password: string): Promise<boolean> {
     const pool = this.getPool();
-    if (!pool) {
-      return false;
-    }
-
+    if (!pool) return false;
     try {
       const [rows] = await pool.execute(
         'SELECT id, username, password_hash FROM users WHERE username = ? AND status = "active"',
-        [username]
+        [username],
       ) as any;
+      if (!Array.isArray(rows) || rows.length === 0) return false;
+      const passwordHash: string = rows[0].password_hash;
+      if (isInvestigationServiceIdentity(rows[0].username ?? username, passwordHash)) return false;
 
-      if (Array.isArray(rows) && rows.length > 0) {
-        const passwordHash = rows[0].password_hash;
-        if (isInvestigationServiceIdentity(rows[0].username ?? username, passwordHash)) return false;
-        const userId = rows[0].id;
-
-        // 检测哈希格式：bcrypt 以 $2 开头，SHA-256 是 64 位十六进制
-        if (passwordHash.startsWith('$2')) {
-          // bcrypt 格式
-          const isValid = await bcrypt.compare(password, passwordHash);
-          return isValid;
-        } else {
-          // SHA-256 格式（向后兼容），验证后迁移到 bcrypt
-          const sha256Hash = this.hashPasswordSha256(password);
-          if (passwordHash === sha256Hash) {
-            // 密码正确，异步迁移到 bcrypt（不阻塞登录）。
-            // 迁移必须带上本次读到的旧哈希，避免覆盖期间发生的改密或重置。
-            this.migratePasswordToBcrypt(userId, passwordHash, password).catch(console.error);
-            return true;
-          }
-          return false;
-        }
+      if (passwordHash.startsWith('$2')) {
+        return await bcrypt.compare(password, passwordHash);
+      }
+      if (passwordHash === createHash('sha256').update(password).digest('hex')) {
+        this.migratePasswordToBcrypt(rows[0].id, passwordHash, password).catch(console.error);
+        return true;
       }
       return false;
     } catch (error) {
@@ -206,23 +143,11 @@ export class AuthDatabaseService {
     }
   }
 
-  /**
-   * SHA-256 哈希（仅用于向后兼容）
-   */
-  private hashPasswordSha256(password: string): string {
-    return createHash('sha256').update(password).digest('hex');
-  }
-
-  /**
-   * 迁移密码到 bcrypt（用户登录时无缝升级）。
-   * 只更新仍等于登录时读到的旧哈希的行，且不改 session_version、不撤销会话。
-   */
   private async migratePasswordToBcrypt(userId: number, legacyHash: string, password: string): Promise<void> {
     try {
-      const bcryptHash = await this.hashPassword(password);
+      const bcryptHash = await bcrypt.hash(password, 10);
       const pool = this.getPool();
       if (!pool) return;
-      // password_hash 使用不区分大小写的排序规则，等号会把仅大小写不同的哈希当成同一凭据。
       const [result] = await pool.execute(
         'UPDATE users SET password_hash = ? WHERE id = ? AND CAST(password_hash AS BINARY) = ?',
         [bcryptHash, userId, legacyHash],
@@ -235,40 +160,17 @@ export class AuthDatabaseService {
     }
   }
 
-  /**
-   * 密码哈希（使用 bcrypt）
-   */
-  private async hashPassword(password: string): Promise<string> {
-    const saltRounds = 10;
-    return bcrypt.hash(password, saltRounds);
-  }
-
-  /**
-   * 创建用户
-   */
   async createUser(username: string, password: string, email?: string): Promise<{ success: boolean; userId?: number; error?: string }> {
     const pool = this.getPool();
-    if (!pool) {
-      return { success: false, error: '数据库未连接' };
-    }
-
+    if (!pool) return { success: false, error: '数据库未连接' };
     try {
-      // 检查用户名是否已存在
-      const [existing] = await pool.execute(
-        'SELECT id FROM users WHERE username = ?',
-        [username]
-      ) as any;
-
-      if (existing && existing.length > 0) {
-        return { success: false, error: '用户名已存在' };
-      }
-
-      const passwordHash = await this.hashPassword(password);
+      const [existing] = await pool.execute('SELECT id FROM users WHERE username = ?', [username]) as any;
+      if (existing?.length > 0) return { success: false, error: '用户名已存在' };
+      const passwordHash = await bcrypt.hash(password, 10);
       const [result] = await pool.execute(
         'INSERT INTO users (username, password_hash, email, status) VALUES (?, ?, ?, "active")',
-        [username, passwordHash, email || null]
+        [username, passwordHash, email || null],
       ) as any;
-
       return { success: true, userId: result.insertId };
     } catch (error: any) {
       console.error('创建用户失败:', error);
@@ -276,21 +178,11 @@ export class AuthDatabaseService {
     }
   }
 
-  /**
-   * 删除用户
-   */
   async deleteUser(username: string): Promise<UserDeletionResult> {
     const pool = this.getPool();
-    if (!pool) {
-      return { success: false, error: '数据库未连接' };
-    }
-
+    if (!pool) return { success: false, error: '数据库未连接' };
+    if (username === 'admin') return { success: false, error: '不能删除管理员账户' };
     try {
-      // 不能删除 admin 用户
-      if (username === 'admin') {
-        return { success: false, error: '不能删除管理员账户' };
-      }
-
       await pool.execute('DELETE FROM users WHERE username = ?', [username]);
       return { success: true };
     } catch (error: any) {
@@ -298,20 +190,11 @@ export class AuthDatabaseService {
     }
   }
 
-  /**
-   * 获取所有用户
-   */
   async getAllUsers(): Promise<User[]> {
     const pool = this.getPool();
-    if (!pool) {
-      return [];
-    }
-
+    if (!pool) return [];
     try {
-      const [rows] = await pool.execute(
-        'SELECT id, username, email, status, last_login_at, created_at FROM users ORDER BY created_at DESC'
-      ) as any;
-
+      const [rows] = await pool.execute(`SELECT ${USER_PUBLIC_COLUMNS} FROM users ORDER BY created_at DESC`) as any;
       return rows as User[];
     } catch (error) {
       console.error('获取用户列表失败:', error);
@@ -319,12 +202,9 @@ export class AuthDatabaseService {
     }
   }
 
-  /**
-   * 修改密码
-   */
   async changePassword(userId: number, newPassword: string): Promise<{ success: boolean; error?: string }> {
     try {
-      const passwordHash = await this.hashPassword(newPassword);
+      const passwordHash = await bcrypt.hash(newPassword, 10);
       return await this.mutateUserAndRevokeSessions(
         userId,
         'UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?',
@@ -336,102 +216,49 @@ export class AuthDatabaseService {
     }
   }
 
-  /**
-   * 更新用户信息
-   */
   async updateUser(
     username: string,
-    updates: { status?: string; newPassword?: string }
+    updates: { status?: string; newPassword?: string },
   ): Promise<{ success: boolean; error?: string }> {
     const pool = this.getPool();
-    if (!pool) {
-      return { success: false, error: '数据库未连接' };
-    }
+    if (!pool) return { success: false, error: '数据库未连接' };
 
-    let connection: mysql.PoolConnection | undefined;
     try {
-      connection = await pool.getConnection();
-      await connection.beginTransaction();
-      const [userRows] = await connection.execute(
-        'SELECT id FROM users WHERE username = ? FOR UPDATE',
-        [username],
-      ) as any;
-      if (!Array.isArray(userRows) || userRows.length === 0) {
-        await connection.rollback();
-        return { success: false, error: '用户不存在' };
-      }
+      return await withTransaction(
+        pool,
+        async (connection) => {
+          const [userRows] = await connection.execute('SELECT id FROM users WHERE username = ? FOR UPDATE', [username]) as any;
+          if (!Array.isArray(userRows) || userRows.length === 0) return { success: false, error: '用户不存在' };
 
-      const fields: string[] = [];
-      const values: any[] = [];
+          const fields: string[] = [];
+          const values: any[] = [];
+          if (updates.status) { fields.push('status = ?'); values.push(updates.status); }
+          if (updates.newPassword) { fields.push('password_hash = ?'); values.push(await bcrypt.hash(updates.newPassword, 10)); }
+          if (fields.length === 0) return { success: false, error: '没有要更新的字段' };
 
-      if (updates.status) {
-        fields.push('status = ?');
-        values.push(updates.status);
-      }
-
-      if (updates.newPassword) {
-        fields.push('password_hash = ?');
-        values.push(await this.hashPassword(updates.newPassword));
-      }
-
-      if (fields.length === 0) {
-        await connection.rollback();
-        return { success: false, error: '没有要更新的字段' };
-      }
-
-      fields.push('session_version = session_version + 1');
-      values.push(username);
-
-      await connection.execute(
-        `UPDATE users SET ${fields.join(', ')} WHERE username = ?`,
-        values
+          fields.push('session_version = session_version + 1');
+          values.push(username);
+          await connection.execute(`UPDATE users SET ${fields.join(', ')} WHERE username = ?`, values);
+          await connection.execute('UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = ?', [userRows[0].id]);
+          return { success: true };
+        },
+        { shouldCommit: (res) => res.success },
       );
-      await connection.execute(
-        'UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = ?',
-        [userRows[0].id],
-      );
-      await connection.commit();
-
-      return { success: true };
     } catch (error: any) {
-      if (connection) {
-        try {
-          await connection.rollback();
-        } catch {
-          // Preserve the original mutation failure.
-        }
-      }
       console.error('更新用户失败:', error);
       return { success: false, error: error.message };
-    } finally {
-      connection?.release();
     }
   }
 
-  /**
-   * 根据 ID 更新用户
-   */
   async updateUserById(id: number, updates: { status?: string; email?: string }): Promise<{ success: boolean; error?: string }> {
     const pool = this.getPool();
-    if (!pool) {
-      return { success: false, error: '数据库未连接' };
-    }
-
+    if (!pool) return { success: false, error: '数据库未连接' };
     try {
       const fields: string[] = [];
       const values: string[] = [];
-      if (updates.status) {
-        fields.push('status = ?');
-        values.push(updates.status);
-      }
-      // Omission preserves the email; an explicit empty string clears it.
-      if (updates.email !== undefined) {
-        fields.push('email = ?');
-        values.push(updates.email);
-      }
+      if (updates.status) { fields.push('status = ?'); values.push(updates.status); }
+      if (updates.email !== undefined) { fields.push('email = ?'); values.push(updates.email); }
       if (fields.length === 0) return { success: false, error: '没有要更新的字段' };
-      // Preserve the existing status/password session policy. Profile-only edits
-      // historically did not invalidate sessions.
       if (updates.status) fields.push('session_version = session_version + 1');
       return await this.mutateUserAndRevokeSessions(
         id,
@@ -445,28 +272,14 @@ export class AuthDatabaseService {
     }
   }
 
-  /**
-   * 根据 ID 删除用户
-   */
   async deleteUserById(id: number): Promise<UserDeletionResult> {
     const pool = this.getPool();
-    if (!pool) {
-      return { success: false, error: '数据库未连接' };
-    }
-
+    if (!pool) return { success: false, error: '数据库未连接' };
     try {
-      // 删除预检查包含所有状态；认证查询 getUserById 继续只返回 active 用户。
-      const [rows] = await pool.execute<mysql.RowDataPacket[]>(
-        'SELECT id, username FROM users WHERE id = ?', [id],
-      );
+      const [rows] = await pool.execute<mysql.RowDataPacket[]>('SELECT id, username FROM users WHERE id = ?', [id]);
       const user = rows[0];
-      if (!user) {
-        return { success: false, error: '用户不存在' };
-      }
-      if (user.username === 'admin') {
-        return { success: false, error: '不能删除管理员账户' };
-      }
-
+      if (!user) return { success: false, error: '用户不存在' };
+      if (user.username === 'admin') return { success: false, error: '不能删除管理员账户' };
       await pool.execute('DELETE FROM users WHERE id = ?', [id]);
       return { success: true };
     } catch (error: any) {
@@ -475,5 +288,4 @@ export class AuthDatabaseService {
   }
 }
 
-// 单例
 export const authDatabaseService = new AuthDatabaseService();
