@@ -8,7 +8,6 @@ import {
   handleSendChat as handleSendChatInternal,
   removeQueuedMessage as removeQueuedMessageInternal,
 } from "./app-chat.ts";
-import { DEFAULT_CRON_FORM } from "./app-defaults.ts";
 import type { EventLogEntry } from "./app-events.ts";
 import { clearExpiredChatState, initChatClient } from "./direct-gateway.ts";
 import {
@@ -21,9 +20,7 @@ import { readCachedPermissions } from "./permissions.ts";
 import { renderApp } from "./app-render.ts";
 import { switchChatSession } from "./app-render.helpers.ts";
 import {
-  exportLogs as exportLogsInternal,
   handleChatScroll as handleChatScrollInternal,
-  handleLogsScroll as handleLogsScrollInternal,
   resetChatScroll as resetChatScrollInternal,
   scheduleChatScroll as scheduleChatScrollInternal,
 } from "./app-scroll.ts";
@@ -49,23 +46,11 @@ import type { SidebarContent } from "./sidebar-content.ts";
 import { loadSettings, type UiSettings } from "./storage.ts";
 import type {
   AgentsListResult,
-  AgentsFilesListResult,
-  AgentIdentityResult,
-  ConfigSnapshot,
-  ConfigUiHints,
   ChatModelOverride,
-  CronJob,
-  CronRunLogEntry,
-  CronStatus,
-  HealthSummary,
   ModelCatalogEntry,
-  SessionCompactionCheckpoint,
   SessionsListResult,
-  SkillStatusReport,
-  ToolsCatalogResult,
-  ToolsEffectiveResult,
 } from "./types.ts";
-import { type ChatAttachment, type ChatQueueItem, type CronFormState } from "./ui-types.ts";
+import { type ChatAttachment, type ChatQueueItem } from "./ui-types.ts";
 import { generateUUID } from "./uuid.ts";
 import { buildNavigationUrl } from "./app-navigation.ts";
 import { SESSION_EXPIRED_EVENT, apiClient, isSessionExpiryInProgress } from "../../api/index.ts";
@@ -187,55 +172,12 @@ export class SlideApp extends LitElement {
   @state() sidebarContent: SidebarContent | null = null;
   @state() sidebarError: string | null = null;
   @state() splitRatio = this.settings.splitRatio;
-
-  @state() configLoading = false;
-  @state() configRaw = "{\n}\n";
-  @state() configRawOriginal = "";
-  @state() configValid: boolean | null = null;
-  @state() configIssues: unknown[] = [];
-  @state() configSaving = false;
-  @state() configApplying = false;
   @state() applySessionKey = this.settings.lastActiveSessionKey;
-  @state() configSnapshot: ConfigSnapshot | null = null;
-  @state() configSchema: unknown = null;
-  @state() configSchemaVersion: string | null = null;
-  @state() configSchemaLoading = false;
-  @state() configUiHints: ConfigUiHints = {};
-  @state() configForm: Record<string, unknown> | null = null;
-  @state() configFormOriginal: Record<string, unknown> | null = null;
-  @state() configFormDirty = false;
-  @state() configFormMode: "form" | "raw" = "form";
-  @state() configSearchQuery = "";
-  @state() configActiveSection: string | null = null;
-  @state() configActiveSubsection: string | null = null;
 
   @state() agentsLoading = false;
   @state() agentsList: AgentsListResult | null = null;
   @state() agentsError: string | null = null;
   @state() agentsSelectedId: string | null = null;
-  @state() toolsCatalogLoading = false;
-  @state() toolsCatalogError: string | null = null;
-  @state() toolsCatalogResult: ToolsCatalogResult | null = null;
-  @state() toolsEffectiveLoading = false;
-  @state() toolsEffectiveLoadingKey: string | null = null;
-  @state() toolsEffectiveResultKey: string | null = null;
-  @state() toolsEffectiveError: string | null = null;
-  @state() toolsEffectiveResult: ToolsEffectiveResult | null = null;
-  @state() agentsPanel: "overview" | "files" | "tools" | "skills" | "cron" = "files";
-  @state() agentFilesLoading = false;
-  @state() agentFilesError: string | null = null;
-  @state() agentFilesList: AgentsFilesListResult | null = null;
-  @state() agentFileContents: Record<string, string> = {};
-  @state() agentFileDrafts: Record<string, string> = {};
-  @state() agentFileActive: string | null = null;
-  @state() agentFileSaving = false;
-  @state() agentIdentityLoading = false;
-  @state() agentIdentityError: string | null = null;
-  @state() agentIdentityById: Record<string, AgentIdentityResult> = {};
-  @state() agentSkillsLoading = false;
-  @state() agentSkillsError: string | null = null;
-  @state() agentSkillsReport: SkillStatusReport | null = null;
-  @state() agentSkillsAgentId: string | null = null;
 
   @state() sessionsLoading = false;
   @state() sessionsResult: SessionsListResult | null = null;
@@ -245,136 +187,12 @@ export class SlideApp extends LitElement {
   @state() sessionsIncludeGlobal = true;
   @state() sessionsIncludeUnknown = false;
   @state() sessionsHideCron = true;
-  @state() sessionsSearchQuery = "";
-  @state() sessionsSortColumn: "key" | "kind" | "updated" | "tokens" = "updated";
-  @state() sessionsSortDir: "asc" | "desc" = "desc";
-  @state() sessionsPage = 0;
-  @state() sessionsPageSize = 25;
-  @state() sessionsSelectedKeys: Set<string> = new Set();
-  @state() sessionsExpandedCheckpointKey: string | null = null;
-  @state() sessionsCheckpointItemsByKey: Record<string, SessionCompactionCheckpoint[]> = {};
-  @state() sessionsCheckpointLoadingKey: string | null = null;
-  @state() sessionsCheckpointBusyKey: string | null = null;
-  @state() sessionsCheckpointErrorByKey: Record<string, string> = {};
-
-  @state() usageLoading = false;
-  @state() usageResult: import("./types.js").SessionsUsageResult | null = null;
-  @state() usageCostSummary: import("./types.js").CostUsageSummary | null = null;
-  @state() usageError: string | null = null;
-  @state() usageStartDate = (() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  })();
-  @state() usageEndDate = (() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  })();
-  @state() usageSelectedSessions: string[] = [];
-  @state() usageSelectedDays: string[] = [];
-  @state() usageSelectedHours: number[] = [];
-  @state() usageChartMode: "tokens" | "cost" = "tokens";
-  @state() usageDailyChartMode: "total" | "by-type" = "by-type";
-  @state() usageTimeSeriesMode: "cumulative" | "per-turn" = "per-turn";
-  @state() usageTimeSeriesBreakdownMode: "total" | "by-type" = "by-type";
-  @state() usageTimeSeries: import("./types.js").SessionUsageTimeSeries | null = null;
-  @state() usageTimeSeriesLoading = false;
-  @state() usageTimeSeriesCursorStart: number | null = null;
-  @state() usageTimeSeriesCursorEnd: number | null = null;
-  @state() usageSessionLogs: import("./views/usageTypes.js").SessionLogEntry[] | null = null;
-  @state() usageSessionLogsLoading = false;
-  @state() usageSessionLogsExpanded = false;
-  // Applied query (used to filter the already-loaded sessions list client-side).
-  @state() usageQuery = "";
-  // Draft query text (updates immediately as the user types; applied via debounce or "Search").
-  @state() usageQueryDraft = "";
-  @state() usageSessionSort: "tokens" | "cost" | "recent" | "messages" | "errors" = "recent";
-  @state() usageSessionSortDir: "desc" | "asc" = "desc";
-  @state() usageRecentSessions: string[] = [];
-  @state() usageTimeZone: "local" | "utc" = "local";
-  @state() usageContextExpanded = false;
-  @state() usageHeaderPinned = false;
-  @state() usageSessionsTab: "all" | "recent" = "all";
-  @state() usageVisibleColumns: string[] = [
-    "channel",
-    "agent",
-    "provider",
-    "model",
-    "messages",
-    "tools",
-    "errors",
-    "duration",
-  ];
-  @state() usageLogFilterRoles: import("./views/usageTypes.js").SessionLogRole[] = [];
-  @state() usageLogFilterTools: string[] = [];
-  @state() usageLogFilterHasTools = false;
-  @state() usageLogFilterQuery = "";
-
-  // Non-reactive (don’t trigger renders just for timer bookkeeping).
-  usageQueryDebounceTimer: number | null = null;
-
-  @state() cronLoading = false;
-  @state() cronJobsLoadingMore = false;
-  @state() cronJobs: CronJob[] = [];
-  @state() cronJobsTotal = 0;
-  @state() cronJobsHasMore = false;
-  @state() cronJobsNextOffset: number | null = null;
-  @state() cronJobsLimit = 50;
-  @state() cronJobsQuery = "";
-  @state() cronJobsEnabledFilter: import("./types.js").CronJobsEnabledFilter = "all";
-  @state() cronJobsScheduleKindFilter: "all" | "at" | "every" | "cron" = "all";
-  @state() cronJobsLastStatusFilter: "all" | "ok" | "error" | "skipped" = "all";
-  @state() cronJobsSortBy: import("./types.js").CronJobsSortBy = "nextRunAtMs";
-  @state() cronJobsSortDir: import("./types.js").CronSortDir = "asc";
-  @state() cronStatus: CronStatus | null = null;
-  @state() cronError: string | null = null;
-  @state() cronForm: CronFormState = { ...DEFAULT_CRON_FORM };
-  @state() cronFieldErrors: Partial<Record<string, string>> = {};
-  @state() cronEditingJobId: string | null = null;
-  @state() cronRunsJobId: string | null = null;
-  @state() cronRunsLoadingMore = false;
-  @state() cronRuns: CronRunLogEntry[] = [];
-  @state() cronRunsTotal = 0;
-  @state() cronRunsHasMore = false;
-  @state() cronRunsNextOffset: number | null = null;
-  @state() cronRunsLimit = 50;
-  @state() cronRunsScope: import("./types.js").CronRunScope = "all";
-  @state() cronRunsStatuses: import("./types.js").CronRunsStatusValue[] = [];
-  @state() cronRunsDeliveryStatuses: import("./types.js").CronDeliveryStatus[] = [];
-  @state() cronRunsStatusFilter: import("./types.js").CronRunsStatusFilter = "all";
-  @state() cronRunsQuery = "";
-  @state() cronRunsSortDir: import("./types.js").CronSortDir = "desc";
-  @state() cronModelSuggestions: string[] = [];
-  @state() cronBusy = false;
+  @state() sessionsShowArchived = false;
 
   // Overview dashboard state
   @state() attentionItems: import("./types.js").AttentionItem[] = [];
-  @state() overviewShowGatewayPassword = false;
   @state() overviewLogLines: string[] = [];
   @state() overviewLogCursor = 0;
-
-  @state() skillsLoading = false;
-  @state() skillsReport: SkillStatusReport | null = null;
-  @state() skillsError: string | null = null;
-  @state() skillsFilter = "";
-  @state() skillsStatusFilter: "all" | "ready" | "needs-setup" | "disabled" = "all";
-  @state() skillEdits: Record<string, string> = {};
-  @state() skillsBusyKey: string | null = null;
-  @state() skillMessages: Record<string, unknown> = {};
-  @state() skillsDetailKey: string | null = null;
-  @state() clawhubSearchQuery = "";
-  @state() clawhubSearchResults: unknown = null;
-  @state() clawhubSearchLoading = false;
-  @state() clawhubSearchError: string | null = null;
-  @state() clawhubDetail: unknown = null;
-  @state() clawhubDetailSlug: string | null = null;
-  @state() clawhubDetailLoading = false;
-  @state() clawhubDetailError: string | null = null;
-  @state() clawhubInstallSlug: string | null = null;
-  @state() clawhubInstallMessage: { kind: "success" | "error"; text: string } | null = null;
-
-  @state() healthLoading = false;
-  @state() healthResult: HealthSummary | null = null;
-  @state() healthError: string | null = null;
 
   createRenderRoot() {
     return this;

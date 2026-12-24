@@ -2,8 +2,6 @@
  * Message normalization utilities for chat rendering.
  */
 
-import { stripInboundMetadata } from "../../src/auto-reply/reply/strip-inbound-meta.ts";
-import { extractCanvasShortcodes } from "../../src/chat/canvas-render.ts";
 import {
   isToolCallContentType,
   isToolResultContentType,
@@ -284,12 +282,7 @@ function readAssistantReplyTarget(content: MessageContentItem[]): NormalizedMess
 }
 
 function expandTextContent(text: string): MessageContentItem[] {
-  const extracted = extractCanvasShortcodes(text);
-  // Handle stub return value (array) vs expected object shape
-  const extractedText = Array.isArray(extracted) ? '' : (extracted.text ?? '');
-  const extractedPreviews = Array.isArray(extracted) ? [] : (extracted.previews ?? []);
-
-  const parsed = splitMediaFromOutput(extractedText);
+  const parsed = splitMediaFromOutput(text);
   const parts: MessageContentItem[] = [];
   const segments = parsed.segments ?? [{ type: "text" as const, text: parsed.text }];
 
@@ -315,9 +308,6 @@ function expandTextContent(text: string): MessageContentItem[] {
     }
 
     if (segment.text) parts.push({ type: "text", text: segment.text });
-  }
-  for (const preview of extractedPreviews) {
-    parts.push({ type: "canvas", preview, rawText: null });
   }
 
   const content = mergeAdjacentTextItems(parts);
@@ -453,16 +443,6 @@ export function normalizeMessage(message: unknown): NormalizedMessage {
   const id = typeof m.id === "string" ? m.id : undefined;
   const senderLabel =
     typeof m.senderLabel === "string" && m.senderLabel.trim() ? m.senderLabel.trim() : null;
-
-  // Strip AI-injected metadata prefix blocks from user messages before display.
-  if (role === "user" || role === "User") {
-    content = content.map((item) => {
-      if (item.type === "text" && typeof item.text === "string") {
-        return { ...item, text: stripInboundMetadata(item.text) };
-      }
-      return item;
-    });
-  }
 
   return {
     role,

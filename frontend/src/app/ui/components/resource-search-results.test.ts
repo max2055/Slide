@@ -2,12 +2,11 @@ import { afterEach, expect, it, vi } from 'vitest';
 const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
 import { ResourceMetricsTable } from './resource-metrics-table.js';
-import { collectionStatus } from './metric-test-fixtures.js';
 const response = (data: unknown) => ({ ok: true, status: 200, json: async () => data });
 afterEach(() => { document.body.replaceChildren(); authFetch.mockReset(); sessionStorage.clear(); });
 
 it('MAX-390 reports pre-pagination results, avoids update loops and handles metadata-only changes', async () => {
-  authFetch.mockImplementation(async (url: string) => response(url.endsWith('/status') ? collectionStatus() : { profile: { columns: [] }, window: {}, metrics: [] }));
+  authFetch.mockImplementation(async () => response({ items: [] }));
   const table = new ResourceMetricsTable();
   const counts: number[] = [];
   table.addEventListener('resource-results-changed', e => counts.push((e as CustomEvent<number>).detail));

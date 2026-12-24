@@ -62,14 +62,6 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
       app.chatMessages = [{ role: 'assistant', content: '会话头像验证', timestamp: 1 }];
     });
     await expect(page.locator('.chat-avatar.assistant')).toHaveAttribute('src', 'https://avatars.test/ops.svg');
-    await page.evaluate(() => {
-      const { app } = (window as any).noticeFixture;
-      app.tab = 'agents';
-      app.agentsSelectedId = 'ops';
-      app.agentsPanel = 'tools';
-    });
-    await expect(page.getByText('DirectAdapter 模式下此功能暂不可用')).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await page.screenshot({ path: info.outputPath(`tools-existing-placeholder-${width}.png`) });
   });
 }

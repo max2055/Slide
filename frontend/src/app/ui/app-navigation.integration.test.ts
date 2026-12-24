@@ -1,10 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { render } from 'lit';
 
-const loaded = vi.hoisted(() => ({ dashboard: vi.fn(), agents: vi.fn(), sessions: vi.fn() }));
+const loaded = vi.hoisted(() => ({ dashboard: vi.fn() }));
 vi.mock('./views/dashboard.ts', () => { loaded.dashboard(); return {}; });
-vi.mock('./views/agents.ts', () => { loaded.agents(); return {}; });
-vi.mock('./views/sessions.ts', () => { loaded.sessions(); return {}; });
 import { renderApp } from './app-render.ts';
 
 const container = document.createElement('div');
@@ -31,8 +29,6 @@ it('keeps heavy views deferred and filters visible navigation by permissions', a
   expect(container.querySelector('a[href="/attention"]')).toBeNull();
   expect(container.querySelector('a[href="/audit"]')).toBeNull();
   expect(loaded.dashboard).not.toHaveBeenCalled();
-  expect(loaded.agents).not.toHaveBeenCalled();
-  expect(loaded.sessions).not.toHaveBeenCalled();
   host.userPermissions = new Set(['audit:view']);
   render(renderApp(host), container);
   expect(container.querySelector('a[href="/audit"]')).not.toBeNull();
@@ -44,8 +40,6 @@ it('keeps heavy views deferred and filters visible navigation by permissions', a
   await vi.waitFor(() => expect(loaded.dashboard).toHaveBeenCalledOnce());
   renderApp(host);
   expect(loaded.dashboard).toHaveBeenCalledOnce();
-  expect(loaded.agents).not.toHaveBeenCalled();
-  expect(loaded.sessions).not.toHaveBeenCalled();
 });
 
 it('preserves the business view and its draft when the navigation crosses a breakpoint', () => {

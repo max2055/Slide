@@ -14,13 +14,10 @@ import {
   hasSlidePermission, hasTier2MonitorPermission, sqlConsoleAccess,
 } from "./app-settings.ts";
 import type { AppViewState } from "./app-view-state.ts";
-import { loadAgents, saveAgentsConfig } from "./controllers/agents.ts";
 import { loadChatHistory, updateChatDraft } from "./controllers/chat.ts";
-import { loadSessions } from "./controllers/sessions.ts";
 import "./components/dashboard-header.ts";
 import "./components/app-toggle.ts";
 import "./components/app-select-field.ts";
-import "./components/app-option-group.ts";
 import "./components/app-badge.ts";
 import "./components/app-empty-state.ts";
 import "./components/app-notice.ts";
@@ -64,8 +61,6 @@ export function createLazy<T>(loader: () => Promise<T>) {
   };
 }
 
-const lazyAgents = createLazy(() => import("./views/agents.ts"));
-const lazySessions = createLazy(() => import("./views/sessions.ts"));
 const heavyViewLoaders: Partial<Record<AppViewState["tab"], () => Promise<unknown>>> = {
   dashboard: () => import("./views/dashboard.ts"),
   "instances-db": () => import("./views/instances-db.ts"),
@@ -116,11 +111,6 @@ function lazyStatus(view: ReturnType<typeof createLazy<unknown>>) {
         <button class="btn-ghost" @click=${() => window.location.reload()}>重新加载页面</button>
       </app-notice>`
     : html`<p role="status">正在加载页面…</p>`;
-}
-
-function lazyRender<M>(view: ReturnType<typeof createLazy<M>>, render: (mod: M) => unknown) {
-  const mod = view.read();
-  return mod !== null ? render(mod) : lazyStatus(view);
 }
 
 const AVATAR_DATA_RE = /^data:/i;
@@ -182,16 +172,6 @@ export function renderApp(state: AppViewState) {
   const chatAvatarUrl = state.chatAvatarUrl ?? assistantAvatarUrl ?? null;
   const basePath = normalizeBasePath(state.basePath ?? "");
   const legacyPermissions = state.userPermissions ?? loadPermissionsFromStorage();
-  const resolveSelectedAgentId = () =>
-    state.agentsSelectedId ??
-    state.agentsList?.defaultId ??
-    state.agentsList?.agents?.[0]?.id ??
-    null;
-  const resolvedAgentId = resolveSelectedAgentId();
-  const activeSessionAgentId = parseAgentSessionKey(state.sessionKey)?.agentId;
-  const toolsPanelUsesActiveSession = Boolean(
-    resolvedAgentId && activeSessionAgentId && resolvedAgentId === activeSessionAgentId,
-  );
   const sqlAccess = sqlConsoleAccess(legacyPermissions);
   const canAccessTab = (tab: import("./navigation.ts").Tab) => {
     if (tab === 'investigations') {
@@ -208,54 +188,6 @@ export function renderApp(state: AppViewState) {
     const visibleTabs = state.settings.visibleTabs;
     if (visibleTabs && (state.settings.visibleTabsConfigured || visibleTabs.length > 0) && !visibleTabs.includes(tab)) return false;
     return canAccessTab(tab);
-  };
-  const getCurrentConfigValue = () =>
-    state.configForm ?? (state.configSnapshot?.config as Record<string, unknown> | null);
-  const resolveAgentToolsPath = (_agentId: string, _ensure: boolean) => null;
-  const resolveAgentModelFormEntry = (index: number) => {
-    const list = (getCurrentConfigValue() as { agents?: { list?: unknown[] } } | null)?.agents
-      ?.list;
-    const existing = Array.isArray(list)
-      ? (list[index] as { model?: unknown } | undefined)?.model
-      : undefined;
-    return {
-      basePath: ["agents", "list", index, "model"] as Array<string | number>,
-      existing,
-    };
-  };
-  const loadAgentPanelDataForSelectedAgent = (agentId: string | null) => {
-    if (!agentId) {
-      return;
-    }
-    switch (state.agentsPanel) {
-      case "files":
-        return;
-      case "skills":
-        return;
-      case "tools":
-        return;
-    }
-  };
-  const refreshAgentsPanelSupplementalData = (panel: AppViewState["agentsPanel"]) => {
-  };
-  const resetAgentFilesState = (clearLoading = false) => {
-    state.agentFilesList = null;
-    state.agentFilesError = null;
-    state.agentFileActive = null;
-    state.agentFileContents = {};
-    state.agentFileDrafts = {};
-    if (clearLoading) {
-      state.agentFilesLoading = false;
-    }
-  };
-  const resetAgentSelectionPanelState = () => {
-    resetAgentFilesState(true);
-    state.agentSkillsReport = null;
-    state.agentSkillsError = null;
-    state.agentSkillsAgentId = null;
-    state.toolsCatalogResult = null;
-    state.toolsCatalogError = null;
-    state.toolsCatalogLoading = false;
   };
 
   return html`
@@ -444,190 +376,6 @@ export function renderApp(state: AppViewState) {
               </div>
             </section>`
           : nothing}
-        ${state.tab === "sessions"
-          ? lazyRender(lazySessions, (m) =>
-              m.renderSessions({
-                loading: state.sessionsLoading,
-                result: state.sessionsResult,
-                error: state.sessionsError,
-                activeMinutes: state.sessionsFilterActive,
-                limit: state.sessionsFilterLimit,
-                includeGlobal: state.sessionsIncludeGlobal,
-                includeUnknown: state.sessionsIncludeUnknown,
-                basePath: state.basePath,
-                searchQuery: state.sessionsSearchQuery,
-                sortColumn: state.sessionsSortColumn,
-                sortDir: state.sessionsSortDir,
-                page: state.sessionsPage,
-                pageSize: state.sessionsPageSize,
-                selectedKeys: state.sessionsSelectedKeys,
-                expandedCheckpointKey: state.sessionsExpandedCheckpointKey,
-                checkpointItemsByKey: state.sessionsCheckpointItemsByKey,
-                checkpointLoadingKey: state.sessionsCheckpointLoadingKey,
-                checkpointBusyKey: state.sessionsCheckpointBusyKey,
-                checkpointErrorByKey: state.sessionsCheckpointErrorByKey,
-                onFiltersChange: (next) => {
-                  state.sessionsFilterActive = next.activeMinutes;
-                  state.sessionsFilterLimit = next.limit;
-                  state.sessionsIncludeGlobal = next.includeGlobal;
-                  state.sessionsIncludeUnknown = next.includeUnknown;
-                },
-                onSearchChange: (q) => {
-                  state.sessionsSearchQuery = q;
-                  state.sessionsPage = 0;
-                },
-                onSortChange: (col, dir) => {
-                  state.sessionsSortColumn = col;
-                  state.sessionsSortDir = dir;
-                  state.sessionsPage = 0;
-                },
-                onPageChange: (p) => {
-                  state.sessionsPage = p;
-                },
-                onPageSizeChange: (s) => {
-                  state.sessionsPageSize = s;
-                  state.sessionsPage = 0;
-                },
-                onRefresh: () => loadSessions(state),
-                onPatch: () => {},
-                onToggleSelect: (key) => {
-                  const next = new Set(state.sessionsSelectedKeys);
-                  if (next.has(key)) {
-                    next.delete(key);
-                  } else {
-                    next.add(key);
-                  }
-                  state.sessionsSelectedKeys = next;
-                },
-                onSelectPage: (keys) => {
-                  const next = new Set(state.sessionsSelectedKeys);
-                  for (const k of keys) {
-                    next.add(k);
-                  }
-                  state.sessionsSelectedKeys = next;
-                },
-                onDeselectPage: (keys) => {
-                  const next = new Set(state.sessionsSelectedKeys);
-                  for (const k of keys) {
-                    next.delete(k);
-                  }
-                  state.sessionsSelectedKeys = next;
-                },
-                onDeselectAll: () => {
-                  state.sessionsSelectedKeys = new Set();
-                },
-                onDeleteSelected: async () => {},
-                onNavigateToChat: (sessionKey) => {
-                  switchChatSession(state, sessionKey);
-                  state.setTab("chat" as import("./navigation.ts").Tab);
-                },
-                onToggleCheckpointDetails: () => {},
-                onBranchFromCheckpoint: async () => {},
-                onRestoreCheckpoint: () => {},
-              }),
-            )
-          : nothing}
-        ${state.tab === "agents"
-          ? lazyRender(lazyAgents, (m) =>
-              m.renderAgents({
-                basePath: state.basePath ?? "",
-                loading: state.agentsLoading,
-                error: state.agentsError,
-                agentsList: state.agentsList,
-                selectedAgentId: resolvedAgentId,
-                activePanel: state.agentsPanel,
-                config: {
-                  form: getCurrentConfigValue(),
-                  loading: state.configLoading,
-                  saving: state.configSaving,
-                  dirty: state.configFormDirty,
-                },
-                channels: {
-                  snapshot: state.channelsSnapshot,
-                  loading: state.channelsLoading,
-                  error: state.channelsError,
-                  lastSuccess: state.channelsLastSuccess,
-                },
-                cron: {
-                  status: state.cronStatus,
-                  jobs: state.cronJobs,
-                  loading: state.cronLoading,
-                  error: state.cronError,
-                },
-                agentFiles: {
-                  list: state.agentFilesList,
-                  loading: state.agentFilesLoading,
-                  error: state.agentFilesError,
-                  active: state.agentFileActive,
-                  contents: state.agentFileContents,
-                  drafts: state.agentFileDrafts,
-                  saving: state.agentFileSaving,
-                },
-                agentIdentityLoading: state.agentIdentityLoading,
-                agentIdentityError: state.agentIdentityError,
-                agentIdentityById: state.agentIdentityById,
-                agentSkills: {
-                  report: state.agentSkillsReport,
-                  loading: state.agentSkillsLoading,
-                  error: state.agentSkillsError,
-                  agentId: state.agentSkillsAgentId,
-                  filter: state.skillsFilter,
-                },
-                toolsCatalog: {
-                  loading: state.toolsCatalogLoading,
-                  error: state.toolsCatalogError,
-                  result: state.toolsCatalogResult,
-                },
-                toolsEffective: {
-                  loading: state.toolsEffectiveLoading,
-                  error: state.toolsEffectiveError,
-                  result: state.toolsEffectiveResult,
-                },
-                runtimeSessionKey: state.sessionKey,
-                runtimeSessionMatchesSelectedAgent: toolsPanelUsesActiveSession,
-                modelCatalog: state.chatModelCatalog ?? [],
-                onRefresh: async () => {
-                  await loadAgents(state);
-                },
-                onSelectAgent: (agentId) => {
-                  if (state.agentsSelectedId === agentId) {
-                    return;
-                  }
-                  state.agentsSelectedId = agentId;
-                },
-                onSelectPanel: (panel) => {
-                  state.agentsPanel = panel;
-                },
-                onLoadFiles: () => {},
-                onSelectFile: (name) => {
-                  state.agentFileActive = name;
-                },
-                onFileDraftChange: (name, content) => {
-                  state.agentFileDrafts = { ...state.agentFileDrafts, [name]: content };
-                },
-                onFileReset: (name) => {
-                  const base = state.agentFileContents[name] ?? "";
-                  state.agentFileDrafts = { ...state.agentFileDrafts, [name]: base };
-                },
-                onFileSave: () => {},
-                onToolsProfileChange: () => {},
-                onToolsOverridesChange: () => {},
-                onConfigReload: () => {},
-                onConfigSave: () => saveAgentsConfig(state),
-                onChannelsRefresh: () => {},
-                onCronRefresh: () => state.loadCron(),
-                onCronRunNow: () => {},
-                onSkillsFilterChange: (next) => (state.skillsFilter = next),
-                onSkillsRefresh: () => {},
-                onAgentSkillToggle: () => {},
-                onAgentSkillsClear: () => {},
-                onAgentSkillsDisableAll: () => {},
-                onModelChange: () => {},
-                onModelFallbacksChange: () => {},
-                onSetDefault: () => {},
-              }),
-            )
-          : nothing}
         ${state.tab === "dashboard"
           ? html`<dashboard-page></dashboard-page>`
           : nothing}
@@ -769,7 +517,7 @@ export function renderApp(state: AppViewState) {
               assistantName: state.assistantName,
               assistantAvatar: state.assistantAvatar,
               agentsList: state.agentsList ?? null,
-              currentAgentId: resolvedAgentId ?? state.agentsList?.defaultId ?? "",
+              currentAgentId: state.agentsSelectedId ?? state.agentsList?.defaultId ?? state.agentsList?.agents?.[0]?.id ?? "",
               onSessionKeyChange: (next) => {
                 state.sessionKey = next;
                 state.applySettings({

@@ -1,8 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render } from "lit";
 import { formatRelativeTimestamp } from "./format-relative.ts";
-import { formatNextRun, formatPresenceAge } from "../../../ui/presenter.ts";
-import { renderSessions, type SessionsProps } from "../../../ui/views/sessions.ts";
 
 const NOW = Date.UTC(2026, 10, 13, 12);
 const MINUTE = 60_000;
@@ -62,28 +59,5 @@ describe("GitHub #703 relative timestamp boundaries", () => {
     const options = { dateFallback: true, timezone: "invalid/timezone" };
     expect(formatRelativeTimestamp(NOW - 8 * DAY, options)).toBe("8d ago");
     expect(formatRelativeTimestamp(NOW + 8 * DAY, options)).toBe("in 8d");
-  });
-
-  it("reaches the production presenters and rendered session updated cell", () => {
-    const timestamp = NOW - 47.5 * HOUR;
-    expect(formatPresenceAge({ ts: timestamp })).toBe("1d ago");
-    expect(formatNextRun(NOW + 47.5 * HOUR)).toContain("(in 1d)");
-    const noop = () => {};
-    const props: SessionsProps = {
-      loading: false, error: null,
-      result: { ts: NOW, path: "test", count: 1,
-        defaults: { modelProvider: null, model: null, contextTokens: null }, sessions: [
-        { key: "max665", kind: "direct", updatedAt: timestamp },
-      ] },
-      activeMinutes: "", limit: "", includeGlobal: true, includeUnknown: true,
-      basePath: "", searchQuery: "", sortColumn: "updated", sortDir: "desc", page: 0, pageSize: 10,
-      onFiltersChange: noop, onSearchChange: noop, onSortChange: noop,
-      onPageChange: noop, onPageSizeChange: noop, onRefresh: noop,
-    };
-    const container = document.createElement("div");
-    render(renderSessions(props), container);
-    expect(container.querySelector("tbody tr")?.textContent).toContain("1d ago");
-    expect(container.querySelector("tbody tr")?.textContent).not.toContain("2d ago");
-    render(null, container);
   });
 });

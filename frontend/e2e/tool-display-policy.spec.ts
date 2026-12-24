@@ -44,23 +44,6 @@ for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
     expect(details[6]).toContain('install dependencies');
     expect(details[7]).toContain('check git status');
     expect(details[8]).toContain('show first -5 lines of file');
-    // DirectAdapter's tools panel is unavailable; exercise its actual helpers.
-    const policy = await page.evaluate(async () => {
-      const { isAllowedByPolicy, matchesList } = await import('/src/app/ui/views/agents-utils.ts');
-      const { normalizeToolName, expandToolGroups } = await import('/src/app/src/agents/tool-policy-shared.ts');
-      return {
-        names: ['constructor', '__proto__', 'BASH', 'Apply-Patch'].map(normalizeToolName),
-        groups: expandToolGroups(['constructor', '__proto__', 'group:runtime']),
-        unlisted: ['constructor', '__proto__', ' '].map(name => isAllowedByPolicy('fixture-unlisted', { allow: [name] })),
-        aliases: matchesList('apply-patch', ['BASH']),
-        denied: isAllowedByPolicy('exec', { allow: ['group:runtime'], deny: ['BASH'] }),
-      };
-    });
-    expect(policy.names).toEqual(['constructor', '__proto__', 'exec', 'apply_patch']);
-    expect(policy.groups).toEqual(['constructor', '__proto__', 'exec', 'process', 'code_execution']);
-    expect(policy.unlisted).toEqual([false, false, false]);
-    expect(policy.aliases).toBe(true);
-    expect(policy.denied).toBe(false);
     expect(errors).toEqual([]);
     await page.screenshot({ path: testInfo.outputPath('tool-summaries.png'), fullPage: true });
   });

@@ -1,4 +1,3 @@
-import { stripInboundMetadata } from "../../src/auto-reply/reply/strip-inbound-meta.ts";
 import { stripEnvelope } from "../../src/shared/chat-envelope.ts";
 import { extractAssistantVisibleText as extractSharedAssistantVisibleText } from "../../src/shared/chat-message-content.ts";
 import { stripThinkingTags } from "../format.ts";
@@ -9,13 +8,10 @@ const textCache = new WeakMap<object, string | null>();
 const thinkingCache = new WeakMap<object, string | null>();
 
 function processMessageText(text: string, role: string): string {
-  const shouldStripInboundMetadata = normalizeLowercaseStringOrEmpty(role) === "user";
   if (role === "assistant") {
     return stripThinkingTags(text);
   }
-  return shouldStripInboundMetadata
-    ? stripInboundMetadata(stripEnvelope(text))
-    : stripEnvelope(text);
+  return stripEnvelope(text);
 }
 
 export function extractText(message: unknown): string | null {
