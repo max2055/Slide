@@ -1,4 +1,5 @@
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
+import { sharedPageTabStyles } from "../../styles/shared-view-styles.ts";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { keyed } from 'lit/directives/keyed.js';
@@ -48,33 +49,10 @@ export class PlatformStatusPage extends LitElement {
     super.disconnectedCallback();
   }
 
-  static styles = [sharedBtnStyles, css`
-    :host { display: block; min-width: 0; }
-    .tabs {
-      display: flex;
-      gap: var(--space-xs);
-      margin-bottom: var(--space-xl);
-      border-bottom: 1px solid var(--border);
-    }
-    .tab {
-      padding: var(--space-sm) var(--space-lg);
-      border: 0;
-      border-bottom: 2px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      font: inherit;
-      cursor: pointer;
-    }
-    .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .tab.active { border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600; }
-    .diagnostics-nav {
-      display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs);
-      margin-bottom: var(--space-lg); border-bottom: 1px solid var(--border);
-    }
+  static styles = [sharedBtnStyles, sharedPageTabStyles, css`
+    .diagnostics-nav { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); margin-bottom: var(--space-lg); border-bottom: 1px solid var(--border); }
     .diagnostics-nav a { text-decoration: none; }
-    .diagnostics-nav .tab[aria-current="page"] {
-      border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600;
-    }
+    .diagnostics-nav .tab[aria-current="page"] { border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600; }
     .diagnostics-nav .back-link { margin-inline-end: var(--space-sm); }
   `];
 

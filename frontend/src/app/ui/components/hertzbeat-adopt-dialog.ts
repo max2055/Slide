@@ -3,6 +3,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import { authFetch } from '../../../api/index.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import { sharedFieldStyles } from '../../styles/shared-field-styles.ts';
+import { sharedSettingsPanelStyles } from '../../styles/shared-view-styles.ts';
 import './app-badge.ts';
 import './app-dialog.js';
 import './app-empty-state.js';
@@ -76,190 +77,37 @@ export class HertzbeatAdoptDialog extends LitElement {
   private requestSeq = 0;
   private abortController: AbortController | null = null;
 
-  static override styles = [sharedFieldStyles, sharedBtnStyles, css`
-    .toolbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: var(--space-sm);
-      flex-wrap: wrap;
-      margin-bottom: var(--space-md);
-    }
-    .toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--space-xs);
-      font-size: var(--text-sm);
-      color: var(--text);
-      cursor: pointer;
-    }
-    .monitor-list {
-      display: grid;
-      gap: var(--space-xs);
-      max-height: 240px;
-      overflow-y: auto;
-      padding: var(--space-xs);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      background: var(--bg-elevated);
-      margin-bottom: var(--space-md);
-    }
-    .monitor-row {
-      display: flex;
-      align-items: center;
-      gap: var(--space-sm);
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid transparent;
-      border-radius: var(--radius-sm);
-      background: var(--card);
-      text-align: left;
-      width: 100%;
-      box-sizing: border-box;
-      font: inherit;
-      color: var(--text);
-    }
+  static override styles = [sharedFieldStyles, sharedBtnStyles, sharedSettingsPanelStyles, css`
+    .toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-sm); flex-wrap: wrap; margin-bottom: var(--space-md); }
+    .toggle { display: inline-flex; align-items: center; gap: var(--space-xs); font-size: var(--text-sm); color: var(--text); cursor: pointer; }
+    .monitor-list { display: grid; gap: var(--space-xs); max-height: 240px; overflow-y: auto; padding: var(--space-xs); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elevated); margin-bottom: var(--space-md); }
+    .monitor-row { display: flex; align-items: center; gap: var(--space-sm); padding: var(--space-sm) var(--space-md); border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--card); text-align: left; width: 100%; box-sizing: border-box; font: inherit; color: var(--text); }
     .monitor-row:hover { border-color: var(--border-strong); }
-    .monitor-row--selected {
-      border-color: var(--accent);
-      background: var(--accent-subtle);
-    }
-    .monitor-select {
-      display: flex;
-      align-items: flex-start;
-      gap: var(--space-sm);
-      min-width: 0;
-      flex: 1;
-      cursor: pointer;
-    }
+    .monitor-row--selected { border-color: var(--accent); background: var(--accent-subtle); }
+    .monitor-select { display: flex; align-items: flex-start; gap: var(--space-sm); min-width: 0; flex: 1; cursor: pointer; }
     .monitor-select input[type="radio"] { margin-top: 3px; flex-shrink: 0; }
     .monitor-delete-btn { flex-shrink: 0; }
     .monitor-body { display: grid; gap: 2px; min-width: 0; flex: 1; }
-    .monitor-title {
-      display: flex;
-      align-items: center;
-      gap: var(--space-xs);
-      flex-wrap: wrap;
-      font-weight: 600;
-      color: var(--text-strong);
-      font-size: var(--text-sm);
-    }
-    .monitor-meta {
-      font-size: var(--text-xs);
-      color: var(--muted);
-      overflow-wrap: anywhere;
-    }
-    .config-panel {
-      display: grid;
-      gap: var(--space-md);
-      padding: var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      background: var(--bg-elevated);
-    }
-    .mode-switch {
-      display: flex;
-      gap: var(--space-md);
-      flex-wrap: wrap;
-    }
-    .mode-option {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--space-xs);
-      font-size: var(--text-sm);
-      font-weight: 500;
-      color: var(--text-strong);
-      cursor: pointer;
-    }
-    .field-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: var(--space-md);
-    }
+    .monitor-title { display: flex; align-items: center; gap: var(--space-xs); flex-wrap: wrap; font-weight: 600; color: var(--text-strong); font-size: var(--text-sm); }
+    .monitor-meta { font-size: var(--text-xs); color: var(--muted); overflow-wrap: anywhere; }
+    .config-panel { display: grid; gap: var(--space-md); padding: var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elevated); }
+    .mode-switch { display: flex; gap: var(--space-md); flex-wrap: wrap; }
+    .mode-option { display: inline-flex; align-items: center; gap: var(--space-xs); font-size: var(--text-sm); font-weight: 500; color: var(--text-strong); cursor: pointer; }
+    .field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .field-grid--full { grid-column: 1 / -1; }
-    .field-grid app-form-field { margin-bottom: 0; }
-    input[type="text"], input[type="number"], select {
-      box-sizing: border-box;
-      width: 100%;
-      min-width: 0;
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--card);
-      color: var(--text-strong);
-      font: inherit;
-    }
-    .hint {
-      margin: 0;
-      font-size: var(--text-xs);
-      color: var(--muted);
-      line-height: 1.5;
-    }
-    .error-banner {
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
-      border-radius: var(--radius-sm);
-      background: var(--danger-subtle);
-      color: var(--danger);
-      font-size: var(--text-sm);
-      overflow-wrap: anywhere;
-    }
-    .delete-confirm-body {
-      display: grid;
-      gap: var(--space-md);
-      font-size: var(--text-sm);
-      color: var(--text);
-      line-height: 1.5;
-    }
+    input[type="text"], input[type="number"], select { box-sizing: border-box; width: 100%; min-width: 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); color: var(--text-strong); font: inherit; }
+    .hint { margin: 0; font-size: var(--text-xs); color: var(--muted); line-height: 1.5; }
+    .error-banner { padding: var(--space-sm) var(--space-md); border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); border-radius: var(--radius-sm); background: var(--danger-subtle); color: var(--danger); font-size: var(--text-sm); overflow-wrap: anywhere; }
+    .delete-confirm-body { display: grid; gap: var(--space-md); font-size: var(--text-sm); color: var(--text); line-height: 1.5; }
     .delete-confirm-body p { margin: 0; }
-    .delete-confirm-warning {
-      color: var(--danger);
-      font-weight: 600;
-    }
-    .delete-confirm-remnant {
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
-      border-radius: var(--radius-sm);
-      background: var(--warn-subtle);
-      color: var(--warn);
-      font-size: var(--text-xs);
-      line-height: 1.5;
-    }
-    .delete-confirm-summary {
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr);
-      gap: var(--space-xs) var(--space-md);
-      margin: 0;
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--bg-elevated);
-      font-size: var(--text-xs);
-    }
-    .delete-confirm-summary dt {
-      color: var(--muted);
-      font-weight: 500;
-      white-space: nowrap;
-    }
-    .delete-confirm-summary dd {
-      margin: 0;
-      color: var(--text-strong);
-      overflow-wrap: anywhere;
-    }
-    .loading-state {
-      padding: var(--space-xl);
-      text-align: center;
-      color: var(--muted);
-      font-size: var(--text-sm);
-    }
-    .footer-actions {
-      display: flex;
-      justify-content: flex-end;
-      gap: var(--space-sm);
-      width: 100%;
-    }
-    @media (max-width: 640px) {
-      .field-grid { grid-template-columns: minmax(0, 1fr); }
-    }
+    .delete-confirm-warning { color: var(--danger); font-weight: 600; }
+    .delete-confirm-remnant { padding: var(--space-sm) var(--space-md); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); border-radius: var(--radius-sm); background: var(--warn-subtle); color: var(--warn); font-size: var(--text-xs); line-height: 1.5; }
+    .delete-confirm-summary { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-xs) var(--space-md); margin: 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); font-size: var(--text-xs); }
+    .delete-confirm-summary dt { color: var(--muted); font-weight: 500; white-space: nowrap; }
+    .delete-confirm-summary dd { margin: 0; color: var(--text-strong); overflow-wrap: anywhere; }
+    .loading-state { padding: var(--space-xl); text-align: center; color: var(--muted); font-size: var(--text-sm); }
+    .footer-actions { display: flex; justify-content: flex-end; gap: var(--space-sm); width: 100%; }
+    @media (max-width: 640px) { .field-grid { grid-template-columns: minmax(0, 1fr); } }
   `];
 
   override disconnectedCallback(): void {

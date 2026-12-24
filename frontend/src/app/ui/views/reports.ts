@@ -2,6 +2,7 @@ import { ListBrowser, renderListBrowser, listBrowserStyles } from '../components
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
+import { sharedPageHostStyles, sharedTableStyles } from "../../styles/shared-view-styles.ts";
 import { customElement, state } from "lit/decorators.js";
 import { repeat } from 'lit/directives/repeat.js';
 import DOMPurify from 'dompurify';
@@ -71,254 +72,32 @@ interface ReportType {
 
 @customElement("reports-page")
 export class ReportsPage extends LitElement {
-  static styles = [listBrowserStyles, sharedFieldStyles, sharedBtnStyles, css`
-    :host {
-      display: block;
-      animation: fade-in 0.25s var(--ease-out);
-    }
-
-    @keyframes fade-in {
-      from { opacity: 0; transform: translateY(8px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    .page {
-      padding: 0;
-    }
-
-    /* 报表类型网格 */
-    .report-types-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: var(--space-md);
-      padding: var(--space-lg);
-    }
-
-    .report-type-card {
-      display: flex;
-      align-items: flex-start;
-      gap: var(--space-md);
-      padding: var(--space-lg);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-md);
-      background: var(--card);
-    }
-
-    .report-type-card__icon {
-      width: 44px;
-      height: 44px;
-      border-radius: var(--radius-md);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: var(--text-2xl);
-      background: var(--accent-subtle);
-      flex-shrink: 0;
-      color: var(--accent-text);
-    }
-    .report-type-card__icon svg {
-      width: 22px;
-      height: 22px;
-    }
-
-    .report-type-card__content {
-      flex: 1;
-    }
-
-    .report-type-card button {
-      align-self: center;
-      flex-shrink: 0;
-    }
-
-    .report-type-card__title {
-      font-size: var(--text-md);
-      font-weight: 600;
-      color: var(--text-strong);
-      margin-bottom: var(--space-xs);
-    }
-
-    .report-type-card__desc {
-      font-size: var(--text-sm);
-      color: var(--muted);
-      line-height: 1.5;
-    }
-
-    .report-preview-frame {
-      display: block;
-      width: 100%;
-      height: 60vh;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-    }
-
-    /* Focus can be reported on the iframe or inside its sandboxed document. */
-    .report-preview-frame:focus-within,
-    app-dialog:not(:focus-within) .report-preview-frame {
-      outline: 2px solid var(--accent);
-      outline-offset: 2px;
-    }
-
-    .report-preview-text {
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      margin: 0;
-    }
-
-    .report-view-message {
-      margin: var(--space-xs) 0 0;
-      max-width: 14rem;
-      text-align: left;
-      color: var(--muted);
-    }
-
-    /* 表格样式 */
-    .table-container {
-      overflow-x: auto;
-    }
-
-    .table {
-      width: 100%;
-      border-collapse: separate;
-      border-spacing: 0;
-      font-size: var(--text-base);
-    }
-
-    .table th {
-      position: sticky;
-      top: 0;
-      z-index: 3;
-      padding: var(--space-md) var(--space-md);
-      text-align: left;
-      font-weight: 600;
-      font-size: var(--text-xs);
-      color: var(--muted);
-      background: var(--bg-elevated);
-      border-bottom: 1px solid var(--border);
-      white-space: nowrap;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-
-    .table td {
-      padding: var(--space-md) var(--space-md);
-      border-bottom: 1px solid var(--border);
-      color: var(--text);
-      vertical-align: middle;
-    }
-
-    .table tbody tr {
-      transition: background var(--duration-fast) ease;
-    }
-
-    .table tbody tr:hover {
-      background: var(--bg-hover);
-    }
-
-    .table tbody tr:last-child td {
-      border-bottom: none;
-    }
-
-    .report-title {
-      font-weight: 600;
-      color: var(--text-strong);
-      font-size: var(--text-md);
-    }
-
-    .type-badge {
-      display: inline-flex;
-      align-items: center;
-      padding: var(--space-xs) var(--space-md);
-      background: rgba(59, 130, 246, 0.12);
-      color: var(--info);
-      border-radius: var(--radius-sm);
-      font-size: var(--text-xs);
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-
-    .instance-badge {
-      display: inline-flex;
-      align-items: center;
-      padding: var(--space-xs) var(--space-md);
-      background: var(--secondary);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      font-size: var(--text-xs);
-      color: var(--text);
-    }
-
-    .time-ago {
-      font-size: var(--text-sm);
-      color: var(--muted);
-    }
-
-    /* 操作按钮 */
-    .actions {
-      display: flex;
-      gap: var(--space-sm);
-    }
-
-    /* 加载和空状态 */
-    .loading, .empty {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 200px;
-      color: var(--muted);
-    }
-
-    .empty__content {
-      text-align: center;
-      padding: 40px var(--space-xl);
-    }
-
-    .empty__icon {
-      width: 48px;
-      height: 48px;
-      margin-bottom: var(--space-md);
-      opacity: 0.6;
-      color: var(--muted);
-    }
-    .empty__icon svg {
-      width: 16px;
-      height: 16px;
-    }
-
-    .empty__title {
-      font-size: var(--text-lg);
-      color: var(--text-strong);
-      margin-bottom: var(--space-sm);
-    }
-
-    .empty__desc {
-      font-size: var(--text-base);
-      color: var(--muted);
-    }
-
-    /* Empty states */
-    .field-row {
-      display: flex; flex-direction: column; gap: var(--space-xs);
-      margin-bottom: var(--space-md);
-    }
-    .field-label {
-      font-size: var(--text-sm); font-weight: 600; color: var(--text-strong);
-    }
-    .field-input {
-      padding: 8px 10px; border: 1px solid var(--border-strong);
-      border-radius: var(--radius-md); background: var(--input-bg);
-      color: var(--text); font-size: var(--text-base);
-    }
+  static styles = [listBrowserStyles, sharedFieldStyles, sharedBtnStyles, sharedPageHostStyles, sharedTableStyles, css`
+    .report-types-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: var(--space-md); padding: var(--space-lg); }
+    .report-type-card { display: flex; align-items: flex-start; gap: var(--space-md); padding: var(--space-lg); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card); }
+    .report-type-card__icon { width: 44px; height: 44px; border-radius: var(--radius-md); display: flex; align-items: center; justify-content: center; font-size: var(--text-2xl); background: var(--accent-subtle); flex-shrink: 0; color: var(--accent-text); }
+    .report-type-card__icon svg { width: 22px; height: 22px; }
+    .report-type-card__content { flex: 1; }
+    .report-type-card button { align-self: center; flex-shrink: 0; }
+    .report-type-card__title { font-size: var(--text-md); font-weight: 600; color: var(--text-strong); margin-bottom: var(--space-xs); }
+    .report-type-card__desc { font-size: var(--text-sm); color: var(--muted); line-height: 1.5; }
+    .report-preview-frame { display: block; width: 100%; height: 60vh; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+    .report-preview-frame:focus-within, app-dialog:not(:focus-within) .report-preview-frame { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .report-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+    .report-view-message { margin: var(--space-xs) 0 0; max-width: 14rem; text-align: left; color: var(--muted); }
+    .report-title { font-weight: 600; color: var(--text-strong); font-size: var(--text-md); }
+    .type-badge { display: inline-flex; align-items: center; padding: var(--space-xs) var(--space-md); background: rgba(59, 130, 246, 0.12); color: var(--info); border-radius: var(--radius-sm); font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
+    .time-ago { font-size: var(--text-sm); color: var(--muted); }
+    .empty__content { padding: 40px var(--space-xl); }
+    .empty__icon { width: 48px; height: 48px; color: var(--muted); }
+    .empty__icon svg { width: 16px; height: 16px; }
+    .field-row { display: flex; flex-direction: column; gap: var(--space-xs); margin-bottom: var(--space-md); }
+    .field-label { font-size: var(--text-sm); font-weight: 600; color: var(--text-strong); }
+    .field-input { padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--input-bg); color: var(--text); font-size: var(--text-base); }
     .cfg-toggle { cursor: pointer; }
-    .cfg-toggle__track {
-      width: 36px; height: 20px; border-radius: 10px; background: var(--border);
-      position: relative; transition: background 0.2s;
-    }
+    .cfg-toggle__track { width: 36px; height: 20px; border-radius: 10px; background: var(--border); position: relative; transition: background 0.2s; }
     .cfg-toggle__track.on { background: var(--accent); }
-    .cfg-toggle__thumb {
-      width: 16px; height: 16px; border-radius: 50%; background: white;
-      position: absolute; top: 2px; left: 2px; transition: left 0.2s;
-    }
+    .cfg-toggle__thumb { width: 16px; height: 16px; border-radius: 50%; background: white; position: absolute; top: 2px; left: 2px; transition: left 0.2s; }
     .cfg-toggle__track.on .cfg-toggle__thumb { left: 18px; }
   `];
 

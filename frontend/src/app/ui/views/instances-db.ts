@@ -7,6 +7,7 @@ import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css, nothing } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedResourceToolbarStyles } from "../../styles/shared-resource-toolbar-styles.ts";
+import { sharedPageHostStyles, sharedResourceFormStyles } from "../../styles/shared-view-styles.ts";
 import { customElement, property, state } from "lit/decorators.js";
 import "../components/app-badge.js";
 import "../components/app-dialog.js";
@@ -200,214 +201,17 @@ export class InstancesPage extends LitElement {
       this.syncingInstanceId = null;
     }
   }
-  static styles = [sharedFieldStyles, sharedBtnStyles, sharedResourceToolbarStyles, css`
-    :host {
-      display: block;
-      animation: fade-in 0.25s var(--ease-out);
-    }
-
-    @keyframes fade-in {
-      from { opacity: 0; transform: translateY(8px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    .page {
-      padding: 0;
-    }
-
-    /* 加载和空状态 */
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedResourceToolbarStyles, sharedPageHostStyles, sharedResourceFormStyles, css`
     resource-metrics-table[hidden] { display: none; }
-
-    .loading {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 300px;
-      color: var(--muted);
-    }
-
-    .instance-form {
-      display: grid;
-      gap: var(--space-md);
-      --app-form-field-label-width: 160px;
-    }
-
-    .form-row {
-      display: contents;
-    }
-
-    .instance-form app-form-field {
-      margin-bottom: 0;
-    }
-
-    .form-label {
-      display: block;
-      font-size: var(--text-base);
-      font-weight: 500;
-      color: var(--text);
-      margin-bottom: var(--space-sm);
-    }
-
-    .form-input,
-    .form-select,
-    .form-textarea {
-      width: 100%;
-      box-sizing: border-box;
-      padding: var(--space-md) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      font-size: var(--text-base);
-      color: var(--text);
-      background: var(--card);
-      transition: all 0.15s ease;
-    }
-
-    .form-value {
-      padding: var(--space-md) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      font-size: var(--text-base);
-      color: var(--muted);
-      background: var(--bg-app);
-    }
-
-    .form-input:focus,
-    .form-select:focus,
-    .form-textarea:focus {
-      outline: none;
-      border-color: var(--accent);
-      box-shadow: 0 0 0 3px var(--accent-subtle);
-    }
-
-    /* Override browser autofill light-blue background */
-    .form-input:-webkit-autofill,
-    .form-input:-webkit-autofill:hover,
-    .form-input:-webkit-autofill:focus {
-      -webkit-box-shadow: 0 0 0 30px var(--card, #fff) inset !important;
-      -webkit-text-fill-color: var(--text, #1a1a1e) !important;
-      caret-color: var(--text, #1a1a1e);
-      transition: background-color 5000s ease-in-out 0s;
-    }
-
-    .form-textarea {
-      resize: none;
-      min-height: 80px;
-    }
-
-    .form-hint {
-      font-size: var(--text-sm);
-      color: var(--muted);
-      margin-top: var(--space-xs);
-    }
-
-    .dialog-footer {
-      display: flex;
-      justify-content: flex-end;
-      gap: var(--space-md);
-      padding: var(--space-lg) var(--space-xl);
-      border-top: 1px solid var(--border);
-    }
-
-    .test-result svg {
-      width: 14px;
-      height: 14px;
-    }
-
-    .test-result {
-      margin-top: var(--space-sm);
-      padding: var(--space-md) var(--space-md);
-      border-radius: var(--radius-sm);
-      font-size: var(--text-base);
-      display: flex;
-      align-items: center;
-      gap: var(--space-sm);
-    }
-
-    .test-result.success {
-      background: var(--ok-subtle);
-      color: var(--ok);
-    }
-
-    .test-result.error {
-      background: var(--danger-subtle);
-      color: var(--danger);
-    }
-
-    /* Confirm Dialog */
-    .confirm-dialog .dialog {
-      max-width: 400px;
-    }
-
-    .confirm-body {
-      padding: var(--space-xl) var(--space-xl);
-      text-align: center;
-    }
-
-    .confirm-icon {
-      width: 48px;
-      height: 48px;
-      margin: 0 auto var(--space-md);
-      opacity: 1;
-      color: var(--warn);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .confirm-icon svg {
-      width: 32px;
-      height: 32px;
-    }
-
-    .confirm-title {
-      font-size: var(--text-lg);
-      font-weight: 600;
-      color: var(--text-strong);
-      margin-bottom: var(--space-sm);
-    }
-
-    .confirm-text {
-      font-size: var(--text-md);
-      color: var(--muted);
-      overflow-wrap: anywhere;
-    }
-
-    details.advanced-monitor {
-      border-top: 1px solid var(--border);
-      padding-top: var(--space-md);
-      margin-top: var(--space-sm);
-    }
-    details.advanced-monitor summary {
-      cursor: pointer;
-      font-size: var(--text-sm);
-      font-weight: 600;
-      color: var(--text-strong);
-    }
-    details.advanced-monitor[open] summary {
-      margin-bottom: var(--space-md);
-    }
-    .monitor-note {
-      margin: var(--space-xs) 0 0;
-      font-size: var(--text-xs);
-      color: var(--muted);
-      line-height: 1.5;
-    }
-    .monitor-note--warn { color: var(--warn); }
-    .delete-option {
-      display: flex;
-      align-items: flex-start;
-      gap: var(--space-sm);
-      margin-top: var(--space-md);
-      padding: var(--space-sm) var(--space-md);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--bg-elevated);
-      text-align: left;
-      font-size: var(--text-sm);
-      color: var(--text);
-      cursor: pointer;
-    }
-    .delete-option input { margin-top: 3px; flex-shrink: 0; }
-    .delete-option small { display: block; color: var(--muted); font-size: var(--text-xs); margin-top: 2px; }
+    .loading { min-height: 300px; }
+    .instance-form { display: grid; gap: var(--space-md); --app-form-field-label-width: 160px; }
+    .instance-form app-form-field { margin-bottom: 0; }
+    .confirm-dialog .dialog { max-width: 400px; }
+    .confirm-body { padding: var(--space-xl); text-align: center; }
+    .confirm-icon { width: 48px; height: 48px; margin: 0 auto var(--space-md); color: var(--warn); display: flex; align-items: center; justify-content: center; }
+    .confirm-icon svg { width: 32px; height: 32px; }
+    .confirm-title { font-size: var(--text-lg); font-weight: 600; color: var(--text-strong); margin-bottom: var(--space-sm); }
+    .confirm-text { font-size: var(--text-md); color: var(--muted); overflow-wrap: anywhere; }
   `];
 
   @state() private instances: DatabaseInstance[] = [];

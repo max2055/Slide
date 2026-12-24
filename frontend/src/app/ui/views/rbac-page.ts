@@ -3,6 +3,7 @@ import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css, nothing } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { settingsManagementHeaderStyles } from "../../styles/shared-settings-page-styles.ts";
+import { sharedPageHostStyles, sharedResourceFormStyles, sharedTableStyles } from "../../styles/shared-view-styles.ts";
 import { customElement, property, state } from "lit/decorators.js";
 import { apiClient } from '../../../api/index.js';
 import { showToast } from '../components/app-toast-container.ts';
@@ -55,81 +56,26 @@ export class RbacAdminPage extends LitElement {
   @state() private error: string | null = null;
   @state() private hasAccess = false;
 
-  static styles = [sharedFieldStyles, sharedBtnStyles, settingsManagementHeaderStyles, css`
-    :host { display: block; animation: fade-in 0.25s var(--ease-out); }
-    @keyframes fade-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-
-    .loading { display: flex; align-items: center; justify-content: center; min-height: 300px; color: var(--muted); }
-    .error-msg { color: var(--danger); font-size: var(--text-base); padding: var(--space-md) var(--space-lg); background: var(--danger-subtle); border-radius: var(--radius-sm); margin: 12px 16px; }
-    .no-permission { display: flex; align-items: center; justify-content: center; min-height: 300px; color: var(--muted); font-size: var(--text-md); }
-
-    .sub-tabs {
-      display: flex;
-      gap: 0;
-      border-bottom: 1px solid var(--border);
-      margin-bottom: var(--space-xl);
-      background: var(--card);
-      border-radius: var(--radius) var(--radius) 0 0;
-      overflow: hidden;
-    }
-    .sub-tab {
-      padding: var(--space-md) var(--space-xl);
-      border: none;
-      background: transparent;
-      color: var(--muted);
-      font-size: var(--text-base);
-      font-weight: 500;
-      cursor: pointer;
-      position: relative;
-      transition: color var(--duration-fast) var(--ease-out);
-    }
+  static styles = [sharedFieldStyles, sharedBtnStyles, settingsManagementHeaderStyles, sharedPageHostStyles, sharedTableStyles, sharedResourceFormStyles, css`
+    .loading, .no-permission { min-height: 300px; }
+    .no-permission { display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: var(--text-md); }
+    .sub-tabs { display: flex; gap: 0; border-bottom: 1px solid var(--border); margin-bottom: var(--space-xl); background: var(--card); border-radius: var(--radius) var(--radius) 0 0; overflow: hidden; }
+    .sub-tab { padding: var(--space-md) var(--space-xl); border: none; background: transparent; color: var(--muted); font-size: var(--text-base); font-weight: 500; cursor: pointer; position: relative; transition: color var(--duration-fast) var(--ease-out); }
     .sub-tab:hover { color: var(--text); background: var(--bg-hover); }
-    .sub-tab--active {
-      color: var(--accent-text);
-      font-weight: 600;
-    }
-    .sub-tab--active::after {
-      content: "";
-      position: absolute;
-      bottom: 0;
-      left: 0;
-      right: 0;
-      height: 2px;
-      background: var(--accent);
-    }
-
-    .page { padding: 0; }
-
-    .table-container { overflow-x: auto; }
-    .table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: var(--text-base); }
-    .table th { position: sticky; top: 0; z-index: 3; padding: var(--space-md) var(--space-md); text-align: left; font-weight: 600; font-size: var(--text-xs); color: var(--muted); background: var(--bg-elevated); border-bottom: 1px solid var(--border); white-space: nowrap; text-transform: uppercase; letter-spacing: 0.04em; }
-    .table td { padding: 14px; border-bottom: 1px solid var(--border); color: var(--text); vertical-align: middle; }
-    .table tbody tr { transition: background var(--duration-fast) ease; }
-    .table tbody tr:hover { background: var(--bg-hover); }
-    .table tbody tr:last-child td { border-bottom: none; }
-
-    .actions { display: flex; gap: var(--space-sm); flex-wrap: wrap; justify-content: center; }
-
-    .empty { display: flex; align-items: center; justify-content: center; min-height: 200px; color: var(--muted); font-size: var(--text-base); padding: 40px 20px; text-align: center; }
-
-    .form-group { display: grid; gap: var(--space-sm); }
-    .form-group label { font-size: var(--text-sm); font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .form-group input, .form-group select, .form-group textarea { padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-base); color: var(--text); background: var(--card); transition: all var(--duration-normal) var(--ease-out); }
-    .form-group input:focus, .form-group select:focus, .form-group textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle); }
-    .form-group textarea { min-height: 80px; resize: vertical; }
-    .form-error { font-size: var(--text-sm); color: var(--danger); margin-top: var(--space-xs); }
-    .save-error { color: var(--danger); font-size: var(--text-base); padding: var(--space-sm) var(--space-md); background: var(--danger-subtle); border-radius: var(--radius-sm); }
-
-    /* Accordion for permission groups */
+    .sub-tab--active { color: var(--accent-text); font-weight: 600; }
+    .sub-tab--active::after { content: ""; position: absolute; bottom: 0; left: 0; right: 0; height: 2px; background: var(--accent); }
+    .table td { padding: 14px; }
+    .actions { justify-content: center; }
+    .empty { font-size: var(--text-base); padding: 40px 20px; text-align: center; }
+    .form-group { gap: var(--space-sm); }
     .perm-group { border: 1px solid var(--border); border-radius: var(--radius-sm); margin-bottom: var(--space-sm); overflow: hidden; }
-    .perm-group summary { padding: var(--space-md) var(--space-md); cursor: pointer; font-weight: 600; font-size: var(--text-base); color: var(--text); background: var(--bg-elevated); }
+    .perm-group summary { padding: var(--space-md); cursor: pointer; font-weight: 600; font-size: var(--text-base); color: var(--text); background: var(--bg-elevated); }
     .perm-group summary:hover { background: var(--bg-hover); }
     .perm-group-content { padding: var(--space-sm) var(--space-md) var(--space-md); }
     .perm-checkbox { display: flex; align-items: center; gap: var(--space-sm); padding: var(--space-xs) 0; font-size: var(--text-base); }
     .perm-checkbox input { accent-color: var(--accent); }
     .perm-checkbox label { cursor: pointer; flex: 1; }
     .perm-code { font-size: var(--text-xs); color: var(--muted); }
-
     .count-badge { font-size: var(--text-xs); font-weight: 500; color: var(--muted); margin-left: 8px; }
   `];
 
@@ -906,53 +852,13 @@ export class InstancePermissionsTab extends LitElement {
   static styles = [
     RbacAdminPage.styles,
     css`
-      .instance-search {
-        width: 100%;
-        padding: var(--space-sm) var(--space-md);
-        border: 1px solid var(--border);
-        border-radius: var(--radius-sm);
-        font-size: var(--text-base);
-        color: var(--text);
-        background: var(--card);
-        outline: none;
-        box-sizing: border-box;
-        margin-bottom: var(--space-md);
-      }
-      .instance-search:focus {
-        border-color: var(--accent);
-        box-shadow: 0 0 0 3px var(--accent-subtle);
-      }
-      .instance-list {
-        max-height: 300px;
-        overflow-y: auto;
-        border: 1px solid var(--border);
-        border-radius: var(--radius-sm);
-        padding: var(--space-xs) 0;
-      }
-      .instance-check-row {
-        display: flex;
-        align-items: center;
-        gap: var(--space-sm);
-        padding: var(--space-sm) var(--space-md);
-        font-size: var(--text-base);
-      }
-      .instance-check-row:hover {
-        background: var(--bg-hover);
-      }
-      .instance-check-row input {
-        accent-color: var(--accent);
-      }
-      .instance-check-row label {
-        cursor: pointer;
-        flex: 1;
-      }
-      .save-error {
-        color: var(--danger);
-        font-size: var(--text-base);
-        padding: var(--space-sm) var(--space-md);
-        background: var(--danger-subtle);
-        border-radius: var(--radius-sm);
-      }
+      .instance-search { width: 100%; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-base); color: var(--text); background: var(--card); outline: none; box-sizing: border-box; margin-bottom: var(--space-md); }
+      .instance-search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle); }
+      .instance-list { max-height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-xs) 0; }
+      .instance-check-row { display: flex; align-items: center; gap: var(--space-sm); padding: var(--space-sm) var(--space-md); font-size: var(--text-base); }
+      .instance-check-row:hover { background: var(--bg-hover); }
+      .instance-check-row input { accent-color: var(--accent); }
+      .instance-check-row label { cursor: pointer; flex: 1; }
     `,
   ];
 

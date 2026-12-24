@@ -9,6 +9,7 @@ import '../components/hertzbeat-delivery-receipts.js';
 import '../components/hertzbeat-integration-incidents.js';
 import { readEventId, type EventListStatus } from '../controllers/monitoring-events-api.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
+import { sharedPageTabStyles } from '../../styles/shared-view-styles.ts';
 
 type EventCenterView = "active" | "history" | "aggregate" | "notifications";
 
@@ -56,29 +57,8 @@ export class EventCenterPage extends LitElement {
     super.disconnectedCallback();
   }
 
-  static styles = [sharedBtnStyles, css`
-    :host { display: block; min-width: 0; }
-    .tabs {
-      display: flex;
-      gap: var(--space-xs);
-      margin-bottom: var(--space-xl);
-      overflow-x: auto;
-      border-bottom: 1px solid var(--border);
-    }
-    .tab {
-      flex: 0 0 auto;
-      padding: var(--space-sm) var(--space-lg);
-      border: 0;
-      border-bottom: 2px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      font: inherit;
-      cursor: pointer;
-    }
-    .tab:hover { color: var(--text); }
-    .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  static styles = [sharedBtnStyles, sharedPageTabStyles, css`
     .monitoring-notifications { display: block; margin-bottom: var(--space-lg); }
-    .tab.active { border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600; }
   `];
 
   private syncFromLocation() {

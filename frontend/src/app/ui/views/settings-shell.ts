@@ -204,7 +204,17 @@ export class SettingsShell extends LitElement {
     .settings-main--models llm-config-page { height: auto; }
     .settings-main--models .content-tabs { margin-bottom: 0; }
 
-    .mobile-heading { display: none; }
+    .mobile-heading { display: none; gap: var(--space-xs); }
+    .mobile-heading__path { color: var(--muted); font-size: var(--text-xs); }
+    .mobile-heading__title { overflow-wrap: anywhere; color: var(--text-strong); font-size: var(--text-lg); font-weight: 600; }
+    .settings-select {
+      padding: var(--space-sm) 34px var(--space-sm) var(--space-md);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background-color: var(--input-bg, var(--card));
+      color: var(--text);
+      font: inherit;
+    }
 
     .content-tabs {
       display: flex;
@@ -233,22 +243,12 @@ export class SettingsShell extends LitElement {
     }
 
     @media (min-width: 721px) and (max-width: 1000px) {
-      :host([model-page]) {
-        display: block;
-        margin-inline: calc(var(--space-md) * -1);
-        overflow-y: auto;
-      }
-      :host([model-page]) .settings-nav {
-        border-right: 0;
-        border-bottom: 1px solid var(--border);
-        padding: var(--space-md) var(--space-lg);
-      }
+      :host([model-page]) { display: block; margin-inline: calc(var(--space-md) * -1); overflow-y: auto; }
+      :host([model-page]) .settings-nav { border-right: 0; border-bottom: 1px solid var(--border); padding: var(--space-md) var(--space-lg); }
       :host([model-page]) .desktop-groups { display: none; }
-      :host([model-page]) .mobile-heading { display: grid; gap: var(--space-xs); }
-      :host([model-page]) .mobile-heading__path { color: var(--muted); font-size: var(--text-xs); }
+      :host([model-page]) .mobile-heading { display: grid; }
       :host([model-page]) .mobile-heading__row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); }
-      :host([model-page]) .mobile-heading__title { font-size: var(--text-lg); font-weight: 600; color: var(--text-strong); }
-      :host([model-page]) .settings-select { max-width: 55%; padding: var(--space-sm) 34px var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background-color: var(--input-bg, var(--card)); color: var(--text); font: inherit; }
+      :host([model-page]) .settings-select { max-width: 55%; }
       :host([model-page]) .settings-main { overflow: visible; }
     }
 
@@ -257,59 +257,13 @@ export class SettingsShell extends LitElement {
     }
 
     @media (max-width: 720px) {
-      :host {
-        display: block;
-        height: auto;
-        min-height: 100%;
-        margin: calc(var(--space-lg) * -1) calc(var(--space-md) * -1) -2rem;
-        overflow: visible;
-      }
-
-      .settings-nav {
-        position: sticky;
-        top: 0;
-        z-index: 2;
-        overflow: visible;
-        border-right: 0;
-        border-bottom: 1px solid var(--border);
-        padding: var(--space-md);
-      }
-
+      :host { display: block; height: auto; min-height: 100%; margin: calc(var(--space-lg) * -1) calc(var(--space-md) * -1) -2rem; overflow: visible; }
+      .settings-nav { position: sticky; top: 0; z-index: 2; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); padding: var(--space-md); }
       .desktop-groups { display: none; }
-
-      .mobile-heading { display: grid; gap: var(--space-xs); }
-
-      .mobile-heading__path { color: var(--muted); font-size: var(--text-xs); }
-
-      .mobile-heading__row {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) minmax(8rem, 45%);
-        align-items: center;
-        gap: var(--space-md);
-      }
-
-      .mobile-heading__title {
-        overflow-wrap: anywhere;
-        color: var(--text-strong);
-        font-size: var(--text-lg);
-        font-weight: 600;
-      }
-
-      .settings-select {
-        width: 100%;
-        min-width: 0;
-        padding: var(--space-sm) 34px var(--space-sm) var(--space-md);
-        border: 1px solid var(--border);
-        border-radius: var(--radius-sm);
-        background-color: var(--input-bg, var(--card));
-        color: var(--text);
-        font: inherit;
-      }
-
-      .settings-main {
-        overflow: visible;
-        padding: var(--space-lg) var(--space-md) var(--space-xl);
-      }
+      .mobile-heading { display: grid; }
+      .mobile-heading__row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(8rem, 45%); align-items: center; gap: var(--space-md); }
+      .settings-select { width: 100%; min-width: 0; }
+      .settings-main { overflow: visible; padding: var(--space-lg) var(--space-md) var(--space-xl); }
     }
   `];
 
