@@ -1,44 +1,20 @@
-export function migrateVisibleTabs(tabs: string[]): string[] {
-  return [...new Set(tabs.map(tab => tab === 'attention' ? 'events' : tab === 'operations-actions' ? 'investigations' : tab))];
-}
 import { DEFAULT_ACCENT_COLOR } from "./accent-color.ts";
-const SETTINGS_KEY_PREFIX = "slide.control.settings.v1:";
-export const UI_SETTINGS_STORAGE_KEY = SETTINGS_KEY_PREFIX + "default";
-const LEGACY_SETTINGS_KEY = "slide.control.settings.v1";
-const USERNAME_KEY = "slide.control.username.v1";
-const SESSION_TOKEN_KEY = "slide.control.session_token.v1";
-
-type PersistedUiSettings = Omit<UiSettings, "username" | "sessionKey" | "lastActiveSessionKey"> & {
-  username?: never;
-  sessionKey?: string;
-  lastActiveSessionKey?: string;
-};
-
 import { isSupportedLocale } from "../i18n/index.ts";
 import { getSafeLocalStorage } from "./local-storage.ts";
 import { inferBasePathFromPathname, normalizeBasePath } from "./navigation.ts";
 import { isLegacyMainSessionKey } from "./session-key.ts";
 import { normalizeOptionalString } from "./string-coerce.ts";
 
+export function migrateVisibleTabs(tabs: string[]): string[] {
+  return [...new Set(tabs.map(tab => tab === 'attention' ? 'events' : tab === 'operations-actions' ? 'investigations' : tab))];
+}
+
+export const UI_SETTINGS_STORAGE_KEY = "slide.control.settings.v1:default";
+const LEGACY_SETTINGS_KEY = "slide.control.settings.v1";
+const USERNAME_KEY = "slide.control.username.v1";
+
 export const BORDER_RADIUS_STOPS = [0, 25, 50, 75, 100] as const;
 export type BorderRadiusStop = (typeof BORDER_RADIUS_STOPS)[number];
-
-function snapBorderRadius(value: number): BorderRadiusStop {
-  let best: BorderRadiusStop = BORDER_RADIUS_STOPS[0];
-  let bestDist = Math.abs(value - best);
-  for (const stop of BORDER_RADIUS_STOPS) {
-    const dist = Math.abs(value - stop);
-    if (dist < bestDist) {
-      best = stop;
-      bestDist = dist;
-    }
-  }
-  return best;
-}
-
-function validateDensity(v: unknown): v is 'compact' | 'standard' | 'comfortable' {
-  return v === 'compact' || v === 'standard' || v === 'comfortable';
-}
 
 export type UiSettings = {
   gatewayUrl: string;
@@ -50,325 +26,162 @@ export type UiSettings = {
   chatFocusMode: boolean;
   chatShowThinking: boolean;
   chatShowToolCalls: boolean;
-  splitRatio: number; // Sidebar split ratio (0.4 to 0.7, default 0.6)
-  navCollapsed: boolean; // Collapsible sidebar state
-  navWidth: number; // Sidebar width when expanded (200–400px)
-  navGroupsCollapsed: Record<string, boolean>; // Which nav groups are collapsed
-  borderRadius: number; // Corner roundness (0–100, default 50)
+  splitRatio: number;
+  navCollapsed: boolean;
+  navWidth: number;
+  navGroupsCollapsed: Record<string, boolean>;
+  borderRadius: number;
   locale?: string;
-  // Layer 1 — Visual
   fontDensity: 'compact' | 'standard' | 'comfortable';
   sidebarPosition: 'left' | 'right';
   reduceAnimations: boolean;
   accentColor: string;
-  // Layer 2 — Layout
   defaultTab: string;
   visibleTabs: string[];
-  visibleTabsConfigured?: boolean; // Legacy empty lists mean all; explicit empty lists mean none.
-  // Layer 3 — Data display
+  visibleTabsConfigured?: boolean;
   defaultPageSize: number;
   dateFormat: 'relative' | 'absolute';
   timezone: string;
-  // Layer 4 — Behavior
   autoRefreshEnabled: boolean;
   autoRefreshInterval: number;
   notificationEnabled: boolean;
   notifySeverity: string[];
   defaultModel: string;
-  // Button palette
   btnPalette?: Record<string, string>;
 };
 
-function deriveDefaultGatewayUrl(): { pageUrl: string; effectiveUrl: string } {
+const snapBorderRadius = (value: number): BorderRadiusStop =>
+  BORDER_RADIUS_STOPS.reduce((best, stop) => Math.abs(value - stop) < Math.abs(value - best) ? stop : best, BORDER_RADIUS_STOPS[0]);
+const validateDensity = (v: unknown): v is UiSettings['fontDensity'] => v === 'compact' || v === 'standard' || v === 'comfortable';
+const boolOr = (v: unknown, fb: boolean) => typeof v === 'boolean' ? v : fb;
+const strOr = (v: unknown, fb: string) => typeof v === 'string' ? v : fb;
+const nonEmptyStrOr = (v: unknown, fb: string) => typeof v === 'string' && v ? v : fb;
+const posNumOr = (v: unknown, fb: number) => typeof v === 'number' && v > 0 ? v : fb;
+const objOr = <T extends Record<string, unknown>>(v: unknown, fb: T) => typeof v === 'object' && v !== null ? v as T : fb;
+const normalizePersistedChatSessionKey = (value: unknown) => {
+  const key = normalizeOptionalString(value) ?? "";
+  return isLegacyMainSessionKey(key) ? "" : key;
+};
+
+function deriveDefaultGatewayUrl(): string {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const configured =
-    typeof window !== "undefined" &&
-    normalizeOptionalString(window.__SLIDE_CONTROL_UI_BASE_PATH__);
-  const basePath = configured
-    ? normalizeBasePath(configured)
-    : inferBasePathFromPathname(location.pathname);
-  const pageUrl = `${proto}://${location.host}${basePath}/agent-ws`;
-  return { pageUrl, effectiveUrl: pageUrl };
+  const configured = typeof window !== "undefined" && normalizeOptionalString(window.__SLIDE_CONTROL_UI_BASE_PATH__);
+  const basePath = configured ? normalizeBasePath(configured) : inferBasePathFromPathname(location.pathname);
+  return `${proto}://${location.host}${basePath}/agent-ws`;
 }
 
 function loadUsername(): string {
-  try {
-    const storage = getSafeLocalStorage();
-    if (!storage) {
-      return "";
-    }
-    const username = storage.getItem(USERNAME_KEY);
-    return normalizeOptionalString(username) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-function normalizePersistedChatSessionKey(value: unknown): string {
-  const key = normalizeOptionalString(value) ?? "";
-  return isLegacyMainSessionKey(key) ? "" : key;
+  try { return normalizeOptionalString(getSafeLocalStorage()?.getItem(USERNAME_KEY)) ?? ""; } catch { return ""; }
 }
 
 function persistUsername(username: string) {
   try {
     const storage = getSafeLocalStorage();
-    if (!storage) {
-      return;
-    }
+    if (!storage) return;
     const normalized = normalizeOptionalString(username) ?? "";
-    if (normalized) {
-      storage.setItem(USERNAME_KEY, normalized);
-      return;
-    }
-    storage.removeItem(USERNAME_KEY);
-  } catch {
-    // best-effort
-  }
+    if (normalized) storage.setItem(USERNAME_KEY, normalized);
+    else storage.removeItem(USERNAME_KEY);
+  } catch { /* best-effort */ }
 }
 
-export function loadSessionToken(): string | null {
-  try {
-    const storage = getSafeLocalStorage();
-    if (!storage) {
-      return null;
-    }
-    const token = storage.getItem(SESSION_TOKEN_KEY);
-    return normalizeOptionalString(token) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-export function persistSessionToken(token: string | null) {
-  try {
-    const storage = getSafeLocalStorage();
-    if (!storage) {
-      return;
-    }
-    if (token) {
-      storage.setItem(SESSION_TOKEN_KEY, token);
-      return;
-    }
-    storage.removeItem(SESSION_TOKEN_KEY);
-  } catch {
-    // best-effort
-  }
+function mergeSharedPrefs(raw: Record<string, unknown>, base: UiSettings, strictLocal: boolean): UiSettings {
+  const hasVisibleTabs = Array.isArray(raw.visibleTabs);
+  return {
+    ...base,
+    theme: "light",
+    themeMode: "light",
+    chatFocusMode: boolOr(raw.chatFocusMode, base.chatFocusMode),
+    chatShowThinking: boolOr(raw.chatShowThinking, base.chatShowThinking),
+    chatShowToolCalls: boolOr(raw.chatShowToolCalls, base.chatShowToolCalls),
+    borderRadius: typeof raw.borderRadius === "number"
+      ? (strictLocal ? (raw.borderRadius >= 0 && raw.borderRadius <= 100 ? snapBorderRadius(raw.borderRadius) : base.borderRadius) : raw.borderRadius)
+      : base.borderRadius,
+    locale: strictLocal
+      ? (typeof raw.locale === "string" && isSupportedLocale(raw.locale) ? raw.locale : undefined)
+      : (typeof raw.locale === "string" && raw.locale ? raw.locale : base.locale),
+    fontDensity: validateDensity(raw.fontDensity) ? raw.fontDensity : base.fontDensity,
+    sidebarPosition: raw.sidebarPosition === "left" || raw.sidebarPosition === "right" ? raw.sidebarPosition : base.sidebarPosition,
+    reduceAnimations: boolOr(raw.reduceAnimations, base.reduceAnimations),
+    accentColor: nonEmptyStrOr(raw.accentColor, base.accentColor),
+    defaultTab: strOr(raw.defaultTab, base.defaultTab),
+    visibleTabsConfigured: strictLocal
+      ? raw.visibleTabsConfigured === true
+      : (hasVisibleTabs ? raw.visibleTabsConfigured === true : base.visibleTabsConfigured),
+    visibleTabs: hasVisibleTabs ? migrateVisibleTabs(raw.visibleTabs as string[]) : base.visibleTabs,
+    navWidth: typeof raw.navWidth === "number" && (!strictLocal || (raw.navWidth >= 200 && raw.navWidth <= 400)) ? raw.navWidth : base.navWidth,
+    defaultPageSize: posNumOr(raw.defaultPageSize, base.defaultPageSize),
+    dateFormat: raw.dateFormat === "relative" || raw.dateFormat === "absolute" ? raw.dateFormat : base.dateFormat,
+    timezone: strOr(raw.timezone, base.timezone),
+    autoRefreshEnabled: boolOr(raw.autoRefreshEnabled, base.autoRefreshEnabled),
+    autoRefreshInterval: strictLocal ? posNumOr(raw.autoRefreshInterval, base.autoRefreshInterval) : (typeof raw.autoRefreshInterval === "number" ? raw.autoRefreshInterval : base.autoRefreshInterval),
+    notificationEnabled: boolOr(raw.notificationEnabled, base.notificationEnabled),
+    notifySeverity: Array.isArray(raw.notifySeverity) ? raw.notifySeverity as string[] : base.notifySeverity,
+    defaultModel: strOr(raw.defaultModel, base.defaultModel),
+    btnPalette: typeof raw.btnPalette === "object" && raw.btnPalette !== null ? raw.btnPalette as Record<string, string> : (strictLocal ? undefined : base.btnPalette),
+  };
 }
 
 export function loadSettings(): UiSettings {
-  const { pageUrl: pageDerivedUrl, effectiveUrl: defaultUrl } = deriveDefaultGatewayUrl();
   const storage = getSafeLocalStorage();
-
   const defaults: UiSettings = {
-    gatewayUrl: defaultUrl,
-    username: loadUsername(),
-    // An empty key asks the server to create an actor-owned session on first send.
-    // "main" is not a server-side bootstrap session and would otherwise 404.
-    sessionKey: "",
-    lastActiveSessionKey: "",
-    theme: "light",
-    themeMode: "light",
-    chatFocusMode: false,
-    chatShowThinking: true,
-    chatShowToolCalls: true,
-    splitRatio: 0.6,
-    navCollapsed: false,
-    navWidth: 220,
-    navGroupsCollapsed: {},
-    borderRadius: 50,
-    // Layer 1 — Visual
-    fontDensity: "standard",
-    sidebarPosition: "left",
-    reduceAnimations: false,
-    accentColor: DEFAULT_ACCENT_COLOR,
-    // Layer 2 — Layout
-    defaultTab: "dashboard",
-    visibleTabs: [],
-    // Layer 3 — Data display
-    defaultPageSize: 50,
-    dateFormat: "absolute",
-    timezone: "",
-    // Layer 4 — Behavior
-    autoRefreshEnabled: true,
-    autoRefreshInterval: 30,
-    notificationEnabled: true,
-    notifySeverity: ["critical", "warning"],
-    defaultModel: "",
+    gatewayUrl: deriveDefaultGatewayUrl(), username: loadUsername(), sessionKey: "", lastActiveSessionKey: "",
+    theme: "light", themeMode: "light", chatFocusMode: false, chatShowThinking: true, chatShowToolCalls: true,
+    splitRatio: 0.6, navCollapsed: false, navWidth: 220, navGroupsCollapsed: {}, borderRadius: 50,
+    fontDensity: "standard", sidebarPosition: "left", reduceAnimations: false, accentColor: DEFAULT_ACCENT_COLOR,
+    defaultTab: "dashboard", visibleTabs: [], defaultPageSize: 50, dateFormat: "absolute", timezone: "",
+    autoRefreshEnabled: true, autoRefreshInterval: 30, notificationEnabled: true, notifySeverity: ["critical", "warning"], defaultModel: "",
   };
-
   try {
-    const raw =
-      storage?.getItem(UI_SETTINGS_STORAGE_KEY) ??
-      storage?.getItem(LEGACY_SETTINGS_KEY);
-    if (!raw) {
-      return defaults;
-    }
-    const parsed = JSON.parse(raw) as PersistedUiSettings;
+    const raw = storage?.getItem(UI_SETTINGS_STORAGE_KEY) ?? storage?.getItem(LEGACY_SETTINGS_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
+      ...mergeSharedPrefs(parsed, defaults, true),
       gatewayUrl: defaults.gatewayUrl,
-      // Username is persisted in localStorage for convenience
       username: loadUsername(),
       sessionKey: normalizePersistedChatSessionKey(parsed.sessionKey),
       lastActiveSessionKey: normalizePersistedChatSessionKey(parsed.lastActiveSessionKey),
-      theme: "light",
-      themeMode: "light",
-      chatFocusMode:
-        typeof parsed.chatFocusMode === "boolean" ? parsed.chatFocusMode : defaults.chatFocusMode,
-      chatShowThinking:
-        typeof parsed.chatShowThinking === "boolean"
-          ? parsed.chatShowThinking
-          : defaults.chatShowThinking,
-      chatShowToolCalls:
-        typeof parsed.chatShowToolCalls === "boolean"
-          ? parsed.chatShowToolCalls
-          : defaults.chatShowToolCalls,
-      splitRatio:
-        typeof parsed.splitRatio === "number" &&
-        parsed.splitRatio >= 0.4 &&
-        parsed.splitRatio <= 0.7
-          ? parsed.splitRatio
-          : defaults.splitRatio,
-      navCollapsed:
-        typeof parsed.navCollapsed === "boolean" ? parsed.navCollapsed : defaults.navCollapsed,
-      navWidth:
-        typeof parsed.navWidth === "number" && parsed.navWidth >= 200 && parsed.navWidth <= 400
-          ? parsed.navWidth
-          : defaults.navWidth,
-      navGroupsCollapsed:
-        typeof parsed.navGroupsCollapsed === "object" && parsed.navGroupsCollapsed !== null
-          ? parsed.navGroupsCollapsed
-          : defaults.navGroupsCollapsed,
-      borderRadius:
-        typeof parsed.borderRadius === "number" &&
-        parsed.borderRadius >= 0 &&
-        parsed.borderRadius <= 100
-          ? snapBorderRadius(parsed.borderRadius)
-          : defaults.borderRadius,
-      locale: isSupportedLocale(parsed.locale) ? parsed.locale : undefined,
-      // Layer 1 — Visual
-      fontDensity: validateDensity((parsed as any).fontDensity) ? (parsed as any).fontDensity : defaults.fontDensity,
-      sidebarPosition: ((parsed as any).sidebarPosition === "left" || (parsed as any).sidebarPosition === "right") ? (parsed as any).sidebarPosition : defaults.sidebarPosition,
-      reduceAnimations: typeof (parsed as any).reduceAnimations === "boolean" ? (parsed as any).reduceAnimations : defaults.reduceAnimations,
-      accentColor: typeof (parsed as any).accentColor === "string" && (parsed as any).accentColor ? (parsed as any).accentColor : defaults.accentColor,
-      // Layer 2 — Layout
-      defaultTab: typeof (parsed as any).defaultTab === "string" ? (parsed as any).defaultTab : defaults.defaultTab,
-      visibleTabsConfigured: (parsed as any).visibleTabsConfigured === true,
-      visibleTabs: Array.isArray((parsed as any).visibleTabs) ? migrateVisibleTabs((parsed as any).visibleTabs) : defaults.visibleTabs,
-      // Layer 3 — Data display
-      defaultPageSize: typeof (parsed as any).defaultPageSize === "number" && (parsed as any).defaultPageSize > 0 ? (parsed as any).defaultPageSize : defaults.defaultPageSize,
-      dateFormat: ((parsed as any).dateFormat === "relative" || (parsed as any).dateFormat === "absolute") ? (parsed as any).dateFormat : defaults.dateFormat,
-      timezone: typeof (parsed as any).timezone === "string" ? (parsed as any).timezone : defaults.timezone,
-      // Layer 4 — Behavior
-      autoRefreshEnabled: typeof (parsed as any).autoRefreshEnabled === "boolean" ? (parsed as any).autoRefreshEnabled : defaults.autoRefreshEnabled,
-      autoRefreshInterval: typeof (parsed as any).autoRefreshInterval === "number" && (parsed as any).autoRefreshInterval > 0 ? (parsed as any).autoRefreshInterval : defaults.autoRefreshInterval,
-      notificationEnabled: typeof (parsed as any).notificationEnabled === "boolean" ? (parsed as any).notificationEnabled : defaults.notificationEnabled,
-      notifySeverity: Array.isArray((parsed as any).notifySeverity) ? (parsed as any).notifySeverity : defaults.notifySeverity,
-      defaultModel: typeof (parsed as any).defaultModel === "string" ? (parsed as any).defaultModel : defaults.defaultModel,
-      btnPalette:
-        typeof parsed.btnPalette === "object" && parsed.btnPalette !== null
-          ? parsed.btnPalette
-          : undefined,
+      splitRatio: typeof parsed.splitRatio === "number" && parsed.splitRatio >= 0.4 && parsed.splitRatio <= 0.7 ? parsed.splitRatio : defaults.splitRatio,
+      navCollapsed: boolOr(parsed.navCollapsed, defaults.navCollapsed),
+      navGroupsCollapsed: objOr(parsed.navGroupsCollapsed, defaults.navGroupsCollapsed),
     };
-  } catch {
-    return defaults;
-  }
+  } catch { return defaults; }
+}
+
+const SERVER_PREF_KEYS = [
+  "theme", "themeMode", "chatFocusMode", "chatShowThinking", "chatShowToolCalls", "borderRadius",
+  "fontDensity", "sidebarPosition", "reduceAnimations", "accentColor", "defaultTab", "visibleTabs",
+  "navWidth", "defaultPageSize", "dateFormat", "timezone", "autoRefreshEnabled", "autoRefreshInterval",
+  "notificationEnabled", "notifySeverity", "defaultModel",
+] as const;
+
+function buildServerPrefsPayload(s: UiSettings): Record<string, unknown> {
+  const out: Record<string, unknown> = { locale: s.locale ?? "", visibleTabsConfigured: s.visibleTabsConfigured === true };
+  for (const k of SERVER_PREF_KEYS) out[k] = s[k];
+  if (s.btnPalette) out.btnPalette = s.btnPalette;
+  return out;
 }
 
 export function saveSettings(next: UiSettings) {
-  persistSettings(next);
-}
-
-function persistSettings(next: UiSettings) {
   persistUsername(next.username);
   const storage = getSafeLocalStorage();
-  const persisted: PersistedUiSettings = {
-    gatewayUrl: next.gatewayUrl,
-    theme: next.theme,
-    themeMode: next.themeMode,
-    chatFocusMode: next.chatFocusMode,
-    chatShowThinking: next.chatShowThinking,
-    chatShowToolCalls: next.chatShowToolCalls,
-    splitRatio: next.splitRatio,
-    navCollapsed: next.navCollapsed,
-    navWidth: next.navWidth,
-    navGroupsCollapsed: next.navGroupsCollapsed,
-    borderRadius: next.borderRadius,
-    sessionKey: next.sessionKey,
-    lastActiveSessionKey: next.lastActiveSessionKey,
-    ...(next.locale ? { locale: next.locale } : {}),
-    // Layer 1
-    fontDensity: next.fontDensity,
-    sidebarPosition: next.sidebarPosition,
-    reduceAnimations: next.reduceAnimations,
-    accentColor: next.accentColor,
-    // Layer 2
-    defaultTab: next.defaultTab,
-    visibleTabs: next.visibleTabs,
-    visibleTabsConfigured: next.visibleTabsConfigured === true,
-    // Layer 3
-    defaultPageSize: next.defaultPageSize,
-    dateFormat: next.dateFormat,
-    timezone: next.timezone,
-    // Layer 4
-    autoRefreshEnabled: next.autoRefreshEnabled,
-    autoRefreshInterval: next.autoRefreshInterval,
-    notificationEnabled: next.notificationEnabled,
-    notifySeverity: next.notifySeverity,
-    defaultModel: next.defaultModel,
-    ...(next.btnPalette ? { btnPalette: next.btnPalette } : {}),
-  };
+  const { username: _u, ...rest } = next;
+  const persisted = { ...rest, visibleTabsConfigured: next.visibleTabsConfigured === true };
+  if (!next.locale) delete persisted.locale;
+  if (!next.btnPalette) delete persisted.btnPalette;
   const serialized = JSON.stringify(persisted);
   try {
     storage?.setItem(UI_SETTINGS_STORAGE_KEY, serialized);
     storage?.setItem(LEGACY_SETTINGS_KEY, serialized);
-  } catch {
-    // best-effort — quota exceeded or security restrictions should not
-    // prevent in-memory settings and visual updates from being applied
-  }
-  // Fire-and-forget server sync
-  syncPreferencesToServer(next);
-}
-
-// ——— Server sync ———
-
-function buildServerPrefsPayload(settings: UiSettings): Record<string, unknown> {
-  return {
-    theme: settings.theme,
-    themeMode: settings.themeMode,
-    chatFocusMode: settings.chatFocusMode,
-    chatShowThinking: settings.chatShowThinking,
-    chatShowToolCalls: settings.chatShowToolCalls,
-    borderRadius: settings.borderRadius,
-    locale: settings.locale ?? "",
-    fontDensity: settings.fontDensity,
-    sidebarPosition: settings.sidebarPosition,
-    reduceAnimations: settings.reduceAnimations,
-    accentColor: settings.accentColor,
-    defaultTab: settings.defaultTab,
-    visibleTabs: settings.visibleTabs,
-    visibleTabsConfigured: settings.visibleTabsConfigured === true,
-    navWidth: settings.navWidth,
-    defaultPageSize: settings.defaultPageSize,
-    dateFormat: settings.dateFormat,
-    timezone: settings.timezone,
-    autoRefreshEnabled: settings.autoRefreshEnabled,
-    autoRefreshInterval: settings.autoRefreshInterval,
-    notificationEnabled: settings.notificationEnabled,
-    notifySeverity: settings.notifySeverity,
-    defaultModel: settings.defaultModel,
-    ...(settings.btnPalette ? { btnPalette: settings.btnPalette } : {}),
-  };
+  } catch { /* best-effort */ }
+  void syncPreferencesToServer(next);
 }
 
 async function syncPreferencesToServer(settings: UiSettings) {
   try {
-    const payload = buildServerPrefsPayload(settings);
-    // Dynamic import to avoid circular dependency
     const { preferencesAPI } = await import('../../api/preferences.ts');
-    await preferencesAPI.savePreferences(payload);
-  } catch {
-    // Silent fail — local storage is authoritative for immediate use
-  }
+    await preferencesAPI.savePreferences(buildServerPrefsPayload(settings));
+  } catch { /* local storage is authoritative for immediate use */ }
 }
 
 export async function syncPreferencesFromServer(currentSettings: UiSettings): Promise<UiSettings> {
@@ -376,44 +189,9 @@ export async function syncPreferencesFromServer(currentSettings: UiSettings): Pr
     const { preferencesAPI } = await import('../../api/preferences.ts');
     const data = await preferencesAPI.getPreferences();
     if (data?.preferences && typeof data.preferences === 'object') {
-      const server = data.preferences as Record<string, unknown>;
-      // Merge: server prefs override local defaults, but only for recognized keys
-      return {
-        ...currentSettings,
-        theme: 'light',
-        themeMode: 'light',
-        chatFocusMode: typeof server.chatFocusMode === 'boolean' ? server.chatFocusMode : currentSettings.chatFocusMode,
-        chatShowThinking: typeof server.chatShowThinking === 'boolean' ? server.chatShowThinking : currentSettings.chatShowThinking,
-        chatShowToolCalls: typeof server.chatShowToolCalls === 'boolean' ? server.chatShowToolCalls : currentSettings.chatShowToolCalls,
-        borderRadius: typeof server.borderRadius === 'number' ? server.borderRadius : currentSettings.borderRadius,
-        locale: typeof server.locale === 'string' && server.locale ? server.locale : currentSettings.locale,
-        fontDensity: validateDensity(server.fontDensity) ? server.fontDensity : currentSettings.fontDensity,
-        sidebarPosition: (server.sidebarPosition === 'left' || server.sidebarPosition === 'right') ? server.sidebarPosition : currentSettings.sidebarPosition,
-        reduceAnimations: typeof server.reduceAnimations === 'boolean' ? server.reduceAnimations : currentSettings.reduceAnimations,
-        accentColor: typeof server.accentColor === 'string' && server.accentColor ? server.accentColor : currentSettings.accentColor,
-        defaultTab: typeof server.defaultTab === 'string' ? server.defaultTab : currentSettings.defaultTab,
-        visibleTabsConfigured: Array.isArray(server.visibleTabs) ? server.visibleTabsConfigured === true : currentSettings.visibleTabsConfigured,
-        visibleTabs: Array.isArray(server.visibleTabs) ? migrateVisibleTabs(server.visibleTabs as string[]) : currentSettings.visibleTabs,
-        navWidth: typeof server.navWidth === 'number' ? server.navWidth : currentSettings.navWidth,
-        defaultPageSize: typeof server.defaultPageSize === 'number' && server.defaultPageSize > 0 ? server.defaultPageSize : currentSettings.defaultPageSize,
-        dateFormat: (server.dateFormat === 'relative' || server.dateFormat === 'absolute') ? server.dateFormat : currentSettings.dateFormat,
-        timezone: typeof server.timezone === 'string' ? server.timezone : currentSettings.timezone,
-        autoRefreshEnabled: typeof server.autoRefreshEnabled === 'boolean' ? server.autoRefreshEnabled : currentSettings.autoRefreshEnabled,
-        autoRefreshInterval: typeof server.autoRefreshInterval === 'number' ? server.autoRefreshInterval : currentSettings.autoRefreshInterval,
-        notificationEnabled: typeof server.notificationEnabled === 'boolean' ? server.notificationEnabled : currentSettings.notificationEnabled,
-        notifySeverity: Array.isArray(server.notifySeverity) ? server.notifySeverity as string[] : currentSettings.notifySeverity,
-        defaultModel: typeof server.defaultModel === 'string' ? server.defaultModel : currentSettings.defaultModel,
-        btnPalette:
-          typeof server.btnPalette === 'object' && server.btnPalette !== null
-            ? server.btnPalette as Record<string, string>
-            : currentSettings.btnPalette,
-      };
+      return mergeSharedPrefs(data.preferences as Record<string, unknown>, currentSettings, false);
     }
-    // Server has no preferences yet — upload current local settings (migration)
-    syncPreferencesToServer(currentSettings);
+    void syncPreferencesToServer(currentSettings);
     return currentSettings;
-  } catch {
-    // Silent fail — server unreachable, keep local settings
-    return currentSettings;
-  }
+  } catch { return currentSettings; }
 }
