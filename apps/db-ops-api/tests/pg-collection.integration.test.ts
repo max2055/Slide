@@ -17,9 +17,7 @@ vi.mock('../src/security/database-target-policy.js', async (importOriginal) => {
 import { dbConnection, decryptData } from '../src/db-connection.js';
 import { databaseService } from '../src/database-service.js';
 import { instanceDatabaseService } from '../src/instance-database-service.js';
-import { schemaDatabaseService } from '../src/schema-database-service.js';
 import { indexDatabaseService } from '../src/index-database-service.js';
-import { schemaService } from '../src/schema-service.js';
 import { indexService } from '../src/index-service.js';
 
 describe.skipIf(process.env.W03_PG_INTEGRATION !== '1')('isolated password-authenticated PG collection', () => {
@@ -55,12 +53,14 @@ describe.skipIf(process.env.W03_PG_INTEGRATION !== '1')('isolated password-authe
   }
 
   async function assertCollected(): Promise<void> {
-    expect(await schemaService.collectSchema(instanceId)).toMatchObject({ tables: 2, columns: 4 });
-    expect(await indexService.collectIndexes(instanceId)).toMatchObject({ tables: 2, indexes: 4 });
-    const schema = await schemaDatabaseService.getLatestSnapshot(instanceId);
-    expect(schema.map(r => r.table_name)).toEqual(expect.arrayContaining([
-      'w03_primary.public.widgets', 'w03_secondary.public.widgets',
+    const schemaObjects = await databaseService.getSchemaObjects(instanceId);
+    expect(schemaObjects).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        schema: 'public',
+        tables: expect.arrayContaining([expect.objectContaining({ name: 'widgets' })]),
+      }),
     ]));
+    expect(await indexService.collectIndexes(instanceId)).toMatchObject({ tables: 2, indexes: 4 });
     const indexes = await indexDatabaseService.getIndexesByInstance(instanceId);
     expect(indexes.map(r => r.index_name)).toEqual(expect.arrayContaining(['widgets_pkey', 'widgets_name_idx']));
     expect(await readerSessions()).toBe(1); // Only the managed base connection remains.
@@ -99,20 +99,17 @@ describe.skipIf(process.env.W03_PG_INTEGRATION !== '1')('isolated password-authe
     expect((await instanceDatabaseService.getInstanceById(instanceId))!.password_encrypted).toBe(legacy);
   });
 
-  for (const phase of ['discovery', 'schema tables', 'schema columns', 'indexes']) {
+  for (const phase of ['discovery', 'indexes']) {
     it(`releases temporary sessions after a real server query error in ${phase}`, async () => {
       const originalQuery = Client.prototype.query;
       const spy = vi.spyOn(Client.prototype, 'query').mockImplementation(function (this: Client, sql: any, ...args: any[]) {
         const text = typeof sql === 'string' ? sql : sql?.text;
         const matches = phase === 'discovery' ? text?.includes('FROM pg_database')
-          : phase === 'schema tables' ? text?.includes('FROM pg_class c')
-          : phase === 'schema columns' ? text?.includes('FROM pg_attribute a')
           : text?.includes('FROM pg_index ix');
         return (originalQuery as any).call(this, matches ? 'SELECT 1 / 0' : sql, ...args);
       } as any);
       try {
-        const collect = phase === 'indexes' ? indexService.collectIndexes.bind(indexService) : schemaService.collectSchema.bind(schemaService);
-        expect(await collect(instanceId)).toEqual({ error: expect.stringContaining('division by zero') });
+        expect(await indexService.collectIndexes(instanceId)).toEqual({ error: expect.stringContaining('division by zero') });
       } finally {
         spy.mockRestore();
       }

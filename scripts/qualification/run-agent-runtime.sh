@@ -36,7 +36,7 @@ if [[ "$mode" == mysql && "$runtime_only" != 1 ]]; then
     pnpm --filter slide-api exec vitest run \
       src/investigations/observation.mysql.test.ts src/investigations/stream.test.ts \
       src/investigations/evidence-store.test.ts src/investigations/result-schema.test.ts \
-      src/analysis/analysis-evidence-binding.test.ts src/investigations/routes.test.ts \
+      src/investigations/routes.test.ts \
       src/adapter/__tests__/investigation-canonical.mysql.test.ts \
       src/investigations/execution-recovery.mysql.test.ts 2>&1 | tee -a "$log"
 fi

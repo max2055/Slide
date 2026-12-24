@@ -111,7 +111,7 @@ const remediationLabels: Record<PolicyBlocker['remediation'], string> = {
   analysis_settings: '前往自动分析设置', budget_settings: '前往有效预算', user_permissions: '前往用户与权限',
   deployment_environment: '需由运维调整部署环境', alert_engine: '前往 HertzBeat 事件中心检查告警', none: '' };
 const remediationPaths: Partial<Record<PolicyBlocker['remediation'], string>> = {
-  analysis_settings: '/settings/monitoring/analysis?view=automatic',
+  analysis_settings: '/settings/ai/policies',
   budget_settings: '/settings/ai/budget',
   user_permissions: '/settings/access/users?view=accounts',
   alert_engine: '/events',

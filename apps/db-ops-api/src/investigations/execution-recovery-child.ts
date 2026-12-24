@@ -141,12 +141,11 @@ if (process.env.T04_CHILD_LENGTH) {
   const { registerInvestigationRoutes } = await import('./routes.js');
   const { createVerifyToken } = await import('../auth-middleware.js');
   const { InvestigationSessionBridge } = await import('./session-bridge.js');
-  const { LegacyAnalysisBridge } = await import('./legacy-analysis-bridge.js');
   const contexts = new ActorContextService(() => pool as never);
   const bridge = new InvestigationSessionBridge(() => pool, new InvestigationAuthorization(contexts));
   app = Fastify();
   await registerInvestigationRoutes(app, createVerifyToken(process.env.JWT_SECRET_KEY!, contexts), bridge,
-    bridge.observationServices(), new LegacyAnalysisBridge(() => pool, undefined, bridge));
+    bridge.observationServices());
   address = await app.listen({ host: '127.0.0.1', port: 0 });
 }
 try {

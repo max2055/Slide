@@ -45,13 +45,12 @@ async function startWorkers(pool: Pick<Pool, 'execute'>) {
     resumeAgentEngine: vi.fn(), stopWorkersPromise: undefined, stopWorkflow: undefined, cronManager: undefined, engine: undefined,
     initializeLeaderConnections: vi.fn(), startSessionCleanup: vi.fn(), startWorkflowJobCleanup: vi.fn(),
     startup: { signal: new AbortController().signal, assertOwned: vi.fn(async () => {}), step: async (operation: () => Promise<unknown>) => operation() },
-    process: { env: { PROMPT_HOT_RELOAD: 'false' } }, promptManager: { startWatch: vi.fn() },
+    process: { env: {} },
     getAgentEngine: vi.fn(async () => service),
     startMetricRetention: vi.fn(), registerWorkflowHandlers: vi.fn(), registerCronRunHandler: vi.fn(), createCronToolRegistry: vi.fn(),
     createBootstrapLLMProvider: vi.fn(),
     createReportScheduleJob: vi.fn(), createReportNotificationJob: vi.fn(),
     workflowWorkerId: 'metric-quality-test',
-    analysisDispatchStore: { assertSchema: vi.fn(), recoverLegacy: vi.fn(), recover: vi.fn() },
     // initializeApi owns System composition; this isolated worker-start harness
     // supplies the same disabled dependency without installing producers.
     apiInitialized: true, systemComposition: { enabled: false, toolsForInvestigation: vi.fn() },
@@ -64,8 +63,7 @@ async function startWorkers(pool: Pick<Pool, 'execute'>) {
     hertzBeatConfigService: { loadStored: vi.fn(async () => null) },
     resolveHertzBeatEventOptions: vi.fn(async () => undefined),
     hertzBeatRuntime: { onChange: vi.fn(() => () => {}), inspectConfigState: vi.fn(async () => 'disabled') },
-    registerAnalysisDispatchHandler: vi.fn(), registerAnalysisRecoveryHandler: vi.fn(),
-    authorizeAnalysisRequest: vi.fn(), analysisConfigurationVersion: vi.fn(), createAnalysisRecoveryJob: vi.fn(),
+    createAnalysisRecoveryJob: vi.fn(),
     workflowConcurrency: () => 3,
     setInterval: vi.fn(), clearInterval: vi.fn(),
   };
@@ -90,7 +88,7 @@ describe('metric quality at worker startup', () => {
     expect(context.startWorkflowJobCleanup).toHaveBeenCalledOnce();
     expect(service.syncRulesFromRegistry).not.toHaveBeenCalled();
     expect(service.startEvaluationLoop).not.toHaveBeenCalled();
-    expect(context.createAnalysisRecoveryJob).toHaveBeenCalled();
+    expect(context.createAnalysisRecoveryJob).not.toHaveBeenCalled();
     expect(context.startMetricRetention).not.toHaveBeenCalled();
   });
 

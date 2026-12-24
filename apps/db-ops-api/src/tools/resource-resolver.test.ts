@@ -116,13 +116,8 @@ describe('Agent tool resource resolver', () => {
   });
 });
 
-// GitHub #623 / OCR-1364 / #1186: all evidence tools must carry a concrete policy subject.
+// GitHub #623 / OCR-1364 / #1186: cross-resource monitor sync tools must carry a concrete policy subject.
 describe.each([
-  'get_evidence_bundle',
-  'get_evidence_item',
-  'evaluate_evidence',
-  'record_evidence_decision',
-  'verify_operation_recovery',
   'slide_sync_monitor',
   'slide_rebuild_monitor',
 ])('%s resource scope', (toolName) => {

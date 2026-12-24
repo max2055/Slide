@@ -4,7 +4,6 @@ import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import "./app-card.js";
 import "./app-empty-state.js";
 import "./app-notice.js";
-import { eventDetailUrl } from "../controllers/event-investigation-api.js";
 import { hertzBeatEventUrl, hertzBeatSyncNotice, initialEventCursor, readEventFeed } from "../controllers/monitoring-events-api.js";
 import { resourceDetailUrl } from "./resource-investigation-links.js";
 import { readResourceContext } from "./resource-scope-context.js";
@@ -141,7 +140,7 @@ export class ResourceEventContext extends LitElement {
                           ${e.description ? html` · ${e.description}` : nothing}
                         </p>
                         <p>
-                          <a class="btn" href=${e.hertzbeat ? hertzBeatEventUrl(e.hertzbeat, undefined, origin) : eventDetailUrl(e.id, origin)}>查看事件详情 ↗</a>
+                          <a class="btn" href=${hertzBeatEventUrl(e.hertzbeat, undefined, origin)}>查看事件详情 ↗</a>
                         </p>
                       </details>`,
                   )}`

@@ -11,7 +11,7 @@ const scenarios = {
   stability: ['backup-restore', 'stability', 'metric-retention'],
   scenarios: ['auth-boundary', 'investigation-bridges', 'v23-source'],
 };
-const fullApiOwns = ['analysis-recovery', 'instance-removal', 'alert-event-transitions'];
+const fullApiOwns = ['instance-removal', 'alert-event-transitions'];
 
 function fixture(work) {
   const directory = mkdtempSync(join(tmpdir(), 'slide-recovery-groups-'));

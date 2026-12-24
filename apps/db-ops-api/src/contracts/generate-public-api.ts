@@ -11,9 +11,7 @@ import { InvestigationSchemas } from '../investigations/contracts.js';
 import { InvestigationObservationSchemas } from '../investigations/observation-contracts.js';
 import { InvestigationProfileSchemas } from '../investigations/profile-contracts.js';
 import { InvestigationGovernanceSchemas } from '../investigations/governance-contracts.js';
-import { InvestigationBridgeSchemas } from '../investigations/bridge-contracts.js';
 import { SystemHttpSchemas } from '../investigations/system-http-contracts.js';
-import { EventInvestigationResponse, EventInvestigationsResponse, MAX_EVENT_INVESTIGATION_IDS } from './event-investigation.js';
 import {
   HertzBeatCapabilities,
   HertzBeatMetricProfile,
@@ -235,21 +233,6 @@ export function buildOpenApiDocument() {
       } },
       ...Object.fromEntries(['scope','retest'].map(kind=>[`/api/investigations/{id}/${kind}`,{post:{operationId:kind==='scope'?'confirmInvestigationScope':'retestInvestigationWithoutAction',security:[{bearerAuth:[]}],parameters:[investigationId(),{name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',minLength:1,maxLength:255}}],description:'Explicit human confirmation, current operator/all-scope authorization, immutable version and idempotent receipt. No model/action/collector/event-state writes.',requestBody:{required:true,content:{'application/json':{schema:refSchema(kind==='scope'?InvestigationWorkflowSchemas.InvestigationScopeCommand:InvestigationWorkflowSchemas.InvestigationRetestCommand)}}},responses:{'200':{description:'Immutable authorized receipt'},'400':{description:'Invalid input'},'404':{description:'Scope not visible'},'409':{description:'Version/active execution or changed source'},'503':{description:'Acceptance unknown; reconcile original key'}}}}])),
       '/api/investigations/{id}/workflow':{get:{operationId:'readInvestigationWorkflow',security:[{bearerAuth:[]}],parameters:[investigationId(),{name:'before',in:'query',schema:{type:'integer',minimum:1}}],responses:{'200':{description:'Authorized current relation suggestions and original scope/retest receipts; 20 per page'},'404':{description:'Scope withdrawn'}}}},
-      '/api/alerts/{id}/investigation': { post: {
-        operationId: 'openAlertInvestigation', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
-        description: 'Database pilot: source-scoped single execution owner, live ai:manage and resource authority. Empty body only. A new investigation survives flag rollback; existing legacy pending/running/unknown is not adopted. Server alerts retain legacy RCA. Source linking grants viewer only when the caller has the complete live scope. Private/no-store.',
-        responses: { '202': { description: 'Accepted or linked investigation', content: { 'application/json': { schema: refSchema(InvestigationBridgeSchemas.AlertInvestigationResponse) } } },
-          '200': { description: 'Legacy analysis response (numeric id)' }, '400': { description: 'Invalid input' }, '401': { description: 'JWT required' },
-          '403': { description: 'AI management permission required' }, '404': { description: 'Source not visible' }, '409': { description: 'Legacy result unknown; no replay' },
-          '422': { description: 'Source excluded or suppressed' }, '503': { description: 'Acceptance unavailable; never fallback to another owner' } },
-      } },
-      '/api/ai/analysis/{id}/investigation': { post: {
-        operationId: 'linkLegacyAnalysis', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
-        description: 'Explicit lazy readonly legacy link (INVESTIGATION_LEGACY_BRIDGE_ENABLED). Requires live ai:view/chat/resource authority and original principal for manual results. Unique per Analysis; does not enqueue, replay or invent a Run/result version. Archived view cannot be reopened or appended. Unknown stays unknown. Empty body only; private/no-store.',
-        responses: { '200': { description: 'Unique archived historical link', content: { 'application/json': { schema: refSchema(InvestigationBridgeSchemas.LegacyAnalysisLink) } } },
-          '400': { description: 'Invalid input' }, '401': { description: 'JWT required' }, '404': { description: 'Source or original actor not visible' },
-          '409': { description: 'Historical analysis is still active' }, '503': { description: 'Bridge disabled or store unavailable' } },
-      } },
       ...Object.fromEntries(['policies', 'budget', 'usage'].map(kind => {
         const name = kind === 'policies' ? 'InvestigationPoliciesResponse' : kind === 'budget' ? 'InvestigationBudgetResponse' : 'InvestigationUsageResponse';
         return [`/api/investigation-${kind}`, { get: {
@@ -400,10 +383,6 @@ export function buildOpenApiDocument() {
           '503': { description: 'Cleanup runtime, durable intent store, or instance removal unavailable', content: { 'application/json': { schema: refSchema(PublicApiSchemas.ErrorResponse) } } },
         },
       } },
-      '/api/ai/analysis/{id}/evidence': { get: { operationId: 'getAnalysisEvidenceSnapshot', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
-        description: 'Returns the frozen, redacted snapshot used by this analysis, never live metrics. Requires ai:view, the original actor, unchanged current permission scope and current subject access. Snapshot retention follows the analysis record; no automatic TTL purge or historical backfill.',
-        responses: { '200': { description: 'Frozen evidence snapshot', content: { 'application/json': { schema: refSchema(PublicApiSchemas.AnalysisEvidenceSnapshot) } } }, '404': { description: 'Snapshot absent, legacy, or outside the current authorization scope' } },
-      } },
       '/api/health/ready': { get: { operationId: 'getInfrastructureReadiness', security: [],
         description: 'D1 infrastructure probe. Ready only after this instance owns the worker lease, completes initialization, and can access the control database and dispatch schema. A standby never auto-promotes. Detailed /api/health/readiness still requires JWT and config:view.',
         responses: {
@@ -461,45 +440,6 @@ export function buildOpenApiDocument() {
         },
       },
       '/api/health': { get: { operationId: 'getHealth', responses: { '200': { description: 'Service health', content: { 'application/json': { schema: refSchema(PublicApiSchemas.HealthResponse) } } } } } },
-      '/api/alerts/events/{id}/investigation': { get: {
-        operationId: 'getEventInvestigation', security: [{ bearerAuth: [] }], parameters: [pathId('id')],
-        description: 'Exact event lookup. Requires live alert:view and event scope. A linked investigation is included only with current chat, investigation, and result-evidence access. Private/no-store.',
-        responses: { '200': { description: 'Newest readable linked investigation, or null', content: { 'application/json': { schema: refSchema(EventInvestigationResponse) } } },
-          '400': { description: 'Invalid event ID' }, '401': { description: 'Authentication required' },
-          '403': { description: 'Permission denied or withdrawn' }, '404': { description: 'Event absent or inaccessible' },
-          '503': { description: 'Projection unavailable' } },
-      } },
-      '/api/alerts/events/investigations': { get: {
-        operationId: 'listEventInvestigations', security: [{ bearerAuth: [] }], parameters: [{
-          name: 'ids', in: 'query', required: true, style: 'form', explode: false,
-          schema: { type: 'array', minItems: 1, maxItems: MAX_EVENT_INVESTIGATION_IDS, uniqueItems: true,
-            items: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } },
-        }],
-        description: 'Comma-separated exact event IDs. Returns accessible events in request order, with the same per-event investigation projection as the single read. Private/no-store.',
-        responses: { '200': { description: 'Authorized event projections', content: { 'application/json': { schema: refSchema(EventInvestigationsResponse) } } },
-          '400': { description: 'Invalid event ID list' }, '401': { description: 'Authentication required' },
-          '403': { description: 'Permission denied or withdrawn' }, '503': { description: 'Projection unavailable' } },
-      } },
-      ...Object.fromEntries([
-        ['investigate', 'startEventInvestigation', undefined, 'Legacy Slide alert event investigation transition (retired).'],
-        ['resolve', 'resolveEvent', PublicApiSchemas.EventResolveRequest, 'Legacy Slide alert event resolve transition (retired).'],
-        ['verify-recovery', 'confirmEventRecovery', PublicApiSchemas.EventRecoveryConfirmationRequest, 'Legacy Slide manual recovery confirmation (retired).'],
-        ['close', 'closeEvent', undefined, 'Legacy Slide alert event close confirmation (retired).'],
-      ].map(([action, operationId, schema, description]) => [`/api/alerts/events/{id}/${action}`, { post: {
-        operationId, deprecated: true, security: [{ bearerAuth: [] }], parameters: [pathId('id')],
-        description: `${description} Archived Slide alert events are read-only after HertzBeat monitoring cutover. Checks alert:manage and current event read-write access, then returns 409 SLIDE_MONITORING_CUTOVER without mutating archived records. Private/no-store.`,
-        ...(schema ? { requestBody: { required: false, content: { 'application/json': { schema: refSchema(schema as TSchema) } } } } : {}),
-        responses: {
-          '401': { description: 'Authentication required' },
-          '403': { description: 'Permission denied' },
-          '404': { description: 'Archived event absent or inaccessible' },
-          '409': {
-            description: 'Retired after HertzBeat monitoring cutover (SLIDE_MONITORING_CUTOVER); archived Slide events are read-only.',
-            content: { 'application/json': { schema: { type: 'object', additionalProperties: false, properties: { error: { type: 'string', const: 'SLIDE_MONITORING_CUTOVER' } }, required: ['error'] } } },
-          },
-          '500': { description: 'Unexpected route failure' },
-        },
-      } }])),
       ...Object.fromEntries([
         ['/api/llm/test', 'testLLMConnection', PublicApiSchemas.LLMConnectionTestRequest],
         ['/api/llm/models', 'discoverLLMModels', PublicApiSchemas.LLMModelDiscoveryRequest],
@@ -537,9 +477,6 @@ export function buildOpenApiDocument() {
       },
       '/api/resources/{type}/{id}/diagnose': {
         post: { operationId: 'diagnoseResource', security: [{ bearerAuth: [] }], parameters: [pathId('id'), { name: 'type', in: 'path', required: true, schema: { type: 'string', enum: ['instance', 'server', 'network_device'] } }], responses: { '200': { description: 'Bounded cross-resource evidence pack', content: { 'application/json': { schema: { type: 'object' } } } } } },
-      },
-      '/api/resources/{type}/{id}/diagnose-agent': {
-        post: { operationId: 'diagnoseResourceWithAgent', deprecated: true, security: [{ bearerAuth: [] }], parameters: [pathId('id'), { name: 'type', in: 'path', required: true, schema: { type: 'string', enum: ['instance', 'server', 'network_device'] } }], responses: { '410': { description: 'Legacy ai_analysis write entrypoint retired; start formal read-only investigations via /api/investigations', content: { 'application/json': { schema: refSchema(PublicApiSchemas.ErrorResponse) } } }, '403': { description: 'AI diagnosis or resource permission required', content: { 'application/json': { schema: refSchema(PublicApiSchemas.ErrorResponse) } } } } },
       },
       '/api/adapters/capabilities': { get: { operationId: 'getAdapterCapabilities', security: [{ bearerAuth: [] }], responses: { '200': { description: 'Database adapter capabilities', content: { 'application/json': { schema: refSchema(PublicApiSchemas.AdapterCapabilitiesResponse) } } } } } },
       '/api/database/instances': { get: { operationId: 'listDatabaseInstances', security: [{ bearerAuth: [] }], responses: { '200': { description: 'Redacted managed database instances', content: { 'application/json': { schema: refSchema(PublicApiSchemas.DatabaseInstancesResponse) } } } } } },
@@ -718,7 +655,7 @@ export function buildOpenApiDocument() {
           description: 'Dedicated static 32-byte lowercase hex token configured via SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN_FILE or SLIDE_HERTZBEAT_SYNC_WEBHOOK_TOKEN. Not a Slide JWT.',
         },
       },
-      schemas: { ...PublicApiSchemas, ...operationsJsonSchemas, ...hertzBeatSchemas, EventInvestigationResponse, EventInvestigationsResponse },
+      schemas: { ...PublicApiSchemas, ...operationsJsonSchemas, ...hertzBeatSchemas },
     },
   });
 }
@@ -775,8 +712,6 @@ export interface ResourceOverviewResponse { schemaVersion: 1; collectedAt: strin
 export interface ResourceSingleOverviewResponse { schemaVersion: 1; collectedAt: string; item: ResourceOverviewItem; }
 export interface ResourceMetricAggregate { value: number | null; resourceCount: number; observedAt: string | null; }
 export interface ResourceMetricsSummaryResponse { schemaVersion: 1; collectedAt: string; dataQuality: 'complete' | 'partial' | 'empty'; scopes: Record<ResourceType, { metrics: Record<string, ResourceMetricAggregate> }>; }
-export interface AnalysisEvidenceSnapshot { schemaVersion: 1; id: string; hash: string; collectedAt: string; subject: { type: 'instance' | 'server' | 'network_device'; id: number }; authorizationVersion: string; data: unknown; gaps: Array<{ code: string; scope?: string }> }
-export interface ResourceAgentDiagnosisResponse { success: boolean; analysisId?: number; status?: 'queued' | 'cached' | 'unknown'; error?: string; }
 
 `;
 
@@ -848,13 +783,12 @@ function schemaType(schema: TSchema, refs: Record<string,string> = {}): string {
 function buildInvestigationClientTypes(): string {
   return '// Generated investigation contract baseline; routes are not implemented by these types.\n'
     + "import type { ProjectionFrame } from '../../../../packages/agent-core/src/message-projection.ts';\n\n"
-    + Object.entries({ ...InvestigationSchemas, ...InvestigationHttpSchemas, ...InvestigationObservationSchemas, ...InvestigationProfileSchemas, ...InvestigationGovernanceSchemas, ...InvestigationBridgeSchemas, ...InvestigationFeedbackSchemas, ...InvestigationWorkflowSchemas, ...SystemHttpSchemas }).map(([name, schema]) => `export type ${name} = ${schemaType(schema)};\n`).join('') + '\n';
+    + Object.entries({ ...InvestigationSchemas, ...InvestigationHttpSchemas, ...InvestigationObservationSchemas, ...InvestigationProfileSchemas, ...InvestigationGovernanceSchemas, ...InvestigationFeedbackSchemas, ...InvestigationWorkflowSchemas, ...SystemHttpSchemas }).map(([name, schema]) => `export type ${name} = ${schemaType(schema)};\n`).join('') + '\n';
 }
 
 export function buildClientTypes(): string {
   return Object.entries({ ...operationsJsonSchemas, ...hertzBeatSchemas,
-    PlatformStatus: PublicApiSchemas.PlatformStatus, PlatformSelfCheck: PublicApiSchemas.PlatformSelfCheck,
-    EventInvestigationResponse, EventInvestigationsResponse }).map(([name, schema]) => {
+    PlatformStatus: PublicApiSchemas.PlatformStatus, PlatformSelfCheck: PublicApiSchemas.PlatformSelfCheck }).map(([name, schema]) => {
     const definitions = Object.entries((schema as any).$defs ?? {}) as [string,TSchema][];
     const refs = Object.fromEntries(definitions.map(([key]) => [`#/$defs/${key}`, `${name}_${key}`]));
     return definitions.map(([key, value]) => `export type ${refs[`#/$defs/${key}`]} = ${schemaType(value, refs)};\n`).join('')
@@ -875,7 +809,6 @@ export interface PlatformObservations {
 }
 
 export interface HealthResponse {`)
-    .replace('export interface HealthResponse {', 'export interface EventResolveRequest { resolution_notes: string; }\nexport interface EventRecoveryConfirmationRequest { reason: string; }\nexport interface EventTransitionResult { success: boolean; error?: string; }\n\nexport interface HealthResponse {')
     .replace(
       "health_status: 'healthy' | 'warning' | 'critical' | 'unknown';",
       "health_status: 'healthy' | 'warning' | 'critical' | 'unknown' | 'error';",

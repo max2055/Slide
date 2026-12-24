@@ -7,7 +7,7 @@ const test = base.extend<{ cachePermissions: boolean }>({
   cachePermissions: [true, { option: true }],
 });
 let env: Awaited<ReturnType<typeof startInvestigationServer>>;
-const eventsPath = '**/api/alerts/events?*';
+const hertzBeatEventsPath = '**/api/monitoring/hertzbeat/events?*';
 test.beforeAll(async () => { env = await startInvestigationServer({ attentionPilot: true }); });
 test.afterAll(async () => {
   if (env) { try { expect(env.counts()).toEqual({ toolCalls: 0, providerCalls: 0 }); } finally { await env.close(); } }
@@ -27,7 +27,6 @@ async function capture(page: Page, name: string) {
   await page.screenshot({ path: test.info().outputPath(`${name}.png`), fullPage: true, animations: 'disabled' });
 }
 async function noEmpty(page: Page) {
-  await expect(page.locator('event-management-page .empty-state')).toHaveCount(0);
   await expect(page.locator('hertzbeat-event-list app-empty-state')).toHaveCount(0);
 }
 
@@ -180,115 +179,47 @@ test('MAX-720 opens expanded attention item from workbench home and returns clea
   expect(env.counts()).toEqual({ toolCalls: 0, providerCalls: 0 });
 });
 
-test('legacy attention opens active event center and archive preserves numeric identities, refresh and keyboard details', async ({ page }) => {
-  await env.pool.query(`INSERT INTO alert_events (id,event_id,instance_id,title,severity,status,updated_at) VALUES
-    (202,UUID(),101,'同时间事项 B','critical','open','2026-10-15 00:00:00'),
-    (201,UUID(),101,'同时间事项 A','critical','open','2026-10-15 00:00:00'),
-    (203,UUID(),101,'较低严重度','warning','handled','2026-10-16 00:00:00'),
-    (204,UUID(),101,'调查中事件','warning','investigating','2026-10-16 00:00:00'),
-    (205,UUID(),101,'历史已解决','warning','resolved','2026-10-16 00:00:00')`);
-  const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
-  const writes: string[] = []; page.on('request', request => {
-    if (request.method() !== 'GET' && /\/api\/(alerts|investigations|operations)\//.test(request.url())) writes.push(request.url());
-  });
-  await page.goto(`${env.url}/attention`);
-  const view = page.locator('event-center-page');
-  const feed = view.locator('hertzbeat-event-list');
-  await expect(page).toHaveURL(/\/events\?view=aggregate&eventList=active/);
-  const read = page.waitForResponse(r => r.url().includes('/api/alerts/events?'));
-  await feed.getByRole('button', { name: '历史归档', exact: true }).click();
-  const data = await (await read).json(); expect(typeof data.items[0].id).toBe('number');
-  await expect(page).toHaveURL(/eventSource=archive/);
-  const rows = feed.locator('a[data-event-key]');
-  await expect(rows).toHaveCount(4);
-  expect((await rows.allTextContents()).join(' ')).toMatch(/同时间事项/);
-  const keys = data.items.map((event: any) => `slide:group:${event.id}`);
-  expect(await rows.evaluateAll(links => links.map(link => link.getAttribute('data-event-key')))).toEqual(keys);
-  expect(data.items.map((event: any) => event.status).sort()).toEqual(['handled', 'investigating', 'open', 'open']);
-  await expect(feed.locator('a[data-event-key="slide:group:205"]')).toHaveCount(0);
-  await expect(feed.getByRole('alert')).toHaveCount(0); await noEmpty(page);
-  for (const width of [1280, 390]) for (const theme of ['light', 'dark']) {
-    await page.setViewportSize({ width, height: 900 });
-    await page.evaluate(theme => { document.documentElement.dataset.themeMode = theme; }, theme);
-    await capture(page, `data-${width}-${theme}`);
-  }
-  // Restore the desktop interaction surface after the retained narrow snapshots.
-  await page.setViewportSize({width:1280,height:900});
-  const refresh = feed.getByRole('button', { name: '刷新', exact: true }); await refresh.focus();
-  const refreshed = page.waitForResponse(r => r.url().includes('/api/alerts/events?'));
-  await page.keyboard.press('Enter'); const response = await refreshed; expect(response.status()).toBe(200);
-  expect((await response.json()).items.map((event:any)=>`slide:group:${event.id}`)).toEqual(keys); await expect(refresh).toBeEnabled();
-  const row = feed.locator('a[data-event-key="slide:group:201"]'); await row.focus(); await page.keyboard.press('Enter');
-  const record = view.getByRole('region', { name: '事件详情' });
-  await expect(record).toContainText('同时间事项 A');
-  await expect(record).toContainText('历史归档记录（只读）');
-  await record.getByRole('link', { name: '返回事件列表', exact: true }).click();
-  await expect(rows).toHaveCount(4);
-  await feed.getByRole('button', { name: '已解决 / 已关闭', exact: true }).click();
-  await expect(feed.locator('a[data-event-key="slide:group:205"]')).toBeVisible();
-  await expect(rows).toHaveCount(1);
-  await feed.getByRole('button', { name: '活跃事件', exact: true }).click();
-  await expect(rows).toHaveCount(4);
-  expect(errors).toEqual([]);
-  expect(writes).toEqual([]);
-});
-
-test('real successful empty response, then live permission revocation produce distinct states', async ({ page }) => {
-  await page.goto(`${env.url}/?tab=attention`);
-  await expect(page).toHaveURL(/\/events\?view=aggregate&eventList=active/);
-  const view = page.locator('event-center-page');
-  const feed = view.locator('hertzbeat-event-list');
-  const [initialList] = await Promise.all([
-    page.waitForResponse(eventsPath),
-    feed.getByRole('button', { name: '历史归档', exact: true }).click(),
-  ]);
-  expect(initialList.status()).toBe(200);
-  expect((await initialList.json()).items).toEqual([]);
-  const refresh = feed.getByRole('button', { name: '刷新', exact: true });
-  await expect(feed.locator('app-empty-state[title="暂无活跃归档事件"]')).toBeVisible();
-  await expect(refresh).toBeEnabled();
-  await capture(page, 'empty-real');
-  await env.pool.query("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=101 AND p.code='alert:view'");
-  try {
-    const deniedList = await page.request.fetch(initialList.request());
-    expect(deniedList.status()).toBe(403);
-    const [deniedRefresh] = await Promise.all([
-      page.waitForResponse(eventsPath),
-      refresh.click(),
-    ]);
-    expect(deniedRefresh.status()).toBe(403);
-    await expect(feed.getByRole('alert')).toContainText('无权读取历史归档'); await noEmpty(page);
-    await expect(feed.locator('a[data-event-key]')).toHaveCount(0); await capture(page, 'forbidden-real');
-  } finally { await env.pool.query("INSERT INTO role_permissions (role_id,permission_id) SELECT 101,id FROM permissions WHERE code='alert:view'"); }
-});
-
-test('controlled loading, server failure and malformed response never claim successful emptiness; keyboard retry recovers', async ({ page }) => {
+test('legacy attention redirects to HertzBeat aggregate event center and supports controlled loading, failure, recovery, and revocation', async ({ page }) => {
   let release!: () => void; const gate = new Promise<void>(resolve => release = resolve);
-  await page.route(eventsPath, async route => { await gate; await route.fulfill({ status: 503, json: {} }); });
+  await page.route(hertzBeatEventsPath, async route => { await gate; await route.fulfill({ status: 503, json: {} }); });
   try {
-    await page.goto(`${env.url}/events?view=aggregate&eventSource=archive`);
+    await page.goto(`${env.url}/attention`);
+    await expect(page).toHaveURL(/\/events\?view=aggregate&eventList=active/);
     const view = page.locator('event-center-page');
     const feed = view.locator('hertzbeat-event-list');
     const refresh = feed.getByRole('button', { name: '刷新', exact: true });
     await expect(refresh).toBeDisabled();
     await noEmpty(page); await capture(page, 'loading-controlled');
     release(); await expect(feed.getByRole('alert')).toBeVisible(); await noEmpty(page); await capture(page, 'failure-controlled');
-    await page.unroute(eventsPath); await page.route(eventsPath, route => route.fulfill({ json: {} }));
+    await page.unroute(hertzBeatEventsPath); await page.route(hertzBeatEventsPath, route => route.fulfill({ json: {} }));
     await refresh.click(); await expect(feed.getByRole('alert')).toContainText('响应无效'); await noEmpty(page);
-    await page.unroute(eventsPath); await refresh.focus(); await page.keyboard.press('Enter');
-    await expect(feed.locator('app-empty-state[title="暂无活跃归档事件"]')).toBeVisible(); await expect(feed.getByRole('alert')).toHaveCount(0);
+    await page.unroute(hertzBeatEventsPath);
+    await page.route(hertzBeatEventsPath, route => route.fulfill({
+      json: { enabled: true, upstreamStatus: 'fresh', lastSuccessAt: Date.now(), items: [], nextOffset: null },
+    }));
+    await refresh.focus(); await page.keyboard.press('Enter');
+    await expect(feed.locator('app-empty-state[title="暂无活跃事件"]')).toBeVisible(); await expect(feed.getByRole('alert')).toHaveCount(0);
   } finally { release(); }
 });
 
 test('controlled expired session and late data cannot display an empty result or restored facts', async ({ page }) => {
-  await page.goto(`${env.url}/events?view=aggregate&eventSource=archive`);
+  await page.route(hertzBeatEventsPath, route => route.fulfill({
+    json: { enabled: true, upstreamStatus: 'fresh', lastSuccessAt: Date.now(), items: [], nextOffset: null },
+  }));
+  await page.goto(`${env.url}/events?view=aggregate`);
   const view = page.locator('event-center-page');
   const feed = view.locator('hertzbeat-event-list');
   const refresh = feed.getByRole('button', { name: '刷新', exact: true });
-  await expect(feed.locator('app-empty-state[title="暂无活跃归档事件"]')).toBeVisible();
+  await expect(feed.locator('app-empty-state[title="暂无活跃事件"]')).toBeVisible();
   let release!: () => void; const gate = new Promise<void>(resolve => release = resolve);
-  await page.route(eventsPath, async route => {
-    await gate; await route.fulfill({ json: { items: [{ id: 999, title: '迟到的敏感事项', severity: 'critical', status: 'open', created_at: '2026-10-15T00:00:00Z' }], total: 1 } });
+  await page.unroute(hertzBeatEventsPath);
+  await page.route(hertzBeatEventsPath, async route => {
+    await gate; await route.fulfill({
+      json: {
+        enabled: true, upstreamStatus: 'fresh', lastSuccessAt: Date.now(), nextOffset: null,
+        items: [{ kind: 'group', id: 999, title: '迟到的敏感事项', severity: 'critical', status: 'firing', startedAt: Date.now(), endedAt: null, lastSeenAt: Date.now(), resource: null }],
+      },
+    });
   });
   try {
     await refresh.click();
@@ -314,7 +245,7 @@ test.describe('without cached grants', () => {
     const request = page.waitForRequest(request => new URL(request.url()).pathname === '/api/auth/permissions');
     const eventReads: string[] = [];
     page.on('request', request => {
-      if (new URL(request.url()).pathname === '/api/alerts/events') eventReads.push(request.method());
+      if (new URL(request.url()).pathname === '/api/monitoring/hertzbeat/events') eventReads.push(request.method());
     });
     try {
       await page.goto(`${env.url}/attention`);
@@ -337,12 +268,14 @@ test.describe('without cached grants', () => {
 });
 
 test('isolated event center denies reads before grants and after revocation', async ({ page }) => {
-  const context = `${env.url}/events?view=aggregate&eventSource=archive`;
+  const context = `${env.url}/events?view=aggregate`;
   const reads: string[] = [];
-  await page.route(eventsPath, route => {
+  await page.route(hertzBeatEventsPath, route => {
     reads.push(route.request().method());
-    return route.fulfill({ json: { items: [], total: 0 } });
+    return route.fulfill({ json: { enabled: true, upstreamStatus: 'fresh', lastSuccessAt: Date.now(), items: [], nextOffset: null } });
   });
+  await page.route('**/api/monitoring/hertzbeat/integration-incidents?*', route =>
+    route.fulfill({ json: { enabled: true, sourceId: 'hb-main', activeCount: 0, resolvedCount: 0, total: 0, items: [], nextOffset: null } }));
   // The application shell owns its permission hydration. Mount this controlled
   // component directly so an unrelated shell refresh cannot replace the test state.
   await page.route(context, route => route.fulfill({
@@ -363,7 +296,7 @@ test('isolated event center denies reads before grants and after revocation', as
   expect(reads).toEqual([]);
 
   await applyPermissions(['alert:view']);
-  await expect(view.locator('hertzbeat-event-list app-empty-state[title="暂无活跃归档事件"]')).toBeVisible();
+  await expect(view.locator('hertzbeat-event-list app-empty-state[title="暂无活跃事件"]')).toBeVisible();
   expect(reads).toEqual(['GET']);
   await applyPermissions([]);
   await expect(view.locator('app-empty-state[title="无访问权限"]')).toBeVisible(); await noEmpty(page);

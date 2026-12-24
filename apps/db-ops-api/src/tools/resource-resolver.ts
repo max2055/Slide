@@ -96,11 +96,6 @@ export function resolveToolResourceFromArgs(
   // pretending every target is a database instance. Resolve it before the
   // handler so Agent policy/audit records retain the concrete subject.
   const strictCrossResourceTool = [
-    'get_evidence_bundle',
-    'get_evidence_item',
-    'evaluate_evidence',
-    'record_evidence_decision',
-    'verify_operation_recovery',
     'slide_sync_monitor',
     'slide_rebuild_monitor',
   ].includes(toolName);

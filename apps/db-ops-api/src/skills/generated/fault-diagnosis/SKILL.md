@@ -20,7 +20,7 @@ Perform evidence-bound fault diagnosis for database instances and related infras
 ## Tool Flow
 
 1. Call `list_resources` (or `list_database_instances` / `get_instance_summary`) to confirm the target `resourceType` and `resourceId`.
-2. Call `diagnose_resource` and `get_evidence_bundle` to collect bounded read-only evidence, active alerts, relations, and explicit data gaps.
+2. Call `diagnose_resource` and `get_resource_observations` to collect bounded read-only evidence, active alerts, relations, and explicit data gaps.
 3. Call `query_metrics` with `mode='discover'` to discover the actual HertzBeat metric IDs available on the target resource.
 4. Call `query_metrics` with `mode='realtime'` and `mode='history'` (using discovered `metric_ids` or core defaults) or `get_resource_observations` to inspect current readings and trend windows.
 5. Call `list_active_alerts` and `get_resource_relations` to correlate active alerts with related servers or network devices.

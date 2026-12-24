@@ -44,7 +44,7 @@ it('retains server lifecycle ownership and orders assembly before runtime creati
     'configBackupScheduler.stop()',
     'stopSessionCleanup()',
     'stopWorkflowJobCleanup()',
-    'promptManager.stopWatch()', 'cronManager?.stop()', 'disposeAgentEngine()',
+    'cronManager?.stop()', 'disposeAgentEngine()',
   ]) expect(close).toContain(marker);
   expect(close).not.toContain('fastify.close()');
   expect(close).not.toContain('dbConnection.close()');

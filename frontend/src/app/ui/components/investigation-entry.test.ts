@@ -157,16 +157,3 @@ it('displays friendly resource names and local times, and distinguishes save-and
   await vi.waitFor(() => expect(events).toHaveLength(1));
   expect(events[0]).toEqual({ id: '00000000-0000-4000-8000-000000000099', context, startAnalysis: true });
 });
-
-it('accepts /resource-diagnosis returnTo link in fallback and loaded entry view (#1162)', async () => {
-  const diagContext = { ...context, returnTo: '/resource-diagnosis?resourceType=instance&resourceId=7' };
-  vi.mocked(investigationApi).mockResolvedValueOnce({ context: diagContext, facts: [], modelInvoked: false });
-  const view = new InvestigationEntry();
-  view.context = diagContext;
-  document.body.append(view);
-  await view.updateComplete;
-  await new Promise(resolve => setTimeout(resolve, 0));
-  await view.updateComplete;
-  const link = view.querySelector<HTMLAnchorElement>('a');
-  expect(link?.getAttribute('href')).toBe('/resource-diagnosis?resourceType=instance&resourceId=7');
-});

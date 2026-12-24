@@ -159,7 +159,6 @@ test.beforeAll(async () => {
   app.post('/api/resources/:kind/hertzbeat/monitoring-summary', async () => ({
     items: [{ id: 991, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: Date.now() - 1000, alert: 'clear' }],
   }));
-  app.get('/api/ai/analysis/history', { preHandler: verify }, async () => ({ records: [] }));
   app.get('/api/resources/instance/:id/investigations', { preHandler: verify }, async () => ({ items: [] }));
   app.setNotFoundHandler(async (_request, reply) => reply.send({ items: [], records: [] }));
   const apiUrl = await app.listen({ host: '127.0.0.1', port: 0 });

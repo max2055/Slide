@@ -4,12 +4,10 @@ import { SESSION_EXPIRED_EVENT } from '../../../api/index.js';
 import { customElement, property, state } from "lit/decorators.js";
 import { keyed } from 'lit/directives/keyed.js';
 import { hasSlidePermission } from '../app-settings.ts';
-import '../components/archived-event-detail.js';
 import '../components/hertzbeat-event-list.js';
 import '../components/hertzbeat-delivery-receipts.js';
 import '../components/hertzbeat-integration-incidents.js';
-import { readEventId } from '../controllers/event-investigation-api.js';
-import type { EventListStatus, EventSourceMode } from '../controllers/monitoring-events-api.js';
+import { readEventId, type EventListStatus } from '../controllers/monitoring-events-api.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 
 type EventCenterView = "active" | "history" | "aggregate" | "notifications";
@@ -35,13 +33,10 @@ export class EventCenterPage extends LitElement {
     this.authorityEpoch++;
   };
   @state() private activeView: EventCenterView = "active";
-  @state() private eventId = 0;
-  @state() private alertId = 0;
   @state() private eventReturnTo = '';
   @state() private hasResourceContext = false;
   @state() private hertzBeatId = 0;
   @state() private listStatus: EventListStatus = 'open';
-  @state() private eventSource: EventSourceMode = 'hertzbeat';
   private readonly popStateHandler = () => this.syncFromLocation();
 
   override connectedCallback() {
@@ -102,28 +97,20 @@ export class EventCenterPage extends LitElement {
     const groups = this.activeView === 'aggregate';
     const external = params.get('hertzbeat') ?? '';
     const matched = /^(alert|group):([1-9]\d*)$/.exec(external);
-    this.eventId = groups ? readEventId(params.get('eventId')) : 0;
     const alerts = this.activeView === 'active' || this.activeView === 'history';
-    this.alertId = alerts ? readEventId(params.get('alertId')) : 0;
-    this.hertzBeatId = (groups || alerts) && !this.eventId && !this.alertId && matched?.[1] === (groups ? 'group' : 'alert')
+    this.hertzBeatId = (groups || alerts) && matched?.[1] === (groups ? 'group' : 'alert')
       ? readEventId(matched[2]) : 0;
     const status = params.get('eventList');
-    const canArchive = this.activeView === 'history' || this.activeView === 'aggregate';
-    const requestedSource = params.get('eventSource');
-    this.eventSource = canArchive && (requestedSource === 'archive' || requestedSource === 'slide') ? 'archive' : 'hertzbeat';
     this.listStatus = this.activeView === 'history' ? 'resolved'
-      : groups && (status === 'resolved' || status === 'other') ? status : 'open';
-    this.eventReturnTo = this.eventId || this.hertzBeatId ? params.get('returnTo') ?? '' : '';
+      : groups && status === 'resolved' ? status : 'open';
+    this.eventReturnTo = this.hertzBeatId ? params.get('returnTo') ?? '' : '';
   }
 
   private selectView(view: EventCenterView) {
     this.hasResourceContext = false;
     this.activeView = view;
-    this.eventId = 0;
-    this.alertId = 0;
     this.hertzBeatId = 0;
     this.listStatus = view === 'history' ? 'resolved' : 'open';
-    this.eventSource = 'hertzbeat';
     this.eventReturnTo = '';
     const url = new URL(window.location.href);
     url.searchParams.set("view", view);
@@ -170,8 +157,6 @@ export class EventCenterPage extends LitElement {
     }
     const showIncidentsBanner = canIncidents
       && this.activeView !== 'notifications'
-      && !this.eventId
-      && !this.alertId
       && !this.hertzBeatId;
     return html`
       <div class="tabs" role="tablist" aria-label="事件中心">
@@ -204,22 +189,6 @@ export class EventCenterPage extends LitElement {
     window.history.replaceState(window.history.state, '', url);
   }
 
-  private selectSource(source: EventSourceMode) {
-    if (this.activeView !== 'history' && this.activeView !== 'aggregate') return;
-    this.eventSource = source;
-    const url = new URL(location.href);
-    if (source === 'archive') {
-      url.searchParams.set('eventSource', 'archive');
-    } else {
-      url.searchParams.delete('eventSource');
-      if (this.activeView === 'aggregate' && this.listStatus === 'other') {
-        this.listStatus = 'open';
-        url.searchParams.delete('eventList');
-      }
-    }
-    window.history.replaceState(window.history.state, '', url);
-  }
-
   async refreshReadData(): Promise<void> {
     const targets = [...(this.shadowRoot?.querySelectorAll('hertzbeat-integration-incidents, hertzbeat-event-list, hertzbeat-delivery-receipts') ?? [])] as
       Array<Element & { refreshReadData?: () => Promise<void> }>;
@@ -234,32 +203,14 @@ export class EventCenterPage extends LitElement {
       `;
     }
     const groups = this.activeView === 'aggregate';
-    if (groups && this.eventId) {
-      return html`<event-management-page .eventId=${this.eventId} .returnTo=${this.eventReturnTo}
-        .archived=${true}
-        .canViewInvestigations=${hasSlidePermission(this.permissions, 'chat:view')}></event-management-page>`;
-    }
-    if (!groups && this.alertId) {
-      const back = this.activeView === 'history' && this.eventSource === 'archive'
-        ? '/events?view=history&eventSource=archive'
-        : '/events?view=' + this.activeView;
-      return html`<alerts-page mode="detail" .archived=${true} .recordId=${this.alertId} .listHref=${back} @alert-record-close=${() => {
-        window.history.pushState({}, '', back);
-        this.syncFromLocation();
-      }}></alerts-page>`;
-    }
-    const allowArchive = this.activeView === 'history' || this.activeView === 'aggregate';
     return html`<hertzbeat-event-list
       .kind=${groups ? 'group' : 'alert'}
       .eventId=${this.hertzBeatId}
       .returnTo=${this.eventReturnTo}
-      .source=${allowArchive ? this.eventSource : 'hertzbeat'}
-      .allowArchive=${allowArchive}
-      .status=${this.eventSource === 'archive' ? this.listStatus : this.listStatus === 'other' ? 'open' : this.listStatus}
+      .status=${this.listStatus}
       .canManage=${hasSlidePermission(this.permissions, 'config:manage')}
       .canInvestigate=${hasSlidePermission(this.permissions, 'chat:view')}
       @event-list-status=${(event: CustomEvent<EventListStatus>) => this.selectStatus(event.detail)}
-      @event-list-source=${(event: CustomEvent<EventSourceMode>) => this.selectSource(event.detail)}
     ></hertzbeat-event-list>`;
   }
 }

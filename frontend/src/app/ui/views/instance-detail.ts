@@ -18,10 +18,8 @@ import "../components/app-badge.js";
 import "../components/app-card.js";
 import "../components/app-dialog.js";
 import "../components/app-empty-state.js";
-import "../components/instance-diagnosis-modal.js";
 import { showToast } from "../components/app-toast-container.js";
 import { InvestigationApiError, investigationErrorText } from "../controllers/investigation-api.ts";
-import "./schema-management.ts";
 import "./index-management.ts";
 import "./database-log-tab.js";
 import "./health-score-tab.js";
@@ -60,10 +58,6 @@ const performanceSections = [
 const storageSections = [
   { key: "capacity", label: "容量明细" },
 ] as const;
-const diagnosisSections = [
-  { key: "health", label: "健康评分" },
-  { key: "diagnosis", label: "AI 诊断" },
-] as const;
 
 @customElement("instance-detail-page")
 export class InstanceDetailPage extends LitElement {
@@ -99,12 +93,6 @@ export class InstanceDetailPage extends LitElement {
     .subtab-badge { display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:4px;background:var(--accent-solid);color:var(--accent-solid-foreground);border-radius:var(--radius-full);font-size:10px;font-weight:600; }
     .tab-badge { position:absolute;top:8px;right:4px;min-width:16px;height:16px;padding:0 4px;background:var(--accent-solid);color:var(--accent-solid-foreground);border-radius:var(--radius-full);font-size:10px;font-weight:600;display:flex;align-items:center;justify-content:center; }
     .tab { position:relative; }
-    .diagnosis-history-list { display:flex;flex-direction:column;gap:var(--space-xs); }
-    .diagnosis-history-item { display:flex;align-items:center;gap:var(--space-md);padding:var(--space-sm) var(--space-md);border-radius:var(--radius-md);cursor:pointer; }
-    .diagnosis-history-item:hover { background:var(--bg-hover); }
-    .diagnosis-summary-text { flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:var(--text-sm);color:var(--text); }
-    .diagnosis-time { font-size:var(--text-xs);color:var(--muted);white-space:nowrap;flex-shrink:0; }
-    .diagnosis-chevron svg { width:14px;height:14px;color:var(--muted);flex-shrink:0; }
     .table-container { overflow-x:auto;border-radius:var(--radius-md);border:1px solid var(--border); }
     .table { width:100%;border-collapse:separate;border-spacing:0;font-size:var(--text-base); }
     .table th { position:sticky;top:0;z-index:3;padding:var(--space-md) var(--space-lg);text-align:left;font-weight:600;font-size:var(--text-xs);color:var(--muted);background:var(--bg-elevated);border-bottom:1px solid var(--border);white-space:nowrap;text-transform:uppercase;letter-spacing:0.04em; }
@@ -170,7 +158,6 @@ export class InstanceDetailPage extends LitElement {
   @state() private logAvailabilityError: '' | 'forbidden' | 'read-failed' = '';
   private logAvailabilityRequest = 0;
   @state() private storageSection: 'capacity' = 'capacity';
-  @state() private diagnosisSection: 'health' | 'diagnosis' = 'health';
   @state() private loading = true;
   @state() private error: string | null = null;
   @state() private slowQueries: SlowQuery[] = [];
@@ -206,15 +193,11 @@ export class InstanceDetailPage extends LitElement {
     this.error = '权限或登录状态已变更，请重新打开资源。'; this.stopAutoRefresh();
   };
   private _resetEvidence() {
-    ++this.capacityRequest; ++this.diagnosisHistoryRequest; ++this.logAvailabilityRequest;
+    ++this.capacityRequest; ++this.logAvailabilityRequest;
     this.logAvailability = undefined; this.logAvailabilityError = '';
     this.capacityLoading = false; this.capacityError = '';
-    this.diagnosisHistoryLoading = false; this.diagnosisHistoryError = '';
     this.capacity = null;
     this.diagnosisSubmitting = false; this.diagnosisStartError = ''; this._pendingDiagnosisKey = null;
-    this._stopDiagnosisPolling(); this.diagnosisHistory = []; this.diagnosisResult = null;
-    this.diagnosisStatus = 'idle'; this.diagnosisError = null;
-    this.activeDiagnosisRecord = null; this.diagnosisExecutionTrace = null; this.showDiagnosisModal = false;
   }
   private async loadMonitoring(id: number, version: number, refreshAccess = true) {
     const request = ++this.monitoringRequest;
@@ -234,20 +217,6 @@ export class InstanceDetailPage extends LitElement {
   @state() private diagnosisSubmitting = false;
   @state() private diagnosisStartError = '';
   private _pendingDiagnosisKey: { instanceId: number; key: string } | null = null;
-  @state() private diagnosisStatus: "idle"|"running"|"completed"|"failed"|"unknown"|"pending_confirmation" = "idle";
-  @state() private diagnosisTaskId: number | null = null;
-  @state() private diagnosisChecking = false;
-  @state() private diagnosisResult: any = null;
-  @state() private diagnosisError: string | null = null;
-  @state() private diagnosisHistory: any[] = [];
-  @state() private diagnosisHistoryLoading = false;
-  @state() private diagnosisHistoryError = '';
-  private diagnosisHistoryRequest = 0;
-  @state() private activeDiagnosisRecord: any = null;
-  @state() private showDiagnosisModal = false;
-  @state() private diagnosisExecutionTrace: any = null;
-  private diagnosisPollTimer: ReturnType<typeof setInterval> | null = null;
-  private diagnosisPollingStart = 0;
   private refreshTimer: number | null = null;
   private ageTimer?: ReturnType<typeof setInterval>;
   private readonly REFRESH_INTERVAL = 30000;
@@ -273,7 +242,7 @@ export class InstanceDetailPage extends LitElement {
     window.removeEventListener('popstate', this.onPopState);
     window.removeEventListener('slide-permissions-loaded', this.onPermissionsChanged);
     window.removeEventListener('slide-session-expired', this.onPermissionsChanged);
-    super.disconnectedCallback(); this.stopAutoRefresh(); this._stopDiagnosisPolling(); this._resetQueryReads();
+    super.disconnectedCallback(); this.stopAutoRefresh(); this._resetQueryReads();
   }
 
   private syncTabFromUrl(id: number) {
@@ -300,7 +269,6 @@ export class InstanceDetailPage extends LitElement {
     }
     if (explicit === 'health') {
       this.activeTab = 'diagnosis';
-      this.diagnosisSection = 'health';
       return;
     }
     this.activeTab = normalizeDetailTab(readDetailTab('instance', id, [...instanceDetailTabs, 'live', 'history']));
@@ -308,8 +276,6 @@ export class InstanceDetailPage extends LitElement {
       this.storageSection = 'capacity';
     } else if (this.activeTab === 'performance' && explicitSection && ['topsql', 'sessions'].includes(explicitSection)) {
       this.performanceSection = explicitSection as 'topsql' | 'sessions';
-    } else if (this.activeTab === 'diagnosis' && explicitSection && ['health', 'diagnosis'].includes(explicitSection)) {
-      this.diagnosisSection = explicitSection as 'health' | 'diagnosis';
     }
   }
 
@@ -357,7 +323,6 @@ export class InstanceDetailPage extends LitElement {
       void this.loadLogAvailability();
       if (this.instance?.lifecycle_state === 'deleted') return;
       void this.loadMonitoring(instanceId, version);
-      this.loadDiagnosisHistory();
       await this.loadTabData();
     } catch (err: any) { if (instanceId === this.instanceId && version === this.contextVersion) this.error = err.message; }
     finally { if (instanceId === this.instanceId && version === this.contextVersion) this.loading = false; }
@@ -424,12 +389,6 @@ export class InstanceDetailPage extends LitElement {
           await this.loadCapacity(refreshAccess);
           break;
         }
-        case "diagnosis": {
-          if (this.diagnosisSection === 'diagnosis') {
-            this.loadDiagnosisHistory(refreshAccess);
-          }
-          break;
-        }
       }
     } catch {/* ignore tab data errors */}
   }
@@ -446,11 +405,6 @@ export class InstanceDetailPage extends LitElement {
     this.writeSectionUrl(section);
     void this.loadTabData();
   }
-  private _setDiagnosisSection(section: 'health' | 'diagnosis') {
-    this.diagnosisSection = section;
-    this.writeSectionUrl(section);
-    void this.loadTabData();
-  }
 
   private _goBack() { if (returnToResourceList('instance')) return; if (returnToDashboard()) return; const u = new URL(window.location.href); u.searchParams.set("tab", "instances-db"); u.searchParams.delete("id"); window.history.pushState({}, "", u); window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "instances-db" } })); }
   private _setTab(rawTab: string, fromHistory = false) {
@@ -463,7 +417,7 @@ export class InstanceDetailPage extends LitElement {
       this.activeTab = tab;
       if (!fromHistory) {
         const section = tab === 'performance' ? this.performanceSection
-          : tab === 'storage' ? this.storageSection : tab === 'diagnosis' ? this.diagnosisSection : undefined;
+          : tab === 'storage' ? this.storageSection : undefined;
         this.writeSectionUrl(section);
       }
       void this.loadTabData();
@@ -656,88 +610,6 @@ export class InstanceDetailPage extends LitElement {
       if (current()) this.diagnosisSubmitting = false;
     }
   }
-  private async _checkDiagnosisStatus(analysisId = this.diagnosisTaskId) {
-    if (!analysisId || this.diagnosisChecking) return;
-    const version = this.contextVersion;
-    this.diagnosisChecking = true;
-    this.diagnosisError = null;
-    try {
-      const res = await authFetch(`/api/ai/analysis/status/${analysisId}`);
-      if (!res.ok) throw new Error(`查询任务状态失败（HTTP ${res.status}）`);
-      const data = await res.json();
-      if (version !== this.contextVersion) return;
-      if (!data?.ok || !data?.record) throw new Error("未查询到原任务记录，请稍后重试");
-      const record = data.record;
-      this.activeDiagnosisRecord = record;
-      if (record.status === "completed") {
-        this.diagnosisStatus = "completed";
-        this.diagnosisResult = record;
-        this.diagnosisExecutionTrace = record.execution_trace || null;
-        this._stopDiagnosisPolling();
-        this.loadDiagnosisHistory();
-      } else if (record.status === "running") {
-        this.diagnosisStatus = "running";
-        this.diagnosisExecutionTrace = record.execution_trace || null;
-        this._startDiagnosisPolling(analysisId);
-      } else if (record.status === "unknown") {
-        this.diagnosisStatus = "unknown";
-        this.diagnosisResult = record;
-        this.diagnosisError = null;
-        this._stopDiagnosisPolling();
-        this.loadDiagnosisHistory();
-      } else if (record.status === "failed") {
-        this.diagnosisStatus = "failed";
-        this.diagnosisError = record.error_message || "诊断失败";
-        this._stopDiagnosisPolling();
-      }
-    } catch (err: any) {
-      if (version !== this.contextVersion) return;
-      this.diagnosisError = err?.message || "暂无法读取原任务状态，请稍后重试";
-    } finally {
-      if (version === this.contextVersion) {
-        this.diagnosisChecking = false;
-        this.requestUpdate();
-      }
-    }
-  }
-  private _startDiagnosisPolling(analysisId: number) {
-    const version = this.contextVersion;
-    this._stopDiagnosisPolling(); this.diagnosisPollingStart = Date.now();
-    this.diagnosisTaskId = analysisId;
-    this.diagnosisPollTimer = setInterval(async () => {
-      try {
-        if (Date.now() - this.diagnosisPollingStart > 3 * 60 * 1000) {
-          this._stopDiagnosisPolling();
-          this.diagnosisStatus = "pending_confirmation";
-          this.diagnosisError = null;
-          this.activeDiagnosisRecord = { ...(this.activeDiagnosisRecord ?? {}), id: analysisId, status: "running" };
-          this.requestUpdate();
-          return;
-        }
-        const res = await authFetch(`/api/ai/analysis/status/${analysisId}`);
-        if (!res.ok) return;
-        const data = await res.json();
-        if (version !== this.contextVersion || !data.ok || !data.record) return;
-        const record = data.record;
-        this.activeDiagnosisRecord = record;
-        if (record.status === "completed") {
-          this.diagnosisStatus = "completed";
-          this.diagnosisResult = record;
-          this.diagnosisExecutionTrace = record.execution_trace || null;
-          this._stopDiagnosisPolling(); this.loadDiagnosisHistory();
-        } else if (record.status === "running") {
-          // Update execution trace during running for live progress display
-          this.diagnosisExecutionTrace = record.execution_trace || null;
-          this.requestUpdate();
-        } else if (record.status === "unknown") {
-          this.diagnosisStatus = 'unknown'; this.diagnosisResult = record; this.diagnosisError = null;
-          this._stopDiagnosisPolling(); this.loadDiagnosisHistory();
-        } else if (record.status === "failed") { this.diagnosisStatus = "failed"; this.diagnosisError = record.error_message || "诊断失败"; this._stopDiagnosisPolling(); }
-        this.requestUpdate();
-      } catch { /* ignore */ }
-    }, 2000);
-  }
-  private _stopDiagnosisPolling() { if (this.diagnosisPollTimer) { clearInterval(this.diagnosisPollTimer); this.diagnosisPollTimer = null; } }
   private async loadLogAvailability() {
     const id = this.instanceId;
     if (!id || !hasListPermission('log:view')) return;
@@ -822,41 +694,6 @@ export class InstanceDetailPage extends LitElement {
     } finally {
       if (current()) this.capacityLoading = false;
     }
-  }
-  private async loadDiagnosisHistory(refreshAccess = true) {
-    if (!this.instanceId) return;
-    const request = ++this.diagnosisHistoryRequest, version = this.contextVersion, instanceId = this.instanceId;
-    const current = () => request === this.diagnosisHistoryRequest && version === this.contextVersion && instanceId === this.instanceId;
-    this.diagnosisHistoryLoading = true; this.diagnosisHistoryError = ''; this.diagnosisHistory = [];
-    try {
-      const response = await authFetch(`/api/ai/analysis/history?instance_id=${instanceId}&analysis_type=fault_diagnosis&limit=10`, { refreshAccess });
-      if (!response.ok) throw new Error(`诊断历史读取失败（HTTP ${response.status}）`);
-      const data = await response.json();
-      if (current()) this.diagnosisHistory = data.records || [];
-    } catch (error) {
-      if (current()) this.diagnosisHistoryError = error instanceof Error && error.message.startsWith('诊断历史读取失败') ? error.message : '诊断历史读取失败，请检查网络或服务状态。';
-    } finally { if (current()) this.diagnosisHistoryLoading = false; }
-  }
-  private _formatDiagnosisTime(dateStr: string): string {
-    const diffMs = Date.now() - new Date(dateStr).getTime();
-    const s = Math.floor(diffMs / 1000); if (s < 60) return "刚刚";
-    const m = Math.floor(s / 60); if (m < 60) return `${m} 分钟前`;
-    const h = Math.floor(m / 60); if (h < 24) return `${h} 小时前`;
-    const d = Math.floor(h / 24); return d < 7 ? `${d} 天前` : new Date(dateStr).toLocaleDateString("zh-CN");
-  }
-  private _closeDiagnosisModal() { this.showDiagnosisModal = false; this.activeDiagnosisRecord = null; }
-  private _continueInChat(e: CustomEvent) {
-    const { analysisId, diagnosisSummary } = e.detail || {};
-    const diagnosisText = typeof diagnosisSummary === 'string' ? diagnosisSummary : '';
-    if (analysisId && diagnosisText) {
-      // Store pending message for chat page to pick up
-      (window as any).__pendingChatMessage = {
-        text: `我有关于实例 ${this.instance?.name || `#${this.instanceId}`} 的 AI 诊断结果，想深入分析。\n\n诊断详情：\n${diagnosisText}`,
-      };
-    }
-    window.dispatchEvent(new CustomEvent('slide-navigate', {
-      detail: { tab: 'chat' },
-    }));
   }
   private _formatTimeAgo(date: Date | null): string {
     return date ? date.toLocaleString('zh-CN') : '尚未成功读取';
@@ -944,50 +781,7 @@ export class InstanceDetailPage extends LitElement {
           @hertzbeat-updated=${(event: Event) => { event.preventDefault(); void this.refreshCurrentTab(true); }}></hertzbeat-kpi-summary>`
           : activeTab === 'metrics' ? this._renderNativeMetrics() : nothing}
         ${this._renderTabContent()}
-
-        <instance-diagnosis-modal
-          .instanceId=${this.instanceId}
-          .instanceName=${this.instance?.name || null}
-          .open=${this.showDiagnosisModal}
-          .diagnosis=${this.diagnosisResult}
-          .diagnosisRecord=${this.activeDiagnosisRecord}
-          .executionTrace=${this.diagnosisExecutionTrace}
-          .loading=${this.diagnosisStatus === "running"}
-          .pendingConfirmation=${this.diagnosisStatus === "pending_confirmation"}
-          .checkingStatus=${this.diagnosisChecking}
-          .taskId=${this.diagnosisTaskId}
-          .error=${this.diagnosisError}
-          @close=${this._closeDiagnosisModal}
-          @request-diagnosis=${() => { this._closeDiagnosisModal(); void this._startDiagnosis(); }}
-          @check-diagnosis-status=${() => void this._checkDiagnosisStatus()}
-          @continue-in-chat=${this._continueInChat}
-        ></instance-diagnosis-modal>
       </div>`;
-  }
-
-  private _renderDiagnosisHistory() {
-    if (this.diagnosisHistoryLoading) return html`<app-card style="margin-bottom:var(--space-lg);"><span slot="header">AI 诊断历史</span><div style="display:flex;align-items:center;justify-content:center;gap:10px;padding:24px;color:var(--muted);"><div class="spinner"></div><span>加载中...</span></div></app-card>`;
-
-    if (this.diagnosisHistoryError) return html`<app-card style="margin-bottom:var(--space-lg);"><span slot="header">AI 诊断历史</span><div role="alert"><p>${this.diagnosisHistoryError}</p><button class="btn btn-refresh" @click=${() => this.loadDiagnosisHistory()}>重试诊断历史</button></div></app-card>`;
-    if (this.diagnosisHistory.length === 0 && this.diagnosisStatus !== "running") return nothing;
-
-    return html`
-      <app-card style="margin-bottom:var(--space-lg);">
-        <span slot="header">AI 诊断历史 <span style="font-size:var(--text-xs);color:var(--muted);">最近 ${this.diagnosisHistory.length} 条</span></span>
-        <div class="diagnosis-history-list">
-          ${this.diagnosisHistory.map((r: any) => {
-            const statusStyle = r.status === "completed" ? { cls: "ok", label: "已完成" } : r.status === "failed" ? { cls: "danger", label: "分析失败" } : r.status === "unknown" ? { cls: "danger", label: "结果未知" } : { cls: "info", label: "进行中" };
-            const raw = typeof r.result === 'string' ? r.result : "";
-            const summary = raw.replace(/^#+\s*/gm, "").trim().substring(0, 80);
-            return html`<div class="diagnosis-history-item" @click=${() => { this.activeDiagnosisRecord = r; this.diagnosisResult = r; this.diagnosisStatus = r.status; this.diagnosisError = r.status === "unknown" ? null : r.error_message || null; this.diagnosisExecutionTrace = r.execution_trace || null; this.showDiagnosisModal = true; }}>
-              <app-badge variant=${statusStyle.cls} style="font-size:var(--text-xs);padding:2px 8px;flex-shrink:0;">${statusStyle.label}</app-badge>
-              <span class="diagnosis-time">${this._formatDiagnosisTime(r.updated_at || r.created_at)}</span>
-              <span class="diagnosis-summary-text" title="${summary}">${summary}${raw.length > 80 ? "..." : ""}</span>
-              ${icons['chevron-right']}
-            </div>`;
-          })}
-        </div>
-      </app-card>`;
   }
 
   private _renderNativeMetrics() {
@@ -1025,18 +819,7 @@ export class InstanceDetailPage extends LitElement {
       case "logs":
         return this._renderLogs();
       case "diagnosis":
-        return html`
-          <div class="subtabs" role="group" aria-label="诊断与评分分段">
-            ${diagnosisSections.map(sec => html`
-              <button type="button" class=${this.diagnosisSection === sec.key ? 'btn-primary btn-sm' : 'btn btn-sm'} aria-pressed=${String(this.diagnosisSection === sec.key)} @click=${() => this._setDiagnosisSection(sec.key)}>
-                ${sec.label}
-              </button>
-            `)}
-          </div>
-          ${this.diagnosisSection === 'health'
-            ? html`<health-score-tab .instanceId=${this.instanceId}></health-score-tab>`
-            : this._renderDiagnosisHistory()}
-        `;
+        return html`<health-score-tab .instanceId=${this.instanceId}></health-score-tab>`;
       default: return nothing;
     }
   }

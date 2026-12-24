@@ -32,7 +32,6 @@ import { createActorBoundToolRegistry, createCronToolRegistry, loadPlatformTools
 import { canonicalStore } from '../canonical-store.js';
 import { agentRunService } from '../agent-run-service.js';
 import { instanceDatabaseService } from '../../instance-database-service.js';
-import { completeAnalysisTool } from '../../tools/generated/slide-self-mgmt/complete_analysis.js';
 import { platformLogs } from '../../platform/structured-log-evidence-adapter.js';
 
 // Persistence-boundary mocks; these tests exercise transport/tool policy.
@@ -223,57 +222,6 @@ class CapturingInvokeProvider extends MockLLMProvider {
   ): Promise<LLMResponse> {
     this.seenTools = tools;
     return super.chat(_messages, tools, _options);
-  }
-}
-
-const completionEnvelope = {
-  schemaVersion: 1,
-  analysisType: 'fault_diagnosis',
-  subject: { type: 'instance', id: 7 },
-  conclusions: ['Bound conclusion'],
-  hypotheses: [],
-  evidenceRefs: [],
-  confidence: 0.8,
-  recommendations: [],
-  displayMarkdown: '# Bound analysis',
-  provenance: { modelVersion: 'test', promptVersion: 'test', toolVersions: {} },
-  createdAt: '2026-08-10T00:00:00.000Z',
-};
-
-class AnalysisCompletionProvider extends MockLLMProvider {
-  private calls = 0;
-
-  constructor(private readonly requestedAnalysisId: number) {
-    super();
-  }
-
-  override async chat(): Promise<LLMResponse> {
-    if (this.calls++ === 0) {
-      return {
-        content: null,
-        finishReason: 'tool_calls',
-        toolCalls: [{
-          id: 'analysis-completion-call',
-          name: 'slide_complete_analysis',
-          arguments: { analysisId: this.requestedAnalysisId, envelope: completionEnvelope },
-        }],
-        usage: {},
-        shouldExecuteTools: true,
-        hasToolCalls: true,
-      };
-    }
-    return {
-      content: 'Analysis completion attempted.',
-      finishReason: 'stop',
-      toolCalls: [],
-      usage: {},
-      shouldExecuteTools: false,
-      hasToolCalls: false,
-    };
-  }
-
-  override async chatStream(): Promise<LLMResponse> {
-    return this.chat();
   }
 }
 
@@ -1274,61 +1222,6 @@ describe('DirectAdapter', () => {
 
       expect(provider.seenTools).toEqual([]);
     });
-
-    it('exposes only a record-bound completion tool to an analysis invoke', async () => {
-      const provider = new CapturingInvokeProvider();
-      const adapter = isolatedAdapter({ tools: new ToolRegistry(), llmProvider: provider });
-
-      await adapter.invoke('test-session-analysis-completion', 'Analyze', undefined, { analysisId: 42 });
-
-      expect(provider.seenTools.map((tool) => tool.name)).toEqual(['slide_complete_analysis']);
-    });
-
-    it('rejects a model-supplied analysis id that differs from the bound record', async () => {
-      const handler = vi.spyOn(completeAnalysisTool, 'handler').mockResolvedValue({ success: true });
-      const adapter = isolatedAdapter({
-        tools: new ToolRegistry(),
-        llmProvider: new AnalysisCompletionProvider(99),
-      });
-
-      try {
-        await adapter.invoke('test-session-analysis-mismatch', 'Analyze', undefined, { analysisId: 42 });
-
-        expect(handler).not.toHaveBeenCalled();
-      } finally {
-        handler.mockRestore();
-      }
-    });
-
-    it('forces a valid completion call onto the bound analysis record', async () => {
-      const handler = vi.spyOn(completeAnalysisTool, 'handler').mockResolvedValue({
-        success: true,
-        data: { saved: true, analysisId: 42 },
-      });
-      const adapter = isolatedAdapter({
-        tools: new ToolRegistry(),
-        llmProvider: new AnalysisCompletionProvider(42),
-      });
-
-      try {
-        await adapter.invoke('test-session-analysis-bound', 'Analyze', undefined, { analysisId: 42 });
-
-        expect(handler).toHaveBeenCalledTimes(1);
-        expect(handler).toHaveBeenCalledWith(expect.objectContaining({ analysisId: 42 }));
-      } finally {
-        handler.mockRestore();
-      }
-    });
-    it('uses the trusted durable completion callback and checks authority at the actual provider boundary', async () => {
-      const generic = vi.spyOn(completeAnalysisTool, 'handler');
-      const completed = vi.fn(async () => ({ success: true }));
-      const before = vi.fn(async () => {});
-      const adapter = isolatedAdapter({ tools: new ToolRegistry(), llmProvider: new AnalysisCompletionProvider(42) });
-      try {
-        await adapter.invoke('test-durable-analysis', 'Analyze', undefined, { analysisId: 42, beforeProviderRequest: before, completeAnalysis: completed, runtimeRunId: '22222222-2222-4222-8222-222222222222' });
-        expect(before).toHaveBeenCalled(); expect(completed).toHaveBeenCalledOnce(); expect(generic).not.toHaveBeenCalled();
-      } finally { generic.mockRestore(); }
-    });
   });
 
   describe('background tool registries', () => {
@@ -1433,7 +1326,7 @@ it('releases completed one-shot background analysis session snapshots immediatel
   const manager = (adapter as any).sessionManager;
 
   const completedKey = 'sql-audit-round8-completed';
-  const completed = await adapter.invoke(completedKey, 'audit SELECT 1', undefined, { purpose: 'sql_audit', analysisId: 9001 });
+  const completed = await adapter.invoke(completedKey, 'audit SELECT 1', undefined, { purpose: 'sql_audit' });
   expect(completed.stopReason).toBe('completed');
   expect(manager.exportSnapshot(completedKey)).toBeNull();
 

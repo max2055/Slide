@@ -23,8 +23,6 @@ import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.j
 import { registerResourceIdentityRoutes } from './resources/resource-identity-routes.js';
 import { getReportAccessScope } from './report-access.js';
 import { reportDatabaseService } from './report-database-service.js';
-import { schemaDatabaseService, type TableSchemaRow } from './schema-database-service.js';
-import { schemaService } from './schema-service.js';
 import { registerHttpSecurity, sensitiveOperationRateLimitConfig } from './security/http-security.js';
 import * as publicDto from './security/public-dto.js';
 import { serverDatabaseService, type ServerRow } from './server-database-service.js';
@@ -127,9 +125,6 @@ async function withBoundedHttp(fastify: FastifyInstance, run: (signal: AbortSign
 
 afterEach(() => vi.restoreAllMocks());
 
-const alertPage = { items: [], total: 0, unread: 0, critical: 0, warning: 0, resolved: 0, level_counts: {} };
-const completedAnalysis = { id: 9, instance_id: 25, status: 'completed', analysis_type: 'fault_diagnosis' };
-
 it('returns scoped dashboard capacity JSON with truthful unavailable state when HertzBeat is unconfigured', async () => {
   const { fastify, send } = await setup();
   const execute = vi.fn();
@@ -174,15 +169,7 @@ it.each([
   ['/api/llm/configs', []],
   ['/api/logs', { logs: [{ id: 9, source: 'mysql_error', message: 'fixture log' }], total: 1 }, '/api/logs?instanceId=25'],
   ['/api/logs/stats', { total: 1 }, '/api/logs/stats?instanceId=25'],
-  ['/api/ai/analysis', [{ id: 1, related_id: 2, status: 'completed', trigger_type: 'manual' }], '/api/ai/analysis?analysis_type=alert_rca&limit=500'],
-  ['/api/ai/analysis/status/:id', { ok: true, record: completedAnalysis }, '/api/ai/analysis/status/9'],
-  ['/api/ai/analysis/:id/status', completedAnalysis, '/api/ai/analysis/9/status'],
-  ['/api/ai/analysis/:id', completedAnalysis, '/api/ai/analysis/9'],
   ['/api/models', [{ id: 'fixture-model', name: 'fixture-model', provider: 'fixture', reasoning: false }]],
-  ['/api/schema/snapshots/:instanceId', [], '/api/schema/snapshots/25'],
-  ['/api/schema/snapshot/:instanceId', { tables: [] }, '/api/schema/snapshot/25'],
-  ['/api/schema/changes/:instanceId', { changes: [] }, '/api/schema/changes/25'],
-  ['/api/ai/config', { enabled: false }],
   ['/api/scoring/config', { cpu: 1 }],
   ['/api/users', []],
   ['/api/v1/rbac/permissions', []],
@@ -217,16 +204,8 @@ it.each([
           getAllProviders: async () => [],
           getEnabledProviders: async () => [{ name: 'fixture', default_model: 'fixture-model' }],
         },
-        aiAnalysisDatabaseService: {
-          getAnalysisList: async () => [{ id: 1, related_id: 2, status: 'completed', trigger_type: 'manual' }],
-          getAnalysisById: async () => completedAnalysis,
-        },
-        canReadAnalysis: () => true,
-        aiAnalysisConfigService: { getConfig: async () => ({ enabled: false }) },
         scoringConfigService: { getConfiguredWeights: async () => ({ cpu: 1 }) },
         authDatabaseService: { getAllUsers: async () => [] },
-        schemaDatabaseService: { getSnapshotTimes: async () => [], getTableList: async () => [] },
-        schemaService: { detectChanges: async () => [] },
       }, `  fastify.get('${path}'`);
     }
     await fastify.listen({ host: '127.0.0.1', port: 0 });
@@ -410,107 +389,6 @@ it('MAX-717 separates log list and statistics failures from success and recovers
     execute.mockResolvedValueOnce([[{ total: 0 }]]).mockResolvedValueOnce([[]]).mockResolvedValueOnce([[]]);
     const emptyStats = await readStats();
     expect([emptyStats.status, await emptyStats.json()]).toEqual([200, stats(0)]);
-  });
-});
-
-it('retires schema snapshot capture writes with 410 while preserving access-scope denial first', async () => {
-  const { fastify, send } = await setup();
-  const collect = vi.spyOn(schemaService, 'collectSchema');
-  registerInline({
-    fastify, requirePermission, requireInstanceAccess, schemaService,
-    verifyToken: async (request: FastifyRequest) => {
-      Object.assign(request, { user: { ...actor, permissions: ['schema:manage'] } });
-    },
-  }, "  fastify.post('/api/schema/collect/:instanceId',");
-  await withBoundedHttp(fastify, async signal => {
-    const origin = await fastify.listen({ host: '127.0.0.1', port: 0 });
-    const post = (id: number) => fetch(`${origin}/api/schema/collect/${id}`, { method: 'POST', signal });
-    const forbidden = await post(26);
-    expect(forbidden.status).toBe(403);
-    await forbidden.json();
-    const retired = await post(25);
-    expect(retired.status).toBe(410);
-    expect(await retired.json()).toMatchObject({ success: false, error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' });
-    expect(collect).not.toHaveBeenCalled();
-    expect(send).toHaveBeenCalledTimes(2);
-  });
-});
-
-it('MAX-717 schema reads distinguish failure, insufficient history, and completed comparisons while POST diff is retired', async () => {
-  const { fastify } = await setup();
-  registerInline({
-    fastify, requirePermission, requireInstanceAccess, schemaDatabaseService, schemaService,
-    verifyToken: async (request: FastifyRequest) => {
-      Object.assign(request, { user: { ...actor, permissions: ['schema:view', 'schema:manage'] } });
-    },
-  }, "  fastify.get('/api/schema/snapshots/:instanceId',", "  fastify.get('/api/schema/snapshot/:instanceId',",
-  "  fastify.get('/api/schema/changes/:instanceId',", "  fastify.post('/api/schema/changes/:instanceId',",
-  "  fastify.get('/api/schema/table/:instanceId/:tableName',");
-  vi.spyOn(console, 'error').mockImplementation(() => {});
-  const older = { snapshot_time: new Date('2026-11-20T00:00:00Z'), tables: 1, columns: 1 };
-  const newer = { ...older, snapshot_time: new Date('2026-11-21T00:00:00Z') };
-  const column: TableSchemaRow = {
-    table_name: 'items', column_name: 'id', column_type: 'int', is_nullable: 'NO',
-    column_default: null, column_key: 'PRI', extra: '', column_comment: null,
-    table_comment: null, table_rows: 0, data_length: null,
-  };
-  const execute = vi.fn();
-  const pool = { execute } as unknown as NonNullable<ReturnType<typeof dbConnection.getPool>>;
-  const getPool = vi.spyOn(dbConnection, 'getPool').mockReturnValue(null);
-  const hint = '需要至少两次快照才能进行变更检测';
-  await withBoundedHttp(fastify, async signal => {
-    await fastify.listen({ host: '127.0.0.1', port: 0 });
-    const read = async (path: string, method = 'GET') => {
-      const response = await fetch(fastify.listeningOrigin + '/api/schema/' + path, { method, signal });
-      return [response.status, await response.json()];
-    };
-    const failed = [500, { error: 'SCHEMA_READ_FAILED' }];
-    expect(await read('snapshots/25')).toEqual(failed);
-    getPool.mockReturnValue(pool);
-    execute.mockRejectedValue(new Error('private SQL diagnostics'));
-    for (const path of ['snapshots/25', 'snapshot/25', 'changes/25', 'table/25/items']) {
-      expect(await read(path)).toEqual(failed);
-    }
-    const postRetired = await read('changes/25', 'POST');
-    expect(postRetired[0]).toBe(410);
-    expect(postRetired[1]).toMatchObject({ success: false, error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' });
-
-    execute.mockResolvedValue([[]]);
-    expect(await read('snapshots/25')).toEqual([200, []]);
-    expect(await read('snapshot/25')).toEqual([200, { tables: [] }]);
-    expect(await read('table/25/items')).toEqual([404, { error: '表不存在或暂无快照数据' }]);
-    expect(await read('changes/25')).toEqual([200, { changes: [], hint }]);
-    execute.mockResolvedValueOnce([[newer]]);
-    expect(await read('changes/25')).toEqual([200, { changes: [], hint }]);
-    const postAgain = await read('changes/25', 'POST');
-    expect(postAgain[0]).toBe(410);
-    expect(postAgain[1]).toMatchObject({ success: false, error: 'SCHEMA_SNAPSHOT_COLLECTION_RETIRED' });
-
-    execute.mockResolvedValueOnce([[newer, older]]).mockResolvedValueOnce([[column]])
-      .mockRejectedValueOnce(new Error('private SQL diagnostics'));
-    expect(await read('changes/25')).toEqual(failed);
-    execute.mockResolvedValueOnce([[newer, older]]).mockResolvedValueOnce([[]]).mockResolvedValueOnce([[column]]);
-    expect(await read('changes/25')).toEqual(failed);
-    execute.mockResolvedValueOnce([[newer, older]]).mockResolvedValueOnce([[column]]).mockResolvedValueOnce([[column]]);
-    expect(await read('changes/25')).toEqual([200, { changes: [] }]);
-    execute.mockResolvedValueOnce([[newer, older]]).mockResolvedValueOnce([[column]])
-      .mockResolvedValueOnce([[column, { ...column, column_name: 'new_column' }]]);
-    expect(await read('changes/25')).toEqual([200, { changes: [expect.objectContaining({
-      type: 'added', target: 'column', table_name: 'items', column_name: 'new_column',
-    })] }]);
-    execute.mockResolvedValueOnce([[newer, older]]);
-    expect(await read('snapshots/25')).toEqual([200, [newer, older].map(row => ({
-      ...row, snapshot_time: row.snapshot_time.toISOString(),
-    }))]);
-    execute.mockResolvedValueOnce([[{
-      table_name: 'items', table_comment: null, table_rows: 0, data_length: null,
-      column_count: 2, snapshot_time: newer.snapshot_time,
-    }]]);
-    expect(await read('snapshot/25')).toEqual([200, { tables: [expect.objectContaining({
-      table_name: 'items', column_count: 2, data_length: null,
-    })] }]);
-    execute.mockResolvedValueOnce([[column]]);
-    expect(await read('table/25/items')).toEqual([200, [column]]);
   });
 });
 

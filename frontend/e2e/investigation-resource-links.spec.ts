@@ -10,7 +10,7 @@ let real: Awaited<ReturnType<typeof resourceQualificationProvider>> | undefined;
 const receipts: Record<string,{alert:number;investigation:string;evidenceId?:string}> = {};
 test.beforeAll(async()=>{
   if(process.env.T10_REAL_PROVIDER==='1')real=await resourceQualificationProvider();
-  env=await startInvestigationServer({databaseAlertPilot:true,resourcePilot:true,realProvider:real?.provider});
+  env=await startInvestigationServer({resourcePilot:true,realProvider:real?.provider});
 });
 test.afterAll(async()=>{
   try { if(env){expect(env.workerErrors).toEqual([]);} }
@@ -21,22 +21,30 @@ async function login(page:Page){const actor=env.owner;await page.addInitScript((
   localStorage.setItem('permissions',JSON.stringify(actor.permissions));
   localStorage.setItem('slide.control.settings.v1',JSON.stringify({locale:'zh-CN',navCollapsed:true}));
 },{token:env.token(),actor});}
-for(const type of ['instance','server','network_device'] as const)test(`${type}: alert → same investigation → evidence → follow-up → resource`,async({page})=>{
+for(const type of ['instance','server','network_device'] as const)test(`${type}: investigation → idempotent repeat → evidence → follow-up → resource`,async({page})=>{
   const field=type==='instance'?'instance_id':type==='server'?'server_id':'network_device_id';
   const observedAt=new Date(Date.now()-2000).toISOString(),from=new Date(Date.now()-62000).toISOString();
   const tags={observed_at:observedAt,observed_from:from,observed_to:observedAt,quality:type==='network_device'?'unknown':'good'};
   const [row]=await env.pool.query(`INSERT INTO alerts (${field},target_type,alert_type,level,title,message,metric_name,metric_value,tags)
     VALUES (101,?,'performance','critical',?,?,'cpu_usage',?,?)`,[type,`${type} 资源往返夹具`,`${type}:101 冻结观测；缺指标不判断正常或宕机；请先调用 get_resource_observations，resourceType=${type}，resourceId=101，再基于返回事实给出中文摘要`,type==='network_device'?null:'91',JSON.stringify(tags)]);
-  await login(page);await page.goto(`${env.url}/events?view=history&eventSource=archive`);
-  const link=page.locator(`hertzbeat-event-list a[data-event-key="slide:alert:${row.insertId}"]`);
-  await expect(link).toContainText(`${type} 资源往返夹具`);
-  const started=await page.request.post(`${env.url}/api/alerts/${row.insertId}/investigation`,{headers:{authorization:`Bearer ${env.token()}`},data:{}});
+  await login(page);
+  const idempotencyKey = `t10-resource-${type}-${row.insertId}`;
+  const payload = {
+    title: `${type} 资源往返夹具`,
+    goal: `${type}:101 冻结观测；缺指标不判断正常或宕机；请先调用 get_resource_observations，resourceType=${type}，resourceId=101，再基于返回事实给出中文摘要`,
+    profileId: 'ops',
+    subject: { kind: 'resource', resource: { type, id: 101 } },
+    resourceRefs: [{ type, id: 101, role: 'primary' }],
+    from,
+    to: observedAt,
+  };
+  const started=await page.request.post(`${env.url}/api/investigations`,{headers:{authorization:`Bearer ${env.token()}`,'idempotency-key':idempotencyKey},data:payload});
   expect(started.status()).toBe(202);
   const startedBody=await started.json();expect(startedBody.investigationId).toBeTruthy();
   await page.goto(`${env.url}/investigations?investigation=${startedBody.investigationId}`);
   await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});
   const id=new URL(page.url()).searchParams.get('investigation')!;expect(id).toBeTruthy();receipts[type]={alert:row.insertId,investigation:id};
-  const again=await page.request.post(`${env.url}/api/alerts/${row.insertId}/investigation`,{headers:{authorization:`Bearer ${env.token()}`},data:{}});
+  const again=await page.request.post(`${env.url}/api/investigations`,{headers:{authorization:`Bearer ${env.token()}`,'idempotency-key':idempotencyKey},data:payload});
   expect(again.status()).toBe(202);expect((await again.json()).investigationId).toBe(id);
   await expect(page.locator('investigation-context [data-evidence]').first()).toBeAttached();
   await page.getByRole('tab', { name: /^执行过程/ }).click();
@@ -109,7 +117,6 @@ test('same JWT revocation blocks source/deep link/evidence/WS and every required
   await env.pool.query("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=101 AND p.code='network_devices:view'");
   await expect(page.locator('.investigation-messages')).toHaveCount(0);
   const headers={authorization:`Bearer ${env.token()}`};
-  expect((await page.request.post(`${env.url}/api/alerts/${receipts.network_device.alert}/investigation`,{headers,data:{}})).status()).toBe(404);
   for(const denied of [id,multi.investigation.id]){
     expect((await page.request.get(`${env.url}/api/investigations/${denied}`,{headers})).status()).toBe(404);
     if(denied===id)expect((await page.request.get(`${env.url}/api/investigations/${denied}/evidence/${receipts.network_device.evidenceId}?raw=true`,{headers})).status()).toBe(404);

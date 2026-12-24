@@ -21,7 +21,6 @@ export {
   hertzbeatTools,
 } from './hertzbeat_tools.js';
 export { updateDbConfigTool } from './update_db_config.js';
-export { completeAnalysisTool } from './complete_analysis.js';
 export { listDatabaseInstancesTool } from './list_database_instances.js';
 export { getInstanceConnectionTool } from './get_instance_connection.js';
 export { recordFeedbackTool } from './record_feedback.js';
@@ -44,7 +43,6 @@ import { networkDeviceCrudTools } from './network_device_crud_tools.js';
 import { serverCrudTools } from './server_crud_tools.js';
 import { hertzbeatTools } from './hertzbeat_tools.js';
 import { updateDbConfigTool } from './update_db_config.js';
-import { completeAnalysisTool } from './complete_analysis.js';
 import { listDatabaseInstancesTool } from './list_database_instances.js';
 import { getInstanceConnectionTool } from './get_instance_connection.js';
 import { recordFeedbackTool } from './record_feedback.js';
@@ -68,7 +66,6 @@ export const slideSelfMgmtTools = [
   ...serverCrudTools,
   ...hertzbeatTools,
   updateDbConfigTool,
-  completeAnalysisTool,
   listDatabaseInstancesTool,
   getInstanceConnectionTool,
   recordFeedbackTool,

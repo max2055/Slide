@@ -26,7 +26,6 @@ afterEach(() => { vi.restoreAllMocks(); fetchMock.mockReset(); roots.forEach(r =
 describe('instance query read states', () => {
   it('shows a deleted identity without mounting live operations and keeps historical metrics readable', async () => {
     const el = page('collection');
-    const diagnosis = vi.spyOn(el, 'loadDiagnosisHistory');
     fetchMock.mockImplementation(async url => new Response(JSON.stringify(url === '/api/database/instances/1'
       ? { name: 'removed instance', lifecycle_state: 'deleted', removed_at: '2026-11-25T03:00:00Z' }
       : { items: [] })));
@@ -38,7 +37,6 @@ describe('instance query read states', () => {
     expect(root.textContent).toContain('removed instance');
     expect(root.textContent).not.toContain('一键诊断');
     expect(root.querySelector('resource-collection-section')).toBeNull();
-    expect(diagnosis).not.toHaveBeenCalled();
 
     el.activeTab = 'metrics'; render(el.render(), root);
     expect(root.querySelector('app-empty-state')?.getAttribute('title')).toBe('未关联监控');

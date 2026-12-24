@@ -7,21 +7,16 @@ const recoveryListPrefix = `${recoverySuite} > `;
 const recoveryBrowser = `${recoverySuite} real Chromium closes authenticated HTTP/WS while Workflow keeps executing`;
 const timings = JSON.parse(readFileSync(new URL('./api-matrix-timings.json', import.meta.url)));
 const workerTimings = JSON.parse(readFileSync(new URL('./api-worker-timings.json', import.meta.url)));
-const alertBridgePool = 'src/investigations/alert-bridge-pool.test.ts';
 export const budgetCaseSuites = [
   { file: executionRecovery, groups: 5, setupSeconds: 13, optimized: { groups: 5, setupSeconds: 11 } },
-  { file: alertBridgePool, groups: 3, setupSeconds: 4, optimized: { groups: 1, setupSeconds: 4 } },
 ];
 
 // Only suites that use the migrated schema fixture can amortize its dump.
-// Most prepare one schema in beforeAll. The pool suite creates one per case.
 const singleSchemaSuites = new Set([
   'src/adapter/__tests__/canonical-store.mysql.test.ts',
   'src/adapter/__tests__/mysql-memory-store.mysql.test.ts',
-  'src/investigations/alert-bridge.test.ts',
   'src/investigations/budget-ledger.mysql.test.ts',
   'src/investigations/feedback.mysql.test.ts',
-  'src/investigations/legacy-analysis-bridge.test.ts',
   'src/investigations/session-bridge.test.ts',
   'src/monitoring/hertzbeat/events.mysql.test.ts',
 ]);
@@ -33,33 +28,26 @@ const additionalWorkerSchemaSuites = new Set([
 
 function fileSchemaUses(file, workerStrategy) {
   if (workerStrategy !== 'baseline' && additionalWorkerSchemaSuites.has(file)) return 1;
-  if (file === alertBridgePool) return 13;
   if (file === 'src/investigations/automatic-alert-admission.mysql.test.ts') return 2;
   return Number(singleSchemaSuites.has(file));
 }
 
 export function schemaFixtureUses(worker, workerStrategy = 'optimized') {
-  const ordinary = worker.files.reduce((total, file) => {
-    const discoveredPoolCases = file === alertBridgePool ? worker.requiredCases?.[file]?.length : undefined;
-    return total + (discoveredPoolCases ?? fileSchemaUses(file, workerStrategy));
-  }, 0);
+  const ordinary = worker.files.reduce((total, file) => total + fileSchemaUses(file, workerStrategy), 0);
   const selection = worker.caseSelection;
-  const selected = selection?.file === alertBridgePool ? selection.names.length : fileSchemaUses(selection?.file, workerStrategy);
+  const selected = fileSchemaUses(selection?.file, workerStrategy);
   return ordinary + selected;
 }
 
-// The faster schedule makes the API job the sole owner of these recovery
-// suites. The pool suite is verified against all of its discovered cases.
+// The faster schedule makes the API job the sole owner of these recovery suites.
 export const budgetRequiredFiles = [
   'src/adapter/__tests__/mysql-memory-store.mysql.test.ts',
   'src/auth/chat-routes.test.ts',
   'src/auth/instance-boundary.mysql.test.ts',
   'src/auth/require-instance-access.test.ts',
   'src/auth/security-boundaries.test.ts',
-  'src/investigations/alert-bridge.test.ts',
   'src/investigations/authorization.test.ts',
   'src/investigations/governance.mysql.test.ts',
-  'src/investigations/legacy-analysis-bridge.test.ts',
   'src/investigations/profile-routes.test.ts',
   'src/investigations/routes.test.ts',
   'src/investigations/session-bridge.test.ts',

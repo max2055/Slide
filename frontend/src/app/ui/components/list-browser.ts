@@ -21,7 +21,6 @@ export class ListBrowser {
 export const listBrowserStyles = css`
   ${sharedFieldStyles}
   :host { min-width:0; }
-  :host(schema-management-page) .table-container > table,
   :host(index-management-page) .table-container > table,
   :host(permission-management-tab) .table-container > table,
   :host(reports-page) .table-container > table { min-width:720px; }

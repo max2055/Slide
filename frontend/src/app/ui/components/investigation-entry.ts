@@ -23,7 +23,7 @@ function safeEntryReturnTo(raw: string | null | undefined): string {
   if (!raw) return '';
   try {
     const u = new URL(raw, location.origin);
-    if (u.origin === location.origin && /^\/(?:instance-detail|server-detail|network-device-detail|resource-diagnosis|dashboard|events|workbench)(?:\/|$)/.test(u.pathname)) {
+    if (u.origin === location.origin && /^\/(?:instance-detail|server-detail|network-device-detail|dashboard|events|workbench)(?:\/|$)/.test(u.pathname)) {
       return u.pathname + u.search;
     }
   } catch { /* ignore */ }

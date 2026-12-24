@@ -7,7 +7,6 @@ const latencyOptimized = process.env.SLIDE_CI_LATENCY_FAST === '1';
 // These Audit files only use test-local browser and output state.
 const independentAuditFiles = new Set([
   'max157-ui.spec.ts',
-  'resource-diagnosis.spec.ts',
   'resource-metrics.spec.ts',
   'resource-search.spec.ts',
 ]);

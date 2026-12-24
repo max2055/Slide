@@ -89,7 +89,7 @@ case "$1" in
       start_lane investigation-bridges
       start_lane v23-source
     else
-      start_lane auth-boundary analysis-recovery
+      start_lane auth-boundary
       start_lane investigation-bridges instance-removal
       start_lane v23-source alert-event-transitions
     fi

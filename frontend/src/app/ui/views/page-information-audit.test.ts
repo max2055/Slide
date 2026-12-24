@@ -2,12 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'lit';
 import { buildNavigationUrl } from '../app-navigation.ts';
 import { renderInvestigationDetail } from './investigation-detail.ts';
-import './prompt-settings.ts';
-import '../components/instance-diagnosis-modal.ts';
-
-const flush = async () => {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-};
 
 describe('Page information audit regressions (2026-11-29)', () => {
   beforeEach(() => {
@@ -104,61 +98,5 @@ describe('Page information audit regressions (2026-11-29)', () => {
     render(renderInvestigationDetail(ctrl3 as any, opts(new Set(['chat:view']))), c3);
     expect(c3.textContent).toContain('支持 · 证据 1');
     expect(c3.textContent).toContain('反证 · 证据 2');
-  });
-
-  it('Item 10: instance-diagnosis-modal shows pending confirmation with task ID and read-only check action', async () => {
-    const modal = document.createElement('instance-diagnosis-modal') as any;
-    modal.open = true;
-    modal.instanceId = 7;
-    modal.pendingConfirmation = true;
-    modal.taskId = 321;
-    document.body.append(modal);
-    await modal.updateComplete;
-
-    expect(modal.textContent).toContain('结果待确认');
-    expect(modal.textContent).toContain('#321');
-    expect(modal.textContent).not.toContain('诊断失败');
-    const checkBtn = [...modal.querySelectorAll('button')].find(b => b.textContent?.includes('查询任务 #321 结果')) as HTMLButtonElement;
-    expect(checkBtn).toBeTruthy();
-    const spy = vi.fn();
-    modal.addEventListener('check-diagnosis-status', spy);
-    checkBtn.click();
-    expect(spy).toHaveBeenCalledOnce();
-    expect(modal.querySelector('a')?.getAttribute('href')).toContain('analysisId=321');
-  });
-
-  it('Item 23: prompt-settings shows persistent 403 error instead of empty state and gates write buttons for read-only users', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 }));
-    const el403 = document.createElement('prompt-settings-page') as any;
-    el403.permissions = new Set();
-    document.body.append(el403);
-    await flush();
-    await el403.updateComplete;
-    expect(el403.shadowRoot.textContent).toContain('无权限查看提示词管理');
-    expect(el403.shadowRoot.textContent).not.toContain('暂无提示词数据');
-    el403.remove();
-
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
-      types: [{
-        type: 'fault-diagnosis',
-        activeVersion: 2,
-        versions: [
-          { version: 2, content: 'v2 text', length: 7, fileName: 'v2.md' },
-          { version: 1, content: 'v1 text', length: 7, fileName: 'v1.md' },
-        ],
-      }],
-    }), { status: 200 }));
-    const elReadonly = document.createElement('prompt-settings-page') as any;
-    elReadonly.permissions = new Set(['ai:view']);
-    document.body.append(elReadonly);
-    await flush();
-    await elReadonly.updateComplete;
-    elReadonly.shadowRoot.querySelector('.type-header').click();
-    await elReadonly.updateComplete;
-    const text = elReadonly.shadowRoot.textContent ?? '';
-    expect(text).toContain('查看');
-    expect(text).not.toContain('+ 新建版本');
-    expect(text).not.toContain('AI 优化');
-    expect([...elReadonly.shadowRoot.querySelectorAll('button')].map(b => b.textContent?.trim())).not.toContain('使用');
   });
 });

@@ -13,7 +13,7 @@ Investigate slow queries and database query performance bottlenecks using Slide'
 1. Call `list_resources` or `get_instance_summary` to confirm the target database instance (`instance_id` / `resourceId`, `db_type`, environment).
 2. Call `query_metrics` with `mode='discover'` first to discover the available HertzBeat metric IDs for the target database instance; never hardcode legacy metric keys.
 3. Call `query_metrics` with `mode='realtime'` and `mode='history'` (for example `period='24h'` or an explicit `from`/`to` window, using discovered `metric_ids` or core defaults) or `get_resource_observations` to inspect workload, latency, and resource trends.
-4. Call `list_active_alerts` and `get_evidence_bundle` to correlate performance alerts and capture explicit evidence gaps.
+4. Call `list_active_alerts` and `diagnose_resource` to correlate performance alerts and capture explicit evidence gaps.
 5. When authorized for the target engine, inspect active sessions, long-running transactions, and lock wait chains via `read_mysql_activity` (MySQL), `read_postgres_activity` (PostgreSQL), or `slide_oracle_ash_report` / `slide_oracle_awr_report` (Oracle).
 
 ## Evidence Rules

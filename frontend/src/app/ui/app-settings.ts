@@ -184,9 +184,6 @@ async function refreshAgentsTab(host: SettingsHost, app: SettingsAppHost) {
 export async function refreshActiveTab(host: SettingsHost) {
   const app = host as unknown as SettingsAppHost;
   switch (host.tab) {
-    case "overview":
-      await loadOverview(host);
-      return;
     case "sessions":
       await loadSessions(app);
       return;

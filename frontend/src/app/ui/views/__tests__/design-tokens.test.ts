@@ -29,7 +29,6 @@ const MIGRATED_PAGES = [
   'rbac-page.ts',
   'users-management.ts',
   'reports.ts',
-  'schema-management.ts',
   'index-management.ts',
 ];
 

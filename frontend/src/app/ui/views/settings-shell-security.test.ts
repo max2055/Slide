@@ -148,7 +148,7 @@ describe('settings navigation and routing', () => {
     const element = await renderAt('/settings/monitoring/analysis', ['metric:view', 'scoring:view']);
     const nav = element.shadowRoot!.querySelector('nav')!;
     expect(nav.textContent).not.toContain('监控模板');
-    expect(nav.textContent).toContain('分析策略');
+    expect(nav.textContent).toContain('评分权重');
     expect(element.shadowRoot!.querySelector('metric-settings')).toBeNull();
     expect(element.shadowRoot!.querySelector('template-library')).toBeNull();
   });
@@ -158,7 +158,7 @@ describe('settings navigation and routing', () => {
 
     expect(window.location.pathname).toBe('/settings/monitoring/analysis');
     expect(new URL(window.location.href).searchParams.get('instance')).toBe('42');
-    expect(new URL(window.location.href).searchParams.get('view')).toBe('scoring');
+    expect(new URL(window.location.href).searchParams.get('view')).toBeNull();
   });
 
   it('restores Agent sessions in AI settings and redirects the legacy route', async () => {
@@ -192,17 +192,17 @@ describe('settings navigation and routing', () => {
   });
 
   it('restores the selected merged-page view from browser history', async () => {
-    const element = await renderAt('/settings/monitoring/analysis?view=automatic', ['ai:view', 'scoring:view']);
-    const scoring = [...element.shadowRoot!.querySelectorAll<HTMLButtonElement>('.content-tab')]
-      .find((button) => button.textContent?.trim() === '评分权重')!;
+    const element = await renderAt('/settings/ai/capabilities?view=skills', ['ai:view']);
+    const tools = [...element.shadowRoot!.querySelectorAll<HTMLButtonElement>('.content-tab')]
+      .find((button) => button.textContent?.trim() === '工具')!;
 
-    scoring.click();
+    tools.click();
     await element.updateComplete;
-    expect(new URL(window.location.href).searchParams.get('view')).toBe('scoring');
+    expect(new URL(window.location.href).searchParams.get('view')).toBe('tools');
 
-    window.history.replaceState({}, '', '/settings/monitoring/analysis?view=automatic');
+    window.history.replaceState({}, '', '/settings/ai/capabilities?view=skills');
     window.dispatchEvent(new PopStateEvent('popstate'));
     await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('.content-tab.active')?.textContent?.trim()).toBe('自动分析');
+    expect(element.shadowRoot!.querySelector('.content-tab.active')?.textContent?.trim()).toBe('技能');
   });
 });

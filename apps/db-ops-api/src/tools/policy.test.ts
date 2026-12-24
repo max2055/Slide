@@ -393,7 +393,7 @@ describe('actor tool policy', () => {
     expect(handler).toHaveBeenCalledOnce();
   });
 
-  it('enforces explicit admin requiredInstanceLevel and allows read-only record_evidence_decision', async () => {
+  it('enforces explicit admin requiredInstanceLevel and cross-resource scope boundaries', async () => {
     securityCatalogOverride.current = (name) => name === 'slide_delete_database_fixture'
       ? Object.freeze({
         audience: 'actor',
@@ -419,15 +419,13 @@ describe('actor tool policy', () => {
 
     securityCatalogOverride.current = undefined;
     const readOnlyActor = actor(['viewer'], [], { 12: 'read-only' });
-    expect(decideToolPolicy(readOnlyActor, tool({ name: 'record_evidence_decision' }), { resourceType: 'instance', resourceId: 12 }))
+    expect(decideToolPolicy(readOnlyActor, tool({ name: 'diagnose_resource' }), { resourceType: 'instance', resourceId: 12 }))
       .toMatchObject({ allow: true, reasonCode: 'ALLOW', resource: { type: 'instance', instanceId: 12 } });
-    expect(decideToolPolicy(readOnlyActor, tool({ name: 'record_evidence_decision' }), { resourceType: 'instance', resourceId: 13 }))
+    expect(decideToolPolicy(readOnlyActor, tool({ name: 'diagnose_resource' }), { resourceType: 'instance', resourceId: 13 }))
       .toMatchObject({ allow: false, reasonCode: 'INSTANCE_SCOPE_DENIED', resource: { type: 'instance', instanceId: 13 } });
-    expect(decideToolPolicy(readOnlyActor, tool({ name: 'evaluate_evidence' }), { resourceType: 'instance', resourceId: 13 }))
+    expect(decideToolPolicy(readOnlyActor, tool({ name: 'get_resource_observations' }), { resourceType: 'instance', resourceId: 13 }))
       .toMatchObject({ allow: false, reasonCode: 'INSTANCE_SCOPE_DENIED', resource: { type: 'instance', instanceId: 13 } });
-    expect(decideToolPolicy(readOnlyActor, tool({ name: 'verify_operation_recovery' }), { resourceType: 'instance', resourceId: 13 }))
-      .toMatchObject({ allow: false, reasonCode: 'INSTANCE_SCOPE_DENIED', resource: { type: 'instance', instanceId: 13 } });
-    expect(decideToolPolicy(readOnlyActor, tool({ name: 'evaluate_evidence' }), { resourceType: ['instance'], resourceId: 13 }))
+    expect(decideToolPolicy(readOnlyActor, tool({ name: 'diagnose_resource' }), { resourceType: ['instance'], resourceId: 13 }))
       .toMatchObject({ allow: false, reasonCode: 'RESOURCE_INVALID' });
 
     vi.spyOn(agentSecurityPolicyService, 'get').mockReturnValue({
@@ -443,7 +441,7 @@ describe('actor tool policy', () => {
     const handler = vi.fn().mockResolvedValue({ success: true });
     const scopedOut = await executeToolWithPolicy(
       actor(['admin']),
-      tool({ name: 'evaluate_evidence', handler }),
+      tool({ name: 'diagnose_resource', handler }),
       { resourceType: 'server', resourceId: 6 },
       undefined,
       undefined,
@@ -507,7 +505,7 @@ describe('actor tool policy', () => {
       actor(['dba'], ['instance:view']),
       tool({ name: 'get_instance_connection', ownerOnly: true }),
     )).toBe(false);
-    expect(canActorDiscoverTool(actor(['admin']), tool({ name: 'slide_complete_analysis' }))).toBe(false);
+    expect(canActorDiscoverTool(actor(['admin']), tool({ name: 'slide_complete_cron' }))).toBe(false);
     expect(canActorDiscoverTool(actor(['dba'], ['config:view']), tool({ name: 'execute_code' }))).toBe(false);
     expect(canActorDiscoverTool(actor(['admin'], ['ai:execute']), tool({ name: 'execute_code' }))).toBe(true);
   });
@@ -562,7 +560,7 @@ describe('actor tool policy', () => {
   });
 
   it('does not allow actor calls to internal-only tools', () => {
-    const decision = decideToolPolicy(actor(['admin']), tool({ name: 'slide_complete_analysis' }), {});
+    const decision = decideToolPolicy(actor(['admin']), tool({ name: 'slide_complete_cron' }), {});
     expect(decision).toMatchObject({ allow: false, reasonCode: 'INTERNAL_TOOL_DENIED' });
   });
 

@@ -420,7 +420,6 @@ describe('GET /api/investigations/:id lastRequestReconciliation (#1257)', () => 
       async request => { Object.assign(request, { user: governanceActor }); },
       bridge as unknown as InvestigationSessionBridge,
       observation as never,
-      { read: async () => null } as never,
     );
     const response = await unitApp.inject({ method: 'GET', url: `/api/investigations/${investigationId}` });
     return { response, execute };

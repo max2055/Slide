@@ -7,7 +7,6 @@ vi.mock('../../../api/index.js', () => ({ authFetch: vi.fn() }));
 vi.mock('../components/resource-investigation-links.js', () => ({}));
 vi.mock('../components/resource-metric-browser.js', () => ({}));
 vi.mock('../components/hertzbeat-kpi-summary.js', () => ({}));
-vi.mock('../components/instance-diagnosis-modal.js', () => ({}));
 
 afterEach(() => {
   document.body.replaceChildren();

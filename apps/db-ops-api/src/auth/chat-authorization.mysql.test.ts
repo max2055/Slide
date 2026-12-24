@@ -23,7 +23,6 @@ import { registerChatRoutes } from '../chat-routes.js';
 import { MigrationRunner, loadMigrations } from '../migrations/runner.js';
 import { DirectAdapter } from '../adapter/direct-adapter.js';
 import { AgentRunService } from '../adapter/agent-run-service.js';
-import { analysisAuthorizationVersion, authorizeAnalysisRequest } from '../analysis/analysis-identity.js';
 import { CronAuthorityService } from '../cron/cron-authority.js';
 import { InvestigationAuthorization } from '../investigations/authorization.js';
 
@@ -585,36 +584,12 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
     expect((await runs.recoverCompletion((await runs.getForActor(run.id, a.userId, session))!)).state).toBe('cancelled');
     expect(observer.socket.readyState).toBe(WebSocket.OPEN);
   }));
-  async function analysisRequest(a?: ActorContext) {
-    return { actor: a, purpose: 'fault_diagnosis', subject: { type: 'server', id: 68401 }, authorizationVersion: analysisAuthorizationVersion(a) } as any;
-  }
-  async function resource() { await pool.query("INSERT IGNORE INTO servers(id,label,host,port,os_type,credential_type,credential_encrypted) VALUES(68401,'fixture','127.0.0.1',22,'Linux','password','fixture-not-secret')"); }
-  it('MF3-analysis-chat: original full snapshot fails, new business snapshot passes', () => caseDone('MF3-analysis-chat', async () => {
-    // Resource permissions are granted by the fixture, never bypassed by chat.
-    await resource(); for (const code of ['servers:view']) await grant(68401, code);
-    const before = await analysisRequest(await actor()); await revoke();
-    await expect(authorizeAnalysisRequest(before)).rejects.toThrow('ANALYSIS_AUTHORITY_REVOKED');
-    const current = await actors.loadActiveActor(68401); expect(analysisAuthorizationVersion(current)).not.toBe(before.authorizationVersion);
-    await expect(authorizeAnalysisRequest(await analysisRequest(current))).resolves.toBeUndefined();
-  }));
-  it('MF3-analysis-business: actual business removal and disabled actor fail', () => caseDone('MF3-analysis-business', async () => {
-    await resource(); await grant(68401, 'servers:view'); const request = await analysisRequest(await actor());
-    await revoke(68401, 'ai:manage'); await expect(authorizeAnalysisRequest(request)).rejects.toThrow('ANALYSIS_AUTHORITY_REVOKED');
-    await pool.query("UPDATE users SET status='inactive' WHERE id=68401"); await expect(authorizeAnalysisRequest(request)).rejects.toThrow('ANALYSIS_AUTHORITY_REVOKED');
-  }));
   it('MF3-cron: chat loss preserves business delegation; business loss/disable rejects', () => caseDone('MF3-cron', async () => {
     const job = { id: 68401, principal_type: 'user', identity_status: 'bound', owner_user_id: 68401, task_type: 'agent', target_instance_id: null,
       resource_scope: { version: 1, instanceIds: [], serverIds: [], networkDeviceIds: [], targetInstanceId: null } } as any;
     await revoke(); await expect(new CronAuthorityService().authorize(job)).resolves.toHaveProperty('actor');
     await revoke(68401, 'cron:manage'); await expect(new CronAuthorityService().authorize(job)).rejects.toThrow('CRON_OWNER_PERMISSION_REVOKED');
     await pool.query("UPDATE users SET status='inactive' WHERE id=68401"); await expect(new CronAuthorityService().authorize(job)).rejects.toThrow('CRON_OWNER_UNAVAILABLE');
-  }));
-  it('MF3-system: user changes do not grant or revoke system authority', () => caseDone('MF3-system', async () => {
-    await resource(); await revoke(); await pool.query("UPDATE users SET status='inactive' WHERE id=68401");
-    await pool.query("INSERT INTO system_config(config_key,config_value) VALUES('auto_analysis_config','{\"enabled\":true}') ON DUPLICATE KEY UPDATE config_value=VALUES(config_value)");
-    await expect(authorizeAnalysisRequest(await analysisRequest())).resolves.toBeUndefined();
-    await pool.query("UPDATE system_config SET config_value='{\"enabled\":false}' WHERE config_key='auto_analysis_config'");
-    await expect(authorizeAnalysisRequest(await analysisRequest())).rejects.toThrow('ANALYSIS_AUTOMATION_DISABLED');
   }));
   it('MF3-service: investigation remains under its separate authorization', () => caseDone('MF3-service', async () => {
     await pool.query("INSERT INTO users(id,username,password_hash) VALUES(68403,'slide-investigation-fixture','!slide-investigation-no-login!')");

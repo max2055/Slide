@@ -3,150 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerResourceRoutes } from './resource-routes.js';
 import type { ResourceMonitoringOverview } from '../monitoring/hertzbeat/contract.js';
 import type { ActorContext } from '../auth/actor-context.js';
-import { ResourceAgentDiagnosisService } from './resource-agent-diagnosis-service.js';
 import { ResourceDiagnosticService } from './resource-diagnostic-service.js';
-import { PolicyError } from './policy-primitives.js';
-import { analysisAuthorizationVersion } from '../analysis/analysis-identity.js';
 const actor: ActorContext = { userId: 1, username: 'test', roles: [], permissions: ['*'], sessionVersion: 1, instanceScopes: {}, requestId: 'test' };
 const apps: ReturnType<typeof Fastify>[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map(app => app.close())); });
-async function setup(permissions: string[] = ['*'], overrides: Partial<ActorContext> = {}) {
-  const app = Fastify(); apps.push(app);
-  const result = vi.fn(async () => ({ analysisId: 7, status: 'running', result: null }));
-  const diagnose = vi.fn(async (..._args: unknown[]) => ({ success: true, analysisId: 7, status: 'queued' }));
-  await registerResourceRoutes(app, async request => { (request as any).user = { ...actor, permissions, ...overrides }; }, {} as any, { result, diagnose } as any);
-  return { app, result, diagnose };
-}
-describe('resource-bound analysis routes', () => {
-  // GitHub #553: the route permission gate must follow the shared permission semantics.
-  it.each([
-    { name: 'exact permissions', permissions: ['ai:view', 'ai:manage'] },
-    { name: 'resource wildcard', permissions: ['ai:*'] },
-    { name: 'action wildcards', permissions: ['*:view', '*:manage'] },
-    { name: 'global wildcard', permissions: ['*'] },
-    { name: 'admin role', permissions: [], roles: ['admin'] },
-    { name: 'bootstrap admin identity', permissions: [], username: 'AdMiN' },
-  ])('accepts $name at read gate and retires diagnose-agent write gate with 410', async ({ permissions, ...overrides }) => {
-    const { app, result, diagnose } = await setup(permissions, { instanceScopes: { 2: 'read-only' }, ...overrides });
-    expect((await app.inject('/api/resources/instance/2/analyses/7')).statusCode).toBe(200);
-    const retired = await app.inject({ method: 'POST', url: '/api/resources/instance/2/diagnose-agent' });
-    expect(retired.statusCode).toBe(410);
-    expect(retired.json().error).toBe('LEGACY_AI_ANALYSIS_RETIRED');
-    expect(result).toHaveBeenCalledOnce();
-    expect(diagnose).not.toHaveBeenCalled();
-  });
-  it.each([
-    [], ['servers:*'], ['ai:delete'], ['AI:*'], ['ai:view:extra'], ['*:*'], ['ai'],
-  ].map(permissions => ({ permissions })))('rejects unrelated or malformed grants $permissions', async ({ permissions }) => {
-    const { app, result, diagnose } = await setup(permissions);
-    const read = await app.inject('/api/resources/instance/2/analyses/7');
-    const submit = await app.inject({ method: 'POST', url: '/api/resources/instance/2/diagnose-agent' });
-    expect(read.statusCode).toBe(403); expect(read.json().error).toBe('AI_RESULT_FORBIDDEN');
-    expect(submit.statusCode).toBe(403); expect(submit.json().error).toBe('AI_DIAGNOSIS_FORBIDDEN');
-    expect(result).not.toHaveBeenCalled(); expect(diagnose).not.toHaveBeenCalled();
-  });
-  it.each(['ai:view', '*:view'])('keeps %s read-only', async permission => {
-    const { app, result, diagnose } = await setup([permission]);
-    expect((await app.inject('/api/resources/instance/2/analyses/7')).statusCode).toBe(200);
-    expect((await app.inject({ method: 'POST', url: '/api/resources/instance/2/diagnose-agent' })).statusCode).toBe(403);
-    expect(result).toHaveBeenCalledOnce(); expect(diagnose).not.toHaveBeenCalled();
-  });
-  it.each(['ai:manage', '*:manage'])('does not infer view from %s and still enforces resource scope on retired diagnose-agent', async permission => {
-    const { app, result, diagnose } = await setup([permission], { instanceScopes: { 2: 'read-only' } });
-    expect((await app.inject('/api/resources/instance/2/analyses/7')).statusCode).toBe(403);
-    const retired = await app.inject({ method: 'POST', url: '/api/resources/instance/2/diagnose-agent' });
-    expect(retired.statusCode).toBe(410);
-    expect(retired.json().error).toBe('LEGACY_AI_ANALYSIS_RETIRED');
-    expect(result).not.toHaveBeenCalled(); expect(diagnose).not.toHaveBeenCalled();
-  });
-  it.each(['instance', 'server', 'network_device'])('returns actual %s state with the subject forwarded for authorization', async type => {
-    const { app, result } = await setup();
-    const response = await app.inject(`/api/resources/${type}/2/analyses/7`);
-    expect(response.statusCode).toBe(200); expect(response.json()).toMatchObject({ status: 'running', result: null });
-    expect(result).toHaveBeenCalledWith(expect.objectContaining({ userId: 1 }), { type, id: 2 }, 7);
-  });
-  it('requires ai:view for results and ai:manage for new analysis', async () => {
-    const { app, result } = await setup(['ai:manage']);
-    expect((await app.inject('/api/resources/server/2/analyses/7')).statusCode).toBe(403); expect(result).not.toHaveBeenCalled();
-    const viewer = await setup(['ai:view']);
-    expect((await viewer.app.inject({ method: 'POST', url: '/api/resources/server/2/diagnose-agent' })).statusCode).toBe(403); expect(viewer.diagnose).not.toHaveBeenCalled();
-  });
-  it('rejects malformed identities and returns 410 LEGACY_AI_ANALYSIS_RETIRED for retired diagnose-agent', async () => {
-    const { app, result, diagnose } = await setup();
-    expect((await app.inject('/api/resources/server/2/analyses/7x')).statusCode).toBe(400);
-    expect((await app.inject('/api/resources/constructor/2/analyses/7')).statusCode).toBe(400); expect(result).not.toHaveBeenCalled();
-    const response = await app.inject({ method: 'POST', url: '/api/resources/server/2/diagnose-agent' });
-    expect(response.statusCode).toBe(410); expect(response.json().error).toBe('LEGACY_AI_ANALYSIS_RETIRED');
-    expect(diagnose).not.toHaveBeenCalled();
-  });
-});
-
-describe('GitHub #553: AI permission grants retain downstream authorization', () => {
-  async function boundarySetup(initialActor: ActorContext) {
-    let currentActor = initialActor;
-    let liveActor = initialActor;
-    const app = Fastify(); apps.push(app);
-    const readAnalysis = vi.fn(async () => ({
-      id: 7, instance_id: 2, server_id: 2, network_device_id: 2,
-      request_actor_id: initialActor.userId, authorization_version: analysisAuthorizationVersion(initialActor),
-      status: 'completed', result: 'bounded result',
-    }));
-    const detail = vi.fn(async (resource) => ({ resource, label: 'fixture', status: 'online' as const, attributes: {} }));
-    const evidence = new ResourceDiagnosticService({
-      list: async () => [], detail, observations: async () => [], relations: async () => [], alerts: async () => [],
-    }, { reloadActor: async () => liveActor });
-    const dispatch = vi.fn(async () => ({ success: true, analysisId: 7, cached: false }));
-    const diagnosis = new ResourceAgentDiagnosisService({ evidence, dispatch, readAnalysis: readAnalysis as any, now: () => new Date() });
-    await registerResourceRoutes(app, async request => { (request as any).user = currentActor; }, evidence, diagnosis);
-    return { app, readAnalysis, detail, dispatch,
-      setActor: (value: ActorContext) => { currentActor = value; },
-      setLiveActor: (value: ActorContext) => { liveActor = value; },
-    };
-  }
-
-  it.each(['instance', 'server', 'network_device'])('keeps delegated %s boundaries even with global AI grants', async type => {
-    const fixture = await boundarySetup({ ...actor, resourceBoundary: { instanceIds: [], serverIds: [], networkDeviceIds: [] } });
-    const read = await fixture.app.inject(`/api/resources/${type}/2/analyses/7`);
-    const submit = await fixture.app.inject({ method: 'POST', url: `/api/resources/${type}/2/diagnose-agent` });
-    expect(read.statusCode).toBe(403); expect(read.json().error).toBe('RESOURCE_FORBIDDEN');
-    expect(submit.statusCode).toBe(403); expect(submit.json().error).toBe('RESOURCE_FORBIDDEN');
-    expect(fixture.readAnalysis).not.toHaveBeenCalled(); expect(fixture.detail).not.toHaveBeenCalled();
-    expect(fixture.dispatch).not.toHaveBeenCalled();
-  });
-
-  it('does not turn action grants into instance scope access', async () => {
-    const fixture = await boundarySetup({ ...actor, permissions: ['*:view', '*:manage'] });
-    expect((await fixture.app.inject('/api/resources/instance/2/analyses/7')).statusCode).toBe(403);
-    expect((await fixture.app.inject({ method: 'POST', url: '/api/resources/instance/2/diagnose-agent' })).statusCode).toBe(403);
-    expect(fixture.readAnalysis).not.toHaveBeenCalled(); expect(fixture.dispatch).not.toHaveBeenCalled();
-  });
-
-  it('uses each authenticated snapshot after role or permission removal', async () => {
-    const fixture = await boundarySetup({ ...actor, permissions: [], roles: ['admin'] });
-    fixture.setActor({ ...actor, permissions: [], roles: [] });
-    expect((await fixture.app.inject('/api/resources/instance/2/analyses/7')).json().error).toBe('AI_RESULT_FORBIDDEN');
-    expect((await fixture.app.inject({ method: 'POST', url: '/api/resources/instance/2/diagnose-agent' })).json().error).toBe('AI_DIAGNOSIS_FORBIDDEN');
-    expect(fixture.readAnalysis).not.toHaveBeenCalled(); expect(fixture.dispatch).not.toHaveBeenCalled();
-  });
-
-  it('keeps stored result ownership and authorization snapshot binding', async () => {
-    const fixture = await boundarySetup({ ...actor, permissions: ['*:view'], instanceScopes: { 2: 'read-only' } });
-    fixture.setActor({ ...actor, userId: 99, permissions: ['*:view'], instanceScopes: { 2: 'read-only' } });
-    expect((await fixture.app.inject('/api/resources/instance/2/analyses/7')).statusCode).toBe(404);
-    fixture.setActor({ ...actor, permissions: ['*:view', 'ai:manage'], instanceScopes: { 2: 'read-only' } });
-    expect((await fixture.app.inject('/api/resources/instance/2/analyses/7')).statusCode).toBe(404);
-  });
-
-  it('keeps historical result read intact through loopback HTTP while retiring diagnose-agent with 410', async () => {
-    const fixture = await boundarySetup({ ...actor, permissions: ['*:view', '*:manage'], instanceScopes: { 2: 'read-only' } });
-    const url = await fixture.app.listen({ host: '127.0.0.1', port: 0 });
-    const submitted = await fetch(`${url}/api/resources/instance/2/diagnose-agent`, { method: 'POST' });
-    expect(submitted.status).toBe(410); expect(await submitted.json()).toMatchObject({ error: 'LEGACY_AI_ANALYSIS_RETIRED' });
-    const read = await fetch(`${url}/api/resources/instance/2/analyses/7`);
-    expect(read.status).toBe(200); expect(await read.json()).toMatchObject({ analysisId: 7, result: 'bounded result' });
-    expect(fixture.dispatch).not.toHaveBeenCalled();
-  });
-});
 
 // GitHub #366: exercise the HTTP parser and the real diagnostic service together.
 describe('observation limit contract', () => {
@@ -210,7 +70,7 @@ describe('resource overview under the HertzBeat monitoring cutover', () => {
       task: 'up', sample: 'fresh', sampleAt: Date.now(), alertCount: 1, alertSeverity: 'warning', alertId: 901,
     };
     const readMonitoring = vi.fn(async () => new Map([['instance:1', monitoring]]));
-    await registerResourceRoutes(app, async request => { Object.assign(request, { user: actor }); }, service, undefined, readMonitoring);
+    await registerResourceRoutes(app, async request => { Object.assign(request, { user: actor }); }, service, readMonitoring);
     const overview = await app.inject('/api/resources/overview');
     expect(overview.statusCode).toBe(200);
     expect(overview.json()).toMatchObject({
@@ -238,7 +98,7 @@ describe('resource overview under the HertzBeat monitoring cutover', () => {
     const service = new ResourceDiagnosticService({ list: async () => [row], detail: async () => row,
       observations: async () => [], alerts: async () => [], relations: async () => [],
     }, { reloadActor: async () => live });
-    await registerResourceRoutes(app, async request => { Object.assign(request, { user: original }); }, service, undefined,
+    await registerResourceRoutes(app, async request => { Object.assign(request, { user: original }); }, service,
       async () => {
         live = { ...original, permissions: ['servers:view'] };
         return new Map([['server:2', { task: 'up', sample: 'fresh', sampleAt: 1,

@@ -8,7 +8,6 @@ import { signAccessToken } from '../../apps/db-ops-api/src/auth/actor-context.ts
 import { dbConnection } from '../../apps/db-ops-api/src/db-connection.ts';
 import { startFeedbackFixture } from '../../apps/db-ops-api/src/investigations/feedback-test-fixture.ts';
 import { registerInvestigationRoutes } from '../../apps/db-ops-api/src/investigations/routes.ts';
-import { LegacyAnalysisBridge } from '../../apps/db-ops-api/src/investigations/legacy-analysis-bridge.ts';
 import { operationsFlags } from '../../apps/db-ops-api/src/operations/feature-flags.ts';
 import { registerKnowledgeRoutes } from '../../apps/db-ops-api/src/operations/knowledge/routes.ts';
 import { CaseCursorCodec } from '../../apps/db-ops-api/src/operations/knowledge/search.ts';
@@ -35,7 +34,7 @@ test('normal knowledge menu checks exact sources before preparation and after a 
     const verify = createVerifyToken(secret, contexts);
     const knowledge = new KnowledgeService(new KnowledgeStore(() => pool, new CaseCursorCodec(randomBytes(32))),
       () => ({ ...operationsFlags({}), cases: true }));
-    await registerInvestigationRoutes(app, verify, bridge, bridge.observationServices(), new LegacyAnalysisBridge(() => pool, undefined, bridge));
+    await registerInvestigationRoutes(app, verify, bridge, bridge.observationServices());
     await registerKnowledgeRoutes(app, verify, knowledge);
     await registerResourceRoutes(app, verify);
 

@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ActorAuthenticationError, type ActorContext } from './auth/actor-context.js';
 import { getAccessibleInstanceIds, hasInstanceAccess } from './auth/require-instance-access.js';
 import { hasPermission } from './auth/require-permission.js';
-import { analysisAccessSql } from './analysis/analysis-access.js';
 import { capacityInstanceIds } from './capacity-scope.js';
 import { canReadResource } from './resources/resource-service.js';
 
@@ -82,7 +81,6 @@ function registerDashboardRoutes(options: {
     readHertzBeatConnection: () => options.connection,
     hertzBeatRuntime: { resolve: async () => options.connection ? { mode: 'legacy', ...options.connection } : null },
     ActorAuthenticationError,
-    analysisAccessSql,
     hasPermission,
     canReadResource,
     __dynamicImport,
@@ -103,19 +101,14 @@ const fullAdmin: ActorContext = {
 };
 
 describe('Dashboard API routes (/api/dashboard/ai-stats)', () => {
-  it('counts formal investigations alongside read-only ai_analysis and preserves backward-compatible shape', async () => {
+  it('counts formal investigations and preserves backward-compatible shape', async () => {
     const execute = vi.fn()
-      // 1. ai_analysis
-      .mockResolvedValueOnce([[
-        { cnt: 2, analysis_type: 'fault_diagnosis' },
-        { cnt: 2, analysis_type: null },
-      ]])
-      // 2. investigations candidates
+      // 1. investigations candidates
       .mockResolvedValueOnce([[
         { id: 'inv-1', profile_id: 'ops', lifecycle: 'open', problem_status: 'in_progress', external_source: null, scope_revision: 0 },
         { id: 'inv-2', profile_id: 'system', lifecycle: 'closed', problem_status: 'resolved', external_source: 'hertzbeat', scope_revision: 0 },
       ]])
-      // 3. investigation_resources
+      // 2. investigation_resources
       .mockResolvedValueOnce([[
         { investigation_id: 'inv-1', resource_type: 'instance', resource_id: 10 },
       ]]);
@@ -125,10 +118,9 @@ describe('Dashboard API routes (/api/dashboard/ai-stats)', () => {
     expect(res.statusCode).toBe(200);
     const body = res.json();
     expect(body).toMatchObject({
-      today_total: 4,
-      legacy_analysis_today_total: 2,
+      today_total: 2,
+      legacy_analysis_today_total: 0,
       breakdown: {
-        fault_diagnosis: 2,
         investigation_ops: 1,
         investigation_system: 1,
       },
@@ -140,25 +132,18 @@ describe('Dashboard API routes (/api/dashboard/ai-stats)', () => {
       },
     });
     expect(body.last_updated).toEqual(expect.any(String));
-    // Must exclude legacy bridge rows so bridged analyses are never double-counted
-    expect(execute.mock.calls[1][0]).toContain('investigation_legacy_analysis_links');
   });
 
-  it('keeps legacy-only breakdown clean when no formal investigations exist today', async () => {
-    const execute = vi.fn()
-      .mockResolvedValueOnce([[
-        { cnt: 3, analysis_type: 'fault_diagnosis' },
-        { cnt: 3, analysis_type: null },
-      ]])
-      .mockResolvedValueOnce([[]]);
+  it('returns zero counts cleanly when no formal investigations exist today', async () => {
+    const execute = vi.fn().mockResolvedValueOnce([[]]);
 
     const app = registerDashboardRoutes({ actor: fullAdmin, execute });
     const res = await app.inject('/api/dashboard/ai-stats');
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({
-      today_total: 3,
-      legacy_analysis_today_total: 3,
-      breakdown: { fault_diagnosis: 3 },
+      today_total: 0,
+      legacy_analysis_today_total: 0,
+      breakdown: {},
       investigations: { today_total: 0, by_profile: {}, by_lifecycle: {}, by_problem_status: {} },
     });
   });
@@ -175,9 +160,7 @@ describe('Dashboard API routes (/api/dashboard/ai-stats)', () => {
     };
 
     const execute = vi.fn()
-      // 1. ai_analysis
-      .mockResolvedValueOnce([[{ cnt: 0, analysis_type: null }]])
-      // 2. investigations candidates:
+      // 1. investigations candidates:
       //    inv-ok: allowed instance 10
       //    inv-denied-res: forbidden instance 11
       //    inv-denied-scope: allowed instance 10, but historical scope_revision includes forbidden instance 12
@@ -190,13 +173,13 @@ describe('Dashboard API routes (/api/dashboard/ai-stats)', () => {
         { id: 'inv-system', profile_id: 'system', lifecycle: 'open', problem_status: 'unconfirmed', external_source: null, scope_revision: 0 },
         { id: 'inv-hb', profile_id: 'ops', lifecycle: 'open', problem_status: 'unconfirmed', external_source: 'hertzbeat', scope_revision: 0 },
       ]])
-      // 3. investigation_resources
+      // 2. investigation_resources
       .mockResolvedValueOnce([[
         { investigation_id: 'inv-ok', resource_type: 'instance', resource_id: 10 },
         { investigation_id: 'inv-denied-res', resource_type: 'instance', resource_id: 11 },
         { investigation_id: 'inv-denied-scope', resource_type: 'instance', resource_id: 10 },
       ]])
-      // 4. investigation_scope_resources
+      // 3. investigation_scope_resources
       .mockResolvedValueOnce([[
         { investigation_id: 'inv-denied-scope', resource_type: 'instance', resource_id: 12 },
       ]]);
@@ -216,12 +199,12 @@ describe('Dashboard API routes (/api/dashboard/ai-stats)', () => {
       userId: 9, username: 'viewer', roles: [], permissions: ['ai:view', 'servers:view'],
       sessionVersion: 1, instanceScopes: {}, requestId: 'no-chat',
     };
-    const execute = vi.fn().mockResolvedValueOnce([[{ cnt: 1, analysis_type: 'fault_diagnosis' }, { cnt: 1, analysis_type: null }]]);
+    const execute = vi.fn();
     const app = registerDashboardRoutes({ actor: noChatActor, execute });
     const res = await app.inject('/api/dashboard/ai-stats');
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({ today_total: 1, breakdown: { fault_diagnosis: 1 }, investigations: { today_total: 0 } });
-    expect(execute).toHaveBeenCalledTimes(1);
+    expect(res.json()).toMatchObject({ today_total: 0, breakdown: {}, investigations: { today_total: 0 } });
+    expect(execute).not.toHaveBeenCalled();
   });
 });
 

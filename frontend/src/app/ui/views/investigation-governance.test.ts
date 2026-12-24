@@ -126,8 +126,7 @@ it('routes missing items to the existing configuration pages', async () => {
   const navigated = vi.fn();
   window.addEventListener('popstate', navigated, { once: true });
   (element.shadowRoot!.querySelector('[data-remediation="analysis_settings"]') as HTMLButtonElement).click();
-  expect(window.location.pathname).toBe('/settings/monitoring/analysis');
-  expect(new URLSearchParams(window.location.search).get('view')).toBe('automatic');
+  expect(window.location.pathname).toBe('/settings/ai/policies');
   expect(navigated).toHaveBeenCalledTimes(1);
   (element.shadowRoot!.querySelector('[data-remediation="budget_settings"]') as HTMLButtonElement).click();
   expect(window.location.pathname).toBe('/settings/ai/budget');

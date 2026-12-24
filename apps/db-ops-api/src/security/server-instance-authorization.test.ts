@@ -72,7 +72,7 @@ describe('server instance authorization coverage', () => {
   });
 
   it('scopes aggregate dashboards and report statistics', () => {
-    expect(routeBlocks('/api/dashboard/ai-stats')[0]?.block).toContain('analysisAccessSql(');
+    expect(routeBlocks('/api/dashboard/ai-stats')[0]?.block).toContain('canReadResource(');
     expect(routeBlocks('/api/reports/stats')[0]?.block).toContain('getReportAccessScope(');
     expect(readFileSync(resolve(import.meta.dirname, '../report-access.ts'), 'utf8')).toContain('getAccessibleInstanceIds(actor)');
   });
@@ -91,10 +91,9 @@ describe('server instance authorization coverage', () => {
     expect(route.block).toContain("'private, no-store'");
   });
 
-  it('bounds manual log analysis identifiers', () => {
-    const [route] = routeBlocks('/api/logs/analyze');
-    expect(route.block).toContain('logIds.length > 100');
-    expect(route.block).toContain('Number.isSafeInteger(id)');
+  it('retires legacy manual log analysis route', () => {
+    expect(routeBlocks('/api/logs/analyze')).toHaveLength(0);
+    expect(routeBlocks('/api/logs/analysis')).toHaveLength(0);
   });
 
   it('scopes approval lists, details, events, and single or batch review', () => {
