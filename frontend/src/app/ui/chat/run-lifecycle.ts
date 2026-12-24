@@ -1,4 +1,4 @@
-import { resetToolStream, type CompactionStatus, type FallbackStatus } from "../app-tool-stream.ts";
+import { resetToolStream } from "../app-tool-stream.ts";
 import type { SessionRunStatus, SessionsListResult } from "../types.ts";
 
 export const CHAT_RUN_STATUS_TOAST_DURATION_MS = 5_000;
@@ -18,10 +18,6 @@ type RunLifecycleHost = Partial<Parameters<typeof resetToolStream>[0]> & {
   chatStream?: string | null;
   chatStreamStartedAt?: number | null;
   chatSideResultTerminalRuns?: Set<string>;
-  compactionStatus?: CompactionStatus | null;
-  compactionClearTimer?: TimerHandle | number | null;
-  fallbackStatus?: FallbackStatus | null;
-  fallbackClearTimer?: TimerHandle | number | null;
   chatRunStatus?: ChatRunUiStatus | null;
   chatRunStatusClearTimer?: TimerHandle | number | null;
   sessionsResult?: SessionsListResult | null;
@@ -36,7 +32,6 @@ type ReconcileOptions = {
   sessionKeys?: readonly (string | null | undefined)[];
   clearLocalRun?: boolean;
   clearChatStream?: boolean;
-  clearIndicators?: boolean;
   clearToolStream?: boolean;
   clearSideResultTerminalRuns?: boolean;
   clearRunStatus?: boolean;
@@ -84,19 +79,6 @@ function scheduleRunStatusClear(host: RunLifecycleHost, status: ChatRunUiStatus)
     host.chatRunStatusClearTimer = null;
     host.requestUpdate?.();
   }, CHAT_RUN_STATUS_TOAST_DURATION_MS);
-}
-
-function clearRunIndicators(host: RunLifecycleHost) {
-  clearTimer(host.compactionClearTimer);
-  host.compactionClearTimer = null;
-  if (host.compactionStatus) {
-    host.compactionStatus = null;
-  }
-  clearTimer(host.fallbackClearTimer);
-  host.fallbackClearTimer = null;
-  if (host.fallbackStatus) {
-    host.fallbackStatus = null;
-  }
 }
 
 function sessionKeysFor(host: RunLifecycleHost, options: ReconcileOptions): Set<string> {
@@ -158,9 +140,6 @@ export function reconcileChatRunLifecycle(host: RunLifecycleHost, options: Recon
   const runId = options.runId ?? host.chatRunId ?? null;
   const sessionKey = toSessionKey(options.sessionKey) ?? host.sessionKey;
 
-  if (options.clearIndicators ?? true) {
-    clearRunIndicators(host);
-  }
   if (options.clearChatStream) {
     host.chatStream = null;
     host.chatStreamStartedAt = null;

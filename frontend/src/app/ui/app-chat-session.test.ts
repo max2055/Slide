@@ -42,8 +42,6 @@ describe('server-owned chat session workflow', () => {
       chatStream: null,
       chatSideResult: null,
       lastError: null,
-      compactionStatus: null,
-      fallbackStatus: null,
       chatAvatarUrl: null,
       chatQueue: [],
       chatRunId: null,
