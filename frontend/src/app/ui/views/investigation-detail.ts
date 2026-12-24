@@ -1,5 +1,4 @@
 import { hasSlidePermission } from '../app-settings.ts';
-import './operations-actions.ts';
 import '../components/system-investigation-facts.ts';
 import { resourceDetailUrl } from '../components/resource-investigation-links.ts';
 import { navigateWorkbenchLink, openWorkbenchRecord, returnToWorkbench } from '../workbench-position.ts';
@@ -17,7 +16,6 @@ import { displayTime } from './diagnosis-presentation.ts';
 import { apiClient } from '../../../api/index.ts';
 import '../components/investigation-context.ts';
 import '../components/investigation-feedback.ts';
-import '../components/investigation-operation-context.ts';
 import '../components/investigation-supplement.ts';
 import '../components/investigation-handoff.ts';
 import '../components/investigation-workflow.ts';
@@ -387,7 +385,6 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     : primaryDbInstance && canOpenSql ? '核对事实证据后，可前往 SQL 工作台执行受控处置并回填复测验证。'
     : '核对事实证据，按需开展人工处置并记录复测验证。';
 
-  const canViewActions = hasSlidePermission(options.permissions ?? null, 'operations:actions:view');
   const activeTab: InvestigationDetailTab = options.detailTab ?? 'evidence';
   const setTab = (tab: InvestigationDetailTab) => options.onDetailTab?.(tab);
 
@@ -666,11 +663,11 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           </div>
           <div class="inv-next-text">${recommendation}</div>
           <div class="investigation-next-actions">
-            ${recoveryVerified && canViewActions
+            ${recoveryVerified
               ? html`<button class="btn btn-sm" type="button" @click=${() => setTab('actions')}>查看恢复验证回执</button>`
               : gap && canSupplement
                 ? html`<button class="btn btn-sm inv-next-btn" type="button" @click=${() => jumpToGap(0)}>去补充缺口线索</button>`
-                : !primaryDbInstance && !canViewActions
+                : !primaryDbInstance
                   ? html`<button class="btn btn-sm" type="button" @click=${options.onEvidence}>查看完整证据</button>`
                   : nothing}
             ${primaryDbInstance && !lifecycleEnded && !active && !recoveryVerified && canOpenSql
@@ -824,31 +821,20 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
               ${options.contextPanel ?? nothing}
             </div>
           </div>
-        ` : activeTab === 'actions' ? (() => {
-          const actionsListHref = `/workbench?workspaceTab=actions&sourceInvestigation=${encodeURIComponent(detail.id)}`;
-          return html`
-          <div class="inv-two-col">
-            <div class="inv-tab-stack">
-              ${dbInstances.length > 0 ? html`<app-card aria-label="SQL 工作台处置">
-                <span slot="header">数据库受控处置（SQL 工作台）</span>
-                <p class="muted" style="margin:0 0 10px;">数据库排查与受控变更统一经由 SQL 工作台执行与审批。完成后返回本页，在下方「后续观测与处置后复测」绑定已提交的 SQL 操作号并核验恢复。</p>
-                ${canOpenSql ? html`<div class="investigation-next-actions">
-                  ${dbInstances.map(ref => html`<a class=${ref === primaryDbInstance ? 'btn-primary btn-sm' : 'btn btn-sm'} href=${sqlConsoleHref(ref.id)} title=${`${ref.type}:${ref.id}`}>
-                    ${dbInstances.length === 1 ? '前往 SQL 工作台处置' : `前往 SQL 工作台处置（${friendlyResourceName(ref, options.resourceNames)}${ref.role === 'primary' ? ' · 主对象' : ''}）`}
-                  </a>`)}
-                </div>` : html`<p class="muted" style="margin:0;">当前账号无 SQL 查询/执行权限（需要 instance:query）。</p>`}
-              </app-card>` : nothing}
-              <investigation-workflow .investigationId=${detail.id} .version=${detail.version} .eventIds=${workflowEventIds} .originUntil=${detail.context?.to ?? ''} .resourceNames=${options.resourceNames ?? {}} .active=${active} .readonly=${controller.operationForbidden || !controller.online || controller.acceptanceUnknown || ['closed', 'archived'].includes(detail.lifecycle)} @investigation-workflow-saved=${() => void controller.refreshAfterWorkflow()} @investigation-retest-confirm-close=${(e: CustomEvent<RetestRecoveryPrefill>) => options.onPrefillRecoveryClose?.(e.detail)}></investigation-workflow>
-            </div>
-            <div class="inv-tab-stack">
-              ${canViewActions ? html`<app-card aria-label="历史行动记录">
-                <span slot="header">历史行动记录（只读）</span>
-                <a slot="header" class="btn-ghost btn-sm" href=${actionsListHref} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, actionsListHref)}>查看历史行动记录</a>
-                <investigation-action-list .investigationId=${detail.id}></investigation-action-list>
-              </app-card>` : html`<app-card><span slot="header">历史行动记录（只读）</span><p class="muted" style="margin:0;">当前账号无历史行动记录查看权限。</p></app-card>`}
-            </div>
-          </div>`;
-        })() : activeTab === 'notes' ? (() => {
+        ` : activeTab === 'actions' ? html`
+          <div class="inv-tab-stack">
+            ${dbInstances.length > 0 ? html`<app-card aria-label="SQL 工作台处置">
+              <span slot="header">数据库受控处置（SQL 工作台）</span>
+              <p class="muted" style="margin:0 0 10px;">数据库排查与受控变更统一经由 SQL 工作台执行与审批。完成后返回本页，在下方「后续观测与处置后复测」绑定已提交的 SQL 操作号并核验恢复。</p>
+              ${canOpenSql ? html`<div class="investigation-next-actions">
+                ${dbInstances.map(ref => html`<a class=${ref === primaryDbInstance ? 'btn-primary btn-sm' : 'btn btn-sm'} href=${sqlConsoleHref(ref.id)} title=${`${ref.type}:${ref.id}`}>
+                  ${dbInstances.length === 1 ? '前往 SQL 工作台处置' : `前往 SQL 工作台处置（${friendlyResourceName(ref, options.resourceNames)}${ref.role === 'primary' ? ' · 主对象' : ''}）`}
+                </a>`)}
+              </div>` : html`<p class="muted" style="margin:0;">当前账号无 SQL 查询/执行权限（需要 instance:query）。</p>`}
+            </app-card>` : nothing}
+            <investigation-workflow .investigationId=${detail.id} .version=${detail.version} .eventIds=${workflowEventIds} .originUntil=${detail.context?.to ?? ''} .resourceNames=${options.resourceNames ?? {}} .active=${active} .readonly=${controller.operationForbidden || !controller.online || controller.acceptanceUnknown || ['closed', 'archived'].includes(detail.lifecycle)} @investigation-workflow-saved=${() => void controller.refreshAfterWorkflow()} @investigation-retest-confirm-close=${(e: CustomEvent<RetestRecoveryPrefill>) => options.onPrefillRecoveryClose?.(e.detail)}></investigation-workflow>
+          </div>
+        ` : activeTab === 'notes' ? (() => {
           const canStructuredGap = Boolean(result && !detail.legacyAnalysis && gaps.length > 0);
           const mode: InvestigationContinueMode = canStructuredGap && options.continueMode === 'gap' ? 'gap' : 'freeform';
           return html`

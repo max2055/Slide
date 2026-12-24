@@ -26,7 +26,6 @@ export const UTILITY_TABS = ["health-center", "feedback", "settings"] as const;
 
 export type Tab =
   | "operations-knowledge"
-  | "operations-actions"
   | "resource-diagnosis"
   | "agents"
   | "ai-settings"
@@ -70,7 +69,6 @@ export type Tab =
 
 const TAB_PATHS: Record<Tab, string> = {
   "operations-knowledge": "/operations-knowledge",
-  "operations-actions": "/operations-actions",
   "resource-diagnosis": "/resource-diagnosis",
   agents: "/agents",
   "ai-settings": "/ai-settings",
@@ -130,7 +128,6 @@ export const DEFAULT_TAB_OPTIONS: Tab[] = [
 export const TAB_REQUIRED_PERMISSIONS: Partial<Record<Tab, string>> = {
   'chat': 'chat:view',
   'operations-knowledge': 'operations:cases:view',
-  'operations-actions': 'operations:actions:view',
   // Slide tabs — require specific permission codes
   'users': 'admin:*',
   'rbac': 'admin:*',
@@ -246,7 +243,6 @@ export function inferBasePathFromPathname(pathname: string): string {
 export function iconForTab(tab: Tab): IconName {
   switch (tab) {
     case "operations-knowledge": return "file-code";
-    case "operations-actions": return "check-circle";
     case "resource-diagnosis":
       return "search";
     case "agents":

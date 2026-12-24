@@ -14,8 +14,7 @@
     "smoke:deep": "tsx tests/deep-smoke.ts",
     "test:all": "tsx tests/smoke-test.ts && tsx tests/deep-smoke.ts",
     "gateway:start": "echo 'Gateway removed — use DirectAdapter directly'",
-    "gateway:stop": "echo 'Gateway removed'",
-    "actions:worker": "tsx src/operations/actions/worker-main.ts"
+    "gateway:stop": "echo 'Gateway removed'"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.30.0",

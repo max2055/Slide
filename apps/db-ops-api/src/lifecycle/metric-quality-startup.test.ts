@@ -1,5 +1,4 @@
 import { NotificationDispatchReconciler } from '../workflows/notification-dispatch.js';
-import { excludeActionJobs } from '../operations/actions/worker.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -67,7 +66,7 @@ async function startWorkers(pool: Pick<Pool, 'execute'>) {
     hertzBeatRuntime: { onChange: vi.fn(() => () => {}), inspectConfigState: vi.fn(async () => 'disabled') },
     registerAnalysisDispatchHandler: vi.fn(), registerAnalysisRecoveryHandler: vi.fn(),
     authorizeAnalysisRequest: vi.fn(), analysisConfigurationVersion: vi.fn(), createAnalysisRecoveryJob: vi.fn(),
-    workflowConcurrency: () => 3, excludeActionJobs,
+    workflowConcurrency: () => 3,
     setInterval: vi.fn(), clearInterval: vi.fn(),
   };
   for (const name of ['metricRegistry', 'notificationDatabaseService', 'notificationService',

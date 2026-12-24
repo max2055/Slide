@@ -9,12 +9,11 @@ fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 fast="${SLIDE_CI_LATENCY_FAST:-}"
-suites=(events workflow composition)
+suites=(events workflow)
 suite_file() {
   case "$1" in
     events) echo "src/monitoring/hertzbeat/events.mysql.test.ts" ;;
     workflow) echo "src/investigations/workflow.mysql.test.ts" ;;
-    composition) echo "src/operations/composition.mysql.test.ts" ;;
     *) echo "Unknown suite: $1" >&2; exit 64 ;;
   esac
 }

@@ -162,7 +162,7 @@ test('live reader permissions filter resources, retain evidence browsing and rev
   await expect(page.locator('dashboard-page')).not.toContainText('合成资源');
   await expect(page.locator('dashboard-page')).toContainText('服务器受控夹具');
   await page.reload(); await expect(page.getByRole('link', { name: '资源概览', exact: true })).toHaveClass(/active/);
-  await page.goto(`${env.url}/attention`); await expect(page.locator('attention-page').locator('dashboard-page')).toHaveCount(0);
+  await page.goto(`${env.url}/attention`); await expect(page).toHaveURL(/\/events/); await expect(page.locator('dashboard-page')).toHaveCount(0);
   await page.goBack(); await expect(page.locator('dashboard-page')).toBeVisible();
   await page.goto(`${env.url}/resource-diagnosis?resourceType=server&resourceId=101`);
   const view = page.locator('resource-diagnosis-page');

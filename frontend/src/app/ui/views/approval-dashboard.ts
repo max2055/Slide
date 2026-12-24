@@ -1,4 +1,3 @@
-import { approvalPlanBinding } from './operations-actions.ts';
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { LitElement, html, css, nothing } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
@@ -980,7 +979,7 @@ export class ApprovalDashboard extends LitElement {
         : this.listError || this.agentApprovalsError ? nothing : html`
         ${agentItems.map((approval) => html`
           <app-card class="approval-card">
-            <div class="card-header"><div><app-badge variant="info">Agent</app-badge> <strong>${approval.tool_name}</strong>${this.actionLink(approval)}</div><span class="ai-badge">#${approval.id}</span></div>
+            <div class="card-header"><div><app-badge variant="info">Agent</app-badge> <strong>${approval.tool_name}</strong></div><span class="ai-badge">#${approval.id}</span></div>
             <p class="caption">申请人 ${approval.requester_id ?? '未提供'} · 目标 ${this.historyTarget({ kind: 'agent', record: approval })}</p>
             <button type="button" class="btn-ghost pending-detail" aria-label=${`查看完整证据：Agent #${approval.id} ${approval.tool_name}`}
               @click=${(event: Event) => this.openAgentDetail(approval, event.currentTarget as HTMLElement)}>查看完整证据</button>
@@ -1183,13 +1182,6 @@ export class ApprovalDashboard extends LitElement {
     }}>查看关联审计</a>`;
   }
 
-  private actionLink(record: AgentApproval) {
-    const binding = approvalPlanBinding(record);
-    if (!binding) return nothing;
-    const q = new URLSearchParams({workspaceTab:'actions', plan:binding.planId, attentionPlanVersion:String(binding.version), attentionPlanHash:binding.contentHash, attentionApproval:binding.approvalId, returnTo:`/approval?focusApproval=${encodeURIComponent(record.id)}`});
-    return html`<a class="btn" id=${`action-approval-${record.id}`} href=${`/workbench?${q}`} @click=${() => this.saveHistoryContext()}>核对原行动计划</a>`;
-  }
-
   private renderHistory() {
     const items = this.historyItems();
     const pages = Math.max(1, Math.ceil(items.length / 6));
@@ -1199,7 +1191,7 @@ export class ApprovalDashboard extends LitElement {
       risk: this._riskBadge(item.record.risk_level || 'unknown'),
       decision: html`<app-badge variant="muted">${this._statusLabel(approvalDecision(item.record.status))}</app-badge>`,
       execution: this.executionBadge(item),
-      detail: html`${item.kind === 'agent' ? this.actionLink(item.record) : nothing}<button class="btn-ghost history-detail" data-sql-approval-id=${item.kind === 'sql' ? String(item.record.id) : nothing} aria-label=${`查看证据：${this.historySummary(item)}`} @click=${(event: Event) => {
+      detail: html`<button class="btn-ghost history-detail" data-sql-approval-id=${item.kind === 'sql' ? String(item.record.id) : nothing} aria-label=${`查看证据：${this.historySummary(item)}`} @click=${(event: Event) => {
         if (item.kind === 'sql') this.openDetail(item.record, event.currentTarget as HTMLElement);
         else this.openAgentDetail(item.record, event.currentTarget as HTMLElement);
       }}>查看证据</button>`,

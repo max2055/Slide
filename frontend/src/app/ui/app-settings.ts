@@ -388,12 +388,12 @@ function applyTabSelection(
   next: Tab,
   options: { refreshPolicy: "always" | "connected"; syncUrl?: boolean },
 ) {
-  if (next === 'attention' || next === 'operations-actions') {
+  if (next === 'attention') {
     const u = new URL(window.location.href);
     u.pathname = `${host.basePath}/${next}`;
     const canonical = canonicalWorkspaceUrl(u, host.basePath);
     window.history.replaceState({}, '', canonical);
-    next = next === 'attention' ? 'events' : 'investigations';
+    next = 'events';
   }
   tabSelectionRevisions.set(host, getTabSelectionRevision(host) + 1);
   const prev = host.tab;

@@ -3,7 +3,7 @@ import {
   isQualifiedActionCheckEndpoint,
   normalizeActionCheckEndpoint,
   reconcileActionCheckEndpoints,
-} from '../operations/actions/evidence-adapter.js';
+} from './check-endpoint-utils.js';
 
 export const FAILED_RAW_TEXT = /^(?:Error:|.*(?:ER_LOCK_NOWAIT|ER_LOCK_WAIT_TIMEOUT|ER_LOCK_DEADLOCK|ETIMEDOUT|ECONNREFUSED|ENOENT|EACCES|ENOSPC|EPERM|EROFS|EIO))/i;
 export const FAILED_OUTCOME_CODE = /^(?:ER_[A-Z0-9_]+|fail(?:ed|ure)?|error|aborted|rejected|denied|blocked|timeout|timed_out|rollback(?:ed)?|lock_timeout|conflict)$/i;

@@ -1,12 +1,10 @@
-import { ActionVerificationStore } from '../operations/actions/verification-store.js';
-import { PlanStore } from '../operations/actions/plan-store.js';
 import {
   extractActionCheckPath,
   extractActionCheckPathAndQuery,
   isQualifiedActionCheckEndpoint,
   normalizeActionCheckEndpoint,
   normalizeActionCheckOperation,
-} from '../operations/actions/evidence-adapter.js';
+} from './check-endpoint-utils.js';
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection } from 'mysql2/promise';
 import type { ActorContext } from '../auth/actor-context.js';
@@ -152,11 +150,9 @@ function isPassiveMetricEvidence(meta: any, raw: any): boolean {
 }
 export class InvestigationFeedbackStore extends InvestigationObservationDatabase {
   private readonly results: InvestigationResultStore;
-  private readonly actionReports: ActionVerificationStore;
   constructor(poolProvider: () => Pool | null = () => dbConnection.getPool(), authorization = new InvestigationAuthorization()) {
     super(poolProvider, authorization);
     this.results = new InvestigationResultStore(poolProvider, authorization);
-    this.actionReports = new ActionVerificationStore(new PlanStore(poolProvider() as never));
   }
   private async result(c: PoolConnection, investigation: Readonly<AdmissionInvestigation>, id: string, version: number): Promise<VersionedInvestigationResult> {
     const [row] = await observationRows(c, 'SELECT * FROM investigation_results WHERE id = ? AND investigation_id = ? AND version = ? FOR SHARE', [id, investigation.id, version]);
@@ -168,12 +164,7 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
     result: VersionedInvestigationResult, command: InvestigationFeedbackRequest, available: boolean) {
     const ids = feedbackEvidenceIds(command);
     if ('verification' in command && command.verification?.actionReport) {
-      try { await this.actionReports.reference(c as never, actor, investigation.id, command.verification.actionReport); }
-      catch (error) {
-        if (error instanceof Error && ['OPERATIONS_NOT_FOUND', 'OPERATIONS_FORBIDDEN'].includes(error.message)) throw absentObservation();
-        if (error instanceof Error && error.message === 'OPERATIONS_PRECONDITION_FAILED') throw invalidObservation();
-        throw error;
-      }
+      throw invalidObservation();
     }
     // Reading feedback also rechecks every scope of the result it refers to.
     await this.results.authorizedBindings(c, actor, investigation, result, [...new Set([...resultEvidenceIds(result.result), ...ids])]);
@@ -257,16 +248,8 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
         const [row] = await observationRows(c, 'SELECT active_request_id FROM investigations WHERE id = ?', [investigationId]);
         if (row.active_request_id) throw new InvestigationStoreError('INVESTIGATION_ACTIVE_REQUEST');
       }
-      const actionProof = 'verification' in command && command.verification?.actionReport
-        ? await this.actionReports.forFeedback(c as never, actor, investigationId, result.id, result.version,
-          investigation.version, command.verification.actionReport, command.verification.from, command.verification.to).catch(error => {
-            if (error instanceof Error && error.message === 'OPERATIONS_NOT_FOUND') throw absentObservation();
-            if (error instanceof Error && error.message === 'OPERATIONS_FORBIDDEN') throw new InvestigationStoreError('INVESTIGATION_OPERATION_FORBIDDEN');
-            if (error instanceof Error && ['OPERATIONS_PRECONDITION_FAILED', 'OPERATIONS_VERSION_CONFLICT', 'OPERATIONS_EXPIRED'].includes(error.message)) throw invalidObservation();
-            throw error;
-          }) : null;
-      if (actionProof && reopenCutoffMs > 0 && Date.parse(actionProof.report.createdAt) <= reopenCutoffMs) {
-        throw new InvestigationStoreError('VERSION_CONFLICT');
+      if ('verification' in command && command.verification?.actionReport) {
+        throw invalidObservation();
       }
       if ((command.kind === 'recovery' || (command.kind === 'close' && command.problemStatus === 'resolved'))
         && metadata.some((m, index) => isFailedEvidenceReceipt(m, raws[index]))) {
@@ -441,8 +424,6 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             .filter(fault => fault.structured)
           : [];
         const closureFaults = resultFaults.length ? resultFaults : fallbackStructured;
-        const verifiedCheckEndpoint = actionProof?.verifiedCheck.endpoint ?? null;
-        const relativeActionCheck = verifiedCheckEndpoint !== null && !isQualifiedActionCheckEndpoint(verifiedCheckEndpoint);
         const legacyCollections = new Set(closureFaults.flatMap(fault => {
           if (!fault.originalCollection) return [];
           const check = evidenceCheck(fault);
@@ -453,7 +434,7 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           return endpoint === undefined ? isUnlocatedHealthFault(fault)
             : endpoint.startsWith('/') && isHealthCheckTarget(endpoint);
         });
-        const useCheckCatalog = relativeActionCheck || hasUnqualifiedHealthFault;
+        const useCheckCatalog = hasUnqualifiedHealthFault;
         const invEvidenceRows = useCheckCatalog || legacyCollections.size > 0 ? await observationRows(
           c,
           `SELECT run_id, source_key, metadata_json, CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document
@@ -491,21 +472,6 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             endpointsByCollection.set(collection, known);
           }
         }
-        if (useCheckCatalog) {
-          const rows = await observationRows(c,
-            'SELECT conclusion FROM action_verification_reports WHERE investigation_id = ? FOR SHARE', [investigationId]);
-          for (const row of rows) {
-            const report = decode(row.conclusion);
-            const samples = [report?.before, report?.readiness, report?.observation]
-              .flatMap(slots => Array.isArray(slots) ? slots.map(slot => slot?.sample) : []);
-            for (const sample of samples) {
-              if (typeof sample?.serverId !== 'number') continue;
-              const resource = [`server:${sample.serverId}`];
-              registerQualifiedEndpoint(sample.endpoint, resource);
-              registerQualifiedEndpoint(report.verifiedCheck?.endpoint, resource);
-            }
-          }
-        }
         const hasBasicHealthShape = (fault: FaultRecord): { valid: boolean; endpointPaths: string[] } => {
           const endpointPaths = [
             ...(fault.identity.endpoint ? [fault.identity.endpoint] : []),
@@ -525,17 +491,6 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             }
           }
           return { valid: true, endpointPaths };
-        };
-        const isHealthObjectFault = (fault: FaultRecord): boolean => {
-          if (typeof fault.raw === 'string') return false;
-          const shape = hasBasicHealthShape(fault);
-          if (!shape.valid) return false;
-          if (fault.identity.operation !== null) {
-            const normOp = fault.identity.operation.replace(/[_-]+/g, ' ').trim();
-            return SERVICE_HEALTH_OPERATION.test(normOp);
-          }
-          if (shape.endpointPaths.length > 0) return true;
-          return hasServiceHealthSignal(fault.raw, fault.meta);
         };
         const isDirectStructuredHealthRetest = (meta: any, raw: any): boolean => {
           if (isRetestObservationSource(meta?.source)) return false;
@@ -561,96 +516,12 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
           }
         }
         // Metric recovery, connectivity probes, and passive read-only tool captures alone never prove fault-operation resolution.
-        if (command.kind === 'close' && !actionProof && operationalProofById.size === 0) {
-          throw invalidFault('仅被动指标、连通性探针或只读查询不能证明故障恢复，请提供匹配的成功复测或行动效果报告。');
+        if (command.kind === 'close' && operationalProofById.size === 0) {
+          throw invalidFault('仅被动指标、连通性探针或只读查询不能证明故障恢复，请提供匹配的成功复测或核验回执。');
         }
-        const boundFaultIds = new Set<string>(
-          actionProof
-            ? [...actionProof.verifiedPlanEvidenceIds, ...actionProof.report.evidence.map(e => e.id)]
-            : [],
-        );
-        const boundFaults = closureFaults.filter(fault => boundFaultIds.has(fault.evidenceId));
-        const verifiedCheckOperation = actionProof?.verifiedCheck.operation ?? null;
-        const verifiedMatchingStructuredKeys = new Set<string>();
-        if (actionProof && verifiedCheckEndpoint !== null) {
-          for (const bf of boundFaults) {
-            if (!isHealthObjectFault(bf)) continue;
-            const bfEndpoint = evidenceCheck(bf).endpoint;
-            if (bfEndpoint === verifiedCheckEndpoint && bf.structuredKey) {
-              verifiedMatchingStructuredKeys.add(bf.structuredKey);
-            }
-          }
-        }
-        const matchesLegacyHealthBaseline = (
-          proof: NonNullable<typeof actionProof>, fault: FaultRecord, endpoint: string,
-        ): boolean => {
-          const from = Date.parse(fault.meta?.observedFrom);
-          const to = Date.parse(fault.meta?.observedTo);
-          const rawStatus = fault.raw && typeof fault.raw === 'object' && 'httpStatus' in fault.raw
-            ? fault.raw.httpStatus : null;
-          return boundFaultIds.has(fault.evidenceId)
-            && !hasQualifiedPath(fault, endpoint)
-            && proof.report.before.some(({ sample }) => sample
-              && sample.httpStatus >= 400 && Date.parse(sample.at) >= from && Date.parse(sample.at) <= to
-              && (typeof rawStatus !== 'number' || sample.httpStatus === rawStatus)
-              && (!sample.endpoint || normalizeActionCheckEndpoint(sample.endpoint) === endpoint));
-        };
-        const hasPassedFullHealthObservation = (proof: typeof actionProof): boolean =>
-          Boolean(proof
-            && proof.report.state === 'passed'
-            && proof.report.observation.length === 30
-            && proof.report.observation.every(slot => slot.sample !== null && slot.sample.httpStatus === 200));
-        const matchesActionProof = (proof: typeof actionProof, fault: FaultRecord, explicitlyLinked: boolean): boolean => {
-          if (!proof) return false;
-          const actionResourceKey = `${proof.resource.type}:${proof.resource.id}`;
-          const actionUnit = normalizeExact(proof.plan.parameters?.unit);
-          if (fault.identity.resourceId !== null && fault.identity.resourceId !== actionResourceKey) return false;
-          if (fault.resources.size > 0 && !fault.resources.has(actionResourceKey)) return false;
-          if (proof.resource.type === 'server'
-            && (fault.identity.schema !== null || fault.identity.table !== null || fault.identity.rowId !== null)) {
-            return false;
-          }
-          const targetIsHealthEndpoint = isHealthCheckTarget(fault.identity.targetKey);
-          if (fault.identity.targetKey !== null && actionUnit !== null
-            && !targetIsHealthEndpoint
-            && fault.identity.targetKey !== actionUnit && fault.identity.targetKey !== actionResourceKey) {
-            return false;
-          }
-          if (!hasBasicHealthShape(fault).valid) return false;
-          const check = evidenceCheck(fault);
-          if (check.conflict || verifiedCheckEndpoint === null) return false;
-          const qualified = isQualifiedActionCheckEndpoint(verifiedCheckEndpoint);
-          const matchesEndpoint = check.endpoint === verifiedCheckEndpoint
-            && (qualified || matchesLegacyHealthBaseline(proof, fault, verifiedCheckEndpoint));
-          if (isHealthObjectFault(fault)) {
-            const boundOrMatched = boundFaultIds.has(fault.evidenceId)
-              || (fault.structuredKey !== null && verifiedMatchingStructuredKeys.has(fault.structuredKey));
-            if (!boundOrMatched) return false;
-            const faultOperation = fault.identity.operation && normalizeActionCheckOperation(fault.identity.operation);
-            if (verifiedCheckOperation !== null && faultOperation !== null && faultOperation !== verifiedCheckOperation) {
-              return false;
-            }
-            if (matchesEndpoint) return true;
-            // Historical receipts without a path require a registered relative check,
-            // exact operation and resource, and a failing sample in their original window.
-            return check.endpoint === undefined && !qualified
-              && faultOperation !== null && proof.report.verifiedCheck?.operation === verifiedCheckOperation
-              && verifiedCheckOperation === faultOperation
-              && proof.report.before.every(({ sample }) => !sample?.operation)
-              && (fault.identity.resourceId === actionResourceKey || fault.resources.has(actionResourceKey))
-              && matchesLegacyHealthBaseline(proof, fault, verifiedCheckEndpoint);
-          }
-          // Unstructured legacy plaintext fault: require explicit linkage, direct binding, full 30x200
-          // observation, and verified endpoint parity with the action verifier.
-          if (!explicitlyLinked || fault.structured) return false;
-          if (!boundFaultIds.has(fault.evidenceId)) return false;
-          if (!hasPassedFullHealthObservation(proof)) return false;
-          return matchesEndpoint;
-        };
         const validateFaultLink = (
           link: FeedbackFaultVerification,
           proofMap: ReadonlyMap<string, { meta: any; raw: unknown }>,
-          currentActionProof: typeof actionProof,
         ): boolean => {
           if (link.faultEvidenceIds.length === 0) return false;
           if (link.faultEvidenceIds.length > 1 && !link.basis?.trim()) return false;
@@ -661,32 +532,28 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             linkedFaults.push(fault);
           }
           const proofIds = link.proofEvidenceIds ?? [];
-          const usesActionCheck = proofIds.length === 0;
-          if (usesActionCheck && !linkedFaults.every(fault => matchesActionProof(currentActionProof, fault, true))) return false;
+          if (proofIds.length === 0) return false;
           for (let i = 0; i < linkedFaults.length; i++) {
             for (let j = i + 1; j < linkedFaults.length; j++) {
-              if (structuredFaultsConflict(linkedFaults[i], linkedFaults[j], usesActionCheck)) return false;
+              if (structuredFaultsConflict(linkedFaults[i], linkedFaults[j], false)) return false;
             }
           }
-          if (proofIds.length > 0) {
-            for (const pid of proofIds) {
-              const entry = proofMap.get(pid);
-              if (!entry || !isOperationalProof(entry.meta, entry.raw)) return false;
-              for (const fault of linkedFaults) {
-                if (fault.structured) {
-                  if (!matchesStructuredFault(entry.meta, entry.raw, fault)) return false;
-                } else if (!matchesUnidentifiedResourceScope(entry.meta, entry.raw, fault)) {
-                  return false;
-                }
+          for (const pid of proofIds) {
+            const entry = proofMap.get(pid);
+            if (!entry || !isOperationalProof(entry.meta, entry.raw)) return false;
+            for (const fault of linkedFaults) {
+              if (fault.structured) {
+                if (!matchesStructuredFault(entry.meta, entry.raw, fault)) return false;
+              } else if (!matchesUnidentifiedResourceScope(entry.meta, entry.raw, fault)) {
+                return false;
               }
             }
-            return true;
           }
           return true;
         };
         // Validate any explicit fault-to-proof associations declared on this recovery or close command immediately.
         for (const link of submittedVerification.faultVerifications ?? []) {
-          if (!validateFaultLink(link, submittedProofById, actionProof)) {
+          if (!validateFaultLink(link, submittedProofById)) {
             throw invalidFault(`故障关联无效或证据不匹配：${link.faultEvidenceIds.join('、')}。`);
           }
         }
@@ -714,27 +581,14 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
               const recLinks: FeedbackFaultVerification[] = Array.isArray(recCmd?.verification?.faultVerifications)
                 ? recCmd.verification.faultVerifications : [];
               for (const link of recLinks) {
-                const usesActionReport = (link.proofEvidenceIds ?? []).length === 0;
-                if (usesActionReport) {
-                  const recAction = recCmd?.verification?.actionReport;
-                  const curAction = submittedVerification.actionReport;
-                  if (!actionProof || !recAction || !curAction
-                    || recAction.id !== curAction.id || recAction.version !== curAction.version || recAction.hash !== curAction.hash) {
-                    continue;
-                  }
-                }
-                if (validateFaultLink(link, submittedProofById, actionProof)) {
+                if ((link.proofEvidenceIds ?? []).length === 0) continue;
+                if (validateFaultLink(link, submittedProofById)) {
                   activeLinks.push(link);
                 }
               }
             }
-            const actionToken = actionProof ? `action:${actionProof.report.id}:${actionProof.report.version}` : null;
-            const tokensOfLink = (link: FeedbackFaultVerification): string[] => {
-              const proofIds = link.proofEvidenceIds ?? [];
-              return proofIds.length > 0
-                ? proofIds.map(pid => `ev:${pid}`)
-                : actionToken ? [actionToken] : [];
-            };
+            const tokensOfLink = (link: FeedbackFaultVerification): string[] =>
+              (link.proofEvidenceIds ?? []).map(pid => `ev:${pid}`);
             const directTokensByFault = new Map<string, string[]>();
             const linksByFault = new Map<string, FeedbackFaultVerification[]>();
             const allTokensByFault = new Map<string, Set<string>>();
@@ -744,9 +598,6 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
                 for (const [pid, { meta, raw }] of operationalProofById) {
                   if (matchesStructuredFault(meta, raw, fault)) direct.push(`ev:${pid}`);
                 }
-                if (actionToken && matchesActionProof(actionProof, fault, false)) direct.push(actionToken);
-              } else if (actionToken && matchesActionProof(actionProof, fault, false)) {
-                direct.push(actionToken);
               }
               const links = activeLinks.filter(link => link.faultEvidenceIds.includes(fault.evidenceId));
               const all = new Set<string>(direct);
@@ -766,9 +617,9 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
                 missingCoverage.push(fault);
                 continue;
               }
-              // Unidentified legacy failure receipts not directly bound to an approved action report require
-              // an explicit authorized fault link; if that link's proof is simultaneously depended on by another
-              // fault receipt in this result, both receipts must be explicitly correlated together with a basis.
+              // Unidentified legacy failure receipts require an explicit authorized fault link;
+              // if that link's proof is simultaneously depended on by another fault receipt in
+              // this result, both receipts must be explicitly correlated together with a basis.
               if (!fault.structured && direct.length === 0) {
                 const hasValidCoverage = links.some(link => {
                   const linkTokens = new Set(tokensOfLink(link));
@@ -820,29 +671,24 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
             });
             if (baselineFaults.length > 0) {
               const uncovered = baselineFaults.filter(fault =>
-                !matchesActionProof(actionProof, fault, false)
-                && ![...operationalProofById.values()].some(({ meta, raw }) => matchesStructuredFault(meta, raw, fault)));
+                ![...operationalProofById.values()].some(({ meta, raw }) => matchesStructuredFault(meta, raw, fault)));
               if (uncovered.length > 0) {
                 throw invalidFault(`以下历史故障基线缺少匹配的恢复验证：${uncovered.map(describeFault).join('、')}。`);
               }
             }
           }
           if (counter) {
-            const hasPostCounterAction = Boolean(actionProof) && (
-              Date.parse(actionProof!.report.createdAt) >= counterAt
-              || (actionProof!.report.observedUntil !== null && Date.parse(actionProof!.report.observedUntil) >= counterAt)
-            );
             const hasPostCounterOperational = metadata.some((m, index) =>
               isOperationalProof(m, raws[index])
               && typeof m.collectedAt === 'string'
               && Date.parse(m.collectedAt) >= counterAt);
-            if (!hasPostCounterAction && !hasPostCounterOperational) throw new InvestigationStoreError('VERSION_CONFLICT');
+            if (!hasPostCounterOperational) throw new InvestigationStoreError('VERSION_CONFLICT');
           }
         }
       }
       if ((command.kind === 'recovery' || command.kind === 'close') && 'verification' in command && command.verification
-        && (!actionProof && !coversRecoveryWindow(command.verification, metadata) || investigation.resources.some(resource =>
-          !(actionProof && actionProof.resource.type === resource.type && actionProof.resource.id === resource.id) && !coversRecoveryWindow(command.verification, metadata.filter(row => row.resources.some((ref: { type: string; id: number }) =>
+        && (!coversRecoveryWindow(command.verification, metadata) || investigation.resources.some(resource =>
+          !coversRecoveryWindow(command.verification, metadata.filter(row => row.resources.some((ref: { type: string; id: number }) =>
             ref.type === resource.type && ref.id === resource.id)))))) throw invalidObservation();
       const [clock] = await observationRows(c, 'SELECT CURRENT_TIMESTAMP(3) AS now');
       const createdAt = new Date(clock.now).toISOString();
@@ -897,18 +743,7 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
               references.filter((_, index) => isRetestObservationSource(metadata[index]?.source)).map(ref => ref.id));
         }
         if (record.verification?.actionReport) {
-          record.staleVerification = record.staleVerification || record.staleResult || investigation.version !== record.version;
-          if (!record.staleVerification) {
-            try {
-              await this.actionReports.forFeedback(c as never, actor, investigationId, result.id, result.version,
-                Number(row.accepted_version) - 1, record.verification.actionReport, record.verification.from, record.verification.to);
-            } catch (error) {
-              // Revoked callers must still fail the entire content read; expired/old proof is retained as stale history.
-              if (error instanceof Error && ['OPERATIONS_PRECONDITION_FAILED', 'OPERATIONS_VERSION_CONFLICT', 'OPERATIONS_EXPIRED'].includes(error.message)) record.staleVerification = true;
-              else if (error instanceof Error && ['OPERATIONS_NOT_FOUND', 'OPERATIONS_FORBIDDEN'].includes(error.message)) throw absentObservation();
-              else throw error;
-            }
-          }
+          record.staleVerification = true;
         }
         items.push(record);
       }

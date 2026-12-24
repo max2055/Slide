@@ -76,7 +76,7 @@ describe('Page information audit regressions (2026-11-29)', () => {
     // 2. Open + resolved: distinguishes verified recovery awaiting closure.
     const c2 = document.createElement('div');
     const ctrl2 = { ...baseController(), detail: baseDetail({ lifecycle: 'open', problemStatus: 'resolved' }) };
-    render(renderInvestigationDetail(ctrl2 as any, opts(new Set(['chat:view', 'operations:actions:view']))), c2);
+    render(renderInvestigationDetail(ctrl2 as any, opts(new Set(['chat:view']))), c2);
     expect(c2.textContent).toContain('④ 已验证恢复（待关闭）✓');
     expect(c2.textContent).toContain('查看恢复验证回执');
 

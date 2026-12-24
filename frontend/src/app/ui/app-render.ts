@@ -202,7 +202,7 @@ export function renderApp(state: AppViewState) {
   const sqlAccess = sqlConsoleAccess(legacyPermissions);
   const canAccessTab = (tab: import("./navigation.ts").Tab) => {
     if (tab === 'investigations') {
-      return hasSlidePermission(legacyPermissions, 'chat:view') || hasSlidePermission(legacyPermissions, 'operations:actions:view');
+      return hasSlidePermission(legacyPermissions, 'chat:view');
     }
     if (tab === 'more-monitors' || tab === 'more-monitor-detail') {
       return hasTier2MonitorPermission(legacyPermissions);
@@ -266,11 +266,11 @@ export function renderApp(state: AppViewState) {
   };
 
   return html`
-    ${['operations-knowledge','operations-actions'].includes(state.tab) ? html`<style>
+    ${state.tab === 'operations-knowledge' ? html`<style>
       @media(max-width:1100px) {
-        .shell--nav-collapsed:not(.shell--nav-drawer-open):has(operations-knowledge,operations-actions) { grid-template-columns:var(--shell-nav-rail-width) minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); grid-template-areas:"nav topbar" "nav content"; }
-        :root[data-sidebar-position="right"] .shell--nav-collapsed:not(.shell--nav-drawer-open):has(operations-knowledge,operations-actions) { grid-template-columns:minmax(0,1fr) var(--shell-nav-rail-width); grid-template-areas:"topbar nav" "content nav"; }
-        :root[data-sidebar-position="right"] .shell--nav-collapsed:not(.shell--nav-drawer-open):has(operations-knowledge,operations-actions) .shell-nav { left:auto; right:0; }
+        .shell--nav-collapsed:not(.shell--nav-drawer-open):has(operations-knowledge) { grid-template-columns:var(--shell-nav-rail-width) minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); grid-template-areas:"nav topbar" "nav content"; }
+        :root[data-sidebar-position="right"] .shell--nav-collapsed:not(.shell--nav-drawer-open):has(operations-knowledge) { grid-template-columns:minmax(0,1fr) var(--shell-nav-rail-width); grid-template-areas:"topbar nav" "content nav"; }
+        :root[data-sidebar-position="right"] .shell--nav-collapsed:not(.shell--nav-drawer-open):has(operations-knowledge) .shell-nav { left:auto; right:0; }
       }
     </style>` : nothing}
     <div

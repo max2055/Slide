@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { canonicalWorkspaceUrl, workspaceReturnTo } from './workbench-routing.ts';
 import { tabFromPath, TAB_GROUPS, DEFAULT_TAB_OPTIONS } from './navigation.ts';
-it.each(['/investigations','/operations-actions','/?tab=operations-actions','/?tab=investigations'])('migrates %s without dropping precise bindings', path => {
+it.each(['/investigations','/?tab=investigations'])('migrates %s without dropping precise bindings', path => {
   const u = new URL(path, location.origin);
   for (const [k,v] of Object.entries({plan:'p',investigation:'i',sourceInvestigation:'i',attentionPlanVersion:'3',attentionPlanHash:'old',attentionReport:'r',attentionReportVersion:'2',attentionExecution:'e',attentionVersion:'4',resultVersion:'2',targetId:'7',returnTo:'/approval?query=x',resource:'server:7'})) u.searchParams.set(k,v);
   const out = canonicalWorkspaceUrl(u);
@@ -18,13 +18,12 @@ it('supports base paths and keeps menu compatibility separate',()=>{
   expect(tabFromPath('/workbench')).toBe('investigations');
   expect(tabFromPath('/investigations')).toBe('investigations');
   expect(TAB_GROUPS.flatMap(g=>[...g.tabs])).not.toContain('attention');
-  expect(TAB_GROUPS.flatMap(g=>[...g.tabs])).not.toContain('operations-actions');
   expect(DEFAULT_TAB_OPTIONS).not.toContain('attention');
 });
 it.each(['https://evil.test','//evil.test','/\\evil.test','/approval%2f%2fevil','/unknown','/approval\n'])('rejects unsafe return %s',value=>expect(workspaceReturnTo(value)).toBeNull());
 it('canonicalizes allowed historical return with position',()=>expect(workspaceReturnTo('/investigations?investigation=i&attentionVersion=3')).toBe('/workbench?investigation=i&attentionVersion=3'));
 
-it.each([['attention','events','/events?view=aggregate&eventList=active'],['operations-actions','investigations','/workbench?workspaceTab=actions']])('resolves saved default %s through the same route adapter',async(legacy,tab,expected)=>{
+it.each([['attention','events','/events?view=aggregate&eventList=active']])('resolves saved default %s through the same route adapter',async(legacy,tab,expected)=>{
   const {setTabFromRoute,syncUrlWithTab}=await import('./app-settings.ts');
   history.replaceState({},'','/');
   const host={basePath:'',connected:false,tab:'dashboard',settings:{}} as any;

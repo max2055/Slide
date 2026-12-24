@@ -85,8 +85,6 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
     if(inv.version!==expected||!Number.isSafeInteger(inv.version+1))throw new InvestigationStoreError('VERSION_CONFLICT');
     if(row.active_request_id)throw new InvestigationStoreError('INVESTIGATION_ACTIVE_REQUEST');
     if(['closed','archived'].includes(inv.lifecycle))throw new InvestigationStoreError('INVESTIGATION_OPERATION_FORBIDDEN');
-      const active=await observationRows(c,`SELECT e.id FROM action_executions e JOIN action_plans p ON p.id=e.plan_id WHERE p.investigation_id=? AND e.state NOT IN ('succeeded','failed','cancelled','rejected') LIMIT 1 FOR UPDATE`,[inv.id]);
-      if(active.length)throw new InvestigationStoreError('INVESTIGATION_ACTIVE_REQUEST');
     return row;
   }
   private async prior(c:PoolConnection,actor:ActorContext,id:string,kind:string,key:string,command:unknown) {
@@ -322,8 +320,6 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
       for(const r of resources)await c.execute('INSERT INTO investigation_resources(investigation_id,resource_type,resource_id,role) VALUES(?,?,?,?)',[id,r.type,r.id,r.role]);
       for(const r of [...inv.resources,...resources])await c.execute('INSERT IGNORE INTO investigation_scope_resources(investigation_id,resource_type,resource_id) VALUES(?,?,?)',[id,r.type,r.id]);
       await c.execute('UPDATE investigations SET scope_version=?,scope_revision=scope_revision+1 WHERE id=?',[scopeVersion,id]);
-      // Existing immutable plans retain their audit content; their approval cannot apply to the new scope.
-      await c.execute(`UPDATE action_plan_versions v JOIN action_plans p ON p.id=v.plan_id SET v.state='superseded' WHERE p.investigation_id=? AND v.state IN ('draft','pending_approval','approved')`,[id]);
       const receipt=await this.save(c,actor,inv,key,command,{kind:'scope',scopeVersion,previousScopeVersion:inv.scopeVersion,resources,previousResources:inv.resources,sources,removed:command.remove,confirmed:true},'unconfirmed');
       await this.authorization.authorize(c as never,actor,updated,'patch');
       for(const relation of validSources)if(relation.validUntil&&Date.parse(relation.validUntil)<=Date.now()||relation.version===0&&!await session.legacyValidity(relation,new Date()))throw new InvestigationStoreError('VERSION_CONFLICT');
@@ -408,12 +404,6 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
       if (['closed', 'archived'].includes(invRow?.lifecycle ?? inv.lifecycle)) {
         throw new InvestigationStoreError('INVESTIGATION_OPERATION_FORBIDDEN');
       }
-      const activeActions = await observationRows(
-        readConn,
-        `SELECT e.id FROM action_executions e JOIN action_plans p ON p.id=e.plan_id WHERE p.investigation_id=? AND e.state NOT IN ('succeeded','failed','cancelled','rejected') LIMIT 1`,
-        [id],
-      );
-      if (activeActions.length) throw new InvestigationStoreError('INVESTIGATION_ACTIVE_REQUEST');
       if (inv.profileId !== 'ops') throw invalidObservation();
 
       const [creation] = await observationRows(readConn, 'SELECT command_snapshot FROM investigation_create_keys WHERE investigation_id=?', [id]);
@@ -782,77 +772,7 @@ export class InvestigationWorkflow extends InvestigationObservationDatabase {
             };
           }
         } else {
-          // Path A: Action engine execution paired with an explicitly PASSED
-          // action_verification_reports record for the same plan, execution, and result_version.
-          const [disposalExec] = await observationRows(
-            c,
-            `SELECT ae.id, ae.plan_id, ae.plan_version, ae.updated_at, ae.sent_at,
-                    UNIX_TIMESTAMP(ae.updated_at) * 1000 AS updated_at_ms,
-                    UNIX_TIMESTAMP(ae.sent_at) * 1000 AS sent_at_ms
-             FROM action_plans ap
-             JOIN action_executions ae ON ae.plan_id = ap.id
-             WHERE ap.investigation_id = ?
-               AND ap.target_type = ?
-               AND ap.target_id = ?
-               AND ae.state = 'succeeded'
-             ORDER BY ae.updated_at DESC
-             LIMIT 1`,
-            [id, member.resource.type, member.resource.id],
-          );
-          if (!disposalExec) {
-            addGap('DISPOSAL_ACTION_MISSING');
-          } else {
-            const updatedMs = epochFromRow(disposalExec.updated_at_ms, disposalExec.updated_at);
-            const sentMs = epochFromRow(disposalExec.sent_at_ms, disposalExec.sent_at);
-            disposalCompletedMs = Math.max(
-              Number.isFinite(updatedMs) ? updatedMs : -Infinity,
-              Number.isFinite(sentMs) ? sentMs : -Infinity,
-            );
-            if (!Number.isFinite(disposalCompletedMs)) disposalCompletedMs = NaN;
-            const [latestVerif] = await observationRows(
-              c,
-              `SELECT id, version, state, missing_samples, result_version
-               FROM action_verification_reports
-               WHERE investigation_id = ?
-                 AND execution_id = ?
-                 AND plan_id = ?
-                 AND plan_version = ?
-               ORDER BY version DESC
-               LIMIT 1`,
-              [id, disposalExec.id, disposalExec.plan_id, disposalExec.plan_version],
-            );
-            if (!latestVerif) {
-              addGap('DISPOSAL_VERIFICATION_MISSING');
-            } else if (latestVerif.state === 'failed') {
-              addGap('DISPOSAL_VERIFICATION_FAILED');
-            } else if (latestVerif.state !== 'passed' || Number(latestVerif.missing_samples ?? 0) > 0) {
-              addGap('DISPOSAL_VERIFICATION_INCONCLUSIVE');
-            } else if (validBasis && basis?.result_version !== undefined && Number(latestVerif.result_version) !== Number(basis.result_version)) {
-              addGap('DISPOSAL_VERIFICATION_RESULT_MISMATCH');
-            } else if (Number.isFinite(disposalCompletedMs)) {
-              verifiedDisposal = {
-                kind: 'action_execution',
-                executionId: String(disposalExec.id),
-                verificationReportId: String(latestVerif.id),
-                completedAt: new Date(disposalCompletedMs).toISOString(),
-                completedMs: disposalCompletedMs,
-              };
-            }
-            disposalRecord = {
-              kind: 'action_execution',
-              verified: Boolean(verifiedDisposal),
-              executionId: String(disposalExec.id),
-              planId: String(disposalExec.plan_id),
-              planVersion: Number(disposalExec.plan_version),
-              verificationReportId: latestVerif ? String(latestVerif.id) : null,
-              investigationId: id,
-              scopeVersion: inv.scopeVersion,
-              resultVersion: validBasis && basis?.result_version !== undefined ? Number(basis.result_version) : null,
-              targetResource: member.resource,
-              completedAt: Number.isFinite(disposalCompletedMs) ? new Date(disposalCompletedMs).toISOString() : null,
-              completedMs: Number.isFinite(disposalCompletedMs) ? disposalCompletedMs : null,
-            };
-          }
+          addGap('DISPOSAL_ACTION_MISSING');
         }
 
         const postDisposalFloorMs = Math.max(

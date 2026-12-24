@@ -35,13 +35,13 @@ it('renders untrusted summary as text and clears the projection when parent acce
  view.detail=undefined;view.result=undefined;await view.updateComplete;expect(view.shadowRoot!.textContent).not.toContain('响应失败');
 });
 
-it('reads action and feedback originals only on explicit request and marks partial/old records in the copied projection',async()=>{
- const api=vi.mocked(authFetch);api.mockImplementation(async url=>({ok:true,status:200,json:async()=>String(url).includes('/workflow')?{receipts:[{id:'measure',kind:'retest',version:4,createdAt:'2026-01-01',conclusion:'insufficient_evidence',gaps:['缺观测']}],nextBefore:null}:String(url).includes('/operations/')?{items:[{id:'plan',version:2,state:'pending_approval',content:{resultVersion:1},executions:[]}],nextCursor:'next'}:{items:[{id:'feedback',createdAt:'2026-01-01',command:{kind:'rating',resultVersion:1,note:'人工待核实'},staleResult:true}],nextBefore:null}} as Response));
+it('reads workflow and feedback originals only on explicit request and marks stale records in the copied projection',async()=>{
+ const api=vi.mocked(authFetch);api.mockImplementation(async url=>({ok:true,status:200,json:async()=>String(url).includes('/workflow')?{receipts:[{id:'measure',kind:'retest',version:4,createdAt:'2026-01-01',conclusion:'insufficient_evidence',gaps:['缺观测']}],nextBefore:null}:{items:[{id:'feedback',createdAt:'2026-01-01',command:{kind:'rating',resultVersion:1,note:'人工待核实'},staleResult:true,staleVerification:true}],nextBefore:null}} as Response));
  const view=new InvestigationHandoff();view.detail=detail;view.result=result;document.body.append(view);await view.updateComplete;
  expect(api).not.toHaveBeenCalled();await (view as any).readReferences();await view.updateComplete;
- expect(api).toHaveBeenCalledTimes(3);expect(api.mock.calls.every(([,init])=>!init?.method)).toBe(true);
- expect(view.shadowRoot!.textContent).toContain('旧结果计划');expect(view.shadowRoot!.textContent).toContain('存在未展开');
- expect(view.shadowRoot!.textContent).toContain('人工待核实');expect(view.shadowRoot!.querySelector('a')!.getAttribute('href')).toBe('/workbench?workspaceTab=actions&plan=plan');
+ expect(api).toHaveBeenCalledTimes(2);expect(api.mock.calls.every(([,init])=>!init?.method)).toBe(true);
+ expect(view.shadowRoot!.textContent).toContain('缺观测');
+ expect(view.shadowRoot!.textContent).toContain('人工待核实');expect(view.shadowRoot!.textContent).toContain('已失效');
 });
 
 it('scopes user supplements to selected version and loads human feedback automatically on default copy', async () => {
@@ -72,7 +72,7 @@ it('scopes user supplements to selected version and loads human feedback automat
   expect(api).not.toHaveBeenCalled();
 
   await (view as any).copy();
-  expect(api).toHaveBeenCalledTimes(3);
+  expect(api).toHaveBeenCalledTimes(2);
   expect(writeText).toHaveBeenCalledTimes(1);
   const copied = (writeText.mock.calls[0] as unknown as [string])[0];
   expect(copied).toContain('MARK-HUMAN-7');
@@ -152,7 +152,7 @@ it('deduplicates concurrent default copy clicks and avoids premature incomplete 
   } as Response);
   await Promise.all([first, second]);
 
-  expect(api).toHaveBeenCalledTimes(3);
+  expect(api).toHaveBeenCalledTimes(2);
   expect(writeText).toHaveBeenCalledTimes(1);
   expect((writeText.mock.calls[0] as unknown as [string])[0]).toContain('MARK-HUMAN-7');
 });
@@ -240,34 +240,4 @@ it('includes unified HertzBeat and legacy source events plus safe returnTo in ha
   expect(text).toContain('告警 #77');
   expect(text).toContain('#901');
   expect(text).toContain('/events?view=active&hertzbeat=alert:42');
-});
-
-it('skips action-plan API and avoids generic 404 alert when canViewActions is false (#1162)', async () => {
-  const api = vi.mocked(authFetch);
-  api.mockImplementation(async url => {
-    if (String(url).includes('/operations/actions/plans')) {
-      return { ok: false, status: 404, json: async () => ({ error: 'OPERATIONS_NOT_FOUND' }) } as Response;
-    }
-    return {
-      ok: true, status: 200,
-      json: async () => String(url).includes('/workflow')
-        ? { receipts: [], nextBefore: null }
-        : { items: [{ id: 'fb-1', createdAt: '2026-01-02', command: { kind: 'handling', resultVersion: 3, note: '已复核复测结果' }, staleResult: false }], nextBefore: null },
-    } as Response;
-  });
-
-  const view = new InvestigationHandoff();
-  view.detail = detail;
-  view.result = result;
-  view.embedded = true;
-  view.autoLoad = true;
-  view.canViewActions = false;
-  document.body.append(view);
-  await view.updateComplete;
-  await vi.waitFor(() => expect(view.shadowRoot!.querySelector('pre')?.textContent).toContain('已复核复测结果'));
-
-  expect(api.mock.calls.some(call => String(call[0]).includes('/operations/actions/plans'))).toBe(false);
-  expect(view.shadowRoot!.textContent).toContain('当前账号无历史行动查看权限');
-  expect(view.shadowRoot!.textContent).not.toContain('记录不可访问');
-  expect(view.shadowRoot!.querySelector('pre')?.textContent).toContain('当前账号无历史行动查看权限');
 });

@@ -1,6 +1,6 @@
 import { LitElement, html, nothing, css } from 'lit';
-import { customElement, property, state } from 'lit/decorators.js';
-import { OperationsApiError, OperationsResource, authorizedJson, operationLabels, operationsErrorText } from '../controllers/operations-api.ts';
+import { customElement, state } from 'lit/decorators.js';
+import { OperationsApiError, OperationsResource, authorizedJson, operationsErrorText } from '../controllers/operations-api.ts';
 import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
 import './app-badge.ts';
@@ -31,18 +31,11 @@ export function attentionUrl(item:WorkspaceAttentionItem) {
   if(item.resultVersion!==null)q.set('attentionResultVersion',String(item.resultVersion));
   if(item.reportId){q.set('attentionReport',item.reportId);q.set('attentionReportVersion',String(item.reportVersion));}
   if(item.executionId)q.set('attentionExecution',item.executionId);
-  if(item.kind==='continue'&&item.planId){q.set('attentionSourcePlan',item.planId);q.set('attentionSourcePlanVersion',String(item.planVersion));}
-  if(!item.planId||item.kind==='continue')return `/workbench?${q}`;
-  q.delete('investigation');q.set('sourceInvestigation',item.investigationId);q.set('plan',item.planId);
-  q.set('attentionPlanVersion',String(item.planVersion));q.set('attentionPlanHash',item.planHash!);
-  if(item.executionId)q.set('attentionExecution',item.executionId);
-  if(item.approvalId)q.set('attentionApproval',item.approvalId);
-  return `/workbench?workspaceTab=actions&${q}`;
+  return `/workbench?${q}`;
 }
 /** A read projection, with its own server page. No client-wide list scan or task state. */
 @customElement('investigation-attention')
 export class InvestigationAttention extends LitElement {
-  @property({type:Boolean}) canViewActions = false;
   static styles=[operationsStyles, css`
     .decision-grid { display:grid; grid-template-columns:minmax(0,1.98fr) minmax(280px,1fr); gap:var(--space-lg); margin-block:var(--space-lg); align-items:start; }
     .decision { --border:color-mix(in srgb,var(--accent) 24%,var(--bg-elevated)); }
@@ -173,7 +166,6 @@ export class InvestigationAttention extends LitElement {
         </span>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <a class="btn-ghost btn-sm" href="/workbench?workspaceTab=investigations" @click=${(e: MouseEvent) => navigateWorkbenchLink(e, '/workbench?workspaceTab=investigations')}>全部调查</a>
-          ${this.canViewActions ? html`<a class="btn-ghost btn-sm" href="/workbench?workspaceTab=actions" @click=${(e: MouseEvent) => navigateWorkbenchLink(e, '/workbench?workspaceTab=actions')}>历史行动</a>` : nothing}
           <button class="btn btn-refresh" ?disabled=${p.loading||this.loadingMore||p.accessInvalidated} @click=${()=>this.load()}>刷新</button>
         </div>
       </div>

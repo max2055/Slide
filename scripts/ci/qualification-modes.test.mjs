@@ -379,8 +379,7 @@ test('source qualification serializes files and retains all source SQL suites', 
   const result = run('scripts/qualification/run-v23-source.sh', []);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.trace, /vitest run --no-file-parallelism/);
-  for (const file of ['src/monitoring/hertzbeat/events.mysql.test.ts', 'src/investigations/workflow.mysql.test.ts',
-    'src/operations/composition.mysql.test.ts']) {
+  for (const file of ['src/monitoring/hertzbeat/events.mysql.test.ts', 'src/investigations/workflow.mysql.test.ts']) {
     assert.ok(result.trace.includes(file), file);
   }
   assert.equal((result.trace.match(/pnpm .*exec vitest run/g) ?? []).length, 1);
@@ -401,12 +400,11 @@ test('fast source qualification gives each suite a distinct ready MySQL 8.4 fixt
   for (const [name, suitePath, port] of [
     ['events', 'src/monitoring/hertzbeat/events\\.mysql\\.test\\.ts', '33306'],
     ['workflow', 'src/investigations/workflow\\.mysql\\.test\\.ts', '33307'],
-    ['composition', 'src/operations/composition\\.mysql\\.test\\.ts', '33308'],
   ]) {
     assert.match(result.trace, new RegExp(`MySQL readiness port=${port}`));
     assert.match(result.trace, new RegExp(`Source package port=${port} .*${suitePath}`));
     assert.match(result.trace, new RegExp(`docker run .*-${name}.* mysql:8\\.4`));
     assert.match(result.trace, new RegExp(`docker stop slide-v23-source-ci-[0-9]+-[0-9]+-${name}`));
   }
-  assert.equal((result.trace.match(/pnpm .*exec vitest run/g) ?? []).length, 3);
+  assert.equal((result.trace.match(/pnpm .*exec vitest run/g) ?? []).length, 2);
 }));
