@@ -8,11 +8,10 @@ const defaults = () => ({
   chatCancelRequested: false, chatRuntimePhase: null, chatMessageProjection: null,
   chatStreamRecovery: undefined, chatThinkingText: '', chatThinkingComplete: false,
   chatThinkingLevel: null, chatSideResult: null, chatSideResultTerminalRuns: new Set(),
-  chatRecoveryNotice: null, lastError: null, compactionStatus: null, fallbackStatus: null,
+  chatRecoveryNotice: null, lastError: null,
   chatAvatarUrl: null, toolStreamById: new Map(), toolStreamOrder: [], toolStreamSyncTimer: null,
   sidebarOpen: false, sidebarContent: null, sidebarError: null,
   chatAccessDenied: false, chatRunStatus: null, chatRunStatusClearTimer: null,
-  compactionClearTimer: null, fallbackClearTimer: null,
 });
 type Scope = { values: Host; host: Host; valid: boolean };
 type Sessions = { root: Host; active: Scope; byKey: Map<string, Scope>; byMessage: Map<string, Scope>; valid: boolean; denied?: string };
@@ -113,7 +112,7 @@ export function denyChatSessions(
         }
       : null;
     (store.root.refreshSessionsAfterChat as Set<string> | undefined)?.delete(String(scope.host.chatRunId ?? ''));
-    for (const field of ['toolStreamSyncTimer', 'chatRunStatusClearTimer', 'compactionClearTimer', 'fallbackClearTimer']) {
+    for (const field of ['toolStreamSyncTimer', 'chatRunStatusClearTimer']) {
       const timer = scope.host[field];
       if (timer != null) clearTimeout(timer as ReturnType<typeof setTimeout>);
     }
@@ -204,7 +203,7 @@ export function clearChatSessions(host: object): void {
   if (!store) return;
   store.valid = false;
   for (const scope of new Set([store.active, ...store.byKey.values(), ...store.byMessage.values()])) {
-    for (const field of ['toolStreamSyncTimer', 'chatRunStatusClearTimer', 'compactionClearTimer', 'fallbackClearTimer']) {
+    for (const field of ['toolStreamSyncTimer', 'chatRunStatusClearTimer']) {
       const timer = scope.host[field];
       if (timer != null) clearTimeout(timer as ReturnType<typeof setTimeout>);
     }

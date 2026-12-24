@@ -1,5 +1,4 @@
 import type { EventLogEntry } from "./app-events.ts";
-import type { CompactionStatus, FallbackStatus } from "./app-tool-stream.ts";
 import type { ChatSideResult } from "./chat/side-result.ts";
 import type { EmbedSandboxMode } from "./embed-sandbox.ts";
 import type { DirectGatewayClient } from "./direct-gateway.ts";
@@ -60,8 +59,6 @@ export type AppViewState = {
   chatMessageProjection?: import('../../../../packages/agent-core/src/message-projection.ts').MessageProjection | null;
   chatSideResult: ChatSideResult | null;
   chatSideResultTerminalRuns: Set<string>;
-  compactionStatus: CompactionStatus | null;
-  fallbackStatus: FallbackStatus | null;
   chatAvatarUrl: string | null;
   chatThinkingLevel: string | null;
   chatThinkingText: string | null;

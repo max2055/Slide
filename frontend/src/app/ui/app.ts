@@ -33,8 +33,6 @@ import {
 import {
   resetToolStream as resetToolStreamInternal,
   type ToolStreamEntry,
-  type CompactionStatus,
-  type FallbackStatus,
 } from "./app-tool-stream.ts";
 import type { AppViewState } from "./app-view-state.ts";
 import { normalizeAssistantIdentity } from "./assistant-identity.ts";
@@ -153,8 +151,6 @@ export class SlideApp extends LitElement {
   @state() chatThinkingComplete: boolean = false;
   @state() refreshSessionsAfterChat: Set<string> = new Set();
   @state() chatSideResult: ChatSideResult | null = null;
-  @state() compactionStatus: CompactionStatus | null = null;
-  @state() fallbackStatus: FallbackStatus | null = null;
   @state() chatAvatarUrl: string | null = null;
   @state() chatThinkingLevel: string | null = null;
   @state() chatModelOverrides: Record<string, ChatModelOverride | null> = {};

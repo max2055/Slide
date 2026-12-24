@@ -480,8 +480,6 @@ export function renderApp(state: AppViewState) {
               thinkingComplete: state.chatThinkingComplete,
               sideResult: state.chatSideResult,
               sideResultTerminalRuns: state.chatSideResultTerminalRuns,
-              compactionStatus: state.compactionStatus,
-              fallbackStatus: state.fallbackStatus,
               thinkingLevel: state.chatThinkingLevel,
               modelCatalog: state.chatModelCatalog,
               modelsLoading: state.chatModelsLoading,

@@ -1,28 +1,5 @@
-// Stub: original imports from Swift package Resources/tool-display.json
-const SHARED_TOOL_DISPLAY_JSON = {} as Record<string, unknown>;
-import {
-  defaultTitle,
-  formatToolDetailText,
-  normalizeToolName,
-  resolveToolVerbAndDetailForArgs,
-  type ToolDisplaySpec as ToolDisplaySpecBase,
-} from "../src/agents/tool-display-common.ts";
 import type { IconName } from "../../icons.js";
-import { normalizeLowercaseStringOrEmpty } from "./string-coerce.ts";
-
-type ToolDisplaySpec = ToolDisplaySpecBase & {
-  icon?: string;
-};
-
-type SharedToolDisplaySpec = ToolDisplaySpecBase & {
-  emoji?: string;
-};
-
-type SharedToolDisplayConfig = {
-  version?: number;
-  fallback?: SharedToolDisplaySpec;
-  tools?: Record<string, SharedToolDisplaySpec>;
-};
+import { normalizeLowercaseStringOrEmpty, normalizeOptionalString } from "./string-coerce.ts";
 
 export type ToolDisplay = {
   name: string;
@@ -33,87 +10,17 @@ export type ToolDisplay = {
   detail?: string;
 };
 
-const EMOJI_ICON_MAP: Record<string, IconName> = {
-  "🧩": "puzzle",
-  "🛠️": "wrench",
-  "🧰": "wrench",
-  "📖": "file-text",
-  "✍️": "edit",
-  "📝": "pen-line",
-  "📎": "paperclip",
-  "🌐": "globe",
-  "📺": "monitor",
-  "🧾": "file-text",
-  "🔐": "settings",
-  "💻": "monitor",
-  "🔌": "plug",
-  "💬": "message-square",
-};
-
-const SLACK_SPEC: ToolDisplaySpec = {
-  icon: "message-square",
-  title: "Slack",
-  actions: {
-    react: { label: "react", detailKeys: ["channelId", "messageId", "emoji"] },
-    reactions: { label: "reactions", detailKeys: ["channelId", "messageId"] },
-    sendMessage: { label: "send", detailKeys: ["to", "content"] },
-    editMessage: { label: "edit", detailKeys: ["channelId", "messageId"] },
-    deleteMessage: { label: "delete", detailKeys: ["channelId", "messageId"] },
-    readMessages: { label: "read messages", detailKeys: ["channelId", "limit"] },
-    pinMessage: { label: "pin", detailKeys: ["channelId", "messageId"] },
-    unpinMessage: { label: "unpin", detailKeys: ["channelId", "messageId"] },
-    listPins: { label: "list pins", detailKeys: ["channelId"] },
-    memberInfo: { label: "member", detailKeys: ["userId"] },
-    emojiList: { label: "emoji list" },
-  },
-};
-
-function iconForEmoji(emoji?: string): IconName {
-  if (!emoji) {
-    return "puzzle";
-  }
-  return EMOJI_ICON_MAP[emoji] ?? "puzzle";
-}
-
-function convertSpec(spec?: SharedToolDisplaySpec): ToolDisplaySpec {
-  return {
-    icon: iconForEmoji(spec?.emoji),
-    title: spec?.title,
-    label: spec?.label,
-    detailKeys: spec?.detailKeys,
-    actions: spec?.actions,
-  };
-}
-
-const SHARED_TOOL_DISPLAY_CONFIG = SHARED_TOOL_DISPLAY_JSON as SharedToolDisplayConfig;
-const FALLBACK = convertSpec(SHARED_TOOL_DISPLAY_CONFIG.fallback ?? { emoji: "🧩" });
-const TOOL_MAP: Record<string, ToolDisplaySpec> = Object.fromEntries(
-  Object.entries(SHARED_TOOL_DISPLAY_CONFIG.tools ?? {}).map(([key, spec]) => [
-    key,
-    convertSpec(spec),
-  ]),
-);
-TOOL_MAP.slack = SLACK_SPEC;
-
-function shortenHomeInString(input: string): string {
-  if (!input) {
-    return input;
-  }
-
-  // Browser-safe home shortening: avoid importing Node-only helpers (keeps Vite builds working in Docker/CI).
-  const patterns = [
-    { re: /^\/Users\/[^/]+(\/|$)/, replacement: "~$1" }, // macOS
-    { re: /^\/home\/[^/]+(\/|$)/, replacement: "~$1" }, // Linux
-    { re: /^C:\\Users\\[^\\]+(\\|$)/i, replacement: "~$1" }, // Windows
-  ] as const;
-
-  for (const pattern of patterns) {
-    if (pattern.re.test(input)) {
-      return input.replace(pattern.re, pattern.replacement);
-    }
-  }
-
-  return input;
+function defaultTitle(name: string): string {
+  const cleaned = name.replace(/_/g, " ").trim();
+  if (!cleaned) return "Tool";
+  return cleaned
+    .split(/\s+/)
+    .map((part) =>
+      part.length <= 2 && part.toUpperCase() === part
+        ? part
+        : `${part.at(0)?.toUpperCase() ?? ""}${part.slice(1)}`,
+    )
+    .join(" ");
 }
 
 export function resolveToolDisplay(params: {
@@ -121,36 +28,23 @@ export function resolveToolDisplay(params: {
   args?: unknown;
   meta?: string;
 }): ToolDisplay {
-  const name = normalizeToolName(params.name);
+  const name = (params.name ?? "tool").trim();
   const key = normalizeLowercaseStringOrEmpty(name);
-  const spec = TOOL_MAP[key];
-  const icon = (spec?.icon ?? FALLBACK.icon ?? "puzzle") as IconName;
-  const title = spec?.title ?? defaultTitle(name);
-  const label = spec?.label ?? title;
-  let { verb, detail } = resolveToolVerbAndDetailForArgs({
-    toolKey: key,
-    args: params.args,
-    meta: params.meta,
-    spec,
-    fallbackDetailKeys: FALLBACK.detailKeys,
-    detailMode: "first",
-    detailCoerce: { includeFalse: true, includeZero: true },
-  });
-
-  if (detail) {
-    detail = shortenHomeInString(detail);
-  }
-
-  return {
-    name,
-    icon,
-    title,
-    label,
-    verb,
-    detail,
-  };
+  const title = defaultTitle(name);
+  const action =
+    params.args && typeof params.args === "object"
+      ? normalizeOptionalString((params.args as Record<string, unknown>).action)
+      : undefined;
+  const verb = normalizeOptionalString(action ?? key.replace(/[_.]/g, " "))?.replace(/_/g, " ");
+  const detail = params.meta?.replace(/^(?:\/(?:home|[Uu]sers)\/[^/]+|[A-Za-z]:\\[Uu]sers\\[^\\]+)(\/|\\|$)/, "~$1") || undefined;
+  return { name, icon: "puzzle", title, label: title, verb, detail };
 }
 
 export function formatToolDetail(display: ToolDisplay): string | undefined {
-  return formatToolDetailText(display.detail, { prefixWithWith: true });
+  const detail = display.detail;
+  if (!detail) return undefined;
+  const normalized = detail.includes(" · ")
+    ? detail.split(" · ").map((part) => part.trim()).filter(Boolean).join(", ")
+    : detail;
+  return normalized ? `with ${normalized}` : undefined;
 }
