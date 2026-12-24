@@ -321,13 +321,6 @@ async function setupProductionWorkbenchFixture(page: Page, permissions: string[]
       });
     }
 
-    if (path === '/api/operations/actions/plans') {
-      const canActions = permissions.includes('*') || permissions.includes('operations:actions:view');
-      if (!canActions) {
-        return route.fulfill({ status: 404, json: { error: 'OPERATIONS_NOT_FOUND' } });
-      }
-      return route.fulfill({ json: { items: [], partial: false, nextCursor: null } });
-    }
     if (path === '/api/approval/unified') {
       return route.fulfill({ json: { items: [] } });
     }
@@ -683,12 +676,12 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await capture1162(page, '07-detail-tab3-gap-1366x768');
 
-  // Hero「交接草案」auto-loading dialog (without operations:actions:view -> skips plans API, zero 404)
+  // Hero「交接草案」auto-loading dialog (loads workflow & feedback references with zero 404)
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.locator('.inv-hero-actions').getByRole('button', { name: '交接草案', exact: true }).click();
   const handoffDialog = page.locator('app-dialog[title="交接草案"]');
   await expect(handoffDialog).toContainText('orders 库存在长事务持有行锁');
-  await expect(handoffDialog).toContainText('当前账号无历史行动查看权限');
+  await expect(handoffDialog).toContainText('retest');
   await expect(handoffDialog).not.toContainText('记录不可访问');
   await capture1162(page, '08-detail-handoff-dialog-1440x900');
   await page.keyboard.press('Escape');
@@ -718,13 +711,13 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   expect(pageErrors).toEqual([]);
 });
 
-test('review #1176 regressions: offline fail-closed, scope drift guard, 503 draft recovery, /resource-diagnosis entry, reconnect scroll & SPA action links', async ({ page }) => {
+test('review #1176 regressions: offline fail-closed, scope drift guard, 503 draft recovery, /resource-diagnosis entry & reconnect scroll', async ({ page }) => {
   const pageErrors: string[] = [];
   page.on('pageerror', error => pageErrors.push(error.message));
-  const perms = [...STANDARD_OPS_PERMISSIONS, 'operations:actions:view'];
+  const perms = [...STANDARD_OPS_PERMISSIONS];
   const tracker = await setupProductionWorkbenchFixture(page, perms);
 
-  // Override WS & specific API endpoints to test disconnect race, scroll restore, scope drift, 503 detail, diagnosis entry, and SPA plan links
+  // Override WS & specific API endpoints to test disconnect race, scroll restore, scope drift, 503 detail, and diagnosis entry
   let wsServer: { send: (msg: string) => void; close: (opts?: { code?: number }) => void } | null = null;
   let detailCalls = 0;
   let failDetail503 = false;
@@ -770,59 +763,6 @@ test('review #1176 regressions: offline fail-closed, scope drift guard, 503 draf
       staleVerification: false,
     }));
     await route.fulfill({ json: { items, nextBefore: null } });
-  });
-
-  const spaPlanRecord = {
-    id: 'plan-spa-1',
-    investigationId: INV_DB_ID,
-    version: 1,
-    contentHash: 'h'.repeat(64),
-    state: 'approved',
-    targetName: 'mysql-prod-1',
-    executions: [],
-    updatedAt: isoNow,
-    content: {
-      investigationId: INV_DB_ID,
-      resultVersion: 1,
-      target: { type: 'instance', id: 7 },
-      tool: { name: 'restart_demo_service', version: '1', hash: 't'.repeat(64) },
-      parameters: { unit: 'demo.service' },
-      impact: '历史只读演练计划',
-      risk: 'medium',
-      validFrom: isoNow,
-      validUntil: new Date(Date.now() + 3_600_000).toISOString(),
-      author: { kind: 'user', id: 10 },
-      requester: { kind: 'user', id: 10 },
-      evidence: [],
-      relations: [],
-      baselines: [],
-      preconditions: [{ kind: 'readiness', expected: '服务可达' }],
-      verifier: { beforeSeconds: 60, readinessSeconds: 30, observationSeconds: 120, intervalSeconds: 15, maxExtraRestarts: 0, requireAllHealthy: true },
-      rollback: { capability: 'manual', description: '演练动作已停用，仅保留历史回执供核验。' },
-    },
-  };
-
-  await page.route('**/api/operations/actions/plans**', async route => {
-    const reqUrl = new URL(route.request().url());
-    if (reqUrl.pathname === '/api/operations/actions/plans') {
-      return route.fulfill({
-        json: {
-          items: [spaPlanRecord],
-          partial: false,
-          authorizedCounts: { total: 1 },
-          nextCursor: null,
-        },
-      });
-    }
-    if (reqUrl.pathname === '/api/operations/actions/plans/plan-spa-1') {
-      return route.fulfill({
-        json: {
-          plan: spaPlanRecord,
-          reportReference: null,
-        },
-      });
-    }
-    return route.fallback();
   });
 
   await page.route('**/api/investigations/drafts', async route => {
@@ -969,16 +909,7 @@ test('review #1176 regressions: offline fail-closed, scope drift guard, 503 draf
   await expect.poll(async () => page.evaluate(() => Math.round(document.querySelector<HTMLElement>('main.content')?.scrollTop ?? 0)))
     .toBeGreaterThanOrEqual(targetScroll - 4);
 
-  // 3. Scenario D (P2-8): clicking concrete historical action plan in Tab 2 uses SPA navigation (zero document reload)
-  await page.getByRole('tab', { name: '处置与复测', exact: true }).click();
-  await expect(page.locator('investigation-action-list')).toContainText('历史只读演练计划');
-  await page.evaluate(() => { (window as any).__spaMarker1162 = 'alive'; });
-  await page.locator('investigation-action-list a').first().click();
-  await expect(page).toHaveURL(/workspaceTab=actions&plan=plan-spa-1/);
-  await expect(page.locator('operations-actions')).toContainText('历史只读演练计划');
-  expect(await page.evaluate(() => (window as any).__spaMarker1162)).toBe('alive');
-
-  // 4. Scenario F (P1-2): save-and-start with widened existing draft refuses auto /runs and shows warning banner
+  // 3. Scenario F (P1-2): save-and-start with widened existing draft refuses auto /runs and shows warning banner
   draftMode = 'widened';
   const strictEntry = encodeURIComponent(JSON.stringify({
     schemaVersion: 1,

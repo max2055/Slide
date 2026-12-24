@@ -34,7 +34,6 @@ import { createTier2AlertTargetResolver } from './src/monitoring/hertzbeat/tier2
 import { getCachedMonitorDetail } from './src/monitoring/hertzbeat/direct-reader.js';
 import { eventPollIntervalMs } from './src/monitoring/hertzbeat/events-source.js';
 import { deliveryStore } from './src/workflows/delivery-store.js';
-import { excludeActionJobs } from './src/operations/actions/worker.js';
 import { createOperationsComposition } from './src/operations/composition.js';
 import { investigationBudgetConfiguration } from './src/investigations/session-bridge.js';
 import {investigationRuntimeConfiguration} from './src/investigations/runtime-configuration.js';
@@ -4178,7 +4177,7 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
     },
     notificationDatabaseService, notificationService, reportDatabaseService,
   });
-  const workflowRuntime = new BoundedWorkflowRuntime(excludeActionJobs(workflowStore), workflowWorkerId, workflowConcurrency(), (job, context) => workflowStore.resourcesFor(job, context));
+  const workflowRuntime = new BoundedWorkflowRuntime(workflowStore, workflowWorkerId, workflowConcurrency(), (job, context) => workflowStore.resourcesFor(job, context));
   stopWorkflow = async () => await workflowRuntime.shutdown();
   await startup.assertOwned();
   await startup.step(() => enqueueReportSchedule());

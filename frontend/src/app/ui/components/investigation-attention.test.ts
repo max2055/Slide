@@ -14,10 +14,6 @@ it('reads its own server page and preserves exact original references and safe r
  const next=[...view.shadowRoot!.querySelectorAll('button')].find(b=>b.textContent==='加载更多')!;next.click();await vi.waitFor(()=>expect(api).toHaveBeenCalledTimes(2));expect(String(api.mock.calls[1][0])).toContain('cursor=next');
  expect(api.mock.calls.every(([,init])=>!init?.method)).toBe(true);
 });
-it('action URLs bind current plan hash/version and original approval/execution',()=>{
- const url=new URL(attentionUrl({...item,kind:'reconcile',planId:'plan',planVersion:4,planHash:'hash',approvalId:'11',executionId:'send'}),'http://localhost');
- expect(url.pathname).toBe('/workbench');expect(Object.fromEntries(url.searchParams)).toMatchObject({plan:'plan',attentionPlanVersion:'4',attentionPlanHash:'hash',attentionExecution:'send',attentionApproval:'11',sourceInvestigation:'inv'});
-});
 it('clears records on revocation, including an in-flight late response',async()=>{
  let done!:(r:Response)=>void;const api=vi.mocked(authFetch);api.mockImplementation(()=>new Promise(r=>done=r));
  const view=new InvestigationAttention();document.body.append(view);await view.updateComplete;

@@ -4,7 +4,6 @@ import { InstanceDetailPage } from './instance-detail.js';
 
 vi.mock('../../../api/index.js', () => ({ authFetch: vi.fn() }));
 // Keep this regression focused on the parent detail DOM and its timers.
-vi.mock('../components/investigation-operation-context.ts', () => ({}));
 vi.mock('../components/resource-investigation-links.js', () => ({}));
 vi.mock('../components/resource-metric-browser.js', () => ({}));
 vi.mock('../components/hertzbeat-kpi-summary.js', () => ({}));

@@ -103,7 +103,6 @@ test('clicking sidebar AI 工作台 from an investigation resets query params ba
   await page.route('**/api/monitoring/hertzbeat/events**', route => route.fulfill({
     json: { enabled: true, upstreamStatus: 'fresh', lastSuccessAt: Date.now(), items: [], total: 0, nextOffset: null },
   }));
-  await page.route('**/api/operations/actions/plans**', route => route.fulfill({ json: { items: [], nextCursor: null } }));
 
   await page.goto(`/workbench?investigation=${detail.id}`);
   await expect(page.getByRole('heading', { name: detail.title })).toBeVisible();
@@ -130,7 +129,6 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
         : { items: [], nextBefore: null };
       return route.fulfill({ json: body });
     });
-    await page.route('**/api/operations/actions/plans**', route => route.fulfill({ json: { items: [], nextCursor: null } }));
     await page.setViewportSize({ width, height });
     await page.goto(`/workbench?investigation=${detail.id}`);
     await expect(page.getByRole('heading', { name: detail.title })).toBeVisible();

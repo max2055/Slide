@@ -1,139 +1,181 @@
-import { ActionExecutionStore } from './actions/execution-store.js';
-import { ActionExecutor, type ActionAdapter } from './actions/executor.js';
-import { ActionVerificationStore } from './actions/verification-store.js';
-import { ActionVerificationService, type VerificationClock } from './actions/verification-service.js';
-import { type ActionEvidenceAdapter } from './actions/evidence-adapter.js';
-import { registerActionExecutionRoutes } from './actions/workflow-handler.js';
-import { registerActionVerificationRoutes } from './actions/verification-handler.js';
-import { actionRuntimeConfigured, loadActionRuntimePorts, registeredActionAdapter } from './actions/runtime-ports.js';
-import { OperationsUiIntegration, registerOperationsUiRoutes, type TrustedActionProposal } from './ui-integration.js';
 import { createHmac } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import type { Pool } from 'mysql2/promise';
-import { ActorContextService } from '../auth/actor-context.js';
+import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
+import { ActorContextService, type ActorContext } from '../auth/actor-context.js';
+import { hasPermission } from '../auth/require-permission.js';
 import { createVerifyToken } from '../auth-middleware.js';
-import { InvestigationAuthorization } from '../investigations/authorization.js';
+import { freezeInvestigationCaller, InvestigationAuthorization } from '../investigations/authorization.js';
+import { InvestigationResultStore, resultEvidenceIds } from '../investigations/result-schema.js';
 import { InvestigationStoreError } from '../investigations/store.js';
+import { tb } from '../validation/typebox-schema.js';
 import { OperationsAuthorization } from './authorization.js';
-import { OperationsError } from './contracts.js';
+import { OperationsError, operationsContentHash } from './contracts.js';
+import { decisionSummary } from './decision-summary.js';
 import { operationsFlags } from './feature-flags.js';
-import { RegisteredActionEnvironment } from './action-environment.js';
-import { InvestigationRelationEvidence, PlanSources, PlanStore, type ActionEnvironment } from './actions/plan-store.js';
-import { ActionPlanService } from './actions/plan-service.js';
-import { registerActionPlanRoutes } from './actions/routes.js';
-import { BaselineStore } from './baselines/store.js';
-import { formalBaselineSource } from './baselines/source-adapter.js';
-import { registerBaselineRoutes } from './baselines/routes.js';
-import { AttentionStore } from './attention/store.js';
-import { registerAttentionRoutes } from './attention/routes.js';
-import { KnowledgeStore } from './knowledge/store.js';
-import { KnowledgeService } from './knowledge/service.js';
-import { CaseCursorCodec } from './knowledge/search.js';
 import { registerKnowledgeRoutes } from './knowledge/routes.js';
-import { MysqlRelationStore } from './relations/store.js';
-import { RelationService, type RelationEvidence } from './relations/service.js';
-import { registerRelationRoutes } from './relations/routes.js';
+import { CaseCursorCodec } from './knowledge/search.js';
+import { KnowledgeService } from './knowledge/service.js';
+import { KnowledgeStore } from './knowledge/store.js';
 
-/** Uses the caller's transaction and the investigation's current membership,
- * complete scope, evidence identity and lifecycle. Unknown namespaces fail closed. */
-export function investigationRelationEvidence(investigations: InvestigationAuthorization): RelationEvidence {
-  const resolver = new InvestigationRelationEvidence(investigations);
-  return { async check(session, actor, relation, now) {
-    if (!relation.evidence.length) return 'unavailable';
-    for (const ref of relation.evidence) {
-      const proof = await resolver.lock(session.connection as never, actor, ref).catch(error => {
-        // An inaccessible source contributes no fact, including when only an
-        // investigation resource outside the relation endpoints was revoked.
-        if (error instanceof InvestigationStoreError && error.statusCode === 404) return null;
-        throw error;
-      });
-      if (!proof) return 'unavailable';
-      if (!proof.active || proof.id !== ref.id || proof.version !== ref.version || proof.hash !== ref.hash
-        || !Number.isFinite(Date.parse(proof.validUntil)) || Date.parse(proof.validUntil) <= +now
-        || Date.parse(ref.validUntil) <= +now || Date.parse(ref.validUntil) > Date.parse(proof.validUntil)
-        // Each cited proof must cover both endpoints itself. Do not pool
-        // incomplete proofs or use the investigation's additional ACL scope.
-        || ![relation.source, relation.target].every(endpoint => proof.evidenceResources.some(r => r.type === endpoint.type && r.id === endpoint.id))) return 'withdrawn';
-    }
-    return 'valid';
-  } };
+const attentionQuerySchema = tb.strictObject({
+  limit: tb.coerce.number().int().min(1).max(50).default(20),
+  cursor: tb.string().max(2048).optional(),
+});
+
+async function queryRows(connection: PoolConnection, sql: string, params: unknown[] = []): Promise<RowDataPacket[]> {
+  const [rows] = await connection.execute<RowDataPacket[]>(sql, params as never);
+  return rows;
 }
 
-/** Shared by the real server and isolated HTTP qualification. Construction
- * creates no roles, targets, approval or model call. Action handlers are consumed
- * only by the independent worker; deployments default to disabled. */
+function decodeJson(value: unknown): any {
+  return typeof value === 'string' ? JSON.parse(value) : value;
+}
+
+function cursorAuthority(actor: ActorContext) {
+  return {
+    userId: actor.userId,
+    principalKind: actor.principalKind ?? 'user',
+    permissions: [...actor.permissions].sort(),
+    instanceScopes: Object.entries(actor.instanceScopes).sort(([a], [b]) => Number(a) - Number(b)),
+    resourceBoundary: actor.resourceBoundary
+      ? {
+          instanceIds: [...actor.resourceBoundary.instanceIds].sort((a, b) => a - b),
+          serverIds: [...actor.resourceBoundary.serverIds].sort((a, b) => a - b),
+          networkDeviceIds: [...actor.resourceBoundary.networkDeviceIds].sort((a, b) => a - b),
+        }
+      : null,
+  };
+}
+
+/** Shared by the real server and isolated HTTP qualification. Mounts the retained
+ * operations knowledge base and the workbench pending-investigations attention feed. */
 export function createOperationsComposition(pool: () => Pool | null, options: {
   jwtSecret: string;
   env?: Readonly<Record<string, string | undefined>>;
-  actionEnvironment?: ActionEnvironment & Partial<TrustedActionProposal>;
-  /** Trusted process-local test/embedding ports; never populated from HTTP. */
-  actionPorts?: { adapter: ActionAdapter; evidence: ActionEvidenceAdapter; clock?: VerificationClock };
 }) {
   if (options.jwtSecret.length < 32) throw new Error('OPERATIONS_CURSOR_SECRET_INVALID');
   const contexts = new ActorContextService(pool as never);
   const authorization = new OperationsAuthorization(contexts);
   const investigations = new InvestigationAuthorization(contexts);
-  const evidence = investigationRelationEvidence(investigations);
   const env = options.env ?? process.env;
-  const flags = () => {
-    const current = operationsFlags(env);
-    return Object.freeze({ ...current, dispatch: current.dispatch && Boolean(options.actionPorts || actionRuntimeConfigured(env)) });
-  };
+  const flags = () => operationsFlags(env);
   const key = createHmac('sha256', options.jwtSecret).update('slide:operations:case-cursor:v1').digest();
-  const knowledge = new KnowledgeService(new KnowledgeStore(pool, new CaseCursorCodec(key), authorization, contexts, investigations), flags);
-  const relations = new RelationService(new MysqlRelationStore(pool), authorization, evidence, flags);
-  const baselines = new BaselineStore(pool, formalBaselineSource, authorization, flags);
-  const attention = new AttentionStore(pool, contexts, evidence, {}, flags);
-  const environment = options.actionEnvironment ?? new RegisteredActionEnvironment(options.env ?? process.env);
-  const planStore = new PlanStore({ async getConnection() {
-    const current = pool();
-    if (!current) throw new OperationsError('OPERATIONS_DEPENDENCY_UNAVAILABLE');
-    return await current.getConnection() as never;
-  } });
-  const sources = new PlanSources(environment, investigations, new InvestigationRelationEvidence(investigations));
-  const plans = new ActionPlanService(planStore, sources, authorization, flags);
-  const executions = new ActionExecutionStore(planStore, sources, plans, authorization);
-  const executor = new ActionExecutor(executions, sources, options.actionPorts?.adapter ?? registeredActionAdapter(env), authorization, flags);
-  const reports = new ActionVerificationStore(planStore, sources, authorization);
-  const verification = {
-    store: reports,
-    async prepare(actor: Parameters<ActionVerificationService['prepare']>[0], id: string) {
-      const ports = options.actionPorts ?? await loadActionRuntimePorts(env);
-      return new ActionVerificationService(reports, ports.evidence, 'clock' in ports ? ports.clock : undefined).prepare(actor, id);
-    },
-    async run(actor: Parameters<ActionVerificationService['run']>[0], id: string) {
-      const ports = options.actionPorts ?? await loadActionRuntimePorts(env);
-      return new ActionVerificationService(reports, ports.evidence, 'clock' in ports ? ports.clock : undefined).run(actor, id);
-    },
-  };
-  const persistedCaller = (id: string) => executions.transaction(async c => executions.actor(c, await executions.load(c, id)));
-  const ui = new OperationsUiIntegration(new PlanStore({getConnection:async()=>{const p=pool();if(!p)throw new OperationsError('OPERATIONS_DEPENDENCY_UNAVAILABLE');return await p.getConnection() as never;}}), plans,knowledge,new CaseCursorCodec(key), 'proposal' in environment ? environment as TrustedActionProposal : undefined, contexts,investigations,executions);
-  const registerActions = async (app: FastifyInstance, verify: ReturnType<typeof createVerifyToken>) => {
-    await registerActionPlanRoutes(app, verify, plans);
-    await registerActionExecutionRoutes(app, verify, executions, executor);
-    await registerActionVerificationRoutes(app, verify, verification);
-    await registerOperationsUiRoutes(app, verify, ui);
-  };
+  const cursors = new CaseCursorCodec(key);
+  const knowledge = new KnowledgeService(new KnowledgeStore(pool, cursors, authorization, contexts, investigations), flags);
+
+  async function workspaceAttention(caller: ActorContext, input: unknown) {
+    const parsed = attentionQuerySchema.safeParse(input);
+    if (!parsed.success) throw new OperationsError('OPERATIONS_INPUT_INVALID');
+    const q = parsed.data;
+    caller = freezeInvestigationCaller(caller);
+    const currentPool = pool();
+    if (!currentPool) throw new OperationsError('OPERATIONS_DEPENDENCY_UNAVAILABLE');
+    const c = await currentPool.getConnection();
+    try {
+      await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      await c.beginTransaction();
+      const current = await contexts.loadInvestigationActorFrom(c as never, caller.userId, caller.principalKind ?? 'user', caller.sessionVersion, caller.requestId);
+      if (![caller, current].every(a => hasPermission(new Set(a.permissions), 'chat:view'))) throw new OperationsError('OPERATIONS_NOT_FOUND');
+      const [clock] = await queryRows(c, 'SELECT UTC_TIMESTAMP(3) AS now');
+      const now = new Date(clock.now);
+      const filter = operationsContentHash(['workspace-attention-v1', q.limit]);
+      const authority = operationsContentHash([cursorAuthority(caller), cursorAuthority(current)]);
+      const position = q.cursor ? cursors.decode(q.cursor, filter, authority, +now) : null;
+      const candidates = await queryRows(c, `SELECT * FROM investigations WHERE id>? AND created_at<=?
+        AND lifecycle IN ('open','waiting') ORDER BY id LIMIT 301 FOR SHARE`, [position?.after ?? '', new Date(position?.asOf ?? now)]);
+      const items = [];
+      let after = '', consumed = 0;
+      for (const row of candidates.slice(0, 300)) {
+        after = row.id; consumed++;
+        try {
+          const inv = await investigations.load(c as never, row.id);
+          await investigations.authorize(c as never, caller, inv, 'content');
+          if ((caller.principalKind ?? 'user') !== 'user') continue;
+          if (row.active_request_id || row.problem_status === 'resolved') continue;
+          const [result] = await queryRows(c, 'SELECT * FROM investigation_results WHERE investigation_id=? ORDER BY version DESC LIMIT 1 FOR SHARE', [inv.id]);
+          const parsedResult = result ? decodeJson(result.result_json) : null;
+          const evidenceIds = parsedResult ? resultEvidenceIds(parsedResult) : [];
+          if (result) {
+            await new InvestigationResultStore(undefined, investigations).authorizedBindings(
+              c as never, caller, inv, { investigationId: inv.id, requestId: result.request_id, runId: result.run_id }, evidenceIds,
+            );
+          }
+          const [creation] = await queryRows(c, 'SELECT command_snapshot FROM investigation_create_keys WHERE investigation_id=? LIMIT 1 FOR SHARE', [inv.id]);
+          const context = creation ? decodeJson(creation.command_snapshot)?.context : null;
+          await investigations.authorize(c as never, caller, inv, 'patch');
+          items.push({
+            context,
+            investigationId: inv.id,
+            investigationVersion: inv.version,
+            scopeVersion: inv.scopeVersion,
+            resultId: result?.id ?? null,
+            resultVersion: result ? Number(result.version) : null,
+            title: row.title,
+            updatedAt: new Date(row.updated_at).toISOString(),
+            decisionSummary: decisionSummary({
+              result: parsedResult,
+              resultId: result?.id ?? null,
+              resultVersion: result ? Number(result.version) : null,
+              evidenceIds,
+              asOf: result?.created_at ? new Date(result.created_at).toISOString() : null,
+            }),
+            planUpdatedAt: null,
+            expiresAt: null,
+            kind: 'continue' as const,
+            planId: null,
+            planVersion: null,
+            planHash: null,
+            approvalId: null,
+            executionId: null,
+          });
+          if (items.length === q.limit) break;
+        } catch (error) {
+          if ((error instanceof InvestigationStoreError || error instanceof OperationsError) && [403, 404].includes(error.statusCode)) continue;
+          throw error;
+        }
+      }
+      await c.commit();
+      return {
+        items,
+        unavailable: false,
+        countScope: 'page' as const,
+        nextCursor: consumed < candidates.length && after
+          ? cursors.encode({ after, asOf: position?.asOf ?? now.toISOString(), filter, authority, expires: +now + 300000 })
+          : null,
+      };
+    } catch (error) {
+      await c.rollback().catch(() => undefined);
+      throw error;
+    } finally {
+      c.release();
+    }
+  }
+
+  async function registerWorkspaceAttentionRoute(app: FastifyInstance, verify: ReturnType<typeof createVerifyToken>) {
+    await app.register(async scope => {
+      scope.addHook('preHandler', verify);
+      scope.addHook('onRequest', async (_r, p) => { p.header('Cache-Control', 'private, no-store'); });
+      scope.setErrorHandler((error, _r, p) => p.code(error instanceof OperationsError || error instanceof InvestigationStoreError ? error.statusCode : 503)
+        .send({ reasonCode: error instanceof OperationsError || error instanceof InvestigationStoreError ? error.code : 'OPERATIONS_DEPENDENCY_UNAVAILABLE' }));
+      scope.get('/api/operations/workspace-attention', r => {
+        const actor = (r as any).user as ActorContext | undefined;
+        if (!actor) throw new OperationsError('OPERATIONS_FORBIDDEN');
+        return workspaceAttention(actor, r.query);
+      });
+    });
+  }
+
   return {
-    flags, knowledge, relations, baselines, attention, plans, ui, executions, executor, reports, verification, persistedCaller,
-    /** Same formal action boundary for hosts that already own context routes. */
-    async registerActions(app: FastifyInstance) {
+    flags,
+    knowledge,
+    workspaceAttention,
+    registerWorkspaceAttentionRoute,
+    async register(app: FastifyInstance) {
       await app.register(async scope => {
         scope.addHook('onRequest', async (_request, reply) => { reply.header('Cache-Control', 'private, no-store'); });
-        await registerActions(scope, createVerifyToken(options.jwtSecret, contexts));
-      });
-    },
-    actionEnvironmentAvailable: Boolean(options.actionEnvironment || ((options.env ?? process.env).OPERATIONS_PILOT_MANIFEST_FILE
-      && (options.env ?? process.env).OPERATIONS_PILOT_PUBLIC_KEY_FILE && (options.env ?? process.env).OPERATIONS_PILOT_SSH_KEY_FILE)),
-    async register(app: FastifyInstance) {
-      await app.register(async app => {
-      app.addHook('onRequest', async (_request, reply) => { reply.header('Cache-Control', 'private, no-store'); });
-      const verify = createVerifyToken(options.jwtSecret, contexts);
-      await registerRelationRoutes(app, verify, relations);
-      await registerKnowledgeRoutes(app, verify, knowledge);
-      await registerBaselineRoutes(app, verify, baselines);
-      await registerAttentionRoutes(app, verify, attention);
-      await registerActions(app, verify);
+        const verify = createVerifyToken(options.jwtSecret, contexts);
+        await registerKnowledgeRoutes(scope, verify, knowledge);
+        await registerWorkspaceAttentionRoute(scope, verify);
       });
     },
   };

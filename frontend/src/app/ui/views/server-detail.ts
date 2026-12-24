@@ -1,6 +1,5 @@
 import { detailResourceId, detailTabKeydown, readDetailTab, returnToResourceList, selectDetailTab, syncDetailFromHistory } from '../components/resource-detail-context.js';
 import { hasListPermission } from '../components/resource-list-access.js';
-import "../components/investigation-operation-context.ts";
 import '../components/resource-investigation-links.js';
 import type { ResourceInvestigationLinks } from '../components/resource-investigation-links.js';
 import type { HertzbeatKpiSummary } from '../components/hertzbeat-kpi-summary.js';

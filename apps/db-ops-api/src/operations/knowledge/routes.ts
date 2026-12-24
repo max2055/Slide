@@ -1,8 +1,18 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify';
 import type { ActorContext } from '../../auth/actor-context.js';
+import { tb } from '../../validation/typebox-schema.js';
 import { OperationsError } from '../contracts.js';
-import { KnowledgeService, KnowledgeWatchService } from './service.js';
+import { KnowledgeService, KnowledgeWatchService, parse } from './service.js';
 import type { CaseSearchInput } from './search.js';
+
+export const manualCaseBindingSchema = tb.strictObject({
+  investigationId: tb.string().uuid(),
+  resultVersion: tb.number().int().positive(),
+  expectedVersion: tb.number().int().positive(),
+  version: tb.number().int().positive(),
+  contentHash: tb.string().regex(/^[a-f0-9]{64}$/),
+  applicabilityConfirmed: tb.literal(true),
+});
 
 /** Internal composition export. P10 owns server registration/public generated
  * contracts. verifyToken must bind the trusted ActorContext on request.user. */
@@ -75,4 +85,5 @@ export async function registerKnowledgeRoutes(app: FastifyInstance, verifyToken:
   route('POST', '/api/operations/knowledge/:id/submit', async (r, _reply, actor) => service.submit(actor, idOf(r), r.body));
   route('POST', '/api/operations/knowledge/:id/review', async (r, _reply, actor) => service.review(actor, idOf(r), r.body));
   route('POST', '/api/operations/knowledge/:id/withdraw', async (r, _reply, actor) => service.withdraw(actor, idOf(r), r.body));
+  route('POST', '/api/operations/knowledge/:id/bind', async (r, reply, actor) => reply.code(201).send(await service.bind(actor, idOf(r), parse(manualCaseBindingSchema, r.body))));
 }

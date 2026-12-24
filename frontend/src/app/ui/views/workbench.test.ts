@@ -14,45 +14,19 @@ async function mount(path:string, permissions:string[]) {
   const page=new WorkbenchPage();page.permissions=new Set(permissions);document.body.append(page);
   await page.updateComplete;await new Promise(r=>setTimeout(r,0));return page;
 }
-it('action-only role enters without fetching investigation content or writing',async()=>{
-  const page=await mount('/workbench',['operations:actions:view']);
-  expect(page.querySelector('operations-actions')).not.toBeNull();
-  expect(page.querySelector('investigations-page')).toBeNull();
-  expect(vi.mocked(authFetch).mock.calls.every(([url,opts])=>!String(url).startsWith('/api/investigations')&&(!opts?.method||opts.method==='GET'))).toBe(true);
-});
-it('investigation-only role cannot mount actions from a deep link',async()=>{
-  const page=await mount('/workbench?workspaceTab=actions&plan=secret',['chat:view']);
-  expect(page.querySelector('operations-actions')).toBeNull();
-  expect(page.textContent).toContain('无访问权限');expect(authFetch).not.toHaveBeenCalled();
-});
-it('revocation unmounts action records, retains disabled labelled controls',async()=>{
-  const page=await mount('/workbench?workspaceTab=actions',['operations:actions:view']);
+it('revocation unmounts workbench content and retains disabled labelled controls',async()=>{
+  const page=await mount('/workbench',['chat:view']);
   window.dispatchEvent(new CustomEvent('slide-permissions-loaded',{detail:{permissions:[]}}));await page.updateComplete;
-  expect(page.querySelector('operations-actions')).toBeNull();
+  expect(page.querySelector('investigation-attention')).toBeNull();
+  expect(page.querySelector('investigations-page')).toBeNull();
   expect([...page.querySelectorAll('nav button')].every(b=>(b as HTMLButtonElement).disabled)).toBe(true);
   expect(page.querySelector('nav')?.getAttribute('aria-label')).toBe('工作台页签');
 });
-for (const delivery of ['event', 'property']) it(`selects actions when initial permissions arrive by ${delivery}`,async()=>{
-  const page=await mount('/workbench',[]);
-  if(delivery==='event') window.dispatchEvent(new CustomEvent('slide-permissions-loaded',{detail:{permissions:['operations:actions:view']}}));
-  else page.permissions=new Set(['operations:actions:view']);
-  await page.updateComplete;
-  expect(page.querySelector('operations-actions')).not.toBeNull();
-  expect(new URL(location.href).searchParams.get('workspaceTab')).toBe('actions');
-});
-for (const query of ['investigation=exact&version=7', 'entry=exact', 'workspaceTab=investigations']) it(`retains explicit investigation context ${query} on async permissions`,async()=>{
+for (const query of ['investigation=exact&version=7', 'entry=exact', 'workspaceTab=investigations']) it(`retains explicit investigation context ${query} without chat:view`,async()=>{
   const page=await mount(`/workbench?${query}`,[]);
-  page.permissions=new Set(['operations:actions:view']);await page.updateComplete;
-  expect(page.querySelector('operations-actions')).toBeNull();
+  expect(page.querySelector('investigations-page')).toBeNull();
   expect(location.search).toBe(`?${query}`);
   expect(page.textContent).toContain('无访问权限');
-});
-it('retains a manually selected home tab after authority changes',async()=>{
-  const page=await mount('/workbench',['chat:view','operations:actions:view']);
-  page.querySelector<HTMLButtonElement>('nav button')!.click();
-  page.permissions=new Set(['operations:actions:view']);await page.updateComplete;
-  expect(page.querySelector('operations-actions')).toBeNull();
-  expect(location.search).toBe('');expect(page.textContent).toContain('无访问权限');
 });
 
 it('separates the summary homepage from the full investigation list',async()=>{
@@ -310,9 +284,8 @@ it('supports keyboard tab switching, preserves list filter context across tabs, 
     const page = await mount('/workbench', ['chat:view']);
     const nav = page.querySelector<HTMLElement>('nav[role="tablist"]')!;
     const tabs = [...nav.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    expect(tabs.map(t => t.textContent?.trim())).toEqual(['待处理', '调查', '行动记录']);
-    expect(tabs[2].disabled).toBe(true);
-    // ArrowRight from 待处理 -> 调查; another ArrowRight skips disabled 行动记录 and wraps back to 待处理
+    expect(tabs.map(t => t.textContent?.trim())).toEqual(['待处理', '调查']);
+    // ArrowRight from 待处理 -> 调查; another ArrowRight wraps back to 待处理
     tabs[0].focus();
     tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
     await page.updateComplete;

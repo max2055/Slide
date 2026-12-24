@@ -1,4 +1,4 @@
-import { LitElement, html, nothing, type PropertyValues } from 'lit';
+import { LitElement, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { keyed } from 'lit/directives/keyed.js';
 import { hasSlidePermission } from '../app-settings.ts';
@@ -11,19 +11,16 @@ import '../components/app-empty-state.ts';
 import '../components/investigation-attention.ts';
 import '../components/investigation-create.ts';
 import '../components/workbench-active-alerts.ts';
-import './operations-actions.ts';
 
 @customElement('workbench-page')
 export class WorkbenchPage extends LitElement {
   @property({ attribute: false }) permissions: Set<string> | null = null;
   @property({ attribute: false }) client: DirectGatewayClient | null = null;
-  @state() private actions = new URL(location.href).searchParams.get('workspaceTab') === 'actions';
   @state() private home = (!new URL(location.href).search || new URL(location.href).searchParams.get('workspaceTab') === 'home');
   @state() private epoch = 0;
   @state() private expired = false;
   @state() private createOpen = false;
-  private selectedTab = false;
-  private savedTabSearch: Partial<Record<'investigations' | 'actions', string>> = {};
+  private savedListSearch = '';
   createRenderRoot() { return this; }
   private rememberListSearch = (event: Event) => {
     const raw = (event as CustomEvent<{ search?: string }>).detail?.search;
@@ -32,47 +29,37 @@ export class WorkbenchPage extends LitElement {
       const url = new URL(`/workbench${raw}`, location.origin);
       if (url.searchParams.has('investigation') || url.searchParams.has('entry')) return;
       url.searchParams.set('workspaceTab', 'investigations');
-      this.savedTabSearch.investigations = url.search;
+      this.savedListSearch = url.search;
     } catch { /* ignore */ }
   };
   private rememberCurrentTabSearch() {
     const url = new URL(location.href);
     if (!/\/workbench\/?$/.test(url.pathname)) return;
-    if (!this.home && !this.actions) {
-      if (!url.searchParams.has('investigation') && !url.searchParams.has('entry')) {
-        url.searchParams.set('workspaceTab', 'investigations');
-        this.savedTabSearch.investigations = url.search;
-      }
-    } else if (this.actions) {
-      if (!url.searchParams.has('plan')) {
-        url.searchParams.set('workspaceTab', 'actions');
-        this.savedTabSearch.actions = url.search;
-      }
+    if (!this.home && !url.searchParams.has('investigation') && !url.searchParams.has('entry')) {
+      url.searchParams.set('workspaceTab', 'investigations');
+      this.savedListSearch = url.search;
     }
   }
   private pop = () => {
     const url = new URL(location.href);
     if (!/\/workbench\/?$/.test(url.pathname)) return;
-    const previous = `${this.home}:${this.actions}`;
-    this.selectedTab = false;
+    const previous = this.home;
     this.createOpen = false;
-    this.actions = url.searchParams.get('workspaceTab') === 'actions';
     this.home = !url.search || url.searchParams.get('workspaceTab') === 'home';
-    this.selectDefault();
     // Home reads its active alerts and attention context when mounted.
-    if (this.home || previous !== `${this.home}:${this.actions}`) this.epoch++;
+    if (this.home || previous !== this.home) this.epoch++;
   };
   private authority = (event: Event) => {
     this.permissions = new Set((event as CustomEvent<{permissions: string[]}>).detail.permissions);
     this.createOpen = false;
-    this.savedTabSearch = {};
+    this.savedListSearch = '';
     this.epoch++;
   };
   private expire = () => {
     this.expired = true;
     this.permissions = null;
     this.createOpen = false;
-    this.savedTabSearch = {};
+    this.savedListSearch = '';
     this.epoch++;
   };
   connectedCallback() {
@@ -80,17 +67,6 @@ export class WorkbenchPage extends LitElement {
     window.addEventListener('popstate', this.pop);
     window.addEventListener('slide-permissions-loaded', this.authority);
     window.addEventListener('slide-session-expired', this.expire);
-    this.selectDefault();
-  }
-  protected override willUpdate(changed: PropertyValues) {
-    if (changed.has('permissions')) this.selectDefault();
-  }
-  private selectDefault() {
-    // Resolve the plain entry after either cached or asynchronous authority arrives.
-    // Queries carry explicit context; a user's tab choice also survives later grants.
-    if (!this.expired && !this.selectedTab && !location.search && this.permissions
-      && !hasSlidePermission(this.permissions, 'chat:view')
-      && hasSlidePermission(this.permissions, 'operations:actions:view')) this.choose(true, true);
   }
   disconnectedCallback() {
     window.removeEventListener('popstate', this.pop);
@@ -98,46 +74,36 @@ export class WorkbenchPage extends LitElement {
     window.removeEventListener('slide-session-expired', this.expire);
     super.disconnectedCallback();
   }
-  private choose(actions: boolean, replace = false, home = false) {
+  private choose(home = false, replace = false) {
     this.rememberCurrentTabSearch();
-    const wasSameTab = this.actions === actions && this.home === home;
+    const wasSameTab = this.home === home;
     const currentUrl = new URL(location.href);
-    const leavingSubView = currentUrl.searchParams.has('investigation') || currentUrl.searchParams.has('entry') || currentUrl.searchParams.has('plan');
-    this.selectedTab = true;
+    const leavingSubView = currentUrl.searchParams.has('investigation') || currentUrl.searchParams.has('entry');
     this.createOpen = false;
     const u = new URL(location.href);
-    if (home) {
-      u.search = '';
-    } else if (actions) {
-      u.search = this.savedTabSearch.actions || '?workspaceTab=actions';
-    } else {
-      u.search = this.savedTabSearch.investigations || '?workspaceTab=investigations';
-    }
+    u.search = home ? '' : (this.savedListSearch || '?workspaceTab=investigations');
     if (u.href !== location.href) history[replace ? 'replaceState' : 'pushState']({}, '', u);
-    this.actions = actions;
     this.home = home;
     if (!wasSameTab || leavingSubView) this.epoch++;
   }
   private openInvestigation(id: string) {
     if (!id) return;
     this.rememberCurrentTabSearch();
-    this.selectedTab = true;
     this.createOpen = false;
     const u = new URL(location.href);
     u.search = '';
     u.searchParams.set('investigation', id);
     u.searchParams.set('returnTo', '/workbench');
     history.pushState({ workbenchOrigin: '/workbench' }, '', u);
-    this.actions = false;
     this.home = false;
     this.epoch++;
   }
   render() {
     const can = (p: string) => !this.expired && hasSlidePermission(this.permissions, p);
-    const allowed = can(this.actions ? 'operations:actions:view' : 'chat:view');
+    const allowed = can('chat:view');
     const showActiveAlerts = can('alert:view');
     const showSqlLink = can('instance:query');
-    const currentTab: 'home' | 'investigations' | 'actions' = this.home ? 'home' : this.actions ? 'actions' : 'investigations';
+    const currentTab: 'home' | 'investigations' = this.home ? 'home' : 'investigations';
     return html`<style>${sharedBtnStyles.cssText}
       workbench-page { display:block; min-width:0; max-width:1660px; margin:auto; }
       workbench-page > nav { display:flex; gap:var(--space-xs); border-bottom:1px solid var(--border); margin-bottom:var(--space-md); }
@@ -173,15 +139,13 @@ export class WorkbenchPage extends LitElement {
       workbench-page:has(investigations-page .workspace-entry-only) > header { display:none; }
     </style>
       <nav role="tablist" aria-label="工作台页签" @keydown=${tabKeydown}>
-        <button role="tab" type="button" aria-selected=${String(currentTab === 'home')} tabindex=${currentTab === 'home' ? 0 : -1} ?disabled=${!can('chat:view')} @click=${() => this.choose(false, false, true)}>待处理</button>
+        <button role="tab" type="button" aria-selected=${String(currentTab === 'home')} tabindex=${currentTab === 'home' ? 0 : -1} ?disabled=${!can('chat:view')} @click=${() => this.choose(true)}>待处理</button>
         <button role="tab" type="button" aria-selected=${String(currentTab === 'investigations')} tabindex=${currentTab === 'investigations' ? 0 : -1} ?disabled=${!can('chat:view')} @click=${() => this.choose(false)}>调查</button>
-        <button role="tab" type="button" aria-selected=${String(currentTab === 'actions')} tabindex=${currentTab === 'actions' ? 0 : -1} ?disabled=${!can('operations:actions:view')} @click=${() => this.choose(true)}>行动记录</button>
       </nav>
       ${!this.home ? html`<header>
-        <h1>${this.actions ? '行动记录（历史只读）' : '调查'}</h1>
-        ${this.actions ? html`<p>演练动作已停用，以下仅保留历史行动计划、审批与执行回执的只读核验。</p>` : nothing}
+        <h1>调查</h1>
       </header>` : nothing}
-      ${!allowed ? html`<app-empty-state title="无访问权限" description="当前页签需要独立授权，请选择可访问页签或联系管理员。"></app-empty-state>` : keyed(`${this.home}:${this.actions}:${this.epoch}`, this.home
+      ${!allowed ? html`<app-empty-state title="无访问权限" description="当前页签需要独立授权，请选择可访问页签或联系管理员。"></app-empty-state>` : keyed(`${this.home}:${this.epoch}`, this.home
         ? html`
           <section class="workbench-home-bar" aria-label="值班快速入口">
             <div class="workbench-home-title">
@@ -197,7 +161,7 @@ export class WorkbenchPage extends LitElement {
           <div class="workbench-home-grid ${showActiveAlerts ? '' : 'workbench-home-grid--single'}">
             <app-card class="workbench-home-card" aria-label="待处理事项">
               <span slot="header">待处理事项</span>
-              <investigation-attention .canViewActions=${can('operations:actions:view')}></investigation-attention>
+              <investigation-attention></investigation-attention>
             </app-card>
             ${showActiveAlerts ? html`
               <workbench-active-alerts
@@ -213,7 +177,6 @@ export class WorkbenchPage extends LitElement {
             @investigation-created=${(e: CustomEvent<{ id: string }>) => this.openInvestigation(e.detail.id)}
           ></investigation-create>
         `
-        : this.actions ? html`<operations-actions .permissions=${this.permissions}></operations-actions>`
         : html`<investigations-page .client=${this.client} .permissions=${this.permissions} @workbench-remember-list-search=${this.rememberListSearch}></investigations-page>`)}${nothing}`;
   }
 }

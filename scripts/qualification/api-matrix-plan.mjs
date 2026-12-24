@@ -11,8 +11,6 @@ const alertBridgePool = 'src/investigations/alert-bridge-pool.test.ts';
 export const budgetCaseSuites = [
   { file: executionRecovery, groups: 5, setupSeconds: 13, optimized: { groups: 5, setupSeconds: 11 } },
   { file: alertBridgePool, groups: 3, setupSeconds: 4, optimized: { groups: 1, setupSeconds: 4 } },
-  { file: 'src/operations/actions/verification.mysql.test.ts', groups: 3, setupSeconds: 11, optimized: { groups: 2, setupSeconds: 9 } },
-  { file: 'src/operations/action-readiness.mysql.test.ts', groups: 2, setupSeconds: 2.5, optimized: { groups: 1, setupSeconds: 2 } },
 ];
 
 // Only suites that use the migrated schema fixture can amortize its dump.
@@ -26,7 +24,6 @@ const singleSchemaSuites = new Set([
   'src/investigations/legacy-analysis-bridge.test.ts',
   'src/investigations/session-bridge.test.ts',
   'src/monitoring/hertzbeat/events.mysql.test.ts',
-  'src/operations/actions/verification.mysql.test.ts',
 ]);
 
 const additionalWorkerSchemaSuites = new Set([

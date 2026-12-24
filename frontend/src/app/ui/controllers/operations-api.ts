@@ -18,45 +18,6 @@ export interface CaseRecord {
   tombstone: boolean; reason?: string; referenceOnly: true;
 }
 export interface CasePage { items: CaseRecord[]; authorizedCounts: { total: number }; nextCursor: string | null }
-export interface PlanRecord {
-  id: string; version: number; contentHash: string;
-  targetName?: string | null; updatedAt?: string; verificationState?: string | null;
-  approvalId?: string|null;
-  executions?: Array<{id:string;planVersion:number;state:string}>;
-  state: 'draft' | 'pending_approval' | 'approved' | 'rejected' | 'expired' | 'superseded';
-  content: {
-    investigationId: string; resultVersion: number; target: ResourceRef;
-    tool: { name: string; version: string; hash: string }; parameters: { unit: string };
-    impact: string; risk: string; validFrom: string; validUntil: string;
-    author: { kind: string; id: number }; requester: { kind: string; id: number };
-    evidence: VersionRef[]; relations: VersionRef[]; baselines: VersionRef[];
-    preconditions: Array<{ kind: string; expected: string }>;
-    verifier: { beforeSeconds: number; readinessSeconds: number; observationSeconds: number; intervalSeconds: number; maxExtraRestarts: number; requireAllHealthy: boolean };
-    rollback: { capability: string; description: string };
-  };
-}
-export interface RelationGraph {
-  resource: ResourceRef; partial: boolean;
-  edges: Array<{ relationId: string; version: number; contentHash: string; source: ResourceRef; target: ResourceRef;
-    relationType: string; provenance: string; verification: string; state: string; validFrom: string; validUntil: string | null }>;
-}
-export interface BaselineRecord {
-  id: string; version: number; contentHash: string;
-  result: {
-    state: string; status: string; reason: string | null; mode: string; validUntil: string;
-    quality: { validDays: number; coverage: number; samples: number; missing: number };
-    training: { from: string; until: string }; validation: { from: string; until: string };
-    comparison: { value: number | null; observedAt: string | null; baselineAnomaly: boolean | null; reference: { lower: number; upper: number; median: number } | null };
-    staticComparison: { status: string; value: number | null; anomaly: boolean | null };
-  };
-}
-export interface AttentionPage {
-  id: string; version: number; partial: boolean; from: string; until: string; ruleVersion: string;
-  items: Array<{ id: string; eventIds: string[]; investigationIds: string[]; severity: string;
-    reasons: unknown[]; missing: string[]; currentValidity: string;
-    score: { lower: number; upper: number; coverage: number; components: Record<string, number | null> } }>;
-  authorizedCounts: { total: number }; nextCursor: string | null;
-}
 
 export class OperationsApiError extends Error {
   constructor(readonly status: number, readonly code: string) { super(code); }

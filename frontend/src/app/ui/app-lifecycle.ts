@@ -92,7 +92,7 @@ async function loadLandingPermissions(): Promise<Set<string> | null> {
 
 function canOpenLandingTab(tab: Tab, permissions: Set<string> | null) {
   if (tab === 'investigations') {
-    return hasSlidePermission(permissions, 'chat:view') || hasSlidePermission(permissions, 'operations:actions:view');
+    return hasSlidePermission(permissions, 'chat:view');
   }
   if (tab === 'more-monitors' || tab === 'more-monitor-detail') {
     return hasTier2MonitorPermission(permissions);
@@ -109,7 +109,7 @@ async function applyDefaultTab(host: PreferenceHost, readPermissions: typeof loa
   const revision = getTabSelectionRevision(host);
   const url = window.location.href;
   const preferred = initial.defaultTab as Tab;
-  const canonical = preferred === 'attention' ? 'events' : preferred === 'operations-actions' ? 'investigations' : preferred;
+  const canonical = preferred === 'attention' ? 'events' : preferred;
   if (!DEFAULT_TAB_OPTIONS.includes(canonical)) return;
   let tab = preferred;
   let route = canonical;

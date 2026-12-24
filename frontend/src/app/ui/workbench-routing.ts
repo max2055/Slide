@@ -12,10 +12,9 @@ export function canonicalWorkspaceUrl(input: URL, base = ''): URL {
     url.pathname = `${base}/events`;
     url.searchParams.set('view', 'aggregate');
     url.searchParams.set('eventList', 'active');
-  } else if (['investigations', 'operations-actions'].includes(entry)) {
+  } else if (entry === 'investigations') {
     url.pathname = `${base}/workbench`;
-    if (entry === 'operations-actions') url.searchParams.set('workspaceTab', 'actions');
-    else if (![...url.searchParams.keys()].some(key => key !== 'tab')) url.searchParams.set('workspaceTab', 'investigations');
+    if (![...url.searchParams.keys()].some(key => key !== 'tab')) url.searchParams.set('workspaceTab', 'investigations');
   } else return url;
   if (legacyTab) url.searchParams.delete('tab');
   return url;
@@ -27,7 +26,7 @@ export function workspaceReturnTo(value: string | null): string | null {
     const internalEvents = u.pathname === '/health' && u.searchParams.get('view') === 'observations'
       && u.searchParams.get('section') === 'internal-events';
     if (u.origin !== location.origin || !internalEvents
-      && !['/workbench','/investigations','/approval','/events','/operations-actions','/server-detail','/instance-detail','/network-device-detail'].includes(u.pathname)) return null;
+      && !['/workbench','/investigations','/approval','/events','/server-detail','/instance-detail','/network-device-detail'].includes(u.pathname)) return null;
     const result = canonicalWorkspaceUrl(u);
     return result.pathname + result.search + result.hash;
   } catch { return null; }

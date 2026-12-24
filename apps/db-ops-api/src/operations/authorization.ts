@@ -4,12 +4,11 @@ import { freezeInvestigationCaller } from '../investigations/authorization.js';
 import { OperationsError, principalSchema, resourceRefSchema, type OperationsPrincipal } from './contracts.js';
 import type { ResourceRef } from '../resources/types.js';
 
-/** P10 registers/grants these explicitly; no role/username bypass here. */
+/** Explicit grants only; no role/username bypass here. */
 export const OPERATIONS_PERMISSIONS = Object.freeze({
-  'context:read': 'operations:context:view', 'context:manage': 'operations:context:manage',
-  'cases:read': 'operations:cases:view', 'cases:manage': 'operations:cases:manage', 'cases:review': 'operations:cases:review',
-  'actions:read': 'operations:actions:view', 'actions:propose': 'operations:actions:propose',
-  'actions:approve': 'operations:actions:approve', 'actions:execute': 'operations:actions:execute',
+  'cases:read': 'operations:cases:view',
+  'cases:manage': 'operations:cases:manage',
+  'cases:review': 'operations:cases:review',
 } as const);
 export type OperationsAction = keyof typeof OPERATIONS_PERMISSIONS;
 type Executor = { execute(sql: string, values?: unknown[]): Promise<any> };
@@ -32,10 +31,6 @@ function resourceAllowed(actor: ActorContext, ref: ResourceRef, write: boolean):
 
 export class OperationsAuthorization {
   constructor(private readonly contexts: ContextLoader = new ActorContextService()) {}
-  /** Invoke inside the caller's transaction before every content/cache/model/WS
-   * send and mutation. Resources MUST be the complete persisted object scope,
-   * never client-selected subset. Domain services additionally enforce source
-   * investigation membership, status, expiry and version/freshness. */
   async authorize(connection: Executor, caller: ActorContext, resources: readonly ResourceRef[], action: OperationsAction,
     independence?: { author: OperationsPrincipal; requester?: OperationsPrincipal }): Promise<ActorContext> {
     const ceiling = freezeInvestigationCaller(caller);
@@ -57,19 +52,15 @@ export class OperationsAuthorization {
     for (const actor of [ceiling, current]) {
       if (!permission(actor, OPERATIONS_PERMISSIONS[action]) || refs.some(ref => !resourceAllowed(actor, ref, write))) throw denied();
     }
-    if (action === 'cases:review' || action === 'actions:approve') {
+    if (action === 'cases:review') {
       if (!identities || current.principalKind === 'service' || !principalSchema.safeParse(identities.author).success
-        || action === 'actions:approve' && !principalSchema.safeParse(identities.requester).success
-        || [identities.author, identities.requester].some(principal => principal?.id === current.userId)) throw denied();
+        || identities.author.id === current.userId) throw denied();
     }
-    // Resource checks are current locking reads; missing/deleted objects reveal no content.
     for (const ref of [...new Map(refs.map(ref => [`${ref.type}:${ref.id}`, ref])).values()]
       .sort((a, b) => a.type.localeCompare(b.type) || a.id - b.id)) {
       const [rows] = await connection.execute(`SELECT id FROM ${types[ref.type].table} WHERE id = ? AND lifecycle_state = 'available' FOR SHARE`, [ref.id]);
       if (!Array.isArray(rows) || rows.length !== 1) throw denied();
     }
-    // Return exact permissions/resources needed for this operation, never an
-    // admin wildcard or an old grant revoked since the original ceiling.
     const permissions = new Set<string>([OPERATIONS_PERMISSIONS[action]]);
     const boundary = { instanceIds: [] as number[], serverIds: [] as number[], networkDeviceIds: [] as number[] };
     for (const ref of refs) {

@@ -2,7 +2,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { render } from 'lit';
 import { renderInvestigationDetail } from './investigation-detail.ts';
 vi.mock('../components/investigation-feedback.ts', () => ({}));
-vi.mock('../components/investigation-operation-context.ts', () => ({}));
 afterEach(() => { document.body.replaceChildren(); history.replaceState({}, '', '/'); });
 const container = () => document.body.appendChild(document.createElement('div'));
  it('shows the latest outcome before process/feedback, with Chinese status and technical details tucked into the process tab', () => {

@@ -3,9 +3,8 @@ import { customElement, property, state } from 'lit/decorators.js';
 import type { InvestigationRecord } from '../controllers/investigation-api.ts';
 import type { InvestigationResultPage } from '../../../api/generated/public-api.ts';
 import type { InvestigationFeedbackRecord } from '../../../api/generated/public-api.ts';
-import {OperationsResource,authorizedJson,operationLabels,type PlanRecord} from '../controllers/operations-api.ts';
+import {OperationsResource,authorizedJson} from '../controllers/operations-api.ts';
 import { formatHandoffReturnTo, formatHandoffSourceEvents } from './investigation-source-events.ts';
-import { navigateWorkbenchLink } from '../workbench-position.ts';
 import { operationsStyles } from '../views/operations-styles.ts';
 import './app-card.ts';
 
@@ -88,9 +87,6 @@ export class InvestigationHandoff extends LitElement {
     .handoff-fold > summary { padding:9px 0; font-size:13px; font-weight:500; color:var(--accent-text); }
     .handoff-fold pre { margin:0 0 10px; padding:10px 12px; border-radius:6px; background:var(--card); border:1px solid var(--border); font-size:12px; line-height:1.6; max-height:260px; overflow:auto; }
     .handoff-footer { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-    .handoff-plans { margin:0 0 12px; padding:10px 12px; border-radius:8px; background:#f3f7fc; border:1px solid #d4e3f3; }
-    .handoff-plans h3 { margin:0 0 6px; font-size:12.5px; color:var(--accent-text); }
-    .handoff-plans p { margin:4px 0 0; font-size:12.5px; }
   `];
   @property({attribute:false}) detail?: InvestigationRecord;
   @property({attribute:false}) result?: Result;
@@ -98,14 +94,12 @@ export class InvestigationHandoff extends LitElement {
   @property({attribute:false}) historyMessages: Array<{ role?: string; content?: string; runId?: string }> = [];
   @property({type:Boolean}) autoLoad = false;
   @property({type:Boolean}) embedded = false;
-  @property({type:Boolean}) canViewActions = true;
   @state() private copied = false;
   @state() private copying = false;
   @state() private error = '';
   private epoch = 0;
   private pendingReferences: { epoch: number; promise: Promise<void> } | null = null;
   private workflow = new OperationsResource<import('./investigation-workflow.ts').WorkflowPage>(this,undefined,authorizedJson);
-  private actions = new OperationsResource<{items:PlanRecord[];nextCursor:string|null;partial?:boolean}>(this,undefined,authorizedJson);
   private feedback = new OperationsResource<{items:InvestigationFeedbackRecord[];nextBefore:number|null}>(this,undefined,authorizedJson);
   private readReferences(): Promise<void> {
     if(!this.detail)return Promise.resolve();
@@ -117,7 +111,6 @@ export class InvestigationHandoff extends LitElement {
     const id=encodeURIComponent(this.detail.id);
     const promise = Promise.allSettled([
       this.workflow.load(`/api/investigations/${id}/workflow`),
-      ...(this.canViewActions ? [this.actions.load(`/api/operations/actions/plans?investigationId=${id}&limit=20`)] : []),
       this.feedback.load(`/api/investigations/${id}/feedback`),
     ]).then(() => undefined).finally(() => {
       if (this.pendingReferences?.promise === promise) this.pendingReferences = null;
@@ -127,7 +120,7 @@ export class InvestigationHandoff extends LitElement {
   }
   private text() {
     if(!this.detail)return '';
-    const plans=this.actions.data,records=this.feedback.data;
+    const records=this.feedback.data;
     const validConcluded = [...this.results]
       .sort((a, b) => b.version - a.version)
       .find(item => !isClarificationOnly(item) && item.result.execution?.reasonCode !== 'INVESTIGATION_ANALYSIS_REJECTED'
@@ -156,11 +149,7 @@ export class InvestigationHandoff extends LitElement {
       });
     return [handoffText(this.detail,this.result,validConcluded),
       ...(userSupplements.length ? ['用户补充与人工输入（原对话记录，未独立验证）：', ...userSupplements] : []),
-      '范围与无行动复测（原回执）：',...(this.workflow.data?this.workflow.data.receipts.map(r=>`- ${r.kind} · 调查 V${r.version} · ${r.createdAt} · ${r.conclusion??'范围已确认'} · ${r.from??''} — ${r.to??''}；缺口 ${(r.gaps??[]).join('、')}`):[this.workflow.error?'范围/复测记录读取失败。':'尚未读取范围与复测记录。']),...(this.workflow.data?.nextBefore?['范围/复测仅载入当前页。']:[]), '关联行动（原记录投影）：',
-      ...(this.canViewActions
-        ? (plans ? plans.items.length ? plans.items.map(p => `- 计划 ${p.id} V${p.version} · 来源结果 V${p.content.resultVersion} · ${operationLabels[p.state] ?? p.state}；执行记录 ${p.executions?.map(e => `${e.id}：${operationLabels[e.state] ?? e.state}`).join('；') || '本页未载入'}；执行与恢复分别核对。`) : ['本次授权查询未返回计划，不推定没有不可见记录。'] : [this.actions.error ? '行动读取失败或无权限，请核对原记录。' : '尚未读取关联行动。'])
-        : ['当前账号无历史行动查看权限，相关记录未读取（复测与人工记录不受影响）。']),
-      ...(plans?.nextCursor||plans?.partial?['行动仅载入当前页，存在未展开的记录。']:[]),
+      '范围与无行动复测（原回执）：',...(this.workflow.data?this.workflow.data.receipts.map(r=>`- ${r.kind} · 调查 V${r.version} · ${r.createdAt} · ${r.conclusion??'范围已确认'} · ${r.from??''} — ${r.to??''}；缺口 ${(r.gaps??[]).join('、')}`):[this.workflow.error?'范围/复测记录读取失败。':'尚未读取范围与复测记录。']),...(this.workflow.data?.nextBefore?['范围/复测仅载入当前页。']:[]),
       '人工记录与核验测量值（原记录投影）：',
       ...(records?records.items.length?humanMeasurements.length?humanMeasurements:records.items.map(r=>`- 记录 ${r.id} · 结果 V${r.command.resultVersion} · ${r.command.kind} · ${r.createdAt}：${r.command.note}${r.staleResult?'（旧结果）':''}${r.staleVerification?'（验证已失效，不能证明当前恢复）':''}`):['当前页暂无人工记录。']:[this.feedback.error?'人工记录读取失败或无权限。':'尚未读取人工记录。']),
       ...(records?.nextBefore?['人工记录仅载入当前页，存在更早记录。']:[]),
@@ -172,13 +161,13 @@ export class InvestigationHandoff extends LitElement {
       const previous=changed.get('detail') as InvestigationRecord|undefined;
       const previousResult=changed.get('result') as Result|undefined;
       if(changed.has('detail')&&(previous?.id!==this.detail?.id||previous?.version!==this.detail?.version)
-        ||changed.has('result')&&previousResult?.id!==this.result?.id){this.actions.reset();this.feedback.reset();this.workflow.reset();}
+        ||changed.has('result')&&previousResult?.id!==this.result?.id){this.feedback.reset();this.workflow.reset();}
     }
   }
   protected updated(changed: Map<string, unknown>) {
     if (this.autoLoad && this.detail && (changed.has('autoLoad') || changed.has('detail'))) {
-      const hasData = Boolean(this.workflow.data || this.actions.data || this.feedback.data);
-      const loading = this.workflow.loading || this.actions.loading || this.feedback.loading;
+      const hasData = Boolean(this.workflow.data || this.feedback.data);
+      const loading = this.workflow.loading || this.feedback.loading;
       if (!hasData && !loading && !this.pendingReferences) void this.readReferences();
     }
   }
@@ -191,8 +180,7 @@ export class InvestigationHandoff extends LitElement {
     this.error = '';
     try {
       const needsLoad = !this.feedback.data || Boolean(this.feedback.error)
-        || !this.workflow.data || Boolean(this.workflow.error)
-        || (this.canViewActions && (!this.actions.data || Boolean(this.actions.error)));
+        || !this.workflow.data || Boolean(this.workflow.error);
       if (this.pendingReferences && this.pendingReferences.epoch === startEpoch) {
         await this.pendingReferences.promise;
       } else if (needsLoad) {
@@ -210,16 +198,13 @@ export class InvestigationHandoff extends LitElement {
   }
   render() {
     if(!this.detail)return nothing;
-    const planHref = (id: string) => `/workbench?workspaceTab=actions&plan=${encodeURIComponent(id)}`;
     const body = html`
       <div class="handoff-footer" style="justify-content:space-between;margin-bottom:10px;">
-        <p class="handoff-intro" style="margin:0;">从当前已加载记录整理，交接前请核对原始证据与最新行动记录；不会调用模型或发布案例。</p>
-        <button class="btn btn-refresh" ?disabled=${this.actions.locked||this.feedback.locked||this.workflow.locked} @click=${this.readReferences}>刷新关联记录</button>
+        <p class="handoff-intro" style="margin:0;">从当前已加载记录整理，交接前请核对原始证据与最新记录；不会调用模型或发布案例。</p>
+        <button class="btn btn-refresh" ?disabled=${this.feedback.locked||this.workflow.locked} @click=${this.readReferences}>刷新关联记录</button>
       </div>
-      ${this.actions.loading||this.feedback.loading||this.workflow.loading?html`<p class="muted" role="status">正在读取原记录…</p>`:nothing}
-      ${this.canViewActions && this.actions.error?html`<p class="muted" role="status">关联行动记录暂不可访问：${this.actions.error}</p>`:nothing}${this.feedback.error?html`<p class="muted" role="status">人工记录暂不可访问：${this.feedback.error}</p>`:nothing}
-      ${!this.canViewActions?html`<p class="muted" role="status">当前账号无历史行动查看权限，交接草案已保留已授权的复测与人工记录。</p>`:nothing}
-      ${this.canViewActions && this.actions.data?.items.length?html`<section class="handoff-plans" aria-label="原计划待办投影"><h3>关联原计划记录</h3>${this.actions.data.items.filter(p=>['pending_approval','approved'].includes(p.state)).map(p=>html`<p><a href=${planHref(p.id)} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, planHref(p.id))}>${p.content.resultVersion!==this.result?.version?'旧结果计划，仅供核对':p.state==='pending_approval'?'计划等待独立审批':'计划已批准，请核对原执行与验证状态'} · V${p.version}</a></p>`)}</section>`:nothing}
+      ${this.feedback.loading||this.workflow.loading?html`<p class="muted" role="status">正在读取原记录…</p>`:nothing}
+      ${this.feedback.error?html`<p class="muted" role="status">人工记录暂不可访问：${this.feedback.error}</p>`:nothing}
       <details class="handoff-fold" ?open=${this.embedded}><summary>核对交接内容</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${this.text()}</pre></details>
       <div class="handoff-footer">
         <button class="btn-primary btn-sm" ?disabled=${this.copying} @click=${this.copy}>${this.copying ? '读取并复制中…' : '复制交接草案'}</button>

@@ -51,7 +51,6 @@ import { installPlatformObservation } from '../../../apps/db-ops-api/src/platfor
 import { SourceSnapshotService } from '../../../apps/db-ops-api/src/platform/source-snapshot-service.js';
 import { SourceManagementService } from '../../../apps/db-ops-api/src/platform/source-management-service.js';
 import { createOperationsComposition } from '../../../apps/db-ops-api/src/operations/composition.js';
-import { registerOperationsUiRoutes } from '../../../apps/db-ops-api/src/operations/ui-integration.js';
 
 /** Real SQL/JWT/HTTP/WS/runtime; only provider/target tool data are synthetic. */
 export async function startInvestigationServer(optionsInput: { attentionPilot?: boolean; databaseAlertPilot?: boolean; systemPilot?: boolean; systemAutomatic?: boolean; resourcePilot?: boolean; uiAcceptance?: boolean; syntheticPromptTokens?: number; realProvider?: LLMProvider; tls?: { key: Buffer; cert: Buffer } } = {}) {
@@ -299,7 +298,7 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
       await registerEventReadRoutes(app, verify);
       registerHertzBeatEventRoutes(app, verify);
       const operations = createOperationsComposition(() => pool, { jwtSecret: secret });
-      await registerOperationsUiRoutes(app, verify, operations.ui);
+      await operations.registerWorkspaceAttentionRoute(app, verify);
     }
     if (system) {
       await installPlatformObservation(app,verify,platformLogs,undefined,() => system!.observation());
