@@ -26,6 +26,7 @@ import {
 import { platformAlertExpression, readHertzBeatPlatformBindings, type HertzBeatPlatformBinding } from './platform-alerts.js';
 import { unbracketHost } from './bindings.js';
 import { object, type HertzBeatOperation, type HertzBeatReadArguments, type HertzBeatReader } from './transport.js';
+import { readThroughTtlCache, type TtlEntry } from './ttl-cache.js';
 
 const RETAINED_MONITOR_FIELDS = [
   'id', 'app', 'instance', 'intervals', 'status', 'scheduleType', 'scrape', 'type', 'jobId', 'gmtCreate', 'gmtUpdate',
@@ -72,11 +73,6 @@ export interface DirectNativeGroup {
 export interface ParsedDefineGroup extends NativeGroup {
   priority: number;
   visible: boolean;
-}
-
-interface TtlEntry<T> {
-  value: T;
-  expiresAt: number;
 }
 
 interface ClientCacheBucket {
@@ -130,31 +126,6 @@ function getClientBucket(state: ReaderCacheState, client: HertzBeatClient): Clie
     state.buckets.set(client, bucket);
   }
   return bucket;
-}
-
-function pruneTtlMap<K, V>(map: Map<K, TtlEntry<V>>, currentTime: number, maxEntries: number): void {
-  if (map.size < maxEntries) return;
-  for (const [key, entry] of map) {
-    if (entry.expiresAt <= currentTime) map.delete(key);
-  }
-  while (map.size >= maxEntries) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-}
-
-function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('ABORTED'));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => { reject(signal.reason ?? new Error('ABORTED')); };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
-      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
-    );
-  });
 }
 
 function list(value: unknown): unknown[] {
@@ -397,39 +368,27 @@ export async function getAppDefineGroups(
     return { kind: 'upstream_unavailable', reason: 'INVALID_APP_NAME' };
   }
   const { cache, now = Date.now, ttlMs = APP_DEFINE_CACHE_TTL_MS, signal, fallbackGroups } = options;
-  if (signal?.aborted) throw signal.reason ?? new Error('ABORTED');
   const state = getCacheState(cache);
   const bucket = getClientBucket(state, client);
-  const currentTime = now();
-  const cached = bucket.defineValues.get(app);
-  if (cached && cached.expiresAt > currentTime) {
-    return { kind: 'found', data: cached.value };
-  }
-  if (cached) bucket.defineValues.delete(app);
-
-  let pending = bucket.defineInFlight.get(app);
-  if (!pending) {
-    const generation = state.generation;
-    // Do not bind a single caller's AbortSignal to the shared upstream request.
-    pending = client.getAppDefine(app).then<HertzBeatResult<readonly ParsedDefineGroup[]>>((result) => {
+  const generation = state.generation;
+  return readThroughTtlCache({
+    values: bucket.defineValues,
+    inFlight: bucket.defineInFlight,
+    key: app,
+    ttlMs,
+    maxEntries: MAX_DEFINE_CACHE_ENTRIES,
+    now,
+    signal,
+    isCurrent: () => state.generation === generation && state.buckets.get(client) === bucket,
+    wrapCached: (data) => ({ kind: 'found', data }),
+    extractCacheable: (result) => (result.kind === 'found' ? { store: true, value: result.data } : { store: false }),
+    load: async () => {
+      const result = await client.getAppDefine(app);
       if (result.kind !== 'found') return result;
       const groups = parseAppDefineGroups(result.data, app, fallbackGroups);
-      if (!groups) return { kind: 'upstream_unavailable', reason: 'DEFINE_INVALID' };
-      if (state.generation === generation && state.buckets.get(client) === bucket && ttlMs > 0) {
-        const storedAt = now();
-        pruneTtlMap(bucket.defineValues, storedAt, MAX_DEFINE_CACHE_ENTRIES);
-        bucket.defineValues.set(app, { value: groups, expiresAt: storedAt + ttlMs });
-      }
-      return { kind: 'found', data: groups };
-    }).finally(() => {
-      if (bucket.defineInFlight.get(app) === pending) {
-        bucket.defineInFlight.delete(app);
-      }
-    });
-    bucket.defineInFlight.set(app, pending);
-    void pending.catch(() => undefined);
-  }
-  return awaitWithSignal(pending, signal);
+      return groups ? { kind: 'found', data: groups } : { kind: 'upstream_unavailable', reason: 'DEFINE_INVALID' };
+    },
+  });
 }
 
 /**
@@ -448,35 +407,22 @@ export async function getCachedMonitorDetail(
   },
 ): Promise<HertzBeatResult<HertzBeatMonitorDetail>> {
   const { cache, now = Date.now, ttlMs = MONITOR_DETAIL_CACHE_TTL_MS, signal } = options;
-  if (signal?.aborted) throw signal.reason ?? new Error('ABORTED');
   const state = getCacheState(cache);
   const bucket = getClientBucket(state, client);
-  const currentTime = now();
-  const cached = bucket.detailValues.get(monitorId);
-  if (cached && cached.expiresAt > currentTime) {
-    return { kind: 'found', data: cached.value };
-  }
-  if (cached) bucket.detailValues.delete(monitorId);
-
-  let pending = bucket.detailInFlight.get(monitorId);
-  if (!pending) {
-    const generation = state.generation;
-    pending = client.getMonitor(monitorId).then((result) => {
-      if (result.kind === 'found' && state.generation === generation && state.buckets.get(client) === bucket && ttlMs > 0) {
-        const storedAt = now();
-        pruneTtlMap(bucket.detailValues, storedAt, MAX_DETAIL_CACHE_ENTRIES);
-        bucket.detailValues.set(monitorId, { value: result.data, expiresAt: storedAt + ttlMs });
-      }
-      return result;
-    }).finally(() => {
-      if (bucket.detailInFlight.get(monitorId) === pending) {
-        bucket.detailInFlight.delete(monitorId);
-      }
-    });
-    bucket.detailInFlight.set(monitorId, pending);
-    void pending.catch(() => undefined);
-  }
-  return awaitWithSignal(pending, signal);
+  const generation = state.generation;
+  return readThroughTtlCache({
+    values: bucket.detailValues,
+    inFlight: bucket.detailInFlight,
+    key: monitorId,
+    ttlMs,
+    maxEntries: MAX_DETAIL_CACHE_ENTRIES,
+    now,
+    signal,
+    isCurrent: () => state.generation === generation && state.buckets.get(client) === bucket,
+    wrapCached: (data) => ({ kind: 'found', data }),
+    extractCacheable: (result) => (result.kind === 'found' ? { store: true, value: result.data } : { store: false }),
+    load: () => client.getMonitor(monitorId),
+  });
 }
 
 export function computeCatalogRevision(app: string, groups: readonly DirectNativeGroup[]): string {

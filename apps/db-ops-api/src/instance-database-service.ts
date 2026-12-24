@@ -38,6 +38,7 @@ import {
   isOracle11gThinUnsupportedError,
 } from './oracle-jdbc-bridge.js';
 import { withTimeout } from './promise-timeout.js';
+import { buildUpdateSet, parseJsonColumn } from './db/query-helper.js';
 
 initializeOracleClient();
 
@@ -234,6 +235,16 @@ export function formatDatabaseConnectionError(error: unknown, dbType: string, ha
   return dbType === 'oracle' ? formatOracleConnectionError(error) : getConnectionErrorText(error).message;
 }
 
+const INSTANCE_SELECT_COLUMNS = `id, name, environment, db_type, host, port, username,
+  password_encrypted, database_name, connection_string,
+  max_connections, connection_timeout_ms, status, lifecycle_state, removal_requested_at, removed_at, removal_reasons,
+  health_score, health_status, last_health_check_at,
+  db_version, data_size_gb,
+  hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
+  hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
+  hertzbeat_bound_at_ms, hertzbeat_last_error,
+  tags, description, created_by, created_at, updated_at`;
+
 class InstanceDatabaseService {
   private readonly pendingDeferredCleanups = new Set<Promise<void>>();
 
@@ -345,35 +356,8 @@ class InstanceDatabaseService {
     return { success: false, error: IDENTITY_CONFLICT };
   }
 
-  /**
-   * 获取所有实例
-   */
   async getAllInstances(): Promise<DatabaseInstance[]> {
-    const pool = this.getPool();
-    if (!pool) {
-      throw new Error('INSTANCE_ENUMERATION_UNAVAILABLE');
-    }
-
-    try {
-      const [rows] = await pool.execute(
-        `SELECT id, name, environment, db_type, host, port, username,
-                password_encrypted, database_name, connection_string,
-                max_connections, connection_timeout_ms, status, lifecycle_state, removal_requested_at, removed_at, removal_reasons,
-                health_score, health_status, last_health_check_at,
-                db_version, data_size_gb,
-                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
-                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
-                hertzbeat_bound_at_ms, hertzbeat_last_error,
-                tags, description, created_by, created_at, updated_at
-         FROM database_instances
-         WHERE status = 'active' AND lifecycle_state = 'available'
-         ORDER BY name`
-      ) as any;
-
-      return rows as DatabaseInstance[];
-    } catch (error) {
-      throw new Error('INSTANCE_ENUMERATION_UNAVAILABLE', { cause: error });
-    }
+    return this.listInstancesWhere("status = 'active' AND lifecycle_state = 'available'");
   }
 
   async listActiveInstanceIds(): Promise<number[]> {
@@ -381,10 +365,7 @@ class InstanceDatabaseService {
     if (!pool) throw new Error('INSTANCE_ENUMERATION_UNAVAILABLE');
     try {
       const [rows] = await pool.execute(
-        `SELECT id
-         FROM database_instances
-         WHERE status = 'active' AND lifecycle_state = 'available'
-         ORDER BY id`,
+        `SELECT id FROM database_instances WHERE status = 'active' AND lifecycle_state = 'available' ORDER BY id`,
       ) as any;
       return (Array.isArray(rows) ? rows : [])
         .map((row: any) => Number(row.id))
@@ -394,66 +375,29 @@ class InstanceDatabaseService {
     }
   }
 
-  /**
-   * 获取管理列表中的全部实例，包括已停用和连接异常的实例。
-   */
   async getManagedInstances(): Promise<DatabaseInstance[]> {
-    const pool = this.getPool();
-    if (!pool) {
-      throw new Error('INSTANCE_ENUMERATION_UNAVAILABLE');
-    }
+    return this.listInstancesWhere("lifecycle_state <> 'deleted'");
+  }
 
+  private async listInstancesWhere(whereSql: string): Promise<DatabaseInstance[]> {
+    const pool = this.getPool();
+    if (!pool) throw new Error('INSTANCE_ENUMERATION_UNAVAILABLE');
     try {
       const [rows] = await pool.execute(
-        `SELECT id, name, environment, db_type, host, port, username,
-                password_encrypted, database_name, connection_string,
-                max_connections, connection_timeout_ms, status, lifecycle_state, removal_requested_at, removed_at, removal_reasons,
-                health_score, health_status, last_health_check_at,
-                db_version, data_size_gb,
-                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
-                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
-                hertzbeat_bound_at_ms, hertzbeat_last_error,
-                tags, description, created_by, created_at, updated_at
-         FROM database_instances
-         WHERE lifecycle_state <> 'deleted'
-         ORDER BY name`
+        `SELECT ${INSTANCE_SELECT_COLUMNS} FROM database_instances WHERE ${whereSql} ORDER BY name`,
       ) as any;
-
       return rows as DatabaseInstance[];
     } catch (error) {
       throw new Error('INSTANCE_ENUMERATION_UNAVAILABLE', { cause: error });
     }
   }
 
-  /**
-   * 根据 ID 获取实例
-   */
   async getInstanceById(id: number): Promise<DatabaseInstance | null> {
     const pool = this.getPool();
-    if (!pool) {
-      return null;
-    }
-
+    if (!pool) return null;
     try {
-      const [rows] = await pool.execute(
-        `SELECT id, name, environment, db_type, host, port, username,
-                password_encrypted, database_name, connection_string,
-                max_connections, connection_timeout_ms, status, lifecycle_state, removal_requested_at, removed_at, removal_reasons,
-                health_score, health_status, last_health_check_at,
-                db_version, data_size_gb,
-                hertzbeat_monitor_id, hertzbeat_app, hertzbeat_sync_status, hertzbeat_owner_key,
-                hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_collection_interval,
-                hertzbeat_bound_at_ms, hertzbeat_last_error,
-                tags, description, created_by, created_at, updated_at
-         FROM database_instances
-         WHERE id = ?`,
-        [id]
-      ) as any;
-
-      if (Array.isArray(rows) && rows.length > 0) {
-        return rows[0] as DatabaseInstance;
-      }
-      return null;
+      const [rows] = await pool.execute(`SELECT ${INSTANCE_SELECT_COLUMNS} FROM database_instances WHERE id = ?`, [id]) as any;
+      return Array.isArray(rows) && rows.length > 0 ? (rows[0] as DatabaseInstance) : null;
     } catch (error) {
       console.error('获取实例失败:', error);
       return null;
@@ -526,18 +470,8 @@ class InstanceDatabaseService {
     }
   }
 
-  /**
-   * 获取实例密码（解密后）
-   */
-  async getInstancePassword(id: number): Promise<string | null> {
-    await instanceAccessLifecycle.assertAvailable(id);
-    const instance = await this.getInstanceById(id);
-    if (!instance) {
-      return null;
-    }
-    if (isBlankStoredCredential(instance.password_encrypted)) {
-      return '';
-    }
+  private async decryptStoredPassword(id: number, instance: DatabaseInstance): Promise<string | null> {
+    if (isBlankStoredCredential(instance.password_encrypted)) return '';
     try {
       const password = decryptData(instance.password_encrypted);
       assertCredentialUsable(password);
@@ -555,38 +489,20 @@ class InstanceDatabaseService {
     }
   }
 
-  /**
-   * 获取实例（带解密密码）
-   */
+  async getInstancePassword(id: number): Promise<string | null> {
+    await instanceAccessLifecycle.assertAvailable(id);
+    const instance = await this.getInstanceById(id);
+    return instance ? this.decryptStoredPassword(id, instance) : null;
+  }
+
   async getInstanceWithDecryptedPassword(id: number): Promise<DecryptedInstance | null> {
     await instanceAccessLifecycle.assertAvailable(id);
     const instance = await this.getInstanceById(id);
-    if (!instance) {
-      return null;
-    }
-
-    const encryptedPassword = instance.password_encrypted;
-    if (isBlankStoredCredential(encryptedPassword)) {
-      const { password_encrypted: _ignored, ...rest } = instance;
-      return { ...rest, password: '' } as DecryptedInstance;
-    }
-
-    try {
-      const password = decryptData(encryptedPassword);
-      assertCredentialUsable(password);
-      if (needsEncryptionMigration(instance.password_encrypted)) {
-        await this.getPool()?.execute(
-          'UPDATE database_instances SET password_encrypted = ? WHERE id = ? AND password_encrypted = ?',
-          [encryptData(password), id, instance.password_encrypted],
-        );
-      }
-      const { password_encrypted: _ignored, ...rest } = instance;
-      return { ...rest, password } as DecryptedInstance;
-    } catch (error) {
-      if (error instanceof CredentialRotationRequiredError) throw error;
-      console.error('解密密码失败:', error);
-      return null;
-    }
+    if (!instance) return null;
+    const password = await this.decryptStoredPassword(id, instance);
+    if (password === null) return null;
+    const { password_encrypted: _ignored, ...rest } = instance;
+    return { ...rest, password } as DecryptedInstance;
   }
 
   /**
@@ -770,60 +686,40 @@ class InstanceDatabaseService {
         const occupant = await this.findPhysicalOccupant(pool, nextHost, nextPort, nextDatabaseName, id);
         if (occupant) return { success: false, error: physicalConflictError(occupant) };
       }
-      const updates: string[] = [];
-      const values: any[] = [];
-
-      if (data.name !== undefined) {
-        updates.push('name = ?');
-        values.push(data.name);
-      }
-      if (data.host !== undefined) {
-        updates.push('host = ?');
-        values.push(nextHost);
-      }
-      if (data.port !== undefined) {
-        updates.push('port = ?');
-        values.push(nextPort);
-      }
-      if (data.username !== undefined) {
-        updates.push('username = ?');
-        values.push(data.username);
-      }
-      // 只在密码非空时更新密码
+      const { sets: updates, values } = buildUpdateSet(
+        {
+          name: data.name,
+          host: data.host !== undefined ? nextHost : undefined,
+          port: data.port !== undefined ? nextPort : undefined,
+          username: data.username,
+          database_name: data.database_name !== undefined ? nextDatabaseName : undefined,
+          max_connections: data.max_connections,
+          connection_timeout_ms: data.connection_timeout_ms,
+          description: data.description,
+          tags: data.tags,
+          environment: data.environment,
+          db_type: data.db_type !== undefined ? nextDbType : undefined,
+        },
+        [
+          ['name', 'name'],
+          ['host', 'host'],
+          ['port', 'port'],
+          ['username', 'username'],
+          ['database_name', 'database_name'],
+          ['max_connections', 'max_connections'],
+          ['connection_timeout_ms', 'connection_timeout_ms'],
+          ['description', 'description'],
+          ['tags', 'tags', (v: unknown) => JSON.stringify(v)],
+          ['environment', 'environment'],
+          ['db_type', 'db_type'],
+        ],
+      );
       if (typeof data.password === 'string' && data.password.trim().length > 0) {
         if (!isDatabasePasswordWithinLimit(data.password)) {
           return { success: false, error: DATABASE_PASSWORD_TOO_LONG };
         }
         updates.push('password_encrypted = ?');
         values.push(encryptData(data.password));
-      }
-      if (data.database_name !== undefined) {
-        updates.push('database_name = ?');
-        values.push(nextDatabaseName);
-      }
-      if (data.max_connections !== undefined) {
-        updates.push('max_connections = ?');
-        values.push(data.max_connections);
-      }
-      if (data.connection_timeout_ms !== undefined) {
-        updates.push('connection_timeout_ms = ?');
-        values.push(data.connection_timeout_ms);
-      }
-      if (data.description !== undefined) {
-        updates.push('description = ?');
-        values.push(data.description);
-      }
-      if (data.tags !== undefined) {
-        updates.push('tags = ?');
-        values.push(JSON.stringify(data.tags));
-      }
-      if (data.environment !== undefined) {
-        updates.push('environment = ?');
-        values.push(data.environment);
-      }
-      if (data.db_type !== undefined) {
-        updates.push('db_type = ?');
-        values.push(nextDbType);
       }
 
       if (updates.length === 0) {
@@ -1294,9 +1190,7 @@ class InstanceDatabaseService {
 
       return (rows as any[]).map((row: any) => ({
         ...row,
-        dimensions: row.dimensions
-          ? (typeof row.dimensions === 'string' ? JSON.parse(row.dimensions) : row.dimensions)
-          : null,
+        dimensions: parseJsonColumn(row.dimensions, null),
       }));
     } catch (error) {
       console.error('获取健康评分历史失败:', error);

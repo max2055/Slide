@@ -74,6 +74,46 @@ export interface PendingAlert {
   instance_host: string | null;
 }
 
+const CHANNEL_SELECT_SQL = 'SELECT id, name, type, config, enabled, delivery_start_at, created_at, updated_at FROM notification_channels';
+const ALERT_SELECT_SQL = `SELECT a.id, a.instance_id, a.source, a.status, a.alert_type, a.level, a.title, a.message,
+        a.metric_name, a.metric_value, a.threshold_value, a.tags, a.created_at,
+        di.name AS instance_name, di.host AS instance_host
+ FROM alerts a
+ LEFT JOIN database_instances di ON a.instance_id = di.id`;
+
+function mapChannelRow(row: any): NotificationChannel {
+  return {
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    config: typeof row.config === 'string' ? JSON.parse(row.config) : row.config,
+    enabled: Boolean(row.enabled),
+    delivery_start_at: row.delivery_start_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function mapAlertRow(row: any): PendingAlert {
+  return {
+    id: row.id,
+    instance_id: row.instance_id,
+    source: row.source,
+    status: row.status,
+    alert_type: row.alert_type,
+    level: row.level,
+    title: row.title,
+    message: row.message,
+    metric_name: row.metric_name,
+    metric_value: row.metric_value,
+    threshold_value: row.threshold_value,
+    tags: parsePublicAlertTags(row.tags),
+    created_at: row.created_at,
+    instance_name: row.instance_name,
+    instance_host: row.instance_host,
+  };
+}
+
 class NotificationDatabaseService {
   private prepareConfigForStorage(type: string, config: Record<string, unknown>): Record<string, unknown> {
     const stored = applicableNotificationConfig(type, config);
@@ -135,78 +175,30 @@ class NotificationDatabaseService {
     }
   }
 
-  /**
-   * 获取通知渠道列表
-   */
   async getChannels(enabled?: boolean): Promise<NotificationChannel[]> {
     const pool = this.getPool();
     if (!pool) {
       if (enabled === true) throw new Error('NOTIFICATION_CHANNELS_UNAVAILABLE');
       return [];
     }
-
     try {
-      let sql = `
-        SELECT id, name, type, config, enabled, delivery_start_at, created_at, updated_at
-        FROM notification_channels
-      `;
-      const params: any[] = [];
-
-      if (enabled !== undefined) {
-        sql += ' WHERE enabled = ?';
-        params.push(enabled ? 1 : 0);
-      }
-
-      sql += ' ORDER BY name';
-
-      const [rows] = await pool.execute(sql, params) as any;
-      return rows.map((row: any) => ({
-        id: row.id,
-        name: row.name,
-        type: row.type,
-        config: typeof row.config === 'string' ? JSON.parse(row.config) : row.config,
-        enabled: Boolean(row.enabled),
-        delivery_start_at: row.delivery_start_at,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-      }));
-    } catch (error) {
+      const sql = `${CHANNEL_SELECT_SQL}${enabled !== undefined ? ' WHERE enabled = ?' : ''} ORDER BY name`;
+      const [rows] = await pool.execute(sql, enabled !== undefined ? [enabled ? 1 : 0] : []) as any;
+      return rows.map(mapChannelRow);
+    } catch {
       console.error('获取通知渠道失败', { code: 'NOTIFICATION_CHANNEL_UNAVAILABLE' });
       if (enabled === true) throw new Error('NOTIFICATION_CHANNELS_UNAVAILABLE');
       return [];
     }
   }
 
-  /**
-   * 按 ID 查询通知渠道
-   */
   async getChannelById(id: number): Promise<NotificationChannel | null> {
     const pool = this.getPool();
     if (!pool) throw new Error('NOTIFICATION_CHANNEL_UNAVAILABLE');
-
     try {
-      const [rows] = await pool.execute(
-        `SELECT id, name, type, config, enabled, delivery_start_at, created_at, updated_at
-         FROM notification_channels WHERE id = ?`,
-        [id]
-      ) as any;
-
-      if (rows.length === 0) {
-        return null;
-      }
-
-      const row = rows[0];
-      return {
-        id: row.id,
-        name: row.name,
-        type: row.type,
-        config: typeof row.config === 'string' ? JSON.parse(row.config) : row.config,
-        enabled: Boolean(row.enabled),
-        delivery_start_at: row.delivery_start_at,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-      };
-    } catch (error) {
+      const [rows] = await pool.execute(`${CHANNEL_SELECT_SQL} WHERE id = ?`, [id]) as any;
+      return rows.length > 0 ? mapChannelRow(rows[0]) : null;
+    } catch {
       console.error('获取通知渠道失败', { code: 'NOTIFICATION_CHANNEL_UNAVAILABLE' });
       throw new Error('NOTIFICATION_CHANNEL_UNAVAILABLE');
     }
@@ -346,96 +338,33 @@ class NotificationDatabaseService {
     }
   }
 
-  /**
-   * 获取待推送告警：status='unread' 且不存在于 notification_records 的告警
-   * JOIN database_instances 获取实例名和主机
-   */
   async getPendingAlerts(): Promise<PendingAlert[]> {
     const pool = this.getPool();
     if (!pool) throw new Error('NOTIFICATION_ALERTS_UNAVAILABLE');
-
     try {
       const [rows] = await pool.execute(
-        `SELECT a.id, a.instance_id, a.source, a.status, a.alert_type, a.level, a.title, a.message,
-                a.metric_name, a.metric_value, a.threshold_value, a.tags, a.created_at,
-                di.name AS instance_name, di.host AS instance_host
-         FROM alerts a
-         LEFT JOIN database_instances di ON a.instance_id = di.id
+        `${ALERT_SELECT_SQL}
          WHERE a.status = 'unread'
            AND NOT (a.source <=> 'template-trigger' AND COALESCE(a.tags->>'$.manual_silence_suppressed', 'false') = 'true')
-         ORDER BY a.created_at ASC`
+         ORDER BY a.created_at ASC`,
       ) as any;
-
-      return rows.map((row: any) => ({
-        id: row.id,
-        instance_id: row.instance_id,
-        source: row.source,
-        status: row.status,
-        alert_type: row.alert_type,
-        level: row.level,
-        title: row.title,
-        message: row.message,
-        metric_name: row.metric_name,
-        metric_value: row.metric_value,
-        threshold_value: row.threshold_value,
-        tags: parsePublicAlertTags(row.tags),
-        created_at: row.created_at,
-        instance_name: row.instance_name,
-        instance_host: row.instance_host,
-      }));
+      return rows.map(mapAlertRow);
     } catch (error) {
       console.error('获取待推送告警失败:', error);
       throw new Error('NOTIFICATION_ALERTS_UNAVAILABLE');
     }
   }
 
-  /**
-   * 获取已启用的通知渠道
-   */
   async getEnabledChannels(): Promise<NotificationChannel[]> {
     return this.getChannels(true);
   }
 
-  /**
-   * 按 ID 获取告警（含实例名和主机信息），用于升级通知等场景
-   */
   async getAlertById(alertId: number): Promise<PendingAlert | null> {
     const pool = this.getPool();
     if (!pool) return null;
-
     try {
-      const [rows] = await pool.execute(
-        `SELECT a.id, a.instance_id, a.source, a.status, a.alert_type, a.level, a.title, a.message,
-                a.metric_name, a.metric_value, a.threshold_value, a.tags, a.created_at,
-                d.name AS instance_name, d.host AS instance_host
-         FROM alerts a
-         LEFT JOIN database_instances d ON a.instance_id = d.id
-         WHERE a.id = ?`,
-        [alertId]
-      ) as any;
-
-      if (!Array.isArray(rows) || rows.length === 0) {
-        return null;
-      }
-
-      const row = rows[0];
-      return {
-        id: row.id,
-        instance_id: row.instance_id,
-        source: row.source,
-        status: row.status,
-        alert_type: row.alert_type,
-        level: row.level,
-        title: row.title,
-        message: row.message,
-        metric_name: row.metric_name,
-        metric_value: row.metric_value,
-        threshold_value: row.threshold_value,
-        tags: parsePublicAlertTags(row.tags),
-        created_at: row.created_at,
-        instance_name: row.instance_name,
-        instance_host: row.instance_host,
-      };
+      const [rows] = await pool.execute(`${ALERT_SELECT_SQL} WHERE a.id = ?`, [alertId]) as any;
+      return Array.isArray(rows) && rows.length > 0 ? mapAlertRow(rows[0]) : null;
     } catch (error) {
       console.error('获取告警失败:', error);
       return null;

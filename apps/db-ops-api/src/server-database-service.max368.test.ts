@@ -30,8 +30,10 @@ const deleteMethod = serviceSource.slice(serviceSource.indexOf('async deleteServ
 describe('MAX-368 server deletion keeps historical reports', () => {
   it('checks reports inside the server lock and leaves the active-relation guard ahead of delete', () => {
     const resourceSource = readFileSync(new URL('./resources/resource-service.ts', import.meta.url), 'utf8');
+    const queryHelperSource = readFileSync(new URL('./db/query-helper.ts', import.meta.url), 'utf8');
     const relationHelper = resourceSource.slice(resourceSource.indexOf('export async function hasActiveServerRelations'));
-    expect(deleteMethod).toContain('beginTransaction()');
+    expect(deleteMethod).toContain('withTransaction(');
+    expect(queryHelperSource).toContain('beginTransaction()');
     expect(deleteMethod).toMatch(/SELECT id, host, port, credential_type, host_key_fingerprint FROM servers WHERE id = \? AND lifecycle_state <> 'deleted' FOR UPDATE/);
     // #1188 P2: guards all active relations (runs_on, connected_to, serves, depends_on) via shared helper.
     expect(deleteMethod).toContain('hasActiveServerRelations(connection, id)');

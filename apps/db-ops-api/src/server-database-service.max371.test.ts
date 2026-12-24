@@ -240,10 +240,12 @@ describe('MAX-371 / MAX-372 server edit target and duplicate response', () => {
     const service = readFileSync(new URL('./server-database-service.ts', import.meta.url), 'utf8');
     const update = service.slice(service.indexOf('async updateServer('), service.indexOf('async deleteServer'));
     const remove = service.slice(service.indexOf('async deleteServer'), service.indexOf('async testConnection'));
+    const queryHelper = readFileSync(new URL('./db/query-helper.ts', import.meta.url), 'utf8');
     expect(update).toContain('serverTargetUnchanged');
     expect(update).toContain('FOR UPDATE');
     expect(update).toContain('updateClientError');
-    expect(update).toContain('connection.destroy()');
+    expect(update).toContain('withTransaction(');
+    expect(queryHelper).toContain('connection.destroy?.()');
     expect(update).not.toContain('typeof pool.getConnection');
     expect(update).not.toContain('.catch(() => undefined)');
     expect(update).not.toContain('error.message');
