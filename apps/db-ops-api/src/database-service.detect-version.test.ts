@@ -29,15 +29,13 @@ describe('detectVersion', () => {
     expect(query).toHaveBeenCalledWith("SELECT current_setting('server_version') AS version");
   });
 
-  it('uses the full Oracle server release for both configuration and health', async () => {
+  it('uses the full Oracle server release for configuration', async () => {
     const execute = vi.fn(async (_sql: string) => ({ rows: [[1]] }));
     setConnection(49, { id: 49, db_type: 'oracle', connected: true, oraclePool: {},
       oracleConnection: { oracleServerVersionString: '19.19.0.0.0', execute } });
 
     await expect(databaseService.detectVersion(49)).resolves.toBe('19.19.0.0.0');
     expect(execute).not.toHaveBeenCalled();
-    await expect(databaseService.checkHealth(49)).resolves.toMatchObject({ db_version: '19.19.0.0.0' });
-    expect(execute).not.toHaveBeenCalledWith('SELECT VERSION FROM V$INSTANCE');
   });
 
   it.each([undefined, '19.19.unverified', '19.19.' + '0'.repeat(64)])('keeps an invalid Oracle release unknown (%s)', async (version) => {
@@ -63,8 +61,6 @@ describe('detectVersion', () => {
       databaseService.addConnection(48, 'unknown', config)])).resolves.toEqual([true, true]);
     await expect(databaseService.detectVersion(47)).resolves.toBe(release);
     await expect(databaseService.detectVersion(48)).resolves.toBeNull();
-    await expect(databaseService.checkHealth(47)).resolves.toMatchObject({ db_version: release });
-    await expect(databaseService.checkHealth(48)).resolves.toMatchObject({ db_version: null });
   });
 
   it('stays unknown without a live connection', async () => {

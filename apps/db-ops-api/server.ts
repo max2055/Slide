@@ -34,7 +34,6 @@ import { createTier2AlertTargetResolver } from './src/monitoring/hertzbeat/tier2
 import { getCachedMonitorDetail } from './src/monitoring/hertzbeat/direct-reader.js';
 import { eventPollIntervalMs } from './src/monitoring/hertzbeat/events-source.js';
 import { deliveryStore } from './src/workflows/delivery-store.js';
-import { registerMaintenanceRoutes } from './src/maintenance-routes.js';
 import { excludeActionJobs } from './src/operations/actions/worker.js';
 import { createOperationsComposition } from './src/operations/composition.js';
 import { investigationBudgetConfiguration } from './src/investigations/session-bridge.js';
@@ -132,7 +131,6 @@ import { analysisDispatchStore } from './src/analysis/analysis-runtime.js';
 import { registerAnalysisDispatchHandler } from './src/analysis/analysis-dispatch-handler.js';
 import { authorizeAnalysisRequest, analysisConfigurationVersion } from './src/analysis/analysis-identity.js';
 import { createAnalysisRecoveryJob, registerAnalysisRecoveryHandler } from './src/analysis/analysis-recovery-schedule.js';
-import { maintenanceWindowService } from './src/maintenance-window-service.js';
 import { aiAnalysisDatabaseService } from './src/ai-analysis-database-service.js';
 import { analysisAccessSql, canReadAnalysis } from './src/analysis/analysis-access.js';
 import { aiAnalysisConfigService } from './src/ai-analysis-config-service.js';
@@ -367,7 +365,6 @@ async function start() {
       { name: 'session-cleanup', stop: () => stopSessionCleanup() },
       { name: 'workflow-job-cleanup', stop: () => stopWorkflowJobCleanup() },
       { name: 'prompt-watch', stop: () => promptManager.stopWatch() },
-      { name: 'maintenance', stop: () => maintenanceWindowService.stopCacheRefresh() },
       { name: 'config-backup', stop: () => configBackupScheduler.stop() },
       { name: 'cron', stop: () => cronManager?.stop() },
       { name: 'agent-engine', stop: () => disposeAgentEngine() },
@@ -4125,8 +4122,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   // Phase 06 新增 API 路由
   // ========================================
 
-  await registerMaintenanceRoutes(fastify, verifyToken);
-
 
 
 
@@ -4260,10 +4255,6 @@ ${focus ? `## 优化重点\n${focus}\n` : ''}
   }, 1_000);
 
   // Legacy logs have no provable owner/expiry; leave them for manual review.
-
-  // 维护窗口缓存刷新 - 每 5 分钟
-  await startup.assertOwned();
-  maintenanceWindowService.startCacheRefresh(5);
 
   // 保留采集时的质量标记；历史修正须先证明公式/批次范围，再由独立迁移处理。
 

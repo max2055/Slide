@@ -898,14 +898,7 @@ class InstanceDatabaseService {
     });
   }
 
-  private directConnectionTestsDisabled = false;
-
-  disableDirectConnectionTests(): void {
-    this.directConnectionTestsDisabled = true;
-  }
-
   private async performConnectionTest(config: DatabaseConnectionTestConfig, instanceId?: number, allowManagedLoopback = false): Promise<{ success: boolean; message: string }> {
-    if (this.directConnectionTestsDisabled) return { success: false, message: '连接验证由监控任务执行，请使用监控试采。' };
     assertCreatableDatabaseType(config.db_type);
     const onDemandDirect = databaseService.isOnDemandMode();
 
@@ -1234,124 +1227,6 @@ class InstanceDatabaseService {
     } catch (error) {
       // Version metadata must not fail the connection it was read from.
       console.warn('记录数据库版本失败:', error);
-    }
-  }
-
-  /**
-   * 更新健康状态
-   */
-  async updateHealthStatus(
-    id: number,
-    healthScore: number,
-    healthStatus: 'healthy' | 'warning' | 'critical' | 'unknown' | 'error',
-    dbVersion?: string | null,
-    dataSizeGB?: number | null,
-  ): Promise<void> {
-    const pool = this.getPool();
-    if (!pool) {
-      return;
-    }
-
-    try {
-      const fields: string[] = ['health_score = ?', 'health_status = ?', 'last_health_check_at = NOW()'];
-      const values: any[] = [healthScore, healthStatus];
-      if (dbVersion !== undefined) { fields.push('db_version = ?'); values.push(dbVersion); }
-      if (dataSizeGB !== undefined) { fields.push('data_size_gb = ?'); values.push(dataSizeGB); }
-      values.push(id);
-      await pool.execute(
-        `UPDATE database_instances SET ${fields.join(', ')} WHERE id = ? AND lifecycle_state = 'available'`,
-        values
-      );
-    } catch (error) {
-      console.error('更新健康状态失败:', error);
-    }
-  }
-
-  /**
-   * 记录健康检查历史
-   */
-  async recordHealthCheck(
-    instanceId: number,
-    healthScore: number,
-    healthStatus: 'healthy' | 'warning' | 'critical' | 'unknown',
-    checks: any[],
-    issues: any[],
-    dimensions?: Record<string, number>
-  ): Promise<void> {
-    const pool = this.getPool();
-    if (!pool) {
-      return;
-    }
-
-    try {
-      await pool.execute(
-        'INSERT INTO health_check_history (instance_id, health_score, status, dimensions, checks, issues) VALUES (?, ?, ?, ?, ?, ?)',
-        [instanceId, healthScore, healthStatus, dimensions ? JSON.stringify(dimensions) : null, JSON.stringify(checks), JSON.stringify(issues)]
-      );
-    } catch (error) {
-      console.error('记录健康检查历史失败:', error);
-    }
-  }
-
-  /**
-   * 获取健康检查历史
-   */
-  async getHealthCheckHistory(instanceId: number, days: number = 7): Promise<any[]> {
-    const pool = this.getPool();
-    if (!pool) {
-      return [];
-    }
-
-    try {
-      const [rows] = await pool.execute(
-        `SELECT health_score, status, created_at
-         FROM health_check_history
-         WHERE instance_id = ? AND created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
-         ORDER BY created_at DESC`,
-        [instanceId, days]
-      ) as any;
-
-      return rows;
-    } catch (error) {
-      console.error('获取健康检查历史失败:', error);
-      return [];
-    }
-  }
-
-  /**
-   * 获取健康检查历史（含 checks JSON）
-   *
-   * 返回 health_score, status, checks, issues, created_at
-   * checks JSON 字符串已解析为对象
-   *
-   * @param instanceId - 实例 ID
-   * @param days - 最近天数（默认 7，最大 90）
-   */
-  async getHealthCheckHistoryWithChecks(instanceId: number, days: number = 7): Promise<any> {
-    const pool = this.getPool();
-    if (!pool) {
-      return [];
-    }
-
-    const safeDays = Math.min(Math.max(1, days), 90);
-
-    try {
-      const [rows] = await pool.execute(
-        `SELECT health_score, status, checks, issues, created_at
-         FROM health_check_history
-         WHERE instance_id = ? AND created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
-         ORDER BY created_at DESC`,
-        [instanceId, safeDays]
-      ) as any;
-
-      return (rows as any[]).map((row: any) => ({
-        ...row,
-        checks: typeof row.checks === 'string' ? JSON.parse(row.checks) : row.checks,
-        issues: row.issues ? (typeof row.issues === 'string' ? JSON.parse(row.issues) : row.issues) : null,
-      }));
-    } catch (error) {
-      console.error('获取健康检查历史（含 checks）失败:', error);
-      return [];
     }
   }
 

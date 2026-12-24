@@ -285,24 +285,6 @@ const ROUTES: TestCase[] = [
     expect: [200, 201, 400, 409],
   },
 
-  // ── Maintenance windows ──
-  { method: "GET", path: "/api/maintenance-windows", name: "Maintenance windows", auth: true },
-  {
-    method: "POST",
-    path: "/api/maintenance-windows",
-    name: "Create maint window",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400],
-  },
-  {
-    method: "GET",
-    path: "/api/maintenance-windows/check/1",
-    name: "Check maint window",
-    auth: true,
-    expect: [200, 404],
-  },
-
   // ── Silence ──
   { method: "GET", path: "/api/silence", name: "List silence rules", auth: true },
   {
@@ -348,7 +330,6 @@ const AUTO_BODIES: Record<string, Record<string, unknown>> = {
   "/api/ai/analysis": { analysis_type: "topsql_analysis", instance_id: 1 },
   "/api/metrics/registry": { name: "smoke_metric", display_name: "Smoke Test Metric", unit: "count", db_types: ["mysql"], aggregation: "avg", interval_seconds: 60 },
   "/api/alerts/escalation/rules": { rule_name: "smoke", from_level: "warning", to_level: "error", wait_minutes: 10 },
-  "/api/maintenance-windows": { instance_id: 1, start_time: new Date().toISOString(), end_time: new Date(Date.now() + 3600000).toISOString(), reason: "smoke test" },
   "/api/silence": { instance_id: 1, rule_name: "smoke silence", duration_minutes: 10 },
   "/api/alerts/events": { instance_id: 1, level: "warning", title: "smoke test event" },
 };

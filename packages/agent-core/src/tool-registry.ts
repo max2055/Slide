@@ -3,9 +3,6 @@
  * TypeScript tool registry implemented for Slide.
  */
 
-import { readdirSync, statSync } from 'node:fs';
-import { extname, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import type {
   JsonSchemaProperty as JSP,
   Tool,
@@ -317,79 +314,4 @@ function castValue(val: unknown, propSchema: JSP): unknown {
   }
 
   return val;
-}
-
-// ── Tool auto-discovery utilities ──
-
-const TOOL_EXTENSIONS = new Set(['.js', '.ts', '.mjs', '.cjs']);
-const SKIP_FILES = new Set(['index.ts', 'index.js', 'types.ts', 'types.js', 'schema.ts', 'schema.js']);
-
-/**
- * Scan a directory for tool files (.js, .ts, .mjs, .cjs).
- * Returns resolved file paths.
- */
-export function scanToolDir(dirPath: string): string[] {
-  const results: string[] = [];
-  try {
-    const entries = readdirSync(dirPath);
-    for (const entry of entries) {
-      const ext = extname(entry);
-      if (!TOOL_EXTENSIONS.has(ext)) continue;
-      if (SKIP_FILES.has(entry)) continue;
-      results.push(resolve(dirPath, entry));
-    }
-  } catch {
-    // Directory doesn't exist or can't be read
-  }
-  return results.sort();
-}
-
-/**
- * Dynamically import tool files from a directory and collect exported Tool objects.
- * Each file is expected to export Tool-compatible objects (either as named exports
- * or as default export). Side-effect register() calls on import are also supported.
- */
-export async function importToolsFromDir(dirPath: string): Promise<Tool[]> {
-  const files = scanToolDir(dirPath);
-  const tools: Tool[] = [];
-  const seen = new Set<string>();
-
-  for (const filePath of files) {
-    try {
-      const fileUrl = pathToFileURL(filePath).href;
-      const mod = await import(fileUrl);
-
-      // Collect Tool exports (named exports and default)
-      for (const [key, value] of Object.entries(mod)) {
-        if (key === 'default') continue;
-        if (isToolLike(value)) {
-          const tool = value as Tool;
-          if (!seen.has(tool.name)) {
-            seen.add(tool.name);
-            tools.push(tool);
-          }
-        }
-      }
-
-      // Check default export
-      const defaultExport = mod['default'];
-      if (defaultExport && isToolLike(defaultExport)) {
-        const tool = defaultExport as Tool;
-        if (!seen.has(tool.name)) {
-          seen.add(tool.name);
-          tools.push(tool);
-        }
-      }
-    } catch {
-      // Silently skip files that fail to import
-    }
-  }
-
-  return tools;
-}
-
-function isToolLike(obj: unknown): boolean {
-  if (!obj || typeof obj !== 'object') return false;
-  const t = obj as Record<string, unknown>;
-  return typeof t['name'] === 'string' && typeof t['execute'] === 'function';
 }

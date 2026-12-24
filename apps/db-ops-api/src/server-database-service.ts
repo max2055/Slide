@@ -299,34 +299,6 @@ class ServerDatabaseService {
   }
 
   /**
-   * Update server status and last_check_at timestamp
-   */
-  async updateServerStatus(
-    id: number,
-    status: 'online' | 'offline' | 'error' | 'unreachable'
-  ): Promise<{ success: boolean; error?: string }> {
-    const pool = this.getPool();
-    if (!pool) {
-      return { success: false, error: '数据库未连接' };
-    }
-
-    try {
-      const [result] = await pool.execute(
-        `UPDATE servers SET status = ?, last_check_at = NOW() WHERE id = ? AND lifecycle_state <> 'deleted'`,
-        [status, id]
-      ) as any;
-
-      if (result.affectedRows === 0) {
-        return { success: false, error: '服务器不存在' };
-      }
-
-      return { success: true };
-    } catch (error: any) {
-      return { success: false, error: error.message };
-    }
-  }
-
-  /**
    * Create a server
    */
   async createServer(data: {

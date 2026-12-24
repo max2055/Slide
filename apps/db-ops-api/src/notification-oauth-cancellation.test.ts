@@ -12,7 +12,6 @@ import { deferred, smtpRecipient } from './workflows/delivery-test-recipients.js
 import { JobRegistry } from './workflows/job-registry.js';
 import { registerNotificationHandlers } from './workflows/notification-handlers.js';
 import { testDeliveryGate } from './workflows/delivery-test-gate.js';
-import * as maintenance from './maintenance-notification.js';
 
 // MAX-592 / #383: real fetch, response streams and Nodemailer sockets. Only the
 // Microsoft destination is redirected to a task-exclusive loopback OAuth server.
@@ -206,7 +205,6 @@ describe('MAX-592 OAuth cancellation through notification delivery', () => {
   it('keeps report.notify cancellation before SMTP retryable through the production handler', async () => {
     const type = 'report.notify';
     mode = 'headers';
-    vi.spyOn(maintenance, 'notificationSuppressionReason').mockResolvedValue(null);
     const controller = new AbortController();
     const gate = testDeliveryGate();
     const finish = vi.spyOn(gate, 'finish');
