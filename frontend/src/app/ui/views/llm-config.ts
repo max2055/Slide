@@ -671,7 +671,11 @@ export class LLMConfigPage extends LitElement {
         <div class="section-body">
           <div class="connection-identity">
             <div class="form-group"><label class="form-label" for="provider-name">标识名 ${!isEdit ? html`<span style="color:var(--danger)">*</span>` : ""}</label><input id="provider-name" class="form-input" .value=${this.form.name} @input=${(e: any) => { this.form.name = e.target.value; }} placeholder="anthropic" ?disabled=${isEdit} style="font-family:var(--font-mono,monospace)" /></div>
-            <div class="form-group"><label class="form-label" for="provider-display">显示名称</label><input id="provider-display" class="form-input" .value=${this.form.display_name} @input=${(e: any) => { this.form.display_name = e.target.value; }} aria-describedby="provider-display-hint" placeholder="Anthropic Claude" /><span id="provider-display-hint" class="muted">最多 100 个字符</span></div>
+            <div class="form-group">
+              <label class="form-label" for="provider-display">显示名称</label>
+              <input id="provider-display" class="form-input" .value=${this.form.display_name} @input=${(e: any) => { this.form.display_name = e.target.value; }} aria-describedby="provider-display-hint" placeholder="Anthropic Claude" />
+              <span id="provider-display-hint" class="muted">最多 100 个字符</span>
+            </div>
             <div class="form-group"><label class="form-label" for="api-format">API 兼容格式</label><select id="api-format" class="form-select" .value=${this.form.api_format} @change=${(e: any) => { this.form.api_format = e.target.value; }}>
               ${!apiFormatSupported ? html`<option .value=${this.form.api_format} selected disabled>${this.form.api_format}（历史配置，不支持）</option>` : ""}
               ${API_FORMATS.map((f) => html`<option value=${f.value} .selected=${f.value === this.form.api_format}>${f.label}</option>`)}
