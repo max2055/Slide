@@ -6,106 +6,52 @@ import { SETTINGS_ITEMS } from '../../settings-navigation.ts';
 import { agentLogoUrl } from '../agents-utils.ts';
 
 describe('UI-02: navigation contract', () => {
-  it('round-trips every visible navigation tab through its route', () => {
-    const visibleTabs = [...TAB_GROUPS.flatMap((group) => group.tabs), ...UTILITY_TABS];
-    for (const tab of visibleTabs) {
-      expect(tabFromPath(pathForTab(tab))).toBe(tab);
+  it('round-trips visible navigation tabs, legacy settings routes, settings children, and base paths', () => {
+    const visibleTabs = [...TAB_GROUPS.flatMap((g) => g.tabs), ...UTILITY_TABS];
+    for (const tab of visibleTabs) expect(tabFromPath(pathForTab(tab))).toBe(tab);
+
+    for (const legacy of ['/system', '/llm-config']) {
+      expect([tabFromPath(legacy), inferBasePathFromPathname(legacy)]).toEqual(['settings', '']);
     }
-  });
-
-  it('resolves legacy setting routes through the settings shell', () => {
-    expect(tabFromPath('/system')).toBe('settings');
-    expect(tabFromPath('/llm-config')).toBe('settings');
-    expect(inferBasePathFromPathname('/system')).toBe('');
-    expect(inferBasePathFromPathname('/llm-config')).toBe('');
-  });
-
-  it('recognizes every stable settings child route with and without a base path', () => {
     for (const item of SETTINGS_ITEMS) {
-      expect(tabFromPath(item.path)).toBe('settings');
-      expect(tabFromPath(`/control${item.path}`, '/control')).toBe('settings');
-      expect(inferBasePathFromPathname(`/control${item.path}`)).toBe('/control');
+      expect([tabFromPath(item.path), tabFromPath(`/control${item.path}`, '/control'), inferBasePathFromPathname(`/control${item.path}`)])
+        .toEqual(['settings', 'settings', '/control']);
     }
+    expect([inferBasePathFromPathname('/sql'), inferBasePathFromPathname('/unknown/path'), inferBasePathFromPathname('/control/dashboard'), inferBasePathFromPathname('/control/index.html')])
+      .toEqual(['', '', '/control', '/control']);
+    expect([agentLogoUrl(''), agentLogoUrl('/control/')]).toEqual(['/favicon.svg', '/control/favicon.svg']);
   });
 
-  it('never treats unknown paths as a basePath prefix while keeping prefixed index.html support', () => {
-    expect(inferBasePathFromPathname('/sql')).toBe('');
-    expect(inferBasePathFromPathname('/unknown/path')).toBe('');
-    expect(inferBasePathFromPathname('/control/dashboard')).toBe('/control');
-    expect(inferBasePathFromPathname('/control/index.html')).toBe('/control');
-  });
-
-  it('uses the specified primary navigation groups and fixed utility entries', () => {
-    expect(TAB_GROUPS.map((group) => [group.label, [...group.tabs]])).toEqual([
+  it('uses specified primary navigation groups, utility entries, and distinct icons', () => {
+    expect(TAB_GROUPS.map((g) => [g.label, [...g.tabs]])).toEqual([
       ['workspace', ['investigations', 'chat']],
       ['resources', ['dashboard', 'network-devices', 'servers', 'instances-db', 'more-monitors']],
       ['operations', ['events', 'sql-console', 'cron-jobs', 'reports', 'operations-knowledge']],
       ['securityGovernance', ['approval', 'audit-center']],
     ]);
     expect(UTILITY_TABS).toEqual(['health-center', 'feedback', 'settings']);
-    expect(pathForTab('health-center')).toBe('/health');
-    expect(tabFromPath('/health')).toBe('health-center');
-    expect(pathForTab('feedback')).toBe('/feedback');
-    expect(tabFromPath('/feedback')).toBe('feedback');
-    expect(TAB_REQUIRED_PERMISSIONS['health-center']).toBe('config:view');
-    expect(TAB_REQUIRED_PERMISSIONS['audit-center']).toBe('audit:view');
-  });
+    expect([pathForTab('health-center'), tabFromPath('/health'), pathForTab('feedback'), tabFromPath('/feedback')]).toEqual(['/health', 'health-center', '/feedback', 'feedback']);
+    expect([TAB_REQUIRED_PERMISSIONS['health-center'], TAB_REQUIRED_PERMISSIONS['audit-center']]).toEqual(['config:view', 'audit:view']);
 
-  it('uses valid, distinct icons for every visible primary and settings entry', () => {
-    const visibleTabs = [...TAB_GROUPS.flatMap((group) => group.tabs), ...UTILITY_TABS];
-    const iconNames = [
-      ...visibleTabs.map((tab) => iconForTab(tab)),
-      ...SETTINGS_ITEMS.map((item) => item.icon),
-    ];
-
-    for (const iconName of iconNames) expect(icons[iconName]).toBeDefined();
+    const visibleTabs = [...TAB_GROUPS.flatMap((g) => g.tabs), ...UTILITY_TABS];
+    const iconNames = [...visibleTabs.map((t) => iconForTab(t)), ...SETTINGS_ITEMS.map((i) => i.icon)];
+    for (const name of iconNames) expect(icons[name]).toBeDefined();
     expect(new Set(iconNames).size).toBe(iconNames.length);
   });
 
-  it('resolves the product logo from the app root and an optional base path', () => {
-    expect(agentLogoUrl('')).toBe('/favicon.svg');
-    expect(agentLogoUrl('/control/')).toBe('/control/favicon.svg');
-  });
+  it('round-trips network-device and more-monitors routes and enforces tab permissions', () => {
+    for (const [tab, route] of [['network-devices', '/network-devices'], ['network-device-detail', '/network-device-detail'], ['more-monitors', '/more-monitors'], ['more-monitor-detail', '/more-monitor-detail']] as const) {
+      expect([pathForTab(tab as any), tabFromPath(route)]).toEqual([route, tab]);
+    }
+    expect([TAB_REQUIRED_PERMISSIONS['network-devices' as any], TAB_REQUIRED_PERMISSIONS.dashboard, TAB_REQUIRED_PERMISSIONS.chat, TAB_REQUIRED_PERMISSIONS['more-monitors']])
+      .toEqual(['network_devices:view', 'view_dashboard', 'chat:view', 'metric:view']);
 
-  it('round-trips network-device inventory and context routes independently', () => {
-    expect(pathForTab('network-devices' as any)).toBe('/network-devices');
-    expect(tabFromPath('/network-devices')).toBe('network-devices');
-    expect(pathForTab('network-device-detail' as any)).toBe('/network-device-detail');
-    expect(tabFromPath('/network-device-detail')).toBe('network-device-detail');
-    expect(TAB_REQUIRED_PERMISSIONS['network-devices' as any]).toBe('network_devices:view');
-  });
+    for (const perm of ['servers:view', 'network_devices:view', 'instance:*', 'servers:*', 'network_devices:*', '*:view']) {
+      expect(hasSlidePermission(new Set([perm]), TAB_REQUIRED_PERMISSIONS.dashboard)).toBe(true);
+    }
+    expect([hasSlidePermission(new Set(['view_dashboard']), TAB_REQUIRED_PERMISSIONS.chat), hasSlidePermission(new Set(['chat:view']), TAB_REQUIRED_PERMISSIONS.chat)]).toEqual([false, true]);
 
-  it('protects the unified dashboard with the dashboard permission', () => {
-    expect(TAB_REQUIRED_PERMISSIONS.dashboard).toBe('view_dashboard');
-    expect(hasSlidePermission(new Set(['servers:view']), TAB_REQUIRED_PERMISSIONS.dashboard)).toBe(true);
-    expect(hasSlidePermission(new Set(['network_devices:view']), TAB_REQUIRED_PERMISSIONS.dashboard)).toBe(true);
-    expect(hasSlidePermission(new Set(['instance:*']), TAB_REQUIRED_PERMISSIONS.dashboard)).toBe(true);
-    expect(hasSlidePermission(new Set(['servers:*']), TAB_REQUIRED_PERMISSIONS.dashboard)).toBe(true);
-    expect(hasSlidePermission(new Set(['network_devices:*']), TAB_REQUIRED_PERMISSIONS.dashboard)).toBe(true);
-    expect(hasSlidePermission(new Set(['*:view']), TAB_REQUIRED_PERMISSIONS.dashboard)).toBe(true);
-  });
-
-  it('requires chat:view permission for the chat tab', () => {
-    expect(TAB_REQUIRED_PERMISSIONS.chat).toBe('chat:view');
-    expect(hasSlidePermission(new Set(['view_dashboard']), TAB_REQUIRED_PERMISSIONS.chat)).toBe(false);
-    expect(hasSlidePermission(new Set(['chat:view']), TAB_REQUIRED_PERMISSIONS.chat)).toBe(true);
-  });
-
-  it('round-trips more-monitors routes and authorizes Tier 2 views with OR permissions', () => {
-    expect(pathForTab('more-monitors')).toBe('/more-monitors');
-    expect(tabFromPath('/more-monitors')).toBe('more-monitors');
-    expect(pathForTab('more-monitor-detail')).toBe('/more-monitor-detail');
-    expect(tabFromPath('/more-monitor-detail')).toBe('more-monitor-detail');
-    expect(TAB_REQUIRED_PERMISSIONS['more-monitors']).toBe('metric:view');
-
-    expect(hasTier2MonitorPermission(new Set(['metric:view']))).toBe(true);
-    expect(hasTier2MonitorPermission(new Set(['config:view']))).toBe(true);
-    expect(hasTier2MonitorPermission(new Set(['admin:*']))).toBe(true);
-    expect(hasTier2MonitorPermission(new Set(['*:view']))).toBe(true);
-    expect(hasTier2MonitorPermission(new Set(['*:*']))).toBe(true);
-    expect(hasTier2MonitorPermission(new Set(['*']))).toBe(true);
-    expect(hasTier2MonitorPermission(new Set(['network_devices:*']))).toBe(false);
-    expect(hasTier2MonitorPermission(new Set(['instance:view']))).toBe(false);
-    expect(hasTier2MonitorPermission(null)).toBe(false);
+    for (const perm of ['metric:view', 'config:view', 'admin:*', '*:view', '*:*', '*']) expect(hasTier2MonitorPermission(new Set([perm]))).toBe(true);
+    for (const denied of [new Set(['network_devices:*']), new Set(['instance:view']), null]) expect(hasTier2MonitorPermission(denied)).toBe(false);
   });
 });

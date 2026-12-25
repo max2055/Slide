@@ -1,17 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setFormatSettings } from '../format-config.js';
+import { cleanupMounted, mountLit, settle } from '../../../testing/test-harness.ts';
 
-const mocks = vi.hoisted(() => ({
-  get: vi.fn(),
-  toast: vi.fn(),
-}));
-
+const mocks = vi.hoisted(() => ({ get: vi.fn(), toast: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ apiClient: { get: mocks.get } }));
 vi.mock('../components/app-toast-container.js', () => ({ showToast: mocks.toast }));
-
 import './system-audit.js';
-
-type Page = HTMLElement & { updateComplete: Promise<unknown> };
 
 describe('system audit page', () => {
   beforeEach(() => {
@@ -19,89 +13,65 @@ describe('system audit page', () => {
       items: [{
         id: 'audit-1', eventType: 'system_operation', level: 'info', userId: '7', username: 'alice',
         action: 'PATCH /api/users/:id', resourceType: 'users', resourceId: '42',
-        details: { method: 'PATCH', statusCode: 204 }, clientIp: '127.0.0.1',
-        result: 'success', timestamp: 1_788_000_000_000,
+        details: { method: 'PATCH', statusCode: 204 }, clientIp: '127.0.0.1', result: 'success', timestamp: 1_788_000_000_000,
       }],
       total: 1,
     });
   });
 
   afterEach(() => {
-    document.body.replaceChildren();
-    localStorage.clear();
-    setFormatSettings({});
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-    vi.clearAllMocks();
+    cleanupMounted(); localStorage.clear(); setFormatSettings({});
+    vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.clearAllMocks();
   });
 
   async function renderPage() {
-    const page = document.createElement('system-audit-page') as Page;
-    document.body.append(page);
-    await new Promise(resolve => setTimeout(resolve, 0));
-    await page.updateComplete;
-    return page;
+    const { el } = await mountLit('system-audit-page');
+    await new Promise((r) => setTimeout(r, 0)); await settle(el as any);
+    return el;
   }
 
   it('loads and renders system audit records', async () => {
     const page = await renderPage();
-
     expect(mocks.get).toHaveBeenCalledWith('/audit/logs', { params: expect.objectContaining({ limit: 50, offset: 0 }) });
-    expect(page.shadowRoot?.textContent).toContain('PATCH /api/users/:id');
-    expect(page.shadowRoot?.textContent).toContain('alice');
-    expect(page.shadowRoot?.textContent).toContain('127.0.0.1');
+    for (const text of ['PATCH /api/users/:id', 'alice', '127.0.0.1']) expect(page.shadowRoot?.textContent).toContain(text);
   });
 
   it('S03 uses display preferences while preserving the recorded audit instant', async () => {
-    const instant = new Date(1_788_000_000_000);
+    const instant = new Date(1_788_000_000_000), storageKey = 'slide.control.settings.v1:default';
     vi.spyOn(Date, 'now').mockReturnValue(instant.getTime() + 60 * 60_000);
-    const storageKey = 'slide.control.settings.v1:default';
     vi.stubGlobal('localStorage', window.localStorage);
     localStorage.setItem(storageKey, JSON.stringify({ defaultPageSize: 10 }));
     setFormatSettings({ locale: 'zh-CN', dateFormat: 'relative', timezone: 'Asia/Tokyo' });
     const page = await renderPage();
-    const displayedTime = () => page.shadowRoot!.querySelector('tbody td time');
+    const timeEl = () => page.shadowRoot!.querySelector('tbody td time');
 
     expect(mocks.get).toHaveBeenLastCalledWith('/audit/logs', { params: expect.objectContaining({ limit: 10, offset: 0 }) });
-    expect(displayedTime()?.textContent).toBe('1小时前');
-    expect(displayedTime()?.getAttribute('datetime')).toBe(instant.toISOString());
-    expect(displayedTime()?.getAttribute('title')).toBe(instant.toISOString());
+    expect([timeEl()?.textContent, timeEl()?.getAttribute('datetime'), timeEl()?.getAttribute('title')]).toEqual(['1小时前', instant.toISOString(), instant.toISOString()]);
 
     setFormatSettings({ locale: 'zh-CN', dateFormat: 'absolute', timezone: 'Asia/Tokyo' });
     window.dispatchEvent(new Event('slide-settings-applied'));
-    await page.updateComplete;
-    expect(displayedTime()?.textContent).toBe(instant.toLocaleString('zh-CN', { timeZone: 'Asia/Tokyo' }));
+    await settle(page as any);
+    expect(timeEl()?.textContent).toBe(instant.toLocaleString('zh-CN', { timeZone: 'Asia/Tokyo' }));
     expect(mocks.get).toHaveBeenCalledTimes(1);
 
     localStorage.setItem(storageKey, JSON.stringify({ defaultPageSize: 20 }));
     window.dispatchEvent(new Event('slide-settings-applied'));
-    await page.updateComplete;
+    await settle(page as any);
     expect(mocks.get).toHaveBeenLastCalledWith('/audit/logs', { params: expect.objectContaining({ limit: 20, offset: 0 }) });
   });
 
   it('submits keyword, operation type, and time filters', async () => {
-    const page = await renderPage();
-    const root = page.shadowRoot!;
-    const keyword = root.querySelector<HTMLInputElement>('input[type="search"]')!;
-    const eventType = root.querySelector<HTMLSelectElement>('select')!;
+    const page = await renderPage(), root = page.shadowRoot!;
+    const set = (el: HTMLInputElement | HTMLSelectElement, val: string, evt = 'input') => { el.value = val; el.dispatchEvent(new Event(evt)); };
     const dates = root.querySelectorAll<HTMLInputElement>('input[type="datetime-local"]');
-
-    keyword.value = 'alice';
-    keyword.dispatchEvent(new Event('input'));
-    eventType.value = 'system_operation';
-    eventType.dispatchEvent(new Event('change'));
-    dates[0].value = '2026-09-01T08:00';
-    dates[0].dispatchEvent(new Event('input'));
-    dates[1].value = '2026-09-04T18:00';
-    dates[1].dispatchEvent(new Event('input'));
+    set(root.querySelector<HTMLInputElement>('input[type="search"]')!, 'alice');
+    set(root.querySelector<HTMLSelectElement>('select')!, 'system_operation', 'change');
+    set(dates[0], '2026-09-01T08:00'); set(dates[1], '2026-09-04T18:00');
     root.querySelector<HTMLButtonElement>('.btn-primary')!.click();
-    await new Promise(resolve => setTimeout(resolve, 0));
-
+    await new Promise((r) => setTimeout(r, 0));
     expect(mocks.get).toHaveBeenLastCalledWith('/audit/logs', { params: expect.objectContaining({
-      keyword: 'alice',
-      eventType: 'system_operation',
-      startTime: new Date('2026-09-01T08:00').toISOString(),
-      endTime: new Date('2026-09-04T18:00').toISOString(),
+      keyword: 'alice', eventType: 'system_operation',
+      startTime: new Date('2026-09-01T08:00').toISOString(), endTime: new Date('2026-09-04T18:00').toISOString(),
     }) });
   });
 });
