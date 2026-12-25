@@ -1355,6 +1355,7 @@ async function start() {
     },
   });
 
+  // 获取最新一次健康检查
   fastify.get('/api/database/instances/:id/health-checks', {
     preHandler: [verifyToken, requirePermission('instance:view'), requireInstanceAccess('read-only'), instanceHistoryContext],
     handler: async (request, reply) => {
