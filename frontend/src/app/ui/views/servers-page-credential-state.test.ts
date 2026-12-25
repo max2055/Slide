@@ -1,228 +1,91 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { jsonResponse } from "../../../testing/test-harness.ts";
 
 const { authFetch, showToast } = vi.hoisted(() => ({ authFetch: vi.fn(), showToast: vi.fn() }));
 vi.mock("../../../api/index.js", () => ({ authFetch }));
 vi.mock("../components/app-toast-container.js", () => ({ showToast }));
-
 import "./servers-page.js";
 
-function makeServer(overrides: Record<string, unknown> = {}) {
-  return {
-    id: 7,
-    host: "192.0.2.80",
-    port: 22,
-    label: "prod-app-01",
-    os_type: "rhel",
-    credential_type: "password" as "password" | "key",
-    status: "online",
-    last_check_at: null,
-    collection_enabled: true,
-    created_at: "2026-12-10T00:00:00Z",
-    updated_at: "2026-12-10T00:00:00Z",
-    host_key_fingerprint: "",
-    hasCredential: true,
-    credentialUsable: true,
-    ...overrides,
-  };
-}
+const makeServer = (overrides: Record<string, unknown> = {}) => ({
+  id: 7, host: "192.0.2.80", port: 22, label: "prod-app-01", os_type: "rhel",
+  credential_type: "password" as "password" | "key", status: "online", last_check_at: null,
+  collection_enabled: true, created_at: "2026-12-10T00:00:00Z", updated_at: "2026-12-10T00:00:00Z",
+  host_key_fingerprint: "", hasCredential: true, credentialUsable: true, ...overrides,
+});
+const credCtrl = (el: HTMLElement) => el.shadowRoot!.querySelector<HTMLInputElement | HTMLTextAreaElement>('[name="credential_value"]')!;
+const credField = (el: HTMLElement) => credCtrl(el).closest("app-form-field") as HTMLElement & { label: string; hint: string; required: boolean };
+const putBodies = () => authFetch.mock.calls.filter(c => c[1]?.method === "PUT").map(c => JSON.parse(String(c[1].body)) as Record<string, unknown>);
 
-function credentialControl(element: HTMLElement): HTMLInputElement | HTMLTextAreaElement {
-  const control = element.shadowRoot!.querySelector<HTMLInputElement | HTMLTextAreaElement>('[name="credential_value"]');
-  if (!control) throw new Error("SSH 凭据输入控件不存在");
-  return control;
-}
-
-function credentialField(element: HTMLElement): HTMLElement & { label: string; hint: string; required: boolean } {
-  const field = credentialControl(element).closest("app-form-field") as any;
-  if (!field) throw new Error("SSH 凭据 app-form-field 不存在");
-  return field;
-}
-
-function putBodies(): Array<Record<string, unknown>> {
-  return authFetch.mock.calls
-    .filter((call) => call[1]?.method === "PUT")
-    .map((call) => JSON.parse(String(call[1].body)) as Record<string, unknown>);
-}
-
-async function mountPage(
-  list: Array<ReturnType<typeof makeServer>>,
-  detailById: Record<number, Record<string, unknown>> = {},
-) {
+async function mountPage(list: Array<ReturnType<typeof makeServer>>, detailById: Record<number, Record<string, unknown>> = {}) {
   authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
-    if (init?.method === "PUT") return { ok: true, status: 200, json: async () => ({ message: "更新成功" }) };
-    if (url === "/api/servers") return { ok: true, status: 200, json: async () => list };
-    const match = /^\/api\/servers\/(\d+)$/.exec(String(url));
-    if (match) {
-      const id = Number(match[1]);
-      return { ok: true, status: 200, json: async () => detailById[id] ?? { credential_username: "ops" } };
-    }
-    return { ok: true, status: 200, json: async () => ({}) };
+    if (init?.method === "PUT") return jsonResponse({ message: "更新成功" });
+    if (url === "/api/servers") return jsonResponse(list);
+    const m = /^\/api\/servers\/(\d+)$/.exec(String(url));
+    return jsonResponse(m ? detailById[Number(m[1])] ?? { credential_username: "ops" } : {});
   });
-  const element = document.createElement("servers-page") as any;
-  document.body.append(element);
-  await element.updateComplete;
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  await element.updateComplete;
-  return element;
+  const el = document.createElement("servers-page") as any;
+  document.body.append(el); await el.updateComplete; await new Promise(r => setTimeout(r, 0)); await el.updateComplete;
+  return el;
 }
 
 describe("servers-page edit credential state (#1256)", () => {
-  beforeEach(() => {
-    authFetch.mockReset();
-    showToast.mockReset();
-    localStorage.setItem("permissions", JSON.stringify(["servers:view", "servers:manage"]));
-  });
+  beforeEach(() => { authFetch.mockReset(); showToast.mockReset(); localStorage.setItem("permissions", JSON.stringify(["servers:view", "servers:manage"])); });
+  afterEach(() => { document.body.replaceChildren(); localStorage.clear(); });
 
-  afterEach(() => {
-    document.body.replaceChildren();
-    localStorage.clear();
-  });
+  it("handles saved password preserve/overwrite and key <-> password auth switching", async () => {
+    const rPwd = makeServer({ id: 101 });
+    const rKey = makeServer({ id: 102, credential_type: "key", host_key_fingerprint: `SHA256:${"A".repeat(43)}`, ssh_trust_mode: "pinned" });
+    const el = await mountPage([rPwd, rKey], { 101: { ...rPwd, credential_username: "ops" }, 102: { ...rKey, credential_username: "deploy" } });
 
-  it("shows saved password state, omits blank credential on save, and submits replacement password", async () => {
-    const row = makeServer({ id: 101, credential_type: "password", hasCredential: true, credentialUsable: true });
-    const element = await mountPage([row], {
-      101: { ...row, credential_username: "ops", hasCredential: true, credentialUsable: true },
-    });
+    await el._openEditDialog(rPwd); await el.updateComplete;
+    expect([credCtrl(el).tagName, credCtrl(el).value, credField(el).label, credCtrl(el).placeholder, el.shadowRoot!.querySelector("[data-credential-state]")])
+      .toEqual(["INPUT", "", "SSH 密码（已保存，留空沿用）", "已保存凭据，留空沿用", null]);
+    expect(credField(el).hint).toContain("当前已保存SSH 密码，留空将沿用原凭据");
 
-    await element._openEditDialog(row);
-    await element.updateComplete;
-
-    const field = credentialField(element);
-    const control = credentialControl(element);
-    expect(control.tagName).toBe("INPUT");
-    expect(control.value).toBe("");
-    expect(field.label).toBe("SSH 密码（已保存，留空沿用）");
-    expect(control.placeholder).toBe("已保存凭据，留空沿用");
-    expect(field.hint).toContain("当前已保存SSH 密码，留空将沿用原凭据");
-    expect(element.shadowRoot!.querySelector("[data-credential-state]")).toBeNull();
-
-    // Blank submit preserves saved credential
-    element._updateForm("label", "renamed-server");
-    await element._handleSubmit();
+    el._updateForm("label", "renamed-server"); await el._handleSubmit();
     expect(putBodies()[0]).toMatchObject({ label: "renamed-server" });
     expect(putBodies()[0]).not.toHaveProperty("credential_value");
     expect(putBodies()[0]).not.toHaveProperty("credential_username");
 
-    // Non-empty password overwrites saved credential
-    const nextSecret = ["next", "ssh", "secret"].join("-");
-    await element._openEditDialog(row);
-    await element.updateComplete;
-    element._updateForm("credential_value", nextSecret);
-    await element._handleSubmit();
-    expect(putBodies()[1]).toMatchObject({ credential_username: "ops", credential_value: nextSecret });
-  });
+    const nextVal = ["next", "ssh", "val"].join("-");
+    await el._openEditDialog(rPwd); await el.updateComplete;
+    el._updateForm("credential_value", nextVal); await el._handleSubmit();
+    expect(putBodies()[1]).toMatchObject({ credential_username: "ops", credential_value: nextVal });
 
-  it("shows saved private key state and updates guidance cleanly when switching auth modes", async () => {
-    const row = makeServer({
-      id: 102,
-      credential_type: "key",
-      host_key_fingerprint: `SHA256:${"A".repeat(43)}`,
-      ssh_trust_mode: "pinned",
-      hasCredential: true,
-      credentialUsable: true,
-    });
-    const element = await mountPage([row], {
-      102: { ...row, credential_username: "deploy", hasCredential: true, credentialUsable: true },
-    });
-
-    await element._openEditDialog(row);
-    await element.updateComplete;
-
-    expect(credentialControl(element).tagName).toBe("TEXTAREA");
-    expect(credentialField(element).label).toBe("SSH 私钥（已保存，留空沿用）");
-    expect(credentialControl(element).placeholder).toBe("已保存私钥，留空沿用");
-    expect(element.shadowRoot!.querySelector("[data-credential-state]")).toBeNull();
-
-    // Switch key -> password during edit: must NOT mislead with "留空沿用"
-    const selector = element.shadowRoot!.querySelector("app-ssh-auth-selector")!;
-    selector.dispatchEvent(new CustomEvent("ssh-auth-change", { detail: { value: "password" } }));
-    await element.updateComplete;
-
-    expect(credentialControl(element).tagName).toBe("INPUT");
-    expect(credentialField(element).label).toBe("SSH 密码（需重新录入）");
-    expect(credentialControl(element).placeholder).toBe("已切换为密码认证，请输入新的 SSH 密码");
-    expect(credentialField(element).required).toBe(true);
-    const switchedNote = element.shadowRoot!.querySelector('[data-credential-state="switched"]');
-    expect(switchedNote?.textContent).toContain("已切换 SSH 认证方式，不能沿用原凭据");
-
-    // Switching back to key restores saved-key guidance
-    selector.dispatchEvent(new CustomEvent("ssh-auth-change", { detail: { value: "key" } }));
-    await element.updateComplete;
-    expect(credentialField(element).label).toBe("SSH 私钥（已保存，留空沿用）");
-    expect(credentialControl(element).placeholder).toBe("已保存私钥，留空沿用");
-    expect(element.shadowRoot!.querySelector("[data-credential-state]")).toBeNull();
-
-    // Blank submit keeps saved SSH key untouched
-    element._updateForm("label", "key-server-metadata");
-    await element._handleSubmit();
+    // Saved private key + switch key -> password -> key
+    authFetch.mockClear();
+    await el._openEditDialog(rKey); await el.updateComplete;
+    expect([credCtrl(el).tagName, credField(el).label, credCtrl(el).placeholder, el.shadowRoot!.querySelector("[data-credential-state]")]).toEqual(["TEXTAREA", "SSH 私钥（已保存，留空沿用）", "已保存私钥，留空沿用", null]);
+    const sel = el.shadowRoot!.querySelector("app-ssh-auth-selector")!;
+    sel.dispatchEvent(new CustomEvent("ssh-auth-change", { detail: { value: "password" } })); await el.updateComplete;
+    expect([credCtrl(el).tagName, credField(el).label, credCtrl(el).placeholder, credField(el).required]).toEqual(["INPUT", "SSH 密码（需重新录入）", "已切换为密码认证，请输入新的 SSH 密码", true]);
+    expect(el.shadowRoot!.querySelector('[data-credential-state="switched"]')?.textContent).toContain("已切换 SSH 认证方式，不能沿用原凭据");
+    sel.dispatchEvent(new CustomEvent("ssh-auth-change", { detail: { value: "key" } })); await el.updateComplete;
+    expect([credField(el).label, credCtrl(el).placeholder, el.shadowRoot!.querySelector("[data-credential-state]")]).toEqual(["SSH 私钥（已保存，留空沿用）", "已保存私钥，留空沿用", null]);
+    el._updateForm("label", "key-server-metadata"); await el._handleSubmit();
     expect(putBodies()[0]).toMatchObject({ label: "key-server-metadata" });
     expect(putBodies()[0]).not.toHaveProperty("credential_value");
   });
 
-  it("shows unsaved credential warning for adopted server without credentials and preserves bound host/port omission", async () => {
-    const adoptedRow = makeServer({
-      id: 103,
-      credential_type: "password",
-      hasCredential: false,
-      credentialUsable: false,
-      hertzbeat: {
-        monitorId: 501,
-        app: "linux",
-        syncStatus: "synced",
-        ownership: "adopted",
-        collectionInterval: 60,
-        monitorHost: null,
-        monitorPort: null,
-        lastError: null,
-      },
-    });
-    const element = await mountPage([adoptedRow], {
-      103: { ...adoptedRow, credential_username: "", hasCredential: false, credentialUsable: false },
-    });
+  it("shows unsaved warning for adopted servers (preserving locked host/port) and rotation warning for unusable credentials", async () => {
+    const adopted = makeServer({ id: 103, hasCredential: false, credentialUsable: false, hertzbeat: { monitorId: 501, app: "linux", syncStatus: "synced", ownership: "adopted", collectionInterval: 60, monitorHost: null, monitorPort: null, lastError: null } });
+    const unusable = makeServer({ id: 104, hasCredential: true, credentialUsable: false });
+    const el = await mountPage([adopted, unusable], { 103: { ...adopted, credential_username: "" }, 104: { ...unusable, credential_username: "" } });
 
-    await element._openEditDialog(adoptedRow);
-    await element.updateComplete;
-
-    expect(credentialField(element).label).toBe("SSH 密码（尚未保存）");
-    expect(credentialControl(element).placeholder).toBe("尚未保存凭据，请补录");
-    expect(credentialControl(element).value).toBe("");
-    const unsavedNote = element.shadowRoot!.querySelector('[data-credential-state="unsaved"]');
-    expect(unsavedNote?.textContent).toContain("尚未保存凭据，请补录");
-    expect(unsavedNote?.textContent).toContain("留空将保持为空");
-
-    // Blank metadata submit works for adopted server and omits locked host/port & blank credential
-    element._updateForm("label", "adopted-linux-renamed");
-    await element._handleSubmit();
+    await el._openEditDialog(adopted); await el.updateComplete;
+    expect([credField(el).label, credCtrl(el).placeholder, credCtrl(el).value]).toEqual(["SSH 密码（尚未保存）", "尚未保存凭据，请补录", ""]);
+    expect(el.shadowRoot!.querySelector('[data-credential-state="unsaved"]')?.textContent).toMatch(/尚未保存凭据，请补录.*留空将保持为空/s);
+    el._updateForm("label", "adopted-linux-renamed"); await el._handleSubmit();
     expect(putBodies()[0]).toMatchObject({ label: "adopted-linux-renamed" });
-    expect(putBodies()[0]).not.toHaveProperty("host");
-    expect(putBodies()[0]).not.toHaveProperty("port");
-    expect(putBodies()[0]).not.toHaveProperty("credential_value");
-    expect(putBodies()[0]).not.toHaveProperty("credential_username");
-  });
+    for (const k of ["host", "port", "credential_value", "credential_username"]) expect(putBodies()[0]).not.toHaveProperty(k);
 
-  it("shows rotation-required warning when backend detail reports hasCredential=true and credentialUsable=false", async () => {
-    const row = makeServer({ id: 104, credential_type: "password", hasCredential: true, credentialUsable: false });
-    const element = await mountPage([row], {
-      104: { ...row, credential_username: "", hasCredential: true, credentialUsable: false },
-    });
-
-    await element._openEditDialog(row);
-    await element.updateComplete;
-
-    expect(credentialField(element).label).toBe("SSH 密码（已存凭据不可用）");
-    expect(credentialControl(element).placeholder).toBe("已存凭据不可解密/待轮换，请重新输入并保存");
-    expect(credentialControl(element).value).toBe("");
-    const unusableNote = element.shadowRoot!.querySelector('[data-credential-state="unusable"]');
-    expect(unusableNote?.textContent).toContain("不可解密/待轮换");
-
-    // Entering replacement username and password saves cleanly
-    const replacementSecret = ["recovered", "ssh", "secret"].join("-");
-    element._updateForm("credential_username", "ops");
-    element._updateForm("credential_value", replacementSecret);
-    await element._handleSubmit();
-    expect(putBodies()[0]).toMatchObject({
-      credential_username: "ops",
-      credential_value: replacementSecret,
-    });
+    authFetch.mockClear();
+    await el._openEditDialog(unusable); await el.updateComplete;
+    expect([credField(el).label, credCtrl(el).placeholder, credCtrl(el).value]).toEqual(["SSH 密码（已存凭据不可用）", "已存凭据不可解密/待轮换，请重新输入并保存", ""]);
+    expect(el.shadowRoot!.querySelector('[data-credential-state="unusable"]')?.textContent).toContain("不可解密/待轮换");
+    const recoveredVal = ["recovered", "ssh", "val"].join("-");
+    el._updateForm("credential_username", "ops"); el._updateForm("credential_value", recoveredVal);
+    await el._handleSubmit();
+    expect(putBodies()[0]).toMatchObject({ credential_username: "ops", credential_value: recoveredVal });
   });
 });
