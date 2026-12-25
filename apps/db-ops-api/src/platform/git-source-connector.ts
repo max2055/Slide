@@ -11,17 +11,24 @@ import { assertSourceContent, assertSourcePath, MAX_FILE_BYTES, MAX_FILES, MAX_S
 const run = promisify(execFile);
 export interface GitSourceConfig {
   provider: 'github' | 'gitlab'; baseUrl: string; repositoryPath: string; gitUsername?: string; ref?: string;
-  allowedPaths: string[]; token: string; tokenExpiresAt: string;
-  httpProxy?: string; httpsProxy?: string; allProxy?: string;
+  allowedPaths: string[]; token: string; tokenExpiresAt: string; httpProxy?: string; httpsProxy?: string; allProxy?: string;
 }
+
+const ERROR_PATTERNS: Array<[RegExp, string]> = [
+  [/returned error: 429|too many requests|rate limit(?: exceeded)?|secondary rate limit/i, 'SOURCE_UPSTREAM_RATE_LIMITED'],
+  [/read access.*(?:not granted|denied)|not allowed to (?:download|read)|insufficient (?:permission|scope)|permission to .* denied/i, 'SOURCE_UPSTREAM_PERMISSION_DENIED'],
+  [/authentication failed|invalid credentials|HTTP Basic: Access denied|bad credentials|returned error: 401|could not read Username/i, 'SOURCE_CREDENTIAL_INVALID'],
+  [/returned error: 403/i, 'SOURCE_UPSTREAM_FORBIDDEN'],
+  [/repository.*(?:not found|does not exist)|project.*(?:not found|could not be found)|returned error: 404/i, 'SOURCE_REPOSITORY_NOT_FOUND'],
+  [/pathspec|not our ref|couldn.t find remote ref|unadvertised object|reference is not a tree|bad object/i, 'SOURCE_REF_NOT_FOUND'],
+];
 
 export class GitSourceConnector {
   constructor(private readonly allowedOrigins: readonly string[], private readonly scratchRoot = tmpdir()) {}
   async fetchFiles(config: GitSourceConfig) {
     const origin = sourceOrigin(config.baseUrl, this.allowedOrigins);
     assertRepositoryPath(config.repositoryPath, config.provider);
-    const ref = sourceRef(config.ref);
-    const expiry = Date.parse(config.tokenExpiresAt);
+    const ref = sourceRef(config.ref), expiry = Date.parse(config.tokenExpiresAt);
     if (!config.token || !Number.isFinite(expiry) || expiry <= Date.now()) throw new Error('SOURCE_CREDENTIAL_EXPIRED');
     const username = config.provider === 'github' ? 'x-access-token' : config.gitUsername || 'oauth2';
     if (!/^[A-Za-z0-9_.@+-]+$/.test(username)) throw new Error('SOURCE_CONFIG_INVALID');
@@ -30,76 +37,61 @@ export class GitSourceConnector {
     await mkdir(this.scratchRoot, { recursive: true, mode: 0o700 });
     const dir = await mkdtemp(join(this.scratchRoot, '.slide-git-source-'));
     const env: NodeJS.ProcessEnv = { ...process.env };
-    for (const key of Object.keys(env)) {
-      if (/^(?:https?|all|no)_proxy$/i.test(key) || /^GIT_/i.test(key)) delete env[key];
-    }
+    for (const key of Object.keys(env)) if (/^(?:https?|all|no)_proxy$/i.test(key) || /^GIT_/i.test(key)) delete env[key];
     for (const [key, value] of [['HTTP_PROXY', config.httpProxy], ['HTTPS_PROXY', config.httpsProxy], ['ALL_PROXY', config.allProxy]] as const) {
       if (value) { env[key] = value; env[key.toLowerCase()] = value; }
     }
-    // Ignore ambient URL rewrites, proxy settings, credential helpers and templates.
-    env.GIT_CONFIG_NOSYSTEM = '1'; env.GIT_CONFIG_GLOBAL = '/dev/null'; env.GIT_TERMINAL_PROMPT = '0';
-    env.GIT_ALLOW_PROTOCOL = 'http:https';
+    Object.assign(env, {
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'http:https',
+      GIT_CONFIG_COUNT: '3',
+      GIT_CONFIG_KEY_0: `http.${origin.origin}/.extraHeader`,
+      GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`${username}:${config.token}`).toString('base64')}`,
+      GIT_CONFIG_KEY_1: 'credential.helper', GIT_CONFIG_VALUE_1: '',
+      GIT_CONFIG_KEY_2: 'http.proxy', GIT_CONFIG_VALUE_2: (origin.protocol === 'https:' ? config.httpsProxy : config.httpProxy) || config.allProxy || '',
+    });
     const proxyArgs = ['-c', 'http.followRedirects=false', '-c', 'core.hooksPath=/dev/null', '-c', 'init.templateDir='];
-    // Command-scoped environment keeps the token out of argv and repository config.
-    env.GIT_CONFIG_COUNT = '3';
-    env.GIT_CONFIG_KEY_0 = 'http.' + origin.origin + '/.extraHeader';
-    env.GIT_CONFIG_VALUE_0 = 'Authorization: Basic ' + Buffer.from(username + ':' + config.token).toString('base64');
-    env.GIT_CONFIG_KEY_1 = 'credential.helper'; env.GIT_CONFIG_VALUE_1 = '';
-    env.GIT_CONFIG_KEY_2 = 'http.proxy';
-    env.GIT_CONFIG_VALUE_2 = (origin.protocol === 'https:' ? config.httpsProxy : config.httpProxy) || config.allProxy || '';
     const git = async (args: string[]) => (await run('git', [...proxyArgs, ...args], { cwd: dir, env, encoding: 'utf8', timeout: remaining(), maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
     let stage = 'fetch'; const startedAt = Date.now(); let stageStartedAt = startedAt;
-    const reportStage = () => {
-      const now = Date.now();
-      console.info('[source-sync:git]', { stage, elapsedMs: now - startedAt, stageMs: now - stageStartedAt });
-      stageStartedAt = now;
-    };
+    const reportStage = () => { const now = Date.now(); console.info('[source-sync:git]', { stage, elapsedMs: now - startedAt, stageMs: now - stageStartedAt }); stageStartedAt = now; };
     try {
       await git(['init']);
-      await git(['remote', 'add', 'origin', origin.origin + '/' + config.repositoryPath + '.git']);
-      // Fetch an advertised ref by default; arbitrary SHA fetching is opt-in via ref.
+      await git(['remote', 'add', 'origin', `${origin.origin}/${config.repositoryPath}.git`]);
       await git(['fetch', '--depth=1', '--no-tags', 'origin', ref]);
       reportStage(); stage = 'commit';
       const commitSha = await git(['rev-parse', 'FETCH_HEAD^{commit}']);
       if (!/^[a-f0-9]{40}$/.test(commitSha) || (/^[a-f0-9]{40}$/.test(ref) && ref !== commitSha)) throw new Error('SOURCE_COMMIT_MISMATCH');
-      reportStage();
-      stage = 'checkout';
+      reportStage(); stage = 'checkout';
       await git(['checkout', '--detach', commitSha]);
       if (await git(['rev-parse', 'HEAD']) !== commitSha) throw new Error('SOURCE_COMMIT_MISMATCH');
-      reportStage();
-      stage = 'scan';
-      const files: SourceFile[] = []; const skippedFiles: SkippedSourceFile[] = [];
-      let total = 0; let entries = 0;
+      reportStage(); stage = 'scan';
+      const files: SourceFile[] = [], skippedFiles: SkippedSourceFile[] = [];
+      let total = 0, entries = 0;
       const walk = async (base: string): Promise<void> => {
         for (const name of (await readdir(base)).sort()) {
           remaining(); if (name === '.git') continue;
-          const full = join(base, name); const path = relative(dir, full).replaceAll('\\', '/');
-          const selected = !config.allowedPaths.length || config.allowedPaths.some(prefix => path.startsWith(prefix));
-          const parent = config.allowedPaths.some(prefix => prefix.startsWith(path + '/'));
-          if (!selected && !parent) continue;
+          const full = join(base, name), relPath = relative(dir, full).replaceAll('\\', '/');
+          const selected = !config.allowedPaths.length || config.allowedPaths.some(prefix => relPath.startsWith(prefix));
+          if (!selected && !config.allowedPaths.some(prefix => prefix.startsWith(`${relPath}/`))) continue;
           if (++entries > MAX_FILES) throw new Error('SOURCE_FILE_COUNT_INVALID');
           const stat = await lstat(full);
-          if (stat.isSymbolicLink()) { skippedFiles.push({ path, reason: 'SOURCE_SYMLINK_SKIPPED' }); continue; }
+          if (stat.isSymbolicLink()) { skippedFiles.push({ path: relPath, reason: 'SOURCE_SYMLINK_SKIPPED' }); continue; }
           if (stat.isDirectory()) {
-            if (name.startsWith('.') || /^(node_modules|dist|coverage|secrets)$/i.test(name)) {
-              skippedFiles.push({ path, reason: 'SOURCE_PATH_INVALID' }); continue;
-            }
+            if (name.startsWith('.') || /^(node_modules|dist|coverage|secrets)$/i.test(name)) { skippedFiles.push({ path: relPath, reason: 'SOURCE_PATH_INVALID' }); continue; }
             await walk(full); continue;
           }
           if (!selected) continue;
           let content: string;
           try {
-            assertSourcePath(path);
+            assertSourcePath(relPath);
             if (!stat.isFile() || stat.size > MAX_FILE_BYTES) throw new Error('SOURCE_FILE_TOO_LARGE');
-            content = await readFile(full, 'utf8'); assertSourceContent(content, path);
+            content = await readFile(full, 'utf8'); assertSourceContent(content, relPath);
           } catch (error) {
             const reason = error instanceof Error ? error.message : '';
             if (!['SOURCE_PATH_INVALID', 'SOURCE_FILE_TOO_LARGE', 'SOURCE_BINARY_FILE'].includes(reason)) throw error;
-            skippedFiles.push({ path, reason }); continue;
+            skippedFiles.push({ path: relPath, reason }); continue;
           }
-          total += Buffer.byteLength(content);
-          if (total > MAX_SNAPSHOT_BYTES) throw new Error('SOURCE_SNAPSHOT_TOO_LARGE');
-          files.push({ path, content });
+          if ((total += Buffer.byteLength(content)) > MAX_SNAPSHOT_BYTES) throw new Error('SOURCE_SNAPSHOT_TOO_LARGE');
+          files.push({ path: relPath, content });
         }
       };
       await walk(dir);
@@ -107,25 +99,14 @@ export class GitSourceConnector {
       reportStage();
       return { commitSha, ref, files, skippedFiles };
     } catch (error) {
-      const message = error instanceof Error ? error.message : '';
-      const stderr = typeof error === 'object' && error && 'stderr' in error ? String((error as { stderr?: unknown }).stderr ?? '') : '';
-      const diagnostic = message + ' ' + stderr;
+      const diagnostic = `${error instanceof Error ? error.message : ''} ${typeof error === 'object' && error && 'stderr' in error ? String((error as { stderr?: unknown }).stderr ?? '') : ''}`;
+      const matched = ERROR_PATTERNS.find(([re]) => re.test(diagnostic))?.[1];
       const code = safeSourceErrorCode(error, '') ? safeSourceErrorCode(error)
-        : /returned error: 429|too many requests|rate limit(?: exceeded)?|secondary rate limit/i.test(diagnostic) ? 'SOURCE_UPSTREAM_RATE_LIMITED'
-        : /read access.*(?:not granted|denied)|not allowed to (?:download|read)|insufficient (?:permission|scope)|permission to .* denied/i.test(diagnostic) ? 'SOURCE_UPSTREAM_PERMISSION_DENIED'
-        : /authentication failed|invalid credentials|HTTP Basic: Access denied|bad credentials|returned error: 401|could not read Username/i.test(diagnostic) ? 'SOURCE_CREDENTIAL_INVALID'
-        : /returned error: 403/i.test(diagnostic) ? 'SOURCE_UPSTREAM_FORBIDDEN'
-        : /repository.*(?:not found|does not exist)|project.*(?:not found|could not be found)|returned error: 404/i.test(diagnostic) ? 'SOURCE_REPOSITORY_NOT_FOUND'
-        : /pathspec|not our ref|couldn.t find remote ref|unadvertised object|reference is not a tree|bad object/i.test(diagnostic) ? 'SOURCE_REF_NOT_FOUND'
-        : Date.now() >= deadline ? 'SOURCE_SYNC_DEADLINE'
-        : /timed out|timeout|ETIMEDOUT|Could not resolve|Failed to connect|unable to access|Proxy CONNECT|SSL certificate|redirect|returned error: 30[1278]/i.test(diagnostic) ? 'SOURCE_UPSTREAM_UNAVAILABLE'
-        : /EACCES|ENOSPC|EROFS|EIO/.test(diagnostic) ? 'SOURCE_STORAGE_UNAVAILABLE'
-        : 'SOURCE_SYNC_FAILED';
+        : matched ?? (Date.now() >= deadline ? 'SOURCE_SYNC_DEADLINE'
+          : /timed out|timeout|ETIMEDOUT|Could not resolve|Failed to connect|unable to access|Proxy CONNECT|SSL certificate|redirect|returned error: 30[1278]/i.test(diagnostic) ? 'SOURCE_UPSTREAM_UNAVAILABLE'
+          : /EACCES|ENOSPC|EROFS|EIO/.test(diagnostic) ? 'SOURCE_STORAGE_UNAVAILABLE' : 'SOURCE_SYNC_FAILED');
       console.error('[source-sync:git]', { stage, elapsedMs: Date.now() - startedAt, errorCode: code });
       throw new Error(code);
-    } finally {
-      delete env.GIT_CONFIG_VALUE_0;
-      await rm(dir, { recursive: true, force: true });
-    }
+    } finally { delete env.GIT_CONFIG_VALUE_0; await rm(dir, { recursive: true, force: true }); }
   }
 }

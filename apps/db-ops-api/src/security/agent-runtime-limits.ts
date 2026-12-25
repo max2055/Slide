@@ -4,15 +4,8 @@ function boundedInt(name: string, fallback: number, min: number, max: number, en
 }
 
 export interface AgentRuntimeLimits {
-  wsMaxPayloadBytes: number;
-  wsFramesPerWindow: number;
-  wsRateWindowMs: number;
-  authTimeoutMs: number;
-  maxMessageChars: number;
-  maxConcurrentRunsPerActor: number;
-  runTimeoutMs: number;
-  maxIterations: number;
-  maxToolResultChars: number;
+  wsMaxPayloadBytes: number; wsFramesPerWindow: number; wsRateWindowMs: number; authTimeoutMs: number;
+  maxMessageChars: number; maxConcurrentRunsPerActor: number; runTimeoutMs: number; maxIterations: number; maxToolResultChars: number;
 }
 
 export function loadAgentRuntimeLimits(env: NodeJS.ProcessEnv = process.env): AgentRuntimeLimits {
@@ -32,36 +25,24 @@ export function loadAgentRuntimeLimits(env: NodeJS.ProcessEnv = process.env): Ag
 export class FixedWindowRateLimiter {
   private windowStartedAt: number;
   private count = 0;
-
-  constructor(private readonly limit: number, private readonly windowMs: number, now = Date.now()) {
-    this.windowStartedAt = now;
-  }
-
+  constructor(private readonly limit: number, private readonly windowMs: number, now = Date.now()) { this.windowStartedAt = now; }
   allow(now = Date.now()): boolean {
-    if (now - this.windowStartedAt >= this.windowMs) {
-      this.windowStartedAt = now;
-      this.count = 0;
-    }
-    this.count += 1;
-    return this.count <= this.limit;
+    if (now - this.windowStartedAt >= this.windowMs) { this.windowStartedAt = now; this.count = 0; }
+    return ++this.count <= this.limit;
   }
 }
 
 export class ActorConcurrencyLimiter {
   private readonly counts = new Map<number, number>();
-
   constructor(private readonly limit: number) {}
-
   acquire(actorId: number): boolean {
     const count = this.counts.get(actorId) ?? 0;
     if (count >= this.limit) return false;
     this.counts.set(actorId, count + 1);
     return true;
   }
-
   release(actorId: number): void {
     const count = this.counts.get(actorId) ?? 0;
-    if (count <= 1) this.counts.delete(actorId);
-    else this.counts.set(actorId, count - 1);
+    if (count <= 1) this.counts.delete(actorId); else this.counts.set(actorId, count - 1);
   }
 }

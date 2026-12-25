@@ -3,85 +3,42 @@ export const databaseScanProfiles = Object.freeze({
 });
 
 export type DatabaseScanProfile = keyof typeof databaseScanProfiles;
-export interface DatabaseScanRequest {
-  cidr: string;
-  profile: string;
-}
-export interface AuthorizedDatabaseScanRequest {
-  cidr: string;
-  profile: DatabaseScanProfile;
-  ports: readonly number[];
-}
-
-interface Cidr { value: number; prefix: number; start: number; end: number }
-
-function invalid(reasonCode: string): Error {
-  return new Error(reasonCode);
-}
+export interface DatabaseScanRequest { cidr: string; profile: string; }
+export interface AuthorizedDatabaseScanRequest { cidr: string; profile: DatabaseScanProfile; ports: readonly number[]; }
+interface Cidr { value: number; prefix: number; start: number; end: number; }
 
 function parseIpv4(value: string): number | undefined {
   const parts = value.split('.');
   if (parts.length !== 4) return undefined;
   const octets = parts.map(Number);
-  if (octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return undefined;
+  if (octets.some(p => !Number.isInteger(p) || p < 0 || p > 255)) return undefined;
   return (((octets[0] * 256) + octets[1]) * 256 + octets[2]) * 256 + octets[3];
 }
 
 function parseCidr(value: unknown, minimumPrefix = 24): Cidr {
-  if (typeof value !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}\/(?:\d|[12]\d|3[0-2])$/.test(value)) {
-    throw invalid('CIDR_INVALID');
-  }
+  if (typeof value !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}\/(?:\d|[12]\d|3[0-2])$/.test(value)) throw new Error('CIDR_INVALID');
   const [address, prefixText] = value.split('/');
-  const parsed = parseIpv4(address);
-  const prefix = Number(prefixText);
-  if (parsed === undefined) throw invalid('CIDR_INVALID');
-  if (prefix < minimumPrefix) throw invalid('CIDR_TOO_LARGE');
-  const blockSize = 2 ** (32 - prefix);
-  const start = parsed - (parsed % blockSize);
-  if (start !== parsed) throw invalid('CIDR_NOT_NETWORK');
+  const parsed = parseIpv4(address), prefix = Number(prefixText);
+  if (parsed === undefined) throw new Error('CIDR_INVALID');
+  if (prefix < minimumPrefix) throw new Error('CIDR_TOO_LARGE');
+  const blockSize = 2 ** (32 - prefix), start = parsed - (parsed % blockSize);
+  if (start !== parsed) throw new Error('CIDR_NOT_NETWORK');
   return { value: parsed, prefix, start, end: start + blockSize - 1 };
 }
 
-function normalizeCidr(cidr: Cidr): string {
-  const octets = [
-    Math.floor(cidr.start / 2 ** 24) % 256,
-    Math.floor(cidr.start / 2 ** 16) % 256,
-    Math.floor(cidr.start / 2 ** 8) % 256,
-    cidr.start % 256,
-  ];
-  return `${octets.join('.')}/${cidr.prefix}`;
-}
+const normalizeCidr = (c: Cidr): string =>
+  `${[Math.floor(c.start / 2 ** 24) % 256, Math.floor(c.start / 2 ** 16) % 256, Math.floor(c.start / 2 ** 8) % 256, c.start % 256].join('.')}/${c.prefix}`;
 
-/**
- * Scan targets remain aligned IPv4 /24–/32 networks. Allowlist entries may be
- * /0–/32 and must be aligned; one entry must contain the entire target.
- * Empty lists deny all. Only explicit production: true requires an allowlist;
- * omission preserves existing callers regardless of NODE_ENV. Malformed policy
- * fails closed. This API adds no config source.
- */
-export function authorizeDatabaseScanTarget(
-  input: DatabaseScanRequest,
-  options: { allowedCidrs?: readonly string[]; production?: boolean } = {},
-): AuthorizedDatabaseScanRequest {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid('SCAN_INPUT_INVALID');
+export function authorizeDatabaseScanTarget(input: DatabaseScanRequest, options: { allowedCidrs?: readonly string[]; production?: boolean } = {}): AuthorizedDatabaseScanRequest {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('SCAN_INPUT_INVALID');
   const target = parseCidr(input.cidr);
-  if (!Object.hasOwn(databaseScanProfiles, input.profile)) throw invalid('SCAN_PROFILE_INVALID');
-  // An explicit empty list grants nothing. Parse every entry before matching
-  // so bad policy fails closed, even if an earlier entry contains the target.
+  if (!Object.hasOwn(databaseScanProfiles, input.profile)) throw new Error('SCAN_PROFILE_INVALID');
   if (options.allowedCidrs !== undefined) {
-    if (!Array.isArray(options.allowedCidrs)) throw invalid('SCAN_POLICY_NOT_CONFIGURED');
+    if (!Array.isArray(options.allowedCidrs)) throw new Error('SCAN_POLICY_NOT_CONFIGURED');
     let allowed: Cidr[];
-    try {
-      allowed = options.allowedCidrs.map((cidr) => parseCidr(cidr, 0));
-    } catch {
-      throw invalid('SCAN_POLICY_NOT_CONFIGURED');
-    }
-    if (!allowed.some((cidr) => target.start >= cidr.start && target.end <= cidr.end)) {
-      throw invalid('SCAN_CIDR_DENIED');
-    }
-  } else if (options.production === true) {
-    throw invalid('SCAN_POLICY_NOT_CONFIGURED');
-  }
+    try { allowed = options.allowedCidrs.map(c => parseCidr(c, 0)); } catch { throw new Error('SCAN_POLICY_NOT_CONFIGURED'); }
+    if (!allowed.some(c => target.start >= c.start && target.end <= c.end)) throw new Error('SCAN_CIDR_DENIED');
+  } else if (options.production === true) throw new Error('SCAN_POLICY_NOT_CONFIGURED');
   const profile = input.profile as DatabaseScanProfile;
   return { cidr: normalizeCidr(target), profile, ports: databaseScanProfiles[profile] };
 }

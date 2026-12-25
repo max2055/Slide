@@ -1,11 +1,10 @@
-import { StreamBoundary } from './stream-boundary.js';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { StreamBoundary, type StreamSnapshot } from './stream-boundary.js';
 import { progressValue, rememberEvidence } from './progress-evidence.js';
 import { currentTime, projectContextBlocks, runtimeBlock } from '../context-block.js';
 import { runtimeEvents } from './events.js';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { consumedTokens, assertRequestBudget, assertTokenBudget, assertToolBudget, withBudgetContext, planRequestBudget } from './budget.js';
-import type { AgentHookContext, AgentRunResult, AgentRunSpec, LLMResponse, Message, ToolCallRequest } from "../types.js";
-
+import type { AgentHookContext, AgentRunResult, AgentRunSpec, LLMProvider, LLMResponse, Message, ToolCallRequest } from "../types.js";
 import { ModelStep, TimeoutError } from "./model-step.js";
 import { ToolExecutor, executeTools } from "./tool-executor.js";
 import { emitCheckpoint } from "./checkpoint.js";
@@ -19,30 +18,27 @@ import { CompletionSupervisor } from "./supervisor.js";
 import { RecoveryPolicy, RuntimeError, runtimeError, cancellationError, backoff } from './recovery-policy.js';
 import { OutputContinuation } from './output-continuation.js';
 import { ToolRegistry } from '../tool-registry.js';
-// Process-local key never enters a checkpoint. After restart establish a fresh
-// comparison baseline without crediting the first unverifiable result as progress.
+
 const progressKey = randomBytes(32);
 const progressKeyId = randomUUID();
 const DEFAULT_ERROR_MESSAGE = "Sorry, I encountered an error calling the AI model.";
-const PERSISTED_MODEL_ERROR_PLACEHOLDER =
-  "[Assistant reply unavailable due to model error.]";
-
+const PERSISTED_MODEL_ERROR_PLACEHOLDER = "[Assistant reply unavailable due to model error.]";
 const MAX_INJECTIONS_PER_TURN = 3;
 const MAX_INJECTION_CYCLES = 5;
 const EMPTY_FINAL_RESPONSE_MESSAGE = "[No response — task may have completed.]";
+const BUDGET_RECOVERY_CODES = ['CONTEXT_UNRECOVERABLE', 'TOKEN_BUDGET', 'MAX_PROVIDER_ATTEMPTS'];
 
 export class TurnLoop {
-  constructor(
-    private readonly getProvider: () => import("../types.js").LLMProvider,
-    private readonly executor: Pick<ToolExecutor, "runTool">,
-  ) {}
+  constructor(private readonly getProvider: () => LLMProvider, private readonly executor: Pick<ToolExecutor, "runTool">) {}
+
   async run(spec: AgentRunSpec): Promise<AgentRunResult> {
     const boundary = new StreamBoundary(spec.resumeCheckpoint?.stream_state_v1);
     if (spec.resumeCheckpoint?.stream_state_v1 && !spec.resumeCheckpoint.terminal_resolution) boundary.state.discardedBytesIncomplete = true;
     const originalHook = spec.hook;
     let currentContext: AgentHookContext | undefined;
     let finalCandidate: Message | undefined;
-    const hook = { ...originalHook,
+    const hook = {
+      ...originalHook,
       wantsStreaming: () => originalHook.wantsStreaming(),
       beforeIteration: (ctx: AgentHookContext) => originalHook.beforeIteration(ctx),
       onStream: (ctx: AgentHookContext, delta: string, signal?: AbortSignal) => { boundary.state.sequence++; return originalHook.onStream(ctx, delta, signal); },
@@ -77,81 +73,83 @@ export class TurnLoop {
     let needsCandidateBaseline = !comparableEvidence && recovery.state.progressCandidate !== undefined;
     const continuation = new OutputContinuation(typeof spec.resumeCheckpoint?.continuation_content === 'string' ? spec.resumeCheckpoint.continuation_content : '');
     const compact = new RapidRefill(spec.resumeCheckpoint?.context_state_v1);
-    let manager: ContextManager | undefined;
-    let forceCompact = false;
-    let checkpoint = spec.resumeCheckpoint ?? {};
+    let manager: ContextManager | undefined, forceCompact = false, checkpoint = spec.resumeCheckpoint ?? {};
     const saveCheckpoint = spec.checkpointCallback;
-    spec = { ...spec, checkpointCallback: async payload => {
-      const next: Record<string, unknown> = { ...checkpoint, context_state_v1: compact.snapshot(), ...payload,
-        ...(manager?.lastEstimate ? { context_estimate_v1: structuredClone(manager.lastEstimate), context_config_v1: { ...manager.contextConfig } } : {}),
-        runtime_state_v1: recovery.snapshot(), continuation_content: continuation.content };
-      if ('assistantMessage' in payload) { delete next.assistant_message; next.messages_restored = false; }
-      if ('completedToolResults' in payload) delete next.completed_tool_results;
-      if ('pendingToolCalls' in payload) delete next.pending_tool_calls;
-      const checkpointId = randomUUID();
-      const mayCommit = payload.phase === 'tools_completed' || (continuation.content.length > 0 && continuation.content !== String(checkpoint.continuation_content ?? ''));
-      const anchor = saveCheckpoint && (mayCommit || !boundary.state.anchor)
-        ? boundary.proposedAnchor(checkpointId, safeContent + continuation.content,
-          [next.assistantMessage, ...(next.completedToolResults as Message[] ?? [])].flatMap(m => (m as Message)?.id ? [(m as Message).id!] : []))
-        : boundary.state.anchor;
-      next.checkpoint_id = checkpointId;
-      next.stream_state_v1 = boundary.snapshot(anchor);
-      await saveCheckpoint?.(next);
-      // Publication follows persistence acknowledgement; failed writes retain the old anchor.
-      if (saveCheckpoint) {
-        boundary.state.anchor = anchor;
-        if (mayCommit && currentContext) currentContext.provisionalBytes = { text: 0, reasoning: 0, tool: 0 };
-      }
-      if ('context_summary_v1' in payload && spec.signal?.aborted) throw cancellationError(spec.signal);
-      boundary.state.sequence = Math.max(boundary.state.sequence, (next.stream_state_v1 as import('./stream-boundary.js').StreamSnapshot).sequence);
-      checkpoint = next;
-      if (saveCheckpoint && payload.phase === 'tools_completed') {
-        for (const message of next.completedToolResults as Message[] ?? []) {
-          if (message.tool_call_id && message.name) await spec.onToolEvent?.({ toolCallId: message.tool_call_id, toolName: message.name, phase: 'persisted', occurredAt: Date.now() });
+
+    spec = {
+      ...spec,
+      checkpointCallback: async payload => {
+        const next: Record<string, unknown> = {
+          ...checkpoint, context_state_v1: compact.snapshot(), ...payload,
+          ...(manager?.lastEstimate ? { context_estimate_v1: structuredClone(manager.lastEstimate), context_config_v1: { ...manager.contextConfig } } : {}),
+          runtime_state_v1: recovery.snapshot(), continuation_content: continuation.content,
+        };
+        if ('assistantMessage' in payload) { delete next.assistant_message; next.messages_restored = false; }
+        if ('completedToolResults' in payload) delete next.completed_tool_results;
+        if ('pendingToolCalls' in payload) delete next.pending_tool_calls;
+        const checkpointId = randomUUID();
+        const mayCommit = payload.phase === 'tools_completed' || (continuation.content.length > 0 && continuation.content !== String(checkpoint.continuation_content ?? ''));
+        const anchor = saveCheckpoint && (mayCommit || !boundary.state.anchor)
+          ? boundary.proposedAnchor(checkpointId, safeContent + continuation.content,
+            [next.assistantMessage, ...(next.completedToolResults as Message[] ?? [])].flatMap(m => (m as Message)?.id ? [(m as Message).id!] : []))
+          : boundary.state.anchor;
+        next.checkpoint_id = checkpointId;
+        next.stream_state_v1 = boundary.snapshot(anchor);
+        await saveCheckpoint?.(next);
+        if (saveCheckpoint) {
+          boundary.state.anchor = anchor;
+          if (mayCommit && currentContext) currentContext.provisionalBytes = { text: 0, reasoning: 0, tool: 0 };
         }
-      }
-      if ('context_summary_v1' in payload) emit('compact.saved');
-    } };
+        if ('context_summary_v1' in payload && spec.signal?.aborted) throw cancellationError(spec.signal);
+        boundary.state.sequence = Math.max(boundary.state.sequence, (next.stream_state_v1 as StreamSnapshot).sequence);
+        checkpoint = next;
+        if (saveCheckpoint && payload.phase === 'tools_completed') {
+          for (const m of next.completedToolResults as Message[] ?? []) {
+            if (m.tool_call_id && m.name) await spec.onToolEvent?.({ toolCallId: m.tool_call_id, toolName: m.name, phase: 'persisted', occurredAt: Date.now() });
+          }
+        }
+        if ('context_summary_v1' in payload) emit('compact.saved');
+      },
+    };
+
     const persistCounters = () => emitCheckpoint(spec, {});
-    const supervisor = new CompletionSupervisor();
-    const supervisorMode = spec.supervisorMode ?? 'enforce';
-    const progress = new AnomalyGuard();
-    let toolEpoch = 0;
-    let reminder: string | undefined;
+    const supervisor = new CompletionSupervisor(), supervisorMode = spec.supervisorMode ?? 'enforce', progress = new AnomalyGuard();
+    let toolEpoch = 0, reminder: string | undefined, responseReady = false, progressEpoch = 0;
     let safeContent = boundary.state.anchor?.text ?? '';
     if (continuation.content && safeContent.endsWith(continuation.content)) safeContent = safeContent.slice(0, -continuation.content.length);
-    let responseReady = false;
     const currentRequest = (messages: Message[]) => {
       const latest = [...messages].reverse().find(m => m.role === 'user');
       return typeof latest?.content === 'string' ? latest.content : '';
     };
-    let progressEpoch = 0;
     let request = currentRequest(spec.initialMessages);
     let state = createTurnState(spec.initialMessages.filter(m => m.source !== 'runtime' || (m.role === 'system' && m.contextAuthority === 'policy')));
     const pendingTools = spec.resumeCheckpoint?.pendingToolCalls ?? spec.resumeCheckpoint?.pending_tool_calls;
     if (Array.isArray(pendingTools) && pendingTools.length) {
       const error = new RuntimeError('TOOL_SETTLEMENT_UNKNOWN', 'Interrupted tool intent requires reconciliation', 'tool');
-      return { ...state, stopReason: 'tool_error', error: error.message, runtimeError: error,
-        resolution: { kind: 'failed', reasonCode: error.code, retryable: false, safePartialContent: '' }, runtimeState: recovery.snapshot() };
+      return { ...state, stopReason: 'tool_error', error: error.message, runtimeError: error, resolution: { kind: 'failed', reasonCode: error.code, retryable: false, safePartialContent: '' }, runtimeState: recovery.snapshot() };
     }
     state.usage = { ...state.usage, ...recovery.state.usage };
     const stopForBudget = (cause: unknown) => {
       const error = cause as RuntimeError;
-      state.runtimeError = error; state.error = error.message; state.stopReason = 'error';
-      state.finalContent = safeContent + continuation.content;
+      state.runtimeError = error; state.error = error.message; state.stopReason = 'error'; state.finalContent = safeContent + continuation.content;
       state.resolution = { kind: 'partial', reasonCode: error.code, retryable: false, safePartialContent: state.finalContent };
     };
-    let cycleStarted: number | undefined;
-    let providerElapsed = 0;
+    const drainAndTrackProgress = async (assistantMessage: Message | null, phase: string, iter?: number) => {
+      const [drained, cycles] = await tryDrainInjections(spec, state.messages, assistantMessage, state.injectionCycles, phase, iter);
+      state.injectionCycles = cycles;
+      if (drained) {
+        state.hadInjections = true; progressEpoch++; request = currentRequest(state.messages);
+        if (spec.budgetLimits) { recovery.state.noProgressSteps = 0; await persistCounters(); }
+      }
+      return drained;
+    };
+
+    let cycleStarted: number | undefined, providerElapsed = 0;
     for (let iteration = recovery.state.modelSteps; iteration < spec.maxIterations; iteration++) {
       if (spec.signal?.aborted) { state.stopReason = 'cancelled'; state.error = 'Cancelled'; break; }
-      // Measure the whole preceding cycle. This includes authority/admission,
-      // tool work, summaries and durable checkpoints, rather than attributing
-      // the received-to-send gap to either the Provider or the database.
       if (cycleStarted !== undefined && recovery.state.deadlineAt !== undefined) {
-        const elapsed = Math.max(0, Date.now() - cycleStarted);
         recovery.state.timing = {
-          cycleMs: Math.max(recovery.state.timing?.cycleMs ?? 0, elapsed),
+          cycleMs: Math.max(recovery.state.timing?.cycleMs ?? 0, Math.max(0, Date.now() - cycleStarted)),
           providerMs: Math.max(recovery.state.timing?.providerMs ?? 0, providerElapsed),
         };
       }
@@ -166,24 +164,15 @@ export class TurnLoop {
         attempts: spec.budgetLimits ? Math.max(0, spec.budgetLimits.maxProviderAttempts - recovery.state.providerAttempts - (recovery.state.delegated?.providerAttempts ?? 0)) : undefined,
         tokens: spec.budgetLimits ? Math.max(0, spec.budgetLimits.maxTotalTokens - consumedTokens(recovery.state)) : undefined,
       });
-      const timeToClose = () => recovery.state.deadlineAt !== undefined && !!recovery.state.timing?.cycleMs
-        && recovery.state.deadlineAt - Date.now() <= 2 * recovery.state.timing.cycleMs;
-      // Another optional read/summary requires a subsequent complete answer
-      // cycle. Use this run's observed high-water duration, never a fixed number
-      // of seconds or a new timeout. Future latency can still exceed it; all
-      // hard cancellation and commit checks continue to apply.
+      const timeToClose = () => recovery.state.deadlineAt !== undefined && !!recovery.state.timing?.cycleMs && recovery.state.deadlineAt - Date.now() <= 2 * recovery.state.timing.cycleMs;
       const isAnswerOnly = () => { const left = remainingBudget(); return timeToClose() || left.tools === 0 || (left.attempts !== undefined && left.attempts <= 1); };
-      let budgetAnswerOnly = false;
-      // Governance must succeed before reserving or dispatching an ordinary request.
-      let messagesForModel: Message[];
+      let budgetAnswerOnly = false, messagesForModel: Message[];
+
       try {
         if (!manager) {
           manager = new ContextManager({ ...spec, checkpointCallback: saveCheckpoint }, this.getProvider());
           if (spec.resumeCheckpoint?.context_summary_v1) manager.summary = validateSummaryRecord(spec.resumeCheckpoint.context_summary_v1);
         }
-        // Summary requests consume the same allowance as ordinary requests.
-        // Rebuild this request-only view after settlement/persistence as well as
-        // for planning; never put its clock or budget into canonical source hashes.
         const requestSuffix = () => {
           const left = remainingBudget();
           return [...continuation.project([]), ...projectContextBlocks([
@@ -201,147 +190,82 @@ export class TurnLoop {
           view.assertFits(messages);
           return messages;
         };
-        // A soft watermark must not buy a summary with the last answer attempt
-        // or an unaffordable full-window reservation. Prove the COMPLETE final
-        // request first, including protected history, evidence, suffix and output.
-        // Reactive overflow still requires governance; this is not a retry bypass.
         let finalFits = false;
         const tokensLeft = remainingBudget().tokens;
         const compactNeeded = forceCompact || manager.shouldCompact(state.messages, requestSuffix());
-        if (!forceCompact && (isAnswerOnly() || compactNeeded && tokensLeft !== undefined && tokensLeft < manager.requestReservation())) {
+        if (!forceCompact && (isAnswerOnly() || (compactNeeded && tokensLeft !== undefined && tokensLeft < manager.requestReservation()))) {
           const finalView = new ContextManager({ ...spec, tools: new ToolRegistry() }, this.getProvider());
-          finalView.summary = manager.summary;
-          budgetAnswerOnly = true;
+          finalView.summary = manager.summary; budgetAnswerOnly = true;
           try {
             messagesForModel = projectRequest(finalView);
-            const plan = planRequestBudget(finalView, messagesForModel, recovery.state);
-            assertRequestBudget(spec, recovery.state, plan.reservation);
-            manager = finalView;
-            finalFits = true;
+            assertRequestBudget(spec, recovery.state, planRequestBudget(finalView, messagesForModel, recovery.state).reservation);
+            manager = finalView; finalFits = true;
           } catch (error) {
             budgetAnswerOnly = false;
-            if (!(error instanceof RuntimeError) || !['CONTEXT_UNRECOVERABLE', 'TOKEN_BUDGET', 'MAX_PROVIDER_ATTEMPTS'].includes(error.code)) throw error;
+            if (!(error instanceof RuntimeError) || !BUDGET_RECOVERY_CODES.includes(error.code)) throw error;
           }
         }
         if (!finalFits && compactNeeded) {
-          const split = manager.split(state.messages);
-          const previousEnd = manager.summary?.sourceEnd ?? 0;
-          const hasOlderHistory = state.messages.slice(previousEnd, split.end).some(m => m.role === 'assistant' || m.role === 'tool');
-          if (forceCompact || (split.end > previousEnd && hasOlderHistory)) {
+          const split = manager.split(state.messages), previousEnd = manager.summary?.sourceEnd ?? 0;
+          if (forceCompact || (split.end > previousEnd && state.messages.slice(previousEnd, split.end).some(m => m.role === 'assistant' || m.role === 'tool'))) {
             await autoCompact(manager, state.messages, this.getProvider(), recovery, compact, async (record, compactState, receipt) => {
-              await emitCheckpoint(spec, { ...(receipt ? {context_request_v1:receipt} : {}), ...(record ? { context_summary_v1: record } : {}), ...(compactState ? { context_state_v1: compactState } : {}) });
+              await emitCheckpoint(spec, { ...(receipt ? { context_request_v1: receipt } : {}), ...(record ? { context_summary_v1: record } : {}), ...(compactState ? { context_state_v1: compactState } : {}) });
             }, forceCompact, requestSuffix);
             state.usage = { ...recovery.state.usage };
           }
         }
         forceCompact = false;
-        // Budget includes settled/delegated/unknown usage. Preserve the existing
-        // reduced-output path for indispensable context; optional receipts never
-        // spend the output allowance or force another summary.
-        // A tool-bearing reply requires another ordinary request to interpret
-        // its receipts. Do not spend a currently reachable answer on optional
-        // reads when its complete input cannot also leave room for even the
-        // CURRENT protected answer and positive output on both requests.
-        // Future receipts may grow further; this necessary capacity check is
-        // not a promise that arbitrary tool/model output will fit.
-        // Include settled balances below one window: narrowing a reservation
-        // proves only this request, not capacity to interpret its next receipts.
-        // Larger balances retain normal planning; do not reserve two full
-        // windows every turn.
         let jointMessages: Message[] | undefined;
         if (spec.budgetLimits && !budgetAnswerOnly && !isAnswerOnly()
           && remainingBudget().tokens! < manager.requestReservation() + manager.contextConfig.maxTokens
           && recovery.state.unknownRequests === 0 && recovery.state.reservedTokens === 0) {
           const answerView = new ContextManager({ ...spec, tools: new ToolRegistry() }, this.getProvider());
-          answerView.summary = manager.summary;
-          budgetAnswerOnly = true;
+          answerView.summary = manager.summary; budgetAnswerOnly = true;
           try {
-            // First prove the currently reachable complete answer, including
-            // optional whole receipts that fit, before testing another read.
             const answer = projectRequest(answerView);
-            const plan = planRequestBudget(answerView, answer, recovery.state);
-            assertRequestBudget(spec, recovery.state, plan.reservation);
+            assertRequestBudget(spec, recovery.state, planRequestBudget(answerView, answer, recovery.state).reservation);
             const suffix = requestSuffix();
-            const protectedAnswer = [...answerView.project(state.messages, suffix, answerView.inputBudget, 'references'), ...suffix];
-            const protectedInput = answerView.tokens(protectedAnswer);
-            const futureMinimum = protectedInput + 1;
+            const futureMinimum = answerView.tokens([...answerView.project(state.messages, suffix, answerView.inputBudget, 'references'), ...suffix]) + 1;
             const balance = remainingBudget().tokens!;
-            // Optional whole observations may yield capacity first. Their
-            // IDs/hash/valuesProvided=false stay in the protected index.
             budgetAnswerOnly = false;
             let ordinary: Message[] | undefined;
             try { ordinary = projectRequest(manager, futureMinimum); }
-            catch (error) {
-              if (!(error instanceof RuntimeError) || !['CONTEXT_UNRECOVERABLE', 'TOKEN_BUDGET'].includes(error.code)) throw error;
-            }
-            // This is a feasibility floor, not a reservation or measured usage.
-            // Do not assume a future summary will shrink the protected input.
-            // Actual output and future receipts remain independently bounded
-            // and can still make the subsequent request unaffordable.
-            const ordinaryMinimum = ordinary ? manager.tokens(ordinary) + 1 : Infinity;
-            if (ordinaryMinimum + futureMinimum > balance) {
-              budgetAnswerOnly = true;
-              manager = answerView;
-              jointMessages = answer;
+            catch (error) { if (!(error instanceof RuntimeError) || !['CONTEXT_UNRECOVERABLE', 'TOKEN_BUDGET'].includes(error.code)) throw error; }
+            if ((ordinary ? manager.tokens(ordinary) + 1 : Infinity) + futureMinimum > balance) {
+              budgetAnswerOnly = true; manager = answerView; jointMessages = answer;
             } else jointMessages = ordinary!;
           } catch (error) {
             budgetAnswerOnly = false;
-            if (!(error instanceof RuntimeError) || !['CONTEXT_UNRECOVERABLE', 'TOKEN_BUDGET', 'MAX_PROVIDER_ATTEMPTS'].includes(error.code)) throw error;
+            if (!(error instanceof RuntimeError) || !BUDGET_RECOVERY_CODES.includes(error.code)) throw error;
           }
         }
-        // Reproject the chosen view with the final budget suffix; after a
-        // failed answer proof, ordinary context governance still fails closed.
         messagesForModel = jointMessages ?? projectRequest(manager);
       } catch (cause) {
         const error = cause instanceof RuntimeError ? cause : new RuntimeError('CONTEXT_GOVERNANCE_ERROR', 'Context governance failed');
         state.usage = { ...recovery.state.usage };
         if (error.code === 'MAX_PROVIDER_ATTEMPTS' || error.code === 'TOKEN_BUDGET') { stopForBudget(error); break; }
-        state.runtimeError = error;
-        state.stopReason = error.code === 'MODEL_REQUEST_TIMEOUT' || error.code === 'MODEL_IDLE_TIMEOUT' ? 'timed_out' : 'error'; state.error = error.message;
-        state.finalContent = safeContent + continuation.content;
+        state.runtimeError = error; state.error = error.message; state.finalContent = safeContent + continuation.content;
+        state.stopReason = error.code === 'MODEL_REQUEST_TIMEOUT' || error.code === 'MODEL_IDLE_TIMEOUT' ? 'timed_out' : 'error';
         state.resolution = { kind: state.stopReason === 'timed_out' ? 'timed_out' : 'failed', reasonCode: error.code, retryable: false, safePartialContent: state.finalContent };
         break;
       }
 
-      // ── Hook: before iteration ──
       const context: AgentHookContext = {
-        iteration,
-        messages: messagesForModel,
-        response: null,
-        usage: {},
-        toolCalls: [],
-        toolResults: [],
-        toolEvents: [],
-        streamedContent: false,
-        streamedReasoning: false,
-        finalContent: null,
-        stopReason: null,
-        error: null,
+        iteration, messages: messagesForModel, response: null, usage: {}, toolCalls: [], toolResults: [], toolEvents: [],
+        streamedContent: false, streamedReasoning: false, finalContent: null, stopReason: null, error: null,
       };
-      currentContext = context;
-      reminder = undefined;
-      let reservation: number;
-      let requestSpec: AgentRunSpec;
-      // An explicitly bounded input or nearly spent execution allowance need
-      // not buy an entire context window. With no unsettled usage, use the complete
-      // conservative input estimate and an affordable output ceiling. The
-      // original context cap remains in force; a late hook/schema change must
-      // also fit this smaller envelope at the actual provider boundary.
+      currentContext = context; reminder = undefined;
+      let reservation: number, requestSpec: AgentRunSpec;
       try { ({ reservation, spec: requestSpec } = planRequestBudget(manager, messagesForModel, recovery.state)); }
       catch (error) { stopForBudget(error); break; }
-      // Reserve the final ordinary attempt for an answer. Returned tool evidence
-      // would require another model request; never execute such a stranded batch.
       const answerOnly = isAnswerOnly() || budgetAnswerOnly;
       if (answerOnly) requestSpec = { ...requestSpec, tools: new ToolRegistry() };
       try { assertRequestBudget(spec, recovery.state, reservation); } catch (error) { stopForBudget(error); break; }
       boundary.begin(context);
       if (spec.budgetLimits) recovery.state.noProgressSteps = (recovery.state.noProgressSteps ?? 0) + 1;
-      state.modelSteps++; state.providerAttempts++;
-      recovery.state.modelSteps++; recovery.state.providerAttempts++;
-      recovery.state.unknownRequests++;
-      recovery.state.reservedTokens += reservation;
-      emit('model.start');
-      await persistCounters();
+      state.modelSteps++; state.providerAttempts++; recovery.state.modelSteps++; recovery.state.providerAttempts++;
+      recovery.state.unknownRequests++; recovery.state.reservedTokens += reservation;
+      emit('model.start'); await persistCounters();
       if (spec.signal?.aborted) { state.stopReason = 'cancelled'; break; }
 
       await hook.beforeIteration(context);
@@ -351,121 +275,69 @@ export class TurnLoop {
         break;
       }
 
-      // ── Request LLM ──
       let response: LLMResponse;
       const providerStarted = Date.now();
-      try {
-        response = await new ModelStep(this.getProvider()).request(requestSpec, messagesForModel, hook, context);
-      } catch (e: unknown) {
-        const isTimeout = e instanceof TimeoutError;
-        const errMsg = isTimeout ? e.message : (e instanceof Error ? e.message : String(e));
+      try { response = await new ModelStep(this.getProvider()).request(requestSpec, messagesForModel, hook, context); }
+      catch (e: unknown) {
+        const isTimeout = e instanceof TimeoutError, errMsg = isTimeout ? e.message : (e instanceof Error ? e.message : String(e));
         response = {
-          content: isTimeout ? errMsg : null,
-          finishReason: "error",
-          toolCalls: [],
-          usage: {},
-          shouldExecuteTools: false,
-          hasToolCalls: false,
-          errorKind: isTimeout ? "timeout" : "provider_error",
-          error: errMsg,
-          runtimeError: runtimeError(e, recovery.state.providerAttempts),
+          content: isTimeout ? errMsg : null, finishReason: "error", toolCalls: [], usage: {}, shouldExecuteTools: false, hasToolCalls: false,
+          errorKind: isTimeout ? "timeout" : "provider_error", error: errMsg, runtimeError: runtimeError(e, recovery.state.providerAttempts),
         };
         if (!isTimeout) console.error("[AgentRunner] LLM request failed:", errMsg);
       }
       providerElapsed = Math.max(0, Date.now() - providerStarted);
       if (spec.signal?.aborted) { state.stopReason = 'cancelled'; state.error = 'Cancelled'; break; }
       const rawUsage = usageDict(response.usage);
-      context.response = response;
-      context.usage = { ...rawUsage };
-      context.toolCalls = [...response.toolCalls];
-      accumulateUsage(state.usage, rawUsage);
-      recovery.state.usage = { ...state.usage };
-      if (Number.isFinite(rawUsage.prompt_tokens) && Number.isFinite(rawUsage.completion_tokens)) {
-        recovery.state.unknownRequests--;
-        recovery.state.reservedTokens -= reservation;
-      }
+      context.response = response; context.usage = { ...rawUsage }; context.toolCalls = [...response.toolCalls];
+      accumulateUsage(state.usage, rawUsage); recovery.state.usage = { ...state.usage };
+      if (Number.isFinite(rawUsage.prompt_tokens) && Number.isFinite(rawUsage.completion_tokens)) { recovery.state.unknownRequests--; recovery.state.reservedTokens -= reservation; }
       await persistCounters();
       if (spec.signal?.aborted) { state.stopReason = 'cancelled'; break; }
-
       try { assertTokenBudget(spec, recovery.state); } catch (error) { stopForBudget(error); break; }
 
-      // Extract reasoning content
       if (response.reasoningContent) {
-        if (!context.streamedReasoning) {
-          // Batch path: reasoning came via reasoning_content field, not streamed
-          await hook.emitReasoning(response.reasoningContent);
-        }
-        // Always signal reasoning end (streaming path already emitted deltas)
-        await hook.emitReasoningEnd();
-        context.streamedReasoning = true;
-      }
-      // Providers that stream reasoning through callbacks may not repeat it in
-      // the final response object. Close that channel before the next phase.
-      if (!response.reasoningContent && context.streamedReasoning) {
-        await hook.emitReasoningEnd();
-      }
+        if (!context.streamedReasoning) await hook.emitReasoning(response.reasoningContent);
+        await hook.emitReasoningEnd(); context.streamedReasoning = true;
+      } else if (context.streamedReasoning) await hook.emitReasoningEnd();
 
-      // ── Tool execution path ──
       if (!response.error && !response.errorKind && response.finishReason !== 'error' && response.finishReason !== 'length' && response.shouldExecuteTools && response.toolCalls.length > 0) {
         try {
           assertToolBudget(spec, recovery.state, response.toolCalls.length);
           if (answerOnly) throw new RuntimeError('MAX_PROVIDER_ATTEMPTS', 'Final answer request cannot admit another tool batch');
         } catch (error) {
           stopForBudget(error);
-          // The provider returned successfully, but none of this batch was
-          // admitted. Persist that exact boundary so consumers can acknowledge
-          // known usage without mistaking a rejected batch for unknown I/O.
           const rejected = buildAssistantMessage(response.content || '', response.toolCalls, (response as any)._extra);
           rejected.id = context.messageId;
-          await emitCheckpoint(spec, { phase: 'rejected_tool_batch', iteration, model: spec.model,
-            assistantMessage: rejected, completedToolResults: [], pendingToolCalls: [],
-            rejectedToolCalls: response.toolCalls.map(tcToOpenAI), terminal_resolution: state.resolution });
+          await emitCheckpoint(spec, {
+            phase: 'rejected_tool_batch', iteration, model: spec.model, assistantMessage: rejected,
+            completedToolResults: [], pendingToolCalls: [], rejectedToolCalls: response.toolCalls.map(tcToOpenAI), terminal_resolution: state.resolution,
+          });
           break;
         }
         state = transition(state, "tools_running");
         await spec.onRuntimePhase?.('tools');
-        state.toolCalls += response.toolCalls.length;
-        recovery.state.toolCalls += response.toolCalls.length;
-        emit('tools.start');
-        context.toolCalls = [...response.toolCalls];
-        if (hook.wantsStreaming()) {
-          await hook.onStreamEnd(context, true); // resuming
-        }
+        state.toolCalls += response.toolCalls.length; recovery.state.toolCalls += response.toolCalls.length;
+        emit('tools.start'); context.toolCalls = [...response.toolCalls];
+        if (hook.wantsStreaming()) await hook.onStreamEnd(context, true);
 
-        const assistantMsg = buildAssistantMessage(
-          response.content || "",
-          response.toolCalls,
-          (response as any)._extra, // Preserve provider-specific fields (e.g., reasoning_content)
-        );
+        const assistantMsg = buildAssistantMessage(response.content || "", response.toolCalls, (response as any)._extra);
         assistantMsg.id = context.messageId;
         if (continuation.content) { state.messages.push(buildAssistantMessage(continuation.content)); safeContent += continuation.content; continuation.clear(); }
         safeContent += response.content ?? '';
         state.messages.push(assistantMsg);
         for (const tc of response.toolCalls) state.toolsUsed.push(tc.name);
 
-        await emitCheckpoint(spec, {
-          phase: "awaiting_tools",
-          iteration,
-          model: spec.model,
-          assistantMessage: assistantMsg,
-          completedToolResults: [],
-          pendingToolCalls: response.toolCalls.map((tc) => tcToOpenAI(tc)),
-        });
-
+        await emitCheckpoint(spec, { phase: "awaiting_tools", iteration, model: spec.model, assistantMessage: assistantMsg, completedToolResults: [], pendingToolCalls: response.toolCalls.map(tcToOpenAI) });
         if (spec.signal?.aborted) { state.stopReason = 'cancelled'; break; }
         await hook.beforeExecuteTools(context);
 
-        // Execute tools (potentially in parallel)
         const { results, events, fatalError, runtimeError: toolError } = await withBudgetContext(spec, recovery.state, () => executeTools(
-          spec,
-          response.toolCalls,
-          state.externalLookupCounts,
-          iteration,
+          spec, response.toolCalls, state.externalLookupCounts, iteration,
           { runTool: async (...args) => {
-            const toolIndex = recovery.state.toolCalls - response.toolCalls.length + response.toolCalls.indexOf(args[1]) + 1;
-            emit('tool.start', toolIndex);
-            try { return await this.executor.runTool(...args); }
-            finally { emit('tool.returned', toolIndex); }
+            const idx = recovery.state.toolCalls - response.toolCalls.length + response.toolCalls.indexOf(args[1]) + 1;
+            emit('tool.start', idx);
+            try { return await this.executor.runTool(...args); } finally { emit('tool.returned', idx); }
           } },
         ), persistCounters);
         if (spec.signal?.aborted) { state.stopReason = 'cancelled'; break; }
@@ -473,117 +345,52 @@ export class TurnLoop {
           state.runtimeError = toolError; state.error = toolError.message;
           state.stopReason = toolError.code === 'TOOL_TIMEOUT' ? 'timed_out' : 'tool_error';
           state.resolution = { kind: state.stopReason === 'timed_out' ? 'timed_out' : 'failed', reasonCode: toolError.code, retryable: false, safePartialContent: safeContent };
-          // Unsettled tools retain their pending intent; never checkpoint them as completed.
           break;
         }
         if (spec.budgetLimits) {
           for (let i = 0; i < results.length; i++) {
             if (events[i]?.status !== 'ok') continue;
-            const hash = progressFingerprint({ tool: response.toolCalls[i]?.name, arguments: response.toolCalls[i]?.arguments, result: results[i] }, runProgressKey);
-            if (rememberEvidence(evidence, hash)) {
+            if (rememberEvidence(evidence, progressFingerprint({ tool: response.toolCalls[i]?.name, arguments: response.toolCalls[i]?.arguments, result: results[i] }, runProgressKey))) {
               if (!needsProgressBaseline) recovery.state.noProgressSteps = 0;
               needsProgressBaseline = false;
             }
           }
-          recovery.state.progressEvidence = [...evidence];
-          recovery.state.progressKeyId = progressKeyId;
+          recovery.state.progressEvidence = [...evidence]; recovery.state.progressKeyId = progressKeyId;
         }
         const nextToolEpoch = progress.progress(results);
         if (nextToolEpoch > toolEpoch) progressEpoch++;
         toolEpoch = nextToolEpoch;
-        state.toolEvents.push(...events);
-        context.toolResults = [...results];
-        context.toolEvents = [...events];
+        state.toolEvents.push(...events); context.toolResults = [...results]; context.toolEvents = [...events];
 
-        const completedToolResults: Message[] = [];
-        for (let i = 0; i < response.toolCalls.length; i++) {
-          const tc = response.toolCalls[i];
-          const toolMsg: Message = {
-            role: "tool",
-            tool_call_id: tc.id,
-            name: tc.name,
-            content: ensureNonemptyToolResult(tc.name, results[i]),
-          };
-          state.messages.push(toolMsg);
-          completedToolResults.push(toolMsg);
-        }
+        const completedToolResults: Message[] = response.toolCalls.map((tc, i) => ({
+          role: "tool", tool_call_id: tc.id, name: tc.name, content: ensureNonemptyToolResult(tc.name, results[i]),
+        }));
+        state.messages.push(...completedToolResults);
 
         if (fatalError) {
-          // Mark every returned tool result as completed before stopping. Leaving
-          // the pre-execution checkpoint intact would replay side-effecting tools
-          // when the session is restored after a fatal batch error.
-          await emitCheckpoint(spec, {
-            phase: "tools_completed",
-            iteration,
-            model: spec.model,
-            assistantMessage: assistantMsg,
-            completedToolResults,
-            pendingToolCalls: [],
-          });
-          state.error = `Error: ${fatalError}`;
-          state.finalContent = state.error;
-          state.stopReason = "tool_error";
-          context.finalContent = state.finalContent;
-          context.error = state.error;
-          context.stopReason = state.stopReason;
+          await emitCheckpoint(spec, { phase: "tools_completed", iteration, model: spec.model, assistantMessage: assistantMsg, completedToolResults, pendingToolCalls: [] });
+          state.error = `Error: ${fatalError}`; state.finalContent = state.error; state.stopReason = "tool_error";
+          context.finalContent = state.finalContent; context.error = state.error; context.stopReason = state.stopReason;
           await hook.afterIteration(context);
-          const [shouldContinue, newCycles] = await tryDrainInjections(
-            spec,
-            state.messages,
-            null,
-            state.injectionCycles,
-            "after tool error",
-            undefined
-          );
+          const [shouldContinue, newCycles] = await tryDrainInjections(spec, state.messages, null, state.injectionCycles, "after tool error");
           state.injectionCycles = newCycles;
-          if (shouldContinue) {
-            state.hadInjections = true;
-            continue;
-          }
+          if (shouldContinue) { state.hadInjections = true; continue; }
           break;
         }
-
         compact.completeBatch();
-        await emitCheckpoint(spec, {
-          phase: "tools_completed",
-          iteration,
-          model: spec.model,
-          assistantMessage: assistantMsg,
-          completedToolResults,
-          pendingToolCalls: [],
-        });
-
-
-        const [drained, newCycles2] = await tryDrainInjections(
-          spec,
-          state.messages,
-          null,
-          state.injectionCycles,
-          "after tool execution",
-          undefined
-        );
-        state.injectionCycles = newCycles2;
-        if (drained) {
-          state.hadInjections = true; progressEpoch++; request = currentRequest(state.messages);
-          if (spec.budgetLimits) { recovery.state.noProgressSteps = 0; await persistCounters(); }
-        }
-
+        await emitCheckpoint(spec, { phase: "tools_completed", iteration, model: spec.model, assistantMessage: assistantMsg, completedToolResults, pendingToolCalls: [] });
+        await drainAndTrackProgress(null, "after tool execution");
         await hook.afterIteration(context);
         continue;
       }
 
-      // ── Text response path (no tool calls) ──
-
       state = transition(state, "candidate_final");
       const clean = hook.finalizeContent(context, response.content) || "";
-
       const decision = supervisor.classify(response, clean, request, progressEpoch, supervisorMode);
       if (spec.budgetLimits && decision === 'length') {
         const nextCandidate = progressFingerprint(clean, runProgressKey);
         if (nextCandidate !== candidateEvidence) {
-          candidateEvidence = nextCandidate;
-          recovery.state.progressCandidate = nextCandidate;
-          recovery.state.progressKeyId = progressKeyId;
+          candidateEvidence = nextCandidate; recovery.state.progressCandidate = nextCandidate; recovery.state.progressKeyId = progressKeyId;
           if (!needsCandidateBaseline) recovery.state.noProgressSteps = 0;
           needsCandidateBaseline = false;
         }
@@ -593,176 +400,99 @@ export class TurnLoop {
         emit('candidate.reject');
         const reasonCode = decision === 'repetition' ? 'MODEL_REPETITION_LOOP' : 'UNRESOLVED_TOOL_CALLS';
         state.finalContent = safeContent + continuation.content;
-        // Clear before callbacks/injections: all exits after rejection see only safe text.
-        state.resolution = { kind: 'failed', reasonCode, retryable: false, safePartialContent: safeContent + continuation.content };
-        await hook.onCandidateRejected?.(context, safeContent + continuation.content, reasonCode);
-        context.finalContent = safeContent + continuation.content;
+        state.resolution = { kind: 'failed', reasonCode, retryable: false, safePartialContent: state.finalContent };
+        await hook.onCandidateRejected?.(context, state.finalContent, reasonCode);
+        context.finalContent = state.finalContent;
         await hook.afterIteration(context);
         if (decision === 'repetition' && recovery.consume('repetition') && supervisor.recoverRepetition() && !spec.signal?.aborted) {
-          emit('recovery.start');
-          reminder = supervisor.reminder();
-          await persistCounters();
-          state = transition(state, 'recovering');
-          const [drained, cycles] = await tryDrainInjections(spec, state.messages, null, state.injectionCycles, 'after rejected candidate');
-          state.injectionCycles = cycles;
-          if (drained) {
-            state.hadInjections = true; progressEpoch++; request = currentRequest(state.messages);
-            if (spec.budgetLimits) { recovery.state.noProgressSteps = 0; await persistCounters(); }
-          }
+          emit('recovery.start'); reminder = supervisor.reminder(); await persistCounters(); state = transition(state, 'recovering');
+          await drainAndTrackProgress(null, 'after rejected candidate');
           continue;
         }
-        state.stopReason = spec.signal?.aborted ? 'cancelled' : 'error';
-        state.error = reasonCode;
-        state.runtimeError = new RuntimeError(reasonCode, reasonCode);
-        if (recovery.state.total >= recovery.limits.total) state.resolution!.reasonCode = 'RECOVERY_LIMIT';
+        state.stopReason = spec.signal?.aborted ? 'cancelled' : 'error'; state.error = reasonCode; state.runtimeError = new RuntimeError(reasonCode, reasonCode);
+        if (recovery.state.total >= recovery.limits.total) state.resolution.reasonCode = 'RECOVERY_LIMIT';
         break;
       }
       if (decision === 'empty') {
         await hook.onCandidateRejected?.(context, safeContent + continuation.content, 'EMPTY_RESPONSE');
         if (recovery.consume('empty')) {
-          emit('recovery.start');
-          reminder = '[Runtime: Your previous response was empty. Please provide a substantive response to the user request.]';
-          state = transition(state, 'recovering');
-          await persistCounters();
+          emit('recovery.start'); reminder = '[Runtime: Your previous response was empty. Please provide a substantive response to the user request.]';
+          state = transition(state, 'recovering'); await persistCounters();
           if (hook.wantsStreaming()) await hook.onStreamEnd(context, false);
-          await hook.afterIteration(context);
-          continue;
+          await hook.afterIteration(context); continue;
         }
-        state.finalContent = continuation.content;
-        state.stopReason = 'empty_final_response';
-        state.error = EMPTY_FINAL_RESPONSE_MESSAGE;
+        state.finalContent = continuation.content; state.stopReason = 'empty_final_response'; state.error = EMPTY_FINAL_RESPONSE_MESSAGE;
         state.runtimeError = new RuntimeError('EMPTY_RESPONSE', state.error);
         state.resolution = { kind: 'failed', reasonCode: recovery.state.total >= recovery.limits.total ? 'RECOVERY_LIMIT' : 'EMPTY_RESPONSE', retryable: false, safePartialContent: safeContent + continuation.content };
-        context.finalContent = state.finalContent;
-        context.error = state.error;
-        context.stopReason = state.stopReason;
-        await hook.afterIteration(context);
-        break;
-      } else if (decision === 'length') {
-        continuation.append(clean);
-        state.finalContent = continuation.content;
+        context.finalContent = state.finalContent; context.error = state.error; context.stopReason = state.stopReason;
+        await hook.afterIteration(context); break;
+      }
+      if (decision === 'length') {
+        continuation.append(clean); state.finalContent = continuation.content;
         if (recovery.consume('continuation')) {
-          emit('recovery.start');
-          state = transition(state, 'recovering');
-          await persistCounters();
+          emit('recovery.start'); state = transition(state, 'recovering'); await persistCounters();
           if (hook.wantsStreaming()) await hook.onStreamEnd(context, true);
-          await hook.afterIteration(context);
-          continue;
+          await hook.afterIteration(context); continue;
         }
-        state.stopReason = 'output_limit';
-        state.error = 'OUTPUT_LIMIT';
+        state.stopReason = 'output_limit'; state.error = 'OUTPUT_LIMIT';
         state.runtimeError = new RuntimeError('OUTPUT_LIMIT', 'Output continuation limit reached');
         state.resolution = { kind: 'partial', reasonCode: 'OUTPUT_LIMIT', retryable: false, safePartialContent: safeContent + continuation.content };
         appendFinalMessage(state.messages, continuation.content);
-        // A metered but rejected answer is still a known provider response.
-        // Persist the raw candidate identity/hash, never promote it to final.
         const rejected = buildAssistantMessage(response.content ?? '', response.toolCalls, (response as any)._extra);
         rejected.id = context.messageId;
-        await emitCheckpoint(spec, { phase: 'rejected_final_response', iteration, model: spec.model,
-          assistantMessage: rejected, completedToolResults: [], pendingToolCalls: [],
-          model_response_v1: { messageId: context.messageId, sourceRequestId: context.sourceRequestId, inputHash: context.providerInputHash, responseHash: responseHash(response),
-            status: 'rejected', reasonCode: 'OUTPUT_LIMIT' }, terminal_resolution: state.resolution });
-        context.finalContent = state.finalContent;
-        context.stopReason = state.stopReason;
-        await hook.afterIteration(context);
-        break;
-      } else if (decision === 'error') {
+        await emitCheckpoint(spec, {
+          phase: 'rejected_final_response', iteration, model: spec.model, assistantMessage: rejected, completedToolResults: [], pendingToolCalls: [],
+          model_response_v1: { messageId: context.messageId, sourceRequestId: context.sourceRequestId, inputHash: context.providerInputHash, responseHash: responseHash(response), status: 'rejected', reasonCode: 'OUTPUT_LIMIT' },
+          terminal_resolution: state.resolution,
+        });
+        context.finalContent = state.finalContent; context.stopReason = state.stopReason;
+        await hook.afterIteration(context); break;
+      }
+      if (decision === 'error') {
         const error = response.runtimeError ?? runtimeError(response, recovery.state.providerAttempts);
         if (error.code === 'CONTEXT_OVERFLOW' && !response.toolCalls.length && !response.hasToolCalls) {
-          forceCompact = true;
-          state = transition(state, 'recovering');
+          forceCompact = true; state = transition(state, 'recovering');
           await hook.onCandidateRejected?.(context, safeContent + continuation.content, error.code);
-          await hook.afterIteration(context);
-          continue;
+          await hook.afterIteration(context); continue;
         }
-        // No tool intent or uncertain side effect is replayed by transport recovery.
         if (error.recoverable && boundary.state.anchor && !response.toolCalls.length && !response.hasToolCalls && recovery.consume('stream')) {
-          emit('recovery.start');
-          await hook.onCandidateRejected?.(context, safeContent + continuation.content, error.code);
-          state = transition(state, 'recovering');
-          await persistCounters();
-          await hook.afterIteration(context);
-          try {
-            await backoff(Math.max(recovery.state.counts.stream * 1000, response.retryAfterMs ?? 0), spec.signal);
-          } catch { state.stopReason = 'cancelled'; break; }
+          emit('recovery.start'); await hook.onCandidateRejected?.(context, safeContent + continuation.content, error.code);
+          state = transition(state, 'recovering'); await persistCounters(); await hook.afterIteration(context);
+          try { await backoff(Math.max(recovery.state.counts.stream * 1000, response.retryAfterMs ?? 0), spec.signal); }
+          catch { state.stopReason = 'cancelled'; break; }
           continue;
         }
         const afterRejection = state.resolution?.safePartialContent !== undefined;
         await hook.onCandidateRejected?.(context, safeContent + continuation.content, error.code);
-        state.runtimeError = error;
-        state.finalContent = clean || response.error || spec.errorMessage || DEFAULT_ERROR_MESSAGE;
+        state.runtimeError = error; state.finalContent = clean || response.error || spec.errorMessage || DEFAULT_ERROR_MESSAGE;
         state.stopReason = error.code === 'MODEL_REQUEST_TIMEOUT' || error.code === 'MODEL_IDLE_TIMEOUT' ? 'timed_out' : 'error';
         state.error = state.finalContent;
-        state.resolution = { kind: state.stopReason === 'timed_out' ? 'timed_out' : 'failed', reasonCode: error.recoverable && !boundary.state.anchor ? 'STREAM_ANCHOR_UNAVAILABLE' : error.code,
-          retryable: false, ...((afterRejection || continuation.content || error.recoverable && !boundary.state.anchor) ? { safePartialContent: boundary.state.anchor?.text ?? (error.recoverable ? '' : safeContent + continuation.content) } : {}) };
+        state.resolution = {
+          kind: state.stopReason === 'timed_out' ? 'timed_out' : 'failed',
+          reasonCode: error.recoverable && !boundary.state.anchor ? 'STREAM_ANCHOR_UNAVAILABLE' : error.code, retryable: false,
+          ...((afterRejection || continuation.content || (error.recoverable && !boundary.state.anchor)) ? { safePartialContent: boundary.state.anchor?.text ?? (error.recoverable ? '' : safeContent + continuation.content) } : {}),
+        };
         appendModelErrorPlaceholder(state.messages);
-        context.finalContent = state.finalContent;
-        context.error = state.error;
-        context.stopReason = state.stopReason;
-        await hook.afterIteration(context);
-        break;
-      } else {
-        state.finalContent = continuation.append(clean);
-        continuation.clear();
+        context.finalContent = state.finalContent; context.error = state.error; context.stopReason = state.stopReason;
+        await hook.afterIteration(context); break;
       }
-      // A successful remedy replaces any earlier candidate failure.
-      state.stopReason = 'completed';
-      state.error = null;
-      state.resolution = undefined;
+      state.finalContent = continuation.append(clean); continuation.clear();
+      state.stopReason = 'completed'; state.error = null; state.resolution = undefined;
 
-      // ── Check for mid-turn injections before signaling stream end ──
-      const assistantMsg = !isBlankText(state.finalContent)
-        ? buildAssistantMessage(state.finalContent!, undefined, (response as any)._extra)
-        : undefined;
+      const assistantMsg = state.finalContent && state.finalContent.trim() ? buildAssistantMessage(state.finalContent, undefined, (response as any)._extra) : undefined;
       if (assistantMsg) assistantMsg.id = context.messageId;
-
-      const [shouldContinue, newCycles3] = await tryDrainInjections(
-        spec,
-        state.messages,
-        assistantMsg || null,
-        state.injectionCycles,
-        "after final response",
-        iteration
-      );
-      state.injectionCycles = newCycles3;
-      if (shouldContinue) {
-        state.hadInjections = true;
-        progressEpoch++;
-        request = currentRequest(state.messages);
-        safeContent += state.finalContent ?? '';
-        if (spec.budgetLimits) { recovery.state.noProgressSteps = 0; await persistCounters(); }
-      }
-
-      if (hook.wantsStreaming()) {
-        await hook.onStreamEnd(context, shouldContinue);
-      }
-
-      if (shouldContinue) {
-        await hook.afterIteration(context);
-        continue;
-      }
-
+      const shouldContinue = await drainAndTrackProgress(assistantMsg || null, "after final response", iteration);
+      if (shouldContinue) safeContent += state.finalContent ?? '';
+      if (hook.wantsStreaming()) await hook.onStreamEnd(context, shouldContinue);
+      if (shouldContinue) { await hook.afterIteration(context); continue; }
       if (assistantMsg) {
-        finalCandidate = assistantMsg;
-        state.messages.push(assistantMsg);
-        await emitCheckpoint(spec, {
-          phase: "final_response",
-          iteration,
-          model: spec.model,
-          assistantMessage: assistantMsg,
-          completedToolResults: [],
-          pendingToolCalls: [],
-        });
+        finalCandidate = assistantMsg; state.messages.push(assistantMsg);
+        await emitCheckpoint(spec, { phase: "final_response", iteration, model: spec.model, assistantMessage: assistantMsg, completedToolResults: [], pendingToolCalls: [] });
       }
-
-      context.finalContent = state.finalContent;
-      context.stopReason = state.stopReason;
-      await hook.afterIteration(context);
-      responseReady = true;
-      break;
+      context.finalContent = state.finalContent; context.stopReason = state.stopReason;
+      await hook.afterIteration(context); responseReady = true; break;
     }
 
-    // Only an accepted final candidate can complete; a tool step or recovery at the boundary cannot.
     if (state.stopReason === 'completed' && !responseReady) {
       state.stopReason = 'max_iterations';
       const partial = safeContent + continuation.content;
@@ -771,20 +501,20 @@ export class TurnLoop {
       if (state.phase !== 'recovering') appendFinalMessage(state.messages, state.finalContent);
       else state.finalContent = partial;
     }
-
     if (continuation.content) appendFinalMessage(state.messages, continuation.content);
     const applyCancellation = () => {
       if (!spec.signal?.aborted && state.stopReason !== 'cancelled') return;
       if (finalCandidate) {
         state.messages = state.messages.filter(m => m !== finalCandidate);
-        // A cancelled response_ready candidate cannot be restored by any entry.
         checkpoint = { ...checkpoint, phase: 'stream_reset', assistantMessage: undefined, assistant_message: undefined };
       }
       state.runtimeError = cancellationError(spec.signal);
       state.stopReason = state.runtimeError.code === 'RUN_DEADLINE' ? 'timed_out' : 'cancelled';
-      state.resolution = { kind: state.stopReason === 'timed_out' ? 'timed_out' : 'cancelled', reasonCode: state.runtimeError.code, retryable: false,
+      state.resolution = {
+        kind: state.stopReason === 'timed_out' ? 'timed_out' : 'cancelled', reasonCode: state.runtimeError.code, retryable: false,
         ...(boundary.state.anchor ? { safePartialContent: boundary.state.anchor.text }
-          : ((state.resolution?.safePartialContent !== undefined || continuation.content) ? { safePartialContent: safeContent + continuation.content } : {})) };
+          : ((state.resolution?.safePartialContent !== undefined || continuation.content) ? { safePartialContent: safeContent + continuation.content } : {})),
+      };
     };
     applyCancellation();
     if (state.stopReason !== 'completed' && state.resolution && boundary.state.anchor) state.resolution.safePartialContent = boundary.state.anchor.text;
@@ -799,100 +529,39 @@ export class TurnLoop {
     state = transition(state, state.stopReason === "completed" ? "response_ready" : "terminal");
     emit(state.stopReason === 'completed' ? 'response.ready' : 'turn.terminal');
     return {
-      runtimeState: recovery.snapshot(),
-      ...(state.runtimeError ? { runtimeError: state.runtimeError } : {}),
-      finalContent: state.finalContent,
-      messages: state.messages,
-      toolsUsed: state.toolsUsed,
-      usage: state.usage,
-      stopReason: state.stopReason,
-      error: state.error,
-      toolEvents: state.toolEvents,
-      hadInjections: state.hadInjections,
+      runtimeState: recovery.snapshot(), ...(state.runtimeError ? { runtimeError: state.runtimeError } : {}),
+      finalContent: state.finalContent, messages: state.messages, toolsUsed: state.toolsUsed, usage: state.usage,
+      stopReason: state.stopReason, error: state.error, toolEvents: state.toolEvents, hadInjections: state.hadInjections,
       ...(state.resolution ? { resolution: state.resolution } : {}),
     };
   }
 }
 
-async function tryDrainInjections(
-  spec: AgentRunSpec,
-  messages: Message[],
-  assistantMessage: Message | null,
-  injectionCycles: number,
-  phase: string,
-  iteration?: number
-): Promise<[boolean, number]> {
-  if (injectionCycles >= MAX_INJECTION_CYCLES) return [false, injectionCycles];
-
-  const injections = await drainInjections(spec);
-  if (injections.length === 0) return [false, injectionCycles];
-
+async function tryDrainInjections(spec: AgentRunSpec, messages: Message[], assistantMessage: Message | null, injectionCycles: number, _phase: string, iteration?: number): Promise<[boolean, number]> {
+  if (injectionCycles >= MAX_INJECTION_CYCLES || !spec.injectionCallback) return [false, injectionCycles];
+  let injections: Message[] = [];
+  try { injections = ((await spec.injectionCallback(MAX_INJECTIONS_PER_TURN)) ?? []).slice(0, MAX_INJECTIONS_PER_TURN); } catch { return [false, injectionCycles]; }
+  if (!injections.length) return [false, injectionCycles];
   injectionCycles++;
   if (assistantMessage) {
     messages.push(assistantMessage);
-    if (iteration !== undefined) {
-      await emitCheckpoint(spec, {
-        phase: "final_response",
-        iteration,
-        model: spec.model,
-        assistantMessage,
-        completedToolResults: [],
-        pendingToolCalls: [],
-      });
-    }
+    if (iteration !== undefined) await emitCheckpoint(spec, { phase: "final_response", iteration, model: spec.model, assistantMessage, completedToolResults: [], pendingToolCalls: [] });
   }
-
-  appendInjectedMessages(messages, injections);
+  for (const inj of injections) {
+    if (messages.length > 0 && inj.role === "user" && messages[messages.length - 1].role === "user") {
+      const last = messages[messages.length - 1];
+      const left = typeof last.content === "string" ? last.content : "", right = typeof inj.content === "string" ? inj.content : "";
+      messages[messages.length - 1] = { ...last, content: left ? `${left}\n\n${right}` : right };
+    } else messages.push(inj);
+  }
   return [true, injectionCycles];
 }
 
-async function drainInjections(spec: AgentRunSpec): Promise<Message[]> {
-  if (!spec.injectionCallback) return [];
-  try {
-    const items = await spec.injectionCallback(MAX_INJECTIONS_PER_TURN);
-    if (!items || items.length === 0) return [];
-    return items.slice(0, MAX_INJECTIONS_PER_TURN);
-  } catch {
-    return [];
-  }
-}
+const progressFingerprint = (value: unknown, key: Buffer) => createHmac('sha256', key).update(progressValue(value, true)).digest('hex');
+const tcToOpenAI = (tc: ToolCallRequest) => ({ id: tc.id, type: "function" as const, function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } });
 
-function appendInjectedMessages(messages: Message[], injections: Message[]): void {
-  for (const injection of injections) {
-    if (
-      messages.length > 0 &&
-      injection.role === "user" &&
-      messages[messages.length - 1].role === "user"
-    ) {
-      // Merge consecutive user messages
-      const last = messages[messages.length - 1];
-      const left = typeof last.content === "string" ? last.content : "";
-      const right = typeof injection.content === "string" ? injection.content : "";
-      messages[messages.length - 1] = {
-        ...last,
-        content: left ? `${left}\n\n${right}` : right,
-      };
-    } else {
-      messages.push(injection);
-    }
-  }
-}
-
-/** Hash bounded semantic evidence without persisting raw tool or candidate text. */
-function progressFingerprint(value: unknown, key: Buffer): string {
-  return createHmac('sha256', key).update(progressValue(value, true)).digest('hex');
-}
-
-function buildAssistantMessage(
-  content: string,
-  toolCalls?: ToolCallRequest[],
-  _extra?: Record<string, unknown>,
-): Message {
-  const msg: Message = {
-    role: "assistant",
-    content: content || null,
-    tool_calls: toolCalls?.map(tcToOpenAI),
-  };
+function buildAssistantMessage(content: string, toolCalls?: ToolCallRequest[], _extra?: Record<string, unknown>): Message {
+  const msg: Message = { role: "assistant", content: content || null, tool_calls: toolCalls?.map(tcToOpenAI) };
   if (_extra) {
     (msg as any)._extra = _extra;
     if (typeof _extra.reasoning_content === 'string') msg.reasoning_content = _extra.reasoning_content;
@@ -901,55 +570,26 @@ function buildAssistantMessage(
   return msg;
 }
 
-function tcToOpenAI(tc: ToolCallRequest) {
-  return {
-    id: tc.id,
-    type: "function" as const,
-    function: {
-      name: tc.name,
-      arguments: JSON.stringify(tc.arguments),
-    },
-  };
-}
-
 function appendFinalMessage(messages: Message[], content: string | null): void {
   if (!content) return;
   const last = messages[messages.length - 1];
-  if (
-    last &&
-    last.role === "assistant" &&
-    !last.tool_calls &&
-    last.content === content
-  )
-    return;
+  if (last?.role === "assistant" && !last.tool_calls && last.content === content) return;
   messages.push({ role: "assistant", content });
 }
 
 function appendModelErrorPlaceholder(messages: Message[]): void {
   const last = messages[messages.length - 1];
-  if (last && last.role === "assistant" && !last.tool_calls) return;
+  if (last?.role === "assistant" && !last.tool_calls) return;
   messages.push({ role: "assistant", content: PERSISTED_MODEL_ERROR_PLACEHOLDER });
-}
-
-function isBlankText(text: string | null): boolean {
-  return !text || text.trim().length === 0;
 }
 
 function usageDict(usage?: Record<string, number>): Record<string, number> {
   if (!usage) return {};
   const result: Record<string, number> = {};
-  for (const [key, value] of Object.entries(usage)) {
-    const n = Number(value);
-    if (!isNaN(n)) result[key] = n;
-  }
+  for (const [k, v] of Object.entries(usage)) { const n = Number(v); if (!isNaN(n)) result[k] = n; }
   return result;
 }
 
-function accumulateUsage(
-  target: Record<string, number>,
-  addition: Record<string, number>
-): void {
-  for (const [key, value] of Object.entries(addition)) {
-    target[key] = (target[key] || 0) + value;
-  }
+function accumulateUsage(target: Record<string, number>, addition: Record<string, number>): void {
+  for (const [k, v] of Object.entries(addition)) target[k] = (target[k] || 0) + v;
 }

@@ -17,50 +17,28 @@ import { CaseCursorCodec } from './knowledge/search.js';
 import { KnowledgeService } from './knowledge/service.js';
 import { KnowledgeStore } from './knowledge/store.js';
 
-const attentionQuerySchema = tb.strictObject({
-  limit: tb.coerce.number().int().min(1).max(50).default(20),
-  cursor: tb.string().max(2048).optional(),
+const attentionQuerySchema = tb.strictObject({ limit: tb.coerce.number().int().min(1).max(50).default(20), cursor: tb.string().max(2048).optional() });
+const queryRows = async (c: PoolConnection, sql: string, params: unknown[] = []): Promise<RowDataPacket[]> => (await c.execute<RowDataPacket[]>(sql, params as never))[0];
+const decodeJson = (v: unknown): any => (typeof v === 'string' ? JSON.parse(v) : v);
+
+const cursorAuthority = (actor: ActorContext) => ({
+  userId: actor.userId, principalKind: actor.principalKind ?? 'user',
+  permissions: [...actor.permissions].sort(),
+  instanceScopes: Object.entries(actor.instanceScopes).sort(([a], [b]) => Number(a) - Number(b)),
+  resourceBoundary: actor.resourceBoundary ? {
+    instanceIds: [...actor.resourceBoundary.instanceIds].sort((a, b) => a - b),
+    serverIds: [...actor.resourceBoundary.serverIds].sort((a, b) => a - b),
+    networkDeviceIds: [...actor.resourceBoundary.networkDeviceIds].sort((a, b) => a - b),
+  } : null,
 });
 
-async function queryRows(connection: PoolConnection, sql: string, params: unknown[] = []): Promise<RowDataPacket[]> {
-  const [rows] = await connection.execute<RowDataPacket[]>(sql, params as never);
-  return rows;
-}
-
-function decodeJson(value: unknown): any {
-  return typeof value === 'string' ? JSON.parse(value) : value;
-}
-
-function cursorAuthority(actor: ActorContext) {
-  return {
-    userId: actor.userId,
-    principalKind: actor.principalKind ?? 'user',
-    permissions: [...actor.permissions].sort(),
-    instanceScopes: Object.entries(actor.instanceScopes).sort(([a], [b]) => Number(a) - Number(b)),
-    resourceBoundary: actor.resourceBoundary
-      ? {
-          instanceIds: [...actor.resourceBoundary.instanceIds].sort((a, b) => a - b),
-          serverIds: [...actor.resourceBoundary.serverIds].sort((a, b) => a - b),
-          networkDeviceIds: [...actor.resourceBoundary.networkDeviceIds].sort((a, b) => a - b),
-        }
-      : null,
-  };
-}
-
-/** Shared by the real server and isolated HTTP qualification. Mounts the retained
- * operations knowledge base and the workbench pending-investigations attention feed. */
-export function createOperationsComposition(pool: () => Pool | null, options: {
-  jwtSecret: string;
-  env?: Readonly<Record<string, string | undefined>>;
-}) {
+export function createOperationsComposition(pool: () => Pool | null, options: { jwtSecret: string; env?: Readonly<Record<string, string | undefined>> }) {
   if (options.jwtSecret.length < 32) throw new Error('OPERATIONS_CURSOR_SECRET_INVALID');
   const contexts = new ActorContextService(pool as never);
   const authorization = new OperationsAuthorization(contexts);
   const investigations = new InvestigationAuthorization(contexts);
-  const env = options.env ?? process.env;
-  const flags = () => operationsFlags(env);
-  const key = createHmac('sha256', options.jwtSecret).update('slide:operations:case-cursor:v1').digest();
-  const cursors = new CaseCursorCodec(key);
+  const flags = () => operationsFlags(options.env ?? process.env);
+  const cursors = new CaseCursorCodec(createHmac('sha256', options.jwtSecret).update('slide:operations:case-cursor:v1').digest());
   const knowledge = new KnowledgeService(new KnowledgeStore(pool, cursors, authorization, contexts, investigations), flags);
 
   async function workspaceAttention(caller: ActorContext, input: unknown) {
@@ -81,8 +59,7 @@ export function createOperationsComposition(pool: () => Pool | null, options: {
       const filter = operationsContentHash(['workspace-attention-v1', q.limit]);
       const authority = operationsContentHash([cursorAuthority(caller), cursorAuthority(current)]);
       const position = q.cursor ? cursors.decode(q.cursor, filter, authority, +now) : null;
-      const candidates = await queryRows(c, `SELECT * FROM investigations WHERE id>? AND created_at<=?
-        AND lifecycle IN ('open','waiting') ORDER BY id LIMIT 301 FOR SHARE`, [position?.after ?? '', new Date(position?.asOf ?? now)]);
+      const candidates = await queryRows(c, `SELECT * FROM investigations WHERE id>? AND created_at<=? AND lifecycle IN ('open','waiting') ORDER BY id LIMIT 301 FOR SHARE`, [position?.after ?? '', new Date(position?.asOf ?? now)]);
       const items = [];
       let after = '', consumed = 0;
       for (const row of candidates.slice(0, 300)) {
@@ -90,43 +67,20 @@ export function createOperationsComposition(pool: () => Pool | null, options: {
         try {
           const inv = await investigations.load(c as never, row.id);
           await investigations.authorize(c as never, caller, inv, 'content');
-          if ((caller.principalKind ?? 'user') !== 'user') continue;
-          if (row.active_request_id || row.problem_status === 'resolved') continue;
+          if ((caller.principalKind ?? 'user') !== 'user' || row.active_request_id || row.problem_status === 'resolved') continue;
           const [result] = await queryRows(c, 'SELECT * FROM investigation_results WHERE investigation_id=? ORDER BY version DESC LIMIT 1 FOR SHARE', [inv.id]);
           const parsedResult = result ? decodeJson(result.result_json) : null;
           const evidenceIds = parsedResult ? resultEvidenceIds(parsedResult) : [];
-          if (result) {
-            await new InvestigationResultStore(undefined, investigations).authorizedBindings(
-              c as never, caller, inv, { investigationId: inv.id, requestId: result.request_id, runId: result.run_id }, evidenceIds,
-            );
-          }
+          if (result) await new InvestigationResultStore(undefined, investigations).authorizedBindings(c as never, caller, inv, { investigationId: inv.id, requestId: result.request_id, runId: result.run_id }, evidenceIds);
           const [creation] = await queryRows(c, 'SELECT command_snapshot FROM investigation_create_keys WHERE investigation_id=? LIMIT 1 FOR SHARE', [inv.id]);
           const context = creation ? decodeJson(creation.command_snapshot)?.context : null;
           await investigations.authorize(c as never, caller, inv, 'patch');
+          const resultVersion = result ? Number(result.version) : null;
           items.push({
-            context,
-            investigationId: inv.id,
-            investigationVersion: inv.version,
-            scopeVersion: inv.scopeVersion,
-            resultId: result?.id ?? null,
-            resultVersion: result ? Number(result.version) : null,
-            title: row.title,
-            updatedAt: new Date(row.updated_at).toISOString(),
-            decisionSummary: decisionSummary({
-              result: parsedResult,
-              resultId: result?.id ?? null,
-              resultVersion: result ? Number(result.version) : null,
-              evidenceIds,
-              asOf: result?.created_at ? new Date(result.created_at).toISOString() : null,
-            }),
-            planUpdatedAt: null,
-            expiresAt: null,
-            kind: 'continue' as const,
-            planId: null,
-            planVersion: null,
-            planHash: null,
-            approvalId: null,
-            executionId: null,
+            context, investigationId: inv.id, investigationVersion: inv.version, scopeVersion: inv.scopeVersion,
+            resultId: result?.id ?? null, resultVersion, title: row.title, updatedAt: new Date(row.updated_at).toISOString(),
+            decisionSummary: decisionSummary({ result: parsedResult, resultId: result?.id ?? null, resultVersion, evidenceIds, asOf: result?.created_at ? new Date(result.created_at).toISOString() : null }),
+            planUpdatedAt: null, expiresAt: null, kind: 'continue' as const, planId: null, planVersion: null, planHash: null, approvalId: null, executionId: null,
           });
           if (items.length === q.limit) break;
         } catch (error) {
@@ -136,19 +90,10 @@ export function createOperationsComposition(pool: () => Pool | null, options: {
       }
       await c.commit();
       return {
-        items,
-        unavailable: false,
-        countScope: 'page' as const,
-        nextCursor: consumed < candidates.length && after
-          ? cursors.encode({ after, asOf: position?.asOf ?? now.toISOString(), filter, authority, expires: +now + 300000 })
-          : null,
+        items, unavailable: false, countScope: 'page' as const,
+        nextCursor: consumed < candidates.length && after ? cursors.encode({ after, asOf: position?.asOf ?? now.toISOString(), filter, authority, expires: +now + 300000 }) : null,
       };
-    } catch (error) {
-      await c.rollback().catch(() => undefined);
-      throw error;
-    } finally {
-      c.release();
-    }
+    } catch (error) { await c.rollback().catch(() => undefined); throw error; } finally { c.release(); }
   }
 
   async function registerWorkspaceAttentionRoute(app: FastifyInstance, verify: ReturnType<typeof createVerifyToken>) {
@@ -166,13 +111,10 @@ export function createOperationsComposition(pool: () => Pool | null, options: {
   }
 
   return {
-    flags,
-    knowledge,
-    workspaceAttention,
-    registerWorkspaceAttentionRoute,
+    flags, knowledge, workspaceAttention, registerWorkspaceAttentionRoute,
     async register(app: FastifyInstance) {
       await app.register(async scope => {
-        scope.addHook('onRequest', async (_request, reply) => { reply.header('Cache-Control', 'private, no-store'); });
+        scope.addHook('onRequest', async (_req, reply) => { reply.header('Cache-Control', 'private, no-store'); });
         const verify = createVerifyToken(options.jwtSecret, contexts);
         await registerKnowledgeRoutes(scope, verify, knowledge);
         await registerWorkspaceAttentionRoute(scope, verify);

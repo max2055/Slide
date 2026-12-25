@@ -1,25 +1,10 @@
-/** Pure browser-safe display contract. Execution facts remain owned by checkpoints. */
 export type ToolPhase = 'planned' | 'queued' | 'running' | 'settled' | 'persisted';
 export type ToolOutcome = 'ok' | 'error' | 'cancelled' | 'unknown';
-export interface ToolPreview {
-  kind: 'text' | 'json';
-  text: string;
-  truncated: boolean;
-  /** Resolve only through the actor-authorized session history; never a public URL. */
-  detailsRef?: { kind: 'tool-call'; toolCallId: string };
-}
+export interface ToolPreview { kind: 'text' | 'json'; text: string; truncated: boolean; detailsRef?: { kind: 'tool-call'; toolCallId: string }; }
 export interface ToolLifecycleEvent {
-  toolCallId: string;
-  toolName: string;
-  phase: ToolPhase;
-  occurredAt: number;
-  outcome?: ToolOutcome;
-  args?: Record<string, unknown>;
-  result?: unknown;
-  progress?: Record<string, unknown>;
+  toolCallId: string; toolName: string; phase: ToolPhase; occurredAt: number;
+  outcome?: ToolOutcome; args?: Record<string, unknown>; result?: unknown; progress?: Record<string, unknown>;
 }
-// Optional identity is solely the pre-S1 wire compatibility boundary. It is never
-// synthesized by tool name: normalizeToolEvent rejects unidentified legacy frames.
 type WireIdentity = { toolCallId?: string; toolName: string; occurredAt?: number; outcome?: ToolOutcome; preview?: ToolPreview };
 export type ToolWireEvent = WireIdentity & (
   | { type: 'tool_start'; args: Record<string, unknown> }
@@ -29,17 +14,9 @@ export type ToolWireEvent = WireIdentity & (
   | { type: 'tool_state'; phase: ToolPhase; args?: Record<string, unknown> }
 );
 export interface NormalizedToolEvent {
-  startedAt?: number;
-  settledAt?: number;
-  persistedAt?: number;
-  toolCallId: string;
-  name: string;
-  phase: ToolPhase;
-  occurredAt: number;
-  outcome?: ToolOutcome;
-  args?: Record<string, unknown>;
-  preview?: ToolPreview;
-  progress?: Record<string, unknown>;
+  startedAt?: number; settledAt?: number; persistedAt?: number;
+  toolCallId: string; name: string; phase: ToolPhase; occurredAt: number;
+  outcome?: ToolOutcome; args?: Record<string, unknown>; preview?: ToolPreview; progress?: Record<string, unknown>;
 }
 export const TOOL_PREVIEW_LIMIT = 4096;
 const phases: ToolPhase[] = ['planned', 'queued', 'running', 'settled', 'persisted'];
@@ -47,18 +24,17 @@ const outcomes: ToolOutcome[] = ['ok', 'error', 'cancelled', 'unknown'];
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const identity = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= 512;
 const time = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+const sensitiveKey = /password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|credential|connection[_-]?string|private[_-]?key/i;
 
 export function isToolWireEvent(value: unknown): value is ToolWireEvent {
   if (!record(value) || !identity(value.toolCallId) || !identity(value.toolName) || !time(value.occurredAt)) return false;
-  if (value.runId !== undefined && !identity(value.runId)) return false;
-  if (value.sessionKey !== undefined && !identity(value.sessionKey)) return false;
-  if (value.outcome !== undefined && !outcomes.includes(value.outcome as ToolOutcome)) return false;
-  if (value.sequence !== undefined && (!Number.isSafeInteger(value.sequence) || Number(value.sequence) < 0)) return false;
-  if (value.attempt !== undefined && (!Number.isSafeInteger(value.attempt) || Number(value.attempt) < 0)) return false;
+  if ((value.runId !== undefined && !identity(value.runId)) || (value.sessionKey !== undefined && !identity(value.sessionKey))
+    || (value.outcome !== undefined && !outcomes.includes(value.outcome as ToolOutcome))
+    || (value.sequence !== undefined && (!Number.isSafeInteger(value.sequence) || Number(value.sequence) < 0))
+    || (value.attempt !== undefined && (!Number.isSafeInteger(value.attempt) || Number(value.attempt) < 0))) return false;
   if (value.preview !== undefined) {
     const p = value.preview;
-    if (!record(p) || !['text', 'json'].includes(String(p.kind)) || typeof p.text !== 'string'
-      || p.text.length > TOOL_PREVIEW_LIMIT || typeof p.truncated !== 'boolean') return false;
+    if (!record(p) || !['text', 'json'].includes(String(p.kind)) || typeof p.text !== 'string' || p.text.length > TOOL_PREVIEW_LIMIT || typeof p.truncated !== 'boolean') return false;
     if (p.detailsRef !== undefined && (!record(p.detailsRef) || p.detailsRef.kind !== 'tool-call' || p.detailsRef.toolCallId !== value.toolCallId)) return false;
   }
   switch (value.type) {
@@ -71,81 +47,59 @@ export function isToolWireEvent(value: unknown): value is ToolWireEvent {
   }
 }
 
-/** The sole native Adapter → tool consumer conversion. Invalid frames are dropped. */
 export function normalizeToolEvent(value: unknown): NormalizedToolEvent | null {
   if (!isToolWireEvent(value)) return null;
   return {
-    startedAt: value.type === 'tool_start' || value.type === 'tool_state' && value.phase === 'running' ? value.occurredAt : undefined,
+    startedAt: value.type === 'tool_start' || (value.type === 'tool_state' && value.phase === 'running') ? value.occurredAt : undefined,
     toolCallId: value.toolCallId!, name: value.toolName, occurredAt: value.occurredAt!,
-    phase: value.type === 'tool_state' ? value.phase : value.type === 'tool_start' || value.type === 'tool_progress' ? 'running' : 'settled',
+    phase: value.type === 'tool_state' ? value.phase : (value.type === 'tool_start' || value.type === 'tool_progress' ? 'running' : 'settled'),
     outcome: value.outcome ?? (value.type === 'tool_result' ? 'ok' : value.type === 'tool_error' ? 'error' : undefined),
     args: 'args' in value && value.args !== undefined ? boundedToolValue(value.args) as Record<string, unknown> : undefined,
-    preview: value.preview ?? (value.type === 'tool_result' ? buildToolPreview(value.result, value.toolCallId!)
-      : value.type === 'tool_error' ? buildToolPreview(value.error, value.toolCallId!) : undefined),
+    preview: value.preview ?? (value.type === 'tool_result' ? buildToolPreview(value.result, value.toolCallId!) : value.type === 'tool_error' ? buildToolPreview(value.error, value.toolCallId!) : undefined),
     progress: value.type === 'tool_progress' ? boundedToolValue(value.progress) as Record<string, unknown> : undefined,
   };
 }
 
-const sensitiveKey = /password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|credential|connection[_-]?string|private[_-]?key/i;
-/** Shared with API logging; preserve surrounding text while replacing a whole JSON value. */
 export function redactJsonSensitiveValues(text: string, keys = sensitiveKey): string {
-  const strings = /"(?:\\[\s\S]|[^"\\])*"/g;
-  const colon = /\s*:\s*/y;
-  let output = '';
-  let cursor = 0;
-  let match: RegExpExecArray | null;
+  const strings = /"(?:\\[\s\S]|[^"\\])*"/g, colon = /\s*:\s*/y;
+  let output = '', cursor = 0, match: RegExpExecArray | null;
   while ((match = strings.exec(text))) {
     colon.lastIndex = strings.lastIndex;
-    const separator = colon.exec(text);
-    if (!separator) continue;
+    const sep = colon.exec(text);
+    if (!sep) continue;
     let key: string;
     try { key = JSON.parse(match[0]) as string; } catch { continue; }
     if (!keys.test(key)) continue;
-    const start = strings.lastIndex + separator[0].length;
-    let end = start;
-    let depth = 0;
-    let quoted = false;
-    // Iterative scanning handles arrays/objects without a nesting limit or recursion.
+    const start = strings.lastIndex + sep[0].length;
+    let end = start, depth = 0, quoted = false;
     for (; end < text.length; end++) {
-      const char = text[end];
+      const ch = text[end];
       if (quoted) {
-        if (char === '\\') { end++; continue; }
-        if (char === '"') {
-          quoted = false;
-          if (depth === 0) { end++; break; }
-        }
-      } else if (char === '"') quoted = true;
-      else if (char === '[' || char === '{') depth++;
-      else if (char === ']' || char === '}') {
-        if (depth === 0) break;
-        if (--depth === 0) { end++; break; }
-      } else if (depth === 0 && /[\s,]/.test(char)) break;
+        if (ch === '\\') { end++; continue; }
+        if (ch === '"') { quoted = false; if (depth === 0) { end++; break; } }
+      } else if (ch === '"') quoted = true;
+      else if (ch === '[' || ch === '{') depth++;
+      else if (ch === ']' || ch === '}') { if (depth === 0) break; if (--depth === 0) { end++; break; } }
+      else if (depth === 0 && /[\s,]/.test(ch)) break;
     }
-    // Validate the slice; malformed text remains subject to the existing text rules.
     try { JSON.parse(text.slice(start, end)); } catch { continue; }
     output += text.slice(cursor, start) + '"[REDACTED]"';
-    cursor = end;
-    strings.lastIndex = end;
+    cursor = end; strings.lastIndex = end;
   }
   return output + text.slice(cursor);
 }
-function redactText(text: string): string {
-  return redactJsonSensitiveValues(text)
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]')
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
-    .replace(/((?:password|passwd|secret|token|api[_-]?key|authorization)\s*[=:]\s*)[^\s,;]+/gi, '$1[REDACTED]');
-}
 
-/** Bounds depth, entries and characters before serializing; never forwards raw output. */
+const redactText = (text: string) => redactJsonSensitiveValues(text)
+  .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]')
+  .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
+  .replace(/((?:password|passwd|secret|token|api[_-]?key|authorization)\s*[=:]\s*)[^\s,;]+/gi, '$1[REDACTED]');
+
 export function boundedToolValue(value: unknown, redact = redactText): unknown {
-  let entries = 160;
-  let chars = TOOL_PREVIEW_LIMIT;
+  let entries = 160, chars = TOOL_PREVIEW_LIMIT;
   const seen = new WeakSet<object>();
   const visit = (v: unknown, depth: number): unknown => {
     if (typeof v === 'string') {
-      const cap = Math.max(0, chars);
-      const text = redact(v);
-      const out = text.slice(0, cap);
+      const text = redact(v), out = text.slice(0, Math.max(0, chars));
       chars -= out.length;
       return out.length < text.length ? out + '…' : out;
     }
@@ -173,6 +127,8 @@ export function buildToolPreview(value: unknown, toolCallId: string, redact = re
   const safe = boundedToolValue(value, redact);
   const serialized = typeof safe === 'string' ? safe : JSON.stringify(safe) ?? '(empty)';
   const truncated = serialized.length > TOOL_PREVIEW_LIMIT || serialized.includes('[TRUNCATED]') || serialized.includes('__truncated') || serialized.endsWith('…');
-  return { kind: typeof value === 'object' && value !== null ? 'json' : 'text', text: serialized.slice(0, TOOL_PREVIEW_LIMIT), truncated,
-    ...(truncated ? { detailsRef: { kind: 'tool-call' as const, toolCallId } } : {}) };
+  return {
+    kind: typeof value === 'object' && value !== null ? 'json' : 'text', text: serialized.slice(0, TOOL_PREVIEW_LIMIT), truncated,
+    ...(truncated ? { detailsRef: { kind: 'tool-call' as const, toolCallId } } : {}),
+  };
 }

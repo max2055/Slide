@@ -8,9 +8,6 @@ import { registerNotificationHandlers } from './notification-handlers.js';
 import { registerReportScheduleHandler } from './report-schedule-handler.js';
 import { SLIDE_MONITORING_CUTOVER } from '../monitoring/hertzbeat/cutover.js';
 
-const RETIRED_METRICS_COLLECT_JOB_TYPE = 'metrics.collect';
-const RETIRED_COLLECT_NOW_JOB_TYPE = 'metrics.collect_now';
-
 interface WorkflowHandlerDependencies {
   systemEventBridge?: Pick<MysqlSystemEventBridge, 'handler'>;
   investigationEngine?: () => Promise<import('../adapter/types.js').IAgentEngine>;
@@ -24,41 +21,26 @@ interface WorkflowHandlerDependencies {
 
 function completion(handler: string, data: unknown): CronCompletion | undefined {
   if (data === undefined) return undefined;
-  const result = data as { success?: boolean; failed?: number; succeeded?: number };
-  const status = result?.success === false ? 'failure' : result?.failed ? (result.succeeded ? 'partial' : 'failure') : 'success';
+  const r = data as { success?: boolean; failed?: number; succeeded?: number };
+  const status = r?.success === false ? 'failure' : r?.failed ? (r.succeeded ? 'partial' : 'failure') : 'success';
   return { status, summary: `${handler}: ${status}`, result: { handler, data } };
 }
 
-function monitoringCutoverCompletion(handler: string): CronCompletion {
-  return { status: 'failure', summary: `${handler}: ${SLIDE_MONITORING_CUTOVER}`,
-    result: { handler, reason: SLIDE_MONITORING_CUTOVER } };
-}
-
-/** Register handlers only; server retains service construction and worker lifecycle. */
 export function registerWorkflowHandlers(registry: JobRegistry, deps: WorkflowHandlerDependencies): void {
   if (deps.systemEventBridge) registry.register(SYSTEM_EVENT_JOB, deps.systemEventBridge.handler());
   if (deps.investigationEngine) registry.register('investigation.execute', createInvestigationWorkflowHandler(deps.investigationEngine));
-  const {
-    baselineCalculator, reportSchedule, notificationDatabaseService, notificationService, reportDatabaseService,
-  } = deps;
-  registry.register('baseline.cleanup', async () =>
-    baselineCalculator ? completion('baseline.cleanup', await baselineCalculator.cleanupOldBaselines()) : undefined);
-  // Retired Slide self-built monitoring jobs settle deterministically if any leftover durable rows exist.
-  for (const retired of [
-    DATABASE_LOG_COLLECTION_HANDLER,
-    'fault.diagnose-unhealthy', 'diagnostic.slow-queries', 'capacity.collect',
-    'alert.evaluate', 'capacity.consistency', 'notification.dispatch',
-  ] as const) {
-    registry.register(retired, async (_payload, job) => monitoringCutoverCompletion(job.type));
+  const { baselineCalculator, reportSchedule, notificationDatabaseService, notificationService, reportDatabaseService } = deps;
+  registry.register('baseline.cleanup', async () => baselineCalculator ? completion('baseline.cleanup', await baselineCalculator.cleanupOldBaselines()) : undefined);
+  for (const retired of [DATABASE_LOG_COLLECTION_HANDLER, 'fault.diagnose-unhealthy', 'diagnostic.slow-queries', 'capacity.collect', 'alert.evaluate', 'capacity.consistency', 'notification.dispatch'] as const) {
+    registry.register(retired, async (_p, job) => ({ status: 'failure', summary: `${job.type}: ${SLIDE_MONITORING_CUTOVER}`, result: { handler: job.type, reason: SLIDE_MONITORING_CUTOVER } }));
   }
-  registry.register(RETIRED_METRICS_COLLECT_JOB_TYPE, async () => undefined);
+  registry.register('metrics.collect', async () => undefined);
   registry.register('metrics.retention', async () => undefined);
-  registry.register(RETIRED_COLLECT_NOW_JOB_TYPE, async () => { throw new Error('METRIC_COLLECTION_DISABLED'); });
+  registry.register('metrics.collect_now', async () => { throw new Error('METRIC_COLLECTION_DISABLED'); });
   registerReportScheduleHandler(registry, reportSchedule);
   registerNotificationHandlers(registry, notificationDatabaseService, notificationService, reportDatabaseService);
 }
 
-/** Cron uses a durable run ID; registration completes before the worker can claim. */
 export function registerCronRunHandler(registry: JobRegistry, execute: (runId: string, context: import('./worker-runtime.js').JobExecutionContext) => Promise<void>): void {
   registry.register('cron.execute', async (payload, _job, context) => {
     if (typeof payload.runId !== 'string') throw new Error('CRON_RUN_ID_REQUIRED');
