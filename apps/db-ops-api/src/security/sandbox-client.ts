@@ -1,104 +1,36 @@
 import { createHmac, randomUUID } from 'node:crypto';
 
 export interface SandboxExecutionRequest {
-  runtime: string;
-  command: string[];
-  networkMode?: 'restricted';
-  files?: Array<{ path: string; contentBase64: string }>;
-  env?: Record<string, string>;
-  timeoutMs?: number;
+  runtime: string; command: string[]; networkMode?: 'restricted';
+  files?: Array<{ path: string; contentBase64: string }>; env?: Record<string, string>; timeoutMs?: number;
 }
-
-export interface DatabaseNetworkScanRequest {
-  cidr: string;
-  profile: string;
-}
+export interface DatabaseNetworkScanRequest { cidr: string; profile: string; }
 
 async function parseResponse(response: Response, failureCode: string): Promise<unknown> {
-  if (!response.ok) {
-    // Discard arbitrary upstream bodies while preserving the HTTP failure.
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error(`${failureCode}:${response.status}`);
-  }
-  try {
-    return await response.json();
-  } catch {
-    throw new Error('SANDBOX_RESPONSE_INVALID');
-  }
+  if (!response.ok) { await response.body?.cancel().catch(() => undefined); throw new Error(`${failureCode}:${response.status}`); }
+  try { return await response.json(); } catch { throw new Error('SANDBOX_RESPONSE_INVALID'); }
 }
 
 export class SandboxClient {
   constructor(
     private readonly baseUrl = process.env.SANDBOX_CONTROLLER_URL || '',
-    private readonly secret = process.env.SANDBOX_CONTROLLER_SECRET || '',
+    private readonly hmacKey = process.env.SANDBOX_CONTROLLER_SECRET || '',
   ) {}
 
-  async execute(request: SandboxExecutionRequest, signal?: AbortSignal): Promise<unknown> {
-    if (!this.baseUrl.startsWith('http://') || this.secret.length < 32) throw new Error('SANDBOX_CLIENT_NOT_CONFIGURED');
-    const body = Buffer.from(JSON.stringify(request));
-    const timestamp = String(Date.now());
-    const nonce = randomUUID();
-    const signature = createHmac('sha256', this.secret)
-      .update(timestamp).update('.').update(nonce).update('.').update(body).digest('hex');
-    const response = await fetch(new URL('/v1/jobs', this.baseUrl), {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-slide-timestamp': timestamp,
-        'x-slide-nonce': nonce,
-        'x-slide-signature': signature,
-      },
-      body,
-      signal,
-    });
-    return parseResponse(response, 'SANDBOX_REQUEST_FAILED');
-  }
+  configured(): boolean { return this.baseUrl.startsWith('http://') && this.hmacKey.length >= 32; }
+  execute(request: SandboxExecutionRequest, signal?: AbortSignal): Promise<unknown> { return this.signedRequest('/v1/jobs', 'SANDBOX_REQUEST_FAILED', request, signal); }
+  scanDatabaseEndpoints(request: DatabaseNetworkScanRequest, signal?: AbortSignal): Promise<unknown> { return this.signedRequest('/v1/network-scans', 'SANDBOX_REQUEST_FAILED', request, signal); }
+  status(signal?: AbortSignal): Promise<unknown> { return this.signedRequest('/v1/status', 'SANDBOX_STATUS_FAILED', undefined, signal); }
 
-  async scanDatabaseEndpoints(request: DatabaseNetworkScanRequest, signal?: AbortSignal): Promise<unknown> {
-    return this.post('/v1/network-scans', request, signal);
-  }
-
-  configured(): boolean {
-    return this.baseUrl.startsWith('http://') && this.secret.length >= 32;
-  }
-
-  async status(signal?: AbortSignal): Promise<unknown> {
+  private async signedRequest(path: string, failureCode: string, payload: unknown, signal?: AbortSignal): Promise<unknown> {
     if (!this.configured()) throw new Error('SANDBOX_CLIENT_NOT_CONFIGURED');
-    const body = Buffer.alloc(0);
-    const timestamp = String(Date.now());
-    const nonce = randomUUID();
-    const signature = createHmac('sha256', this.secret)
-      .update(timestamp).update('.').update(nonce).update('.').update(body).digest('hex');
-    const response = await fetch(new URL('/v1/status', this.baseUrl), {
-      headers: {
-        'x-slide-timestamp': timestamp,
-        'x-slide-nonce': nonce,
-        'x-slide-signature': signature,
-      },
-      signal,
-    });
-    return parseResponse(response, 'SANDBOX_STATUS_FAILED');
-  }
-
-  private async post(path: string, request: unknown, signal?: AbortSignal): Promise<unknown> {
-    if (!this.configured()) throw new Error('SANDBOX_CLIENT_NOT_CONFIGURED');
-    const body = Buffer.from(JSON.stringify(request));
-    const timestamp = String(Date.now());
-    const nonce = randomUUID();
-    const signature = createHmac('sha256', this.secret)
-      .update(timestamp).update('.').update(nonce).update('.').update(body).digest('hex');
-    const response = await fetch(new URL(path, this.baseUrl), {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-slide-timestamp': timestamp,
-        'x-slide-nonce': nonce,
-        'x-slide-signature': signature,
-      },
-      body,
-      signal,
-    });
-    return parseResponse(response, 'SANDBOX_REQUEST_FAILED');
+    const body = payload === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(payload));
+    const timestamp = String(Date.now()), nonce = randomUUID();
+    const signature = createHmac('sha256', this.hmacKey).update(timestamp).update('.').update(nonce).update('.').update(body).digest('hex');
+    const headers: Record<string, string> = { 'x-slide-timestamp': timestamp, 'x-slide-nonce': nonce, 'x-slide-signature': signature };
+    if (payload !== undefined) headers['content-type'] = 'application/json';
+    const response = await fetch(new URL(path, this.baseUrl), { ...(payload === undefined ? {} : { method: 'POST', body }), headers, signal });
+    return parseResponse(response, failureCode);
   }
 }
 

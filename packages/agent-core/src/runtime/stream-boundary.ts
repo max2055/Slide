@@ -2,28 +2,13 @@ import { randomUUID } from 'node:crypto';
 import type { AgentHookContext } from '../types.js';
 import { RuntimeError } from './recovery-policy.js';
 
-export interface StreamAnchor {
-  checkpointId: string;
-  sourceRequestId?: string;
-  source: 'checkpoint';
-  text: string;
-  reasoning: string;
-  messageIds: string[];
-}
+export interface StreamAnchor { checkpointId: string; sourceRequestId?: string; source: 'checkpoint'; text: string; reasoning: string; messageIds: string[]; }
 export interface StreamSnapshot {
-  schemaVersion: 1;
-  attempt: number;
-  sequence: number;
-  discardedBytes: number;
-  /** A crashed active attempt may have emitted bytes after its last checkpoint. */
-  discardedBytesIncomplete?: boolean;
-  sourceRequestId?: string;
-  anchor: StreamAnchor | null;
+  schemaVersion: 1; attempt: number; sequence: number; discardedBytes: number;
+  discardedBytesIncomplete?: boolean; sourceRequestId?: string; anchor: StreamAnchor | null;
 }
-export interface StreamReset extends StreamSnapshot { reasonCode: string }
+export interface StreamReset extends StreamSnapshot { reasonCode: string; }
 
-/** A callback return is evidence only when a persistence callback actually exists.
- * final_response is response_ready, never a committed assistant transaction. */
 export class StreamBoundary {
   state: StreamSnapshot;
   reasoning: string;
@@ -44,17 +29,13 @@ export class StreamBoundary {
     this.reasoning = this.state.anchor?.reasoning ?? '';
   }
   begin(ctx: AgentHookContext): void {
-    this.state.attempt++;
-    this.state.sourceRequestId = randomUUID();
-    ctx.streamAttempt = this.state.attempt;
-    ctx.sourceRequestId = this.state.sourceRequestId;
-    ctx.messageId = `model_${this.state.sourceRequestId}`;
-    ctx.provisionalBytes = { text: 0, reasoning: 0, tool: 0 };
+    this.state.attempt++; this.state.sourceRequestId = randomUUID();
+    ctx.streamAttempt = this.state.attempt; ctx.sourceRequestId = this.state.sourceRequestId;
+    ctx.messageId = `model_${this.state.sourceRequestId}`; ctx.provisionalBytes = { text: 0, reasoning: 0, tool: 0 };
   }
   snapshot(anchor = this.state.anchor): StreamSnapshot { return structuredClone({ ...this.state, anchor }); }
   proposedAnchor(checkpointId: string, text: string, messageIds: string[] = []): StreamAnchor {
-    return { checkpointId, sourceRequestId: this.state.sourceRequestId, source: 'checkpoint', text,
-      reasoning: this.reasoning, messageIds: [...new Set([...(this.state.anchor?.messageIds ?? []), ...messageIds])] };
+    return { checkpointId, sourceRequestId: this.state.sourceRequestId, source: 'checkpoint', text, reasoning: this.reasoning, messageIds: [...new Set([...(this.state.anchor?.messageIds ?? []), ...messageIds])] };
   }
   reset(ctx: AgentHookContext, reasonCode: string): StreamReset {
     this.state.sequence++;

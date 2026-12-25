@@ -1,10 +1,3 @@
-/**
- * ContextBuilder — TypeScript context assembly implemented for Slide.
- *
- * Assembles system prompts and message arrays from configured prompt,
- * memory context, skills summaries, and runtime info.
- */
-
 import { SkillsLoader } from './skills.js';
 import type { SessionEntry } from './session.js';
 import type { Message } from './types.js';
@@ -13,8 +6,6 @@ import type { MemoryScope } from './memory-record.js';
 import { emptyRetrieval, memoryReferenceBlock, memoryReferenceTokens, retrievalLimits, type MemoryReference, type MemoryRetrievalLimits, type MemoryRetrievalResult } from './memory-retrieval.js';
 
 export interface ContextRequest { memoryScope?: MemoryScope; memory?: MemoryRetrievalResult; }
-
-// ── ContextBuilder ──
 
 export class ContextBuilder {
   private workspace: string;
@@ -27,9 +18,7 @@ export class ContextBuilder {
   constructor(
     workspace: string,
     options?: {
-      systemPrompt?: string;
-      skillsLoader?: SkillsLoader;
-      disabledSkills?: string[];
+      systemPrompt?: string; skillsLoader?: SkillsLoader; disabledSkills?: string[];
       memoryRetrieval?: (scope: MemoryScope, query: string) => Promise<MemoryRetrievalResult>;
       memoryRetrievalLimits?: Partial<MemoryRetrievalLimits>;
     },
@@ -38,38 +27,23 @@ export class ContextBuilder {
     this.systemPrompt = options?.systemPrompt?.trim() || undefined;
     this.memoryRetrieval = options?.memoryRetrieval;
     this.memoryLimits = retrievalLimits(options?.memoryRetrievalLimits);
-    this.skillsLoader = options?.skillsLoader ?? new SkillsLoader(workspace, {
-      disabledSkills: options?.disabledSkills,
-    });
+    this.skillsLoader = options?.skillsLoader ?? new SkillsLoader(workspace, { disabledSkills: options?.disabledSkills });
     this.disabledSkills = new Set(options?.disabledSkills ?? []);
   }
 
-  /** Build the system prompt from explicit configured instructions and skills (never auto-injects workspace files). */
   async buildSystemPrompt(skillNames?: string[]): Promise<string> {
     const parts: string[] = [];
-
-    if (this.systemPrompt) {
-      parts.push(this.systemPrompt);
-    }
-
-    // Skills content (when skillNames provided, include full body)
-    if (skillNames && skillNames.length > 0) {
+    if (this.systemPrompt) parts.push(this.systemPrompt);
+    if (skillNames?.length) {
       const skillParts = this.skillsLoader.loadSkillsForContext(skillNames);
-      if (skillParts.length > 0) {
-        parts.push(skillParts.join('\n\n'));
-      }
+      if (skillParts.length) parts.push(skillParts.join('\n\n'));
     } else {
-      // Skills summary (compact list for general prompt)
       const skillsSummary = this.skillsLoader.buildSkillsSummary();
-      if (skillsSummary) {
-        parts.push(skillsSummary);
-      }
+      if (skillsSummary) parts.push(skillsSummary);
     }
-
     return parts.join('\n\n') || 'You are a helpful database operations assistant.';
   }
 
-  /** Build a complete message array: system prompt + history + user message. */
   async buildBlocks(history: SessionEntry[], userMessage: string, skillNames?: string[], request?: ContextRequest): Promise<ContextBlock[]> {
     const policy = await this.buildSystemPrompt(skillNames);
     let memory = emptyRetrieval(this.memoryLimits);
@@ -79,7 +53,6 @@ export class ContextBuilder {
         else if (this.memoryRetrieval) memory = await this.memoryRetrieval(request.memoryScope, userMessage);
       } catch { memory = emptyRetrieval(this.memoryLimits, 'degraded', 'MEMORY_RETRIEVAL_FAILED'); }
     }
-    // Recompute at the projection boundary, including reference envelope/JSON escaping.
     const selected: MemoryReference[] = [];
     if (memory.status === 'ok') for (const item of memory.items) {
       if (selected.length >= this.memoryLimits.maxCount) break;
@@ -88,7 +61,7 @@ export class ContextBuilder {
     return [
       { kind: 'policy', sourceIds: this.systemPrompt ? ['configured-system-prompt'] : [], authority: 'policy', lifetime: 'session', priority: 100, tokenPolicy: 'protected', messages: [{ role: 'system', content: policy }] },
       ...(selected.length ? [memoryReferenceBlock(selected)] : []),
-      { kind: 'history', sourceIds: history.flatMap(m => m.id ? [m.id] : []), authority: 'user', lifetime: 'session', priority: 50, tokenPolicy: 'bounded', messages: history as Message[] },
+      { kind: 'history', sourceIds: history.flatMap(m => (m.id ? [m.id] : [])), authority: 'user', lifetime: 'session', priority: 50, tokenPolicy: 'bounded', messages: history as Message[] },
       runtimeBlock('runtime', currentTime()),
       { kind: 'current_user', sourceIds: [], authority: 'user', lifetime: 'session', priority: 100, tokenPolicy: 'protected', messages: [{ role: 'user', content: userMessage }] },
     ];
@@ -97,29 +70,9 @@ export class ContextBuilder {
   async buildMessages(history: SessionEntry[], userMessage: string, skillNames?: string[], request?: ContextRequest): Promise<Message[]> {
     return projectContextBlocks(await this.buildBlocks(history, userMessage, skillNames, request));
   }
-
-  /** Get the workspace path used by this builder. */
-  getWorkspace(): string {
-    return this.workspace;
-  }
-
-  /** Get the set of disabled skill names. */
-  getDisabledSkills(): string[] {
-    return [...this.disabledSkills];
-  }
-
-  /** Force skills cache invalidation (picks up newly installed skills). */
-  invalidateSkillsCache(): void {
-    this.skillsLoader.invalidateCache();
-  }
-
-  /** Build a minimal system prompt with runtime context only (no configured prompt, memory, or skills). */
-  async buildMinimalSystemPrompt(): Promise<string> {
-    return ContextBuilder._buildRuntimeContext();
-  }
-
-  /** Build runtime context string (time-based info). */
-  static _buildRuntimeContext(): string {
-    return currentTime();
-  }
+  getWorkspace(): string { return this.workspace; }
+  getDisabledSkills(): string[] { return [...this.disabledSkills]; }
+  invalidateSkillsCache(): void { this.skillsLoader.invalidateCache(); }
+  async buildMinimalSystemPrompt(): Promise<string> { return ContextBuilder._buildRuntimeContext(); }
+  static _buildRuntimeContext(): string { return currentTime(); }
 }

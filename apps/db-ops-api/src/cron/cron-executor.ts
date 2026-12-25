@@ -1,44 +1,21 @@
 import { recordRuntimeEvent } from '../platform/runtime-events.js';
 import { resolveRuntimePolicy, runtimeSpec } from '../adapter/runtime-policy.js';
 import { applyDbAgentEnvOverrides, runtimeSettingsService } from '../platform/runtime-settings-service.js';
-/**
- * CronExecutor — AI Agent 驱动定时任务执行引擎
- *
- * 封装 @slide/agent-core 的 AgentRunner.run()，提供 cron 专用执行模式：
- * - 使用 DirectAdapter 的 AgentRunner（非 Gateway），满足 D-07
- * - 每次执行创建唯一 sessionKey (cron:{jobId}:{timestamp})，满足 D-04
- * - 超时取消并返回 partial trace；executionSettled 标记底层请求与工具实际收敛
- * - CronHook 在 afterIteration 中收集 ToolEvent[]，满足 D-02 多轮执行追踪
- */
 import { AgentRunner, NoopHook, ToolRegistry } from '@slide/agent-core';
-import type {
-  AgentHookContext,
-  ToolEvent,
-  Message,
-  LLMProvider,
-  AgentRunResult,
-} from '@slide/agent-core';
+import type { AgentHookContext, ToolEvent, Message, LLMProvider, AgentRunResult } from '@slide/agent-core';
 import type { CronToolAuthority } from '../adapter/get-agent-engine.js';
 import { cronCompletionContext, type CronCompletionContext } from './cron-completion-context.js';
 import type { CronCompletion, CronRunStatus } from './cron-run-store.js';
 import { loadAgentRuntimeLimits } from '../security/agent-runtime-limits.js';
 
-// ── CronHook — 收集 ToolEvent 的自定义 Hook ──
-
 export class CronHook extends NoopHook {
   public events: ToolEvent[] = [];
-
-  override async afterIteration(ctx: AgentHookContext): Promise<void> {
-    this.events.push(...ctx.toolEvents);
-  }
+  override async afterIteration(ctx: AgentHookContext): Promise<void> { this.events.push(...ctx.toolEvents); }
 }
-
-// ── CronExecutor — Agent 驱动的 cron 执行器 ──
 
 export type CronExecutionResult = AgentRunResult & {
   businessStatus: CronRunStatus;
   structuredResult?: Record<string, unknown> | null;
-  /** Always resolves, only after the runner AND actual provider requests settle. */
   executionSettled: Promise<void>;
   cancellationPending: boolean;
 };
@@ -51,147 +28,70 @@ export class CronExecutor {
     private provider: LLMProvider,
   ) {}
 
-  /**
-   * 执行一次 Agent 驱动的定时任务
-   *
-   * @param jobId - 任务 ID
-   * @param taskDescription - 自然语言任务描述
-   * @param timeoutSeconds - 执行超时秒数（默认 300 = 5 分钟）
-   * @returns AgentRunResult
-   */
   async execute(
-    jobId: number,
-    taskDescription: string,
-    timeoutSeconds: number = 300,
-    outputSchema?: Record<string, unknown> | null,
-    authority?: CronToolAuthority,
+    jobId: number, taskDescription: string, timeoutSeconds: number = 300,
+    outputSchema?: Record<string, unknown> | null, authority?: CronToolAuthority,
     completionBinding?: { runId: string; signal?: AbortSignal; save(completion: CronCompletion): Promise<void> },
     removalSignal?: AbortSignal,
   ): Promise<CronExecutionResult> {
-    const registry = typeof this.registry === 'function'
-      ? await this.registry(authority!) : this.registry;
+    const registry = typeof this.registry === 'function' ? await this.registry(authority!) : this.registry;
     const applied = applyDbAgentEnvOverrides(process.env, await runtimeSettingsService.resolveSafe());
     const policy = resolveRuntimePolicy('cron', { env: applied.env, cronTimeoutSeconds: timeoutSeconds, overrides: applied.overrides });
     const sessionKey = `cron:${jobId}:${completionBinding?.runId ?? Date.now()}`;
-    const hook = new CronHook();
-    const controller = new AbortController();
+    const hook = new CronHook(), controller = new AbortController();
     const completionContext: CronCompletionContext | undefined = completionBinding ? { ...completionBinding, outputSchema, signal: controller.signal } : undefined;
     const externalSignal = completionBinding?.signal && removalSignal ? AbortSignal.any([completionBinding.signal, removalSignal]) : removalSignal ?? completionBinding?.signal;
     const externalAbort = () => controller.abort(externalSignal?.reason);
     externalSignal?.addEventListener('abort', externalAbort, { once: true });
     if (externalSignal?.aborted) externalAbort();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
-    let pendingOperations = 0;
-    let runSettled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined, timedOut = false, pendingOperations = 0, runSettled = false;
     let resolveSettled!: () => void;
     const executionSettled = new Promise<void>(resolve => { resolveSettled = resolve; });
-    const maybeSettled = () => {
-      if (runSettled && pendingOperations === 0) resolveSettled();
-    };
-    const observeOperation = (request: Promise<unknown>) => {
-      pendingOperations++;
-      const finish = () => { pendingOperations--; maybeSettled(); };
-      request.then(finish, finish);
-    };
+    const maybeSettled = () => { if (runSettled && pendingOperations === 0) resolveSettled(); };
+    const observeOperation = (req: Promise<unknown>) => { pendingOperations++; const done = () => { pendingOperations--; maybeSettled(); }; req.then(done, done); };
     const timeoutError = new Error(`Cron 任务执行超时（${timeoutSeconds}s）；已请求取消，未收敛操作结果不确定`);
+    const completionStatus = (c?: CronCompletion): CronRunStatus | undefined => (c ? (c.status === 'failure' ? 'failed' : c.status) : undefined);
 
     try {
-      // Start the deadline before the runner, including its internal provider deadline.
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          reject(timeoutError);
-          controller.abort(timeoutError);
-        }, timeoutSeconds * 1000);
+        timer = setTimeout(() => { timedOut = true; reject(timeoutError); controller.abort(timeoutError); }, timeoutSeconds * 1000);
       });
       const model = this.provider.getDefaultModel();
       let modelCapabilities: ReturnType<NonNullable<LLMProvider['getModelCapabilities']>> | undefined;
-      try {
-        modelCapabilities = this.provider.getModelCapabilities?.(model);
-      } catch {
-        // Defer invalid model capability errors to AgentRuntime's context validation.
-      }
-      const contextWindowTokens =
-        modelCapabilities?.contextWindowTokens
-        && Number.isSafeInteger(modelCapabilities.contextWindowTokens)
-        && modelCapabilities.contextWindowTokens > 0
-          ? Math.min(200_000, modelCapabilities.contextWindowTokens)
-          : 200_000;
-      const maxTokens = Math.min(
-        4096,
-        ...[
-          modelCapabilities?.preferredOutputTokens,
-          modelCapabilities?.maxOutputTokens,
-          contextWindowTokens > 1025 ? contextWindowTokens - 1025 : undefined,
-        ].filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0),
-      );
+      try { modelCapabilities = this.provider.getModelCapabilities?.(model); } catch { /* deferred */ }
+      const contextWindowTokens = modelCapabilities?.contextWindowTokens && Number.isSafeInteger(modelCapabilities.contextWindowTokens) && modelCapabilities.contextWindowTokens > 0
+        ? Math.min(200_000, modelCapabilities.contextWindowTokens) : 200_000;
+      const maxTokens = Math.min(4096, ...[modelCapabilities?.preferredOutputTokens, modelCapabilities?.maxOutputTokens, contextWindowTokens > 1025 ? contextWindowTokens - 1025 : undefined].filter((v): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0));
       const run = () => this.runner.run({
-        initialMessages: [
-          { role: 'system', content: this.buildSystemPrompt(taskDescription, outputSchema) },
-          { role: 'user', content: taskDescription },
-        ] as Message[],
-        tools: registry,
-        model,
-        ...runtimeSpec(policy),
-        onRuntimeEvent: recordRuntimeEvent,
-        maxToolResultChars: this.runtimeLimits.maxToolResultChars,
-        temperature: 0.0,
-        reasoningEffort: 'medium',
-        hook,
-        contextWindowTokens,
-        maxTokens,
-        failOnToolError: true,
-        sessionKey,
-        signal: controller.signal,
-        onProviderRequest: observeOperation,
-        onToolExecution: observeOperation,
+        initialMessages: [{ role: 'system', content: this.buildSystemPrompt(taskDescription, outputSchema) }, { role: 'user', content: taskDescription }] as Message[],
+        tools: registry, model, ...runtimeSpec(policy), onRuntimeEvent: recordRuntimeEvent,
+        maxToolResultChars: this.runtimeLimits.maxToolResultChars, temperature: 0.0, reasoningEffort: 'medium',
+        hook, contextWindowTokens, maxTokens, failOnToolError: true, sessionKey, signal: controller.signal,
+        onProviderRequest: observeOperation, onToolExecution: observeOperation,
       });
-      const runPromise = Promise.resolve().then(() => completionContext ? cronCompletionContext.run(completionContext, run) : run());
+      const runPromise = Promise.resolve().then(() => (completionContext ? cronCompletionContext.run(completionContext, run) : run()));
       const finishRun = () => { runSettled = true; maybeSettled(); };
       runPromise.then(finishRun, finishRun);
 
       const result = await Promise.race([runPromise, timeoutPromise]);
       if (timedOut) throw timeoutError;
-
-      // Extract structured result from agent output
       const completion = completionContext?.completion;
-      const structuredResult = completion ? { ...completion } : null;
-      const businessStatus = completion ? (completion.status === 'failure' ? 'failed' : completion.status) : 'unknown';
-
       return {
-        businessStatus,
-        resolution: result.resolution,
-        runtimeError: result.runtimeError,
-        runtimeState: result.runtimeState,
-        finalContent: result.finalContent,
-        messages: result.messages,
-        toolsUsed: result.toolsUsed,
-        usage: result.usage,
-        stopReason: result.stopReason,
-        error: result.error,
-        toolEvents: [...hook.events],
-        hadInjections: result.hadInjections,
-        structuredResult,
-        executionSettled,
-        cancellationPending: !runSettled || pendingOperations > 0,
+        businessStatus: completionStatus(completion) ?? 'unknown',
+        resolution: result.resolution, runtimeError: result.runtimeError, runtimeState: result.runtimeState,
+        finalContent: result.finalContent, messages: result.messages, toolsUsed: result.toolsUsed,
+        usage: result.usage, stopReason: result.stopReason, error: result.error, toolEvents: [...hook.events],
+        hadInjections: result.hadInjections, structuredResult: completion ? { ...completion } : null,
+        executionSettled, cancellationPending: !runSettled || pendingOperations > 0,
       };
     } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+      const completion = completionContext?.completion;
       return {
-        businessStatus: completionContext?.completion ? (completionContext.completion.status === 'failure' ? 'failed' : completionContext.completion.status) : timedOut || controller.signal.aborted ? 'unknown' : 'failed',
-        finalContent: null,
-        messages: [],
-        toolsUsed: [],
-        usage: {},
-        stopReason: timedOut ? 'timeout' : 'error',
+        businessStatus: completionStatus(completion) ?? (timedOut || controller.signal.aborted ? 'unknown' : 'failed'),
+        finalContent: null, messages: [], toolsUsed: [], usage: {}, stopReason: timedOut ? 'timeout' : 'error',
         resolution: { kind: timedOut ? 'timed_out' : 'failed', reasonCode: timedOut ? 'RUN_DEADLINE' : 'RUNTIME_ERROR', retryable: false },
-        error: errorMessage,
-        toolEvents: [...hook.events],
-        hadInjections: false,
-        structuredResult: completionContext?.completion ? { ...completionContext.completion } : null,
-        executionSettled,
-        cancellationPending: !runSettled || pendingOperations > 0,
+        error: err instanceof Error ? err.message : String(err), toolEvents: [...hook.events], hadInjections: false,
+        structuredResult: completion ? { ...completion } : null, executionSettled, cancellationPending: !runSettled || pendingOperations > 0,
       };
     } finally {
       clearTimeout(timer);
@@ -199,18 +99,12 @@ export class CronExecutor {
     }
   }
 
-  /**
-   * 构建数据库运维 Agent 的 system prompt
-   */
   private buildSystemPrompt(task: string, outputSchema?: Record<string, unknown> | null): string {
-    let schemaBlock = '';
-    if (outputSchema) {
-      const schemaStr = JSON.stringify(outputSchema, null, 2);
-      schemaBlock = `
+    const schemaBlock = outputSchema ? `
 ## 输出格式要求
 调用 slide_complete_cron 时，必须提供 \`result\` 参数，其值必须符合以下 JSON Schema：
 \`\`\`json
-${schemaStr}
+${JSON.stringify(outputSchema, null, 2)}
 \`\`\`
 
 **重要字段说明：**
@@ -218,9 +112,7 @@ ${schemaStr}
 - \`failures\`: 对每个失败的实例，记录 \`instance\` 名称和 \`reason\` 失败原因
 - \`coverage_rate\`: 覆盖率 = succeeded / total，0.0-1.0 之间的小数
 - 所有数字字段必须是实际数值，不能用占位符或估算值
-`;
-    }
-
+` : '';
     return `你是一个数据库运维 Agent，负责根据自然语言描述自动执行数据库运维任务。
 
 ## 当前任务

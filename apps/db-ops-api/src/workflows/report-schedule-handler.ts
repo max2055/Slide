@@ -16,8 +16,7 @@ interface ReportScheduleDependencies {
 
 export function registerReportScheduleHandler(registry: JobRegistry, deps: ReportScheduleDependencies): void {
   const { reportConfigService, serverReportService, reportService, enqueueReportSchedule, createOccurrenceStore } = deps;
-  registry.register('report.schedule', async (_payload, _job, { signal }) => {
-    // Persist the successor before scanning; each occurrence gets its own job.
+  registry.register('report.schedule', async (_p, _j, { signal }) => {
     signal.throwIfAborted();
     await enqueueReportSchedule(new Date(Date.now() + 60_000));
     signal.throwIfAborted();
@@ -25,22 +24,18 @@ export function registerReportScheduleHandler(registry: JobRegistry, deps: Repor
   });
   registry.register('report.occurrence', async (payload, job, context) => {
     const { signal } = context;
-    const configId = Number(payload.configId);
-    const occurrenceAt = new Date(String(payload.occurrenceAt));
+    const configId = Number(payload.configId), occurrenceAt = new Date(String(payload.occurrenceAt));
     if (!Number.isSafeInteger(configId) || configId <= 0 || !Number.isFinite(occurrenceAt.getTime())) throw new Error('REPORT_OCCURRENCE_PAYLOAD_INVALID');
     signal.throwIfAborted();
     const store = createOccurrenceStore();
     const occurrence = await store.claim({ configId, occurrenceAt }, job, context);
-    if (!occurrence) return; // Commit succeeded before the worker acknowledged it.
+    if (!occurrence) return;
     try {
       signal.throwIfAborted();
-      const config = occurrence.config;
+      const { config } = occurrence;
       assertReportTarget(config);
       const saved = await store.savedReport(occurrence);
-      if (saved?.status === 'completed') {
-        await store.complete(occurrence, saved.id);
-        return;
-      }
+      if (saved?.status === 'completed') { await store.complete(occurrence, saved.id); return; }
       const reportId = await scheduledReportPersistence.run({
         create: data => store.createReport(occurrence, data),
         update: (id, status, content, data) => store.updateReport(occurrence, id, status, content, data),
