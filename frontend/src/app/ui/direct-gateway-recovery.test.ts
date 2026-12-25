@@ -5,151 +5,91 @@ import { handleDirectAdapterEvent } from './direct-gateway.ts';
 import { loadChatHistory, sendChatMessage } from './controllers/chat.ts';
 import { createMessageProjection } from '../../../../packages/agent-core/src/message-projection.ts';
 import type { DisplayStreamEvent } from '../../../../packages/agent-core/src/display-stream.ts';
+import { makeChatHost } from '../../testing/test-harness.ts';
 
-function host() {
-  return { sessionKey: 'one', connected: true, chatRunId: null as string | null, chatSending: false,
-    chatRecoveryNotice: null as string | null, chatMessages: [], chatStream: null, chatStreamStartedAt: null,
-    lastError: null, chatAttachments: [], chatMessage: '', chatLoading: false, chatThinkingLevel: null,
-    client: { request: vi.fn().mockResolvedValue({ messages: [{ role: 'assistant', content: 'saved history' }] }) } };
-}
-function snapshot(cold = false, truncated = false): DisplayStreamEvent {
-  const runId = cold ? 'cold' : 'run';
-  return { type: 'stream.snapshot', sessionKey: 'one',
-    stream: { version: 1, runId, turnId: runId, streamEpoch: 'epoch', subscriptionId: 'sub', fromSeq: 0, toSeq: 0 },
+const host = (): any => makeChatHost({
+  sessionKey: 'one', chatRecoveryNotice: null,
+  client: { request: vi.fn().mockResolvedValue({ messages: [{ role: 'assistant', content: 'saved history' }] }) },
+});
+const snap = (cold = false, truncated = false, extraStream: Record<string, unknown> = {}): DisplayStreamEvent => {
+  const runId = (extraStream.runId as string) ?? (cold ? 'cold' : 'run');
+  return {
+    type: 'stream.snapshot', sessionKey: 'one',
+    stream: { version: 1, runId, turnId: runId, streamEpoch: 'epoch', subscriptionId: 'sub', fromSeq: 0, toSeq: 0, ...extraStream },
     snapshot: createMessageProjection(runId),
-    recovery: { cold, truncated, omittedParts: 0, detailRef: { sessionKey: 'one', runId, kind: 'authorized-history' } } };
-}
+    recovery: { cold, truncated, omittedParts: 0, detailRef: { sessionKey: 'one', runId, kind: 'authorized-history' } },
+  };
+};
 
 describe('DirectGateway recovery notices', () => {
-  it('#711 preserves lost-tail severity for the same run, including after full replay', () => {
-    const state = host(); state.chatRunId = 'run';
-    markChatRecoveryInterruption(state);
-    handleDirectAdapterEvent(state, snapshot(true, true));
-    const warning = state.chatRecoveryNotice;
-    handleDirectAdapterEvent(state, snapshot(false, true));
-    expect(state.chatRecoveryNotice).toBe(warning);
-    handleDirectAdapterEvent(state, snapshot());
-    handleDirectAdapterEvent(state, { ...snapshot(false, true), stream: { ...snapshot().stream, streamEpoch: 'later' } });
-    expect(state.chatRecoveryNotice).toBe(warning);
-    dismissChatRecoveryNotice(state);
-    handleDirectAdapterEvent(state, snapshot(false, true));
-    expect(state.chatRecoveryNotice).toContain('完整已保存内容');
-  });
-  it('#711 allows another run to show a bounded preview', () => {
-    const state = host(); state.chatRunId = 'run';
-    markChatRecoveryInterruption(state);
-    handleDirectAdapterEvent(state, snapshot(true, true));
-    state.chatRunId = 'next-run';
-    const next = snapshot(false, true);
-    handleDirectAdapterEvent(state, { ...next, stream: { ...next.stream, runId: 'next-run' }, snapshot: createMessageProjection('next-run') });
-    expect(state.chatRecoveryNotice).toContain('完整已保存内容');
-  });
-  it('cold after an execution interruption warns once and dismissal survives repeated snapshots', async () => {
-    const state = host(); state.chatRunId = 'run';
-    markChatRecoveryInterruption(state);
-    handleDirectAdapterEvent(state, snapshot(true, true));
-    expect(state.chatRecoveryNotice).toContain('未保存的流尾部可能丢失');
-    await loadChatHistory(state as any);
-    expect(state.chatRecoveryNotice).toContain('未保存的流尾部可能丢失');
-    dismissChatRecoveryNotice(state);
-    handleDirectAdapterEvent(state, { ...snapshot(true, true), stream: { ...snapshot(true).stream, streamEpoch: 'new-cold' } });
-    expect(state.chatRecoveryNotice).toBeNull();
-    markChatRecoveryInterruption(state); // a distinct interruption in the same run
-    handleDirectAdapterEvent(state, snapshot(true, true));
-    expect(state.chatRecoveryNotice).toContain('未保存的流尾部可能丢失');
-  });
-  it('idle disconnection and a locally active run without an interruption are silent', () => {
-    const state = host();
-    markChatRecoveryInterruption(state);
-    state.chatRunId = 'run';
-    handleDirectAdapterEvent(state, snapshot(true, true));
-    expect(state.chatRecoveryNotice).toBeNull();
-  });
-  it('full replay after a real interruption ends recovery without a warning', () => {
-    const state = host(); state.chatRunId = 'run';
-    markChatRecoveryInterruption(state);
-    handleDirectAdapterEvent(state, snapshot());
-    expect(state.chatRecoveryNotice).toBeNull();
-    handleDirectAdapterEvent(state, snapshot(true, true));
-    expect(state.chatRecoveryNotice).toBeNull();
-  });
-  it('dismissed truncated snapshot is scoped to a run and does not suppress a new epoch', () => {
-    const state = host();
-    handleDirectAdapterEvent(state, snapshot(false, true));
-    dismissChatRecoveryNotice(state);
-    handleDirectAdapterEvent(state, snapshot(false, true));
-    expect(state.chatRecoveryNotice).toBeNull();
-    handleDirectAdapterEvent(state, { ...snapshot(false, true), stream: { ...snapshot().stream, streamEpoch: 'new', subscriptionId: 'next' } });
-    expect(state.chatRecoveryNotice).toContain('完整已保存内容');
-  });
-  it('hidden-session risk stays in its own receiver', () => {
-    const state = host(); state.chatRunId = 'run';
-    const a = chatSessionHost(state);
-    markChatRecoveryInterruption(a);
-    activateChatSession(state, 'two');
-    handleDirectAdapterEvent(state, snapshot(true, true));
-    expect(state.chatRecoveryNotice).toBeNull();
-    expect(a.chatRecoveryNotice).toContain('未保存的流尾部可能丢失');
+  it('enforces severity preservation (#711), dismissal/re-interruption rules, full replay, epoch scoping, and hidden-session isolation', async () => {
+    // Lost-tail severity preserved across truncated/full/later epochs until dismissed
+    const s1 = host(); s1.chatRunId = 'run'; markChatRecoveryInterruption(s1);
+    handleDirectAdapterEvent(s1, snap(true, true));
+    const warn = s1.chatRecoveryNotice;
+    handleDirectAdapterEvent(s1, snap(false, true)); expect(s1.chatRecoveryNotice).toBe(warn);
+    handleDirectAdapterEvent(s1, snap());
+    handleDirectAdapterEvent(s1, snap(false, true, { streamEpoch: 'later' })); expect(s1.chatRecoveryNotice).toBe(warn);
+    dismissChatRecoveryNotice(s1);
+    handleDirectAdapterEvent(s1, snap(false, true)); expect(s1.chatRecoveryNotice).toContain('完整已保存内容');
+
+    // Next run shows bounded preview
+    const s2 = host(); s2.chatRunId = 'run'; markChatRecoveryInterruption(s2);
+    handleDirectAdapterEvent(s2, snap(true, true));
+    s2.chatRunId = 'next-run'; handleDirectAdapterEvent(s2, snap(false, true, { runId: 'next-run' }));
+    expect(s2.chatRecoveryNotice).toContain('完整已保存内容');
+
+    // Cold after interruption warns once, survives hydration, stays dismissed across snapshots, re-warns on distinct interruption
+    const s3 = host(); s3.chatRunId = 'run'; markChatRecoveryInterruption(s3);
+    handleDirectAdapterEvent(s3, snap(true, true)); expect(s3.chatRecoveryNotice).toContain('未保存的流尾部可能丢失');
+    await loadChatHistory(s3); expect(s3.chatRecoveryNotice).toContain('未保存的流尾部可能丢失');
+    dismissChatRecoveryNotice(s3);
+    handleDirectAdapterEvent(s3, snap(true, true, { streamEpoch: 'new-cold' })); expect(s3.chatRecoveryNotice).toBeNull();
+    markChatRecoveryInterruption(s3); handleDirectAdapterEvent(s3, snap(true, true));
+    expect(s3.chatRecoveryNotice).toContain('未保存的流尾部可能丢失');
+
+    // Idle disconnect / full replay silent; dismissed truncated re-triggers on new epoch; hidden session isolated
+    const s4 = host(); markChatRecoveryInterruption(s4); s4.chatRunId = 'run';
+    handleDirectAdapterEvent(s4, snap(true, true)); expect(s4.chatRecoveryNotice).toBeNull();
+
+    const s5 = host(); s5.chatRunId = 'run'; markChatRecoveryInterruption(s5);
+    handleDirectAdapterEvent(s5, snap()); expect(s5.chatRecoveryNotice).toBeNull();
+    handleDirectAdapterEvent(s5, snap(true, true)); expect(s5.chatRecoveryNotice).toBeNull();
+
+    const s6 = host(); handleDirectAdapterEvent(s6, snap(false, true)); dismissChatRecoveryNotice(s6);
+    handleDirectAdapterEvent(s6, snap(false, true)); expect(s6.chatRecoveryNotice).toBeNull();
+    handleDirectAdapterEvent(s6, snap(false, true, { streamEpoch: 'new', subscriptionId: 'next' }));
+    expect(s6.chatRecoveryNotice).toContain('完整已保存内容');
+
+    const s7 = host(); s7.chatRunId = 'run'; const a = chatSessionHost(s7); markChatRecoveryInterruption(a);
+    activateChatSession(s7, 'two'); handleDirectAdapterEvent(s7, snap(true, true));
+    expect([s7.chatRecoveryNotice, a.chatRecoveryNotice]).toEqual([null, expect.stringContaining('未保存的流尾部可能丢失')]);
   });
 
-  it('hydrates complete history silently even from an older cold/truncated server', async () => {
-    const state = host();
-    handleDirectAdapterEvent(state, snapshot(true, true));
-    await vi.waitFor(() => expect(state.chatLoading).toBe(false));
-    expect(state.chatMessages).toEqual([{ role: 'assistant', content: 'saved history' }]);
-    expect(state.chatRecoveryNotice).toBeNull();
-  });
-  it('keeps a truthful truncated warning through automatic history hydration', async () => {
-    const state = host();
-    handleDirectAdapterEvent(state, snapshot(false, true));
-    const warning = state.chatRecoveryNotice;
-    expect(warning).toContain('完整已保存内容');
-    await loadChatHistory(state as any);
-    expect(state.chatRecoveryNotice).toBe(warning);
-  });
-  it('explicit refresh suppresses the same truncated event on repeated watch', async () => {
-    const state = host();
-    handleDirectAdapterEvent(state, snapshot(false, true));
-    await loadChatHistory(state as any, { clearNotices: true });
-    handleDirectAdapterEvent(state, { ...snapshot(false, true), stream: { ...snapshot().stream, subscriptionId: 'rewatch' } });
-    expect(state.chatRecoveryNotice).toBeNull();
-  });
-  it('a new request cannot inherit the prior run warning', async () => {
-    const state = host();
-    handleDirectAdapterEvent(state, snapshot(false, true));
-    await sendChatMessage(state as any, 'next');
-    handleDirectAdapterEvent(state, snapshot(false, true));
-    expect(state.chatRecoveryNotice).toBeNull();
-  });
-  it('a complete snapshot and replay need no lasting recovery warning', () => {
-    const state = host();
-    handleDirectAdapterEvent(state, snapshot());
-    handleDirectAdapterEvent(state, { type: 'stream.delta', sessionKey: 'one', stream: { ...snapshot().stream, fromSeq: 1, toSeq: 1 },
-      projection: { version: 1, runId: 'run', sequence: 1, attempt: 0, operations: [{ type: 'run.status', phase: 'generating' }] } });
-    expect(state.chatRecoveryNotice).toBeNull();
-  });
+  it('hydrates history silently on cold/complete streams, preserves/clears truncated notices, and clears stale live streams on cold recovery', async () => {
+    const s1 = host(); handleDirectAdapterEvent(s1, snap(true, true));
+    await vi.waitFor(() => expect(s1.chatLoading).toBe(false));
+    expect([s1.chatMessages, s1.chatRecoveryNotice]).toEqual([[{ role: 'assistant', content: 'saved history' }], null]);
 
-  it('recovery.cold clears stale live display stream so history hydrates instead of staying stuck streaming', async () => {
-    const state = host() as any;
-    state.chatSending = true;
-    state.chatRunId = 'run';
-    // First receive a live non-terminal stream snapshot with an in-progress text part.
-    const liveSnap = snapshot(false, false);
-    liveSnap.snapshot = {
-      ...createMessageProjection('run'),
-      phase: 'generating',
-      parts: [{
-        messageId: 'm1',
-        part: { id: 'p1', type: 'text', text: 'partial live text', source: 'fact', status: 'partial' },
-      }],
-    };
-    handleDirectAdapterEvent(state, liveSnap);
-    expect(state.chatStream).toBe('partial live text');
-    // Server restarts or evicts run and emits recovery.cold.
-    handleDirectAdapterEvent(state, snapshot(true, false));
-    await vi.waitFor(() => expect(state.chatLoading).toBe(false));
-    expect(state.chatSending).toBe(false);
-    expect(state.chatStream).toBeNull();
-    expect(state.chatMessages).toEqual([{ role: 'assistant', content: 'saved history' }]);
+    const s2 = host(); handleDirectAdapterEvent(s2, snap(false, true));
+    const w = s2.chatRecoveryNotice; expect(w).toContain('完整已保存内容');
+    await loadChatHistory(s2); expect(s2.chatRecoveryNotice).toBe(w);
+    await loadChatHistory(s2, { clearNotices: true });
+    handleDirectAdapterEvent(s2, snap(false, true, { subscriptionId: 'rewatch' })); expect(s2.chatRecoveryNotice).toBeNull();
+
+    const s3 = host(); handleDirectAdapterEvent(s3, snap(false, true));
+    await sendChatMessage(s3, 'next'); handleDirectAdapterEvent(s3, snap(false, true)); expect(s3.chatRecoveryNotice).toBeNull();
+
+    const s4 = host(); handleDirectAdapterEvent(s4, snap());
+    handleDirectAdapterEvent(s4, { type: 'stream.delta', sessionKey: 'one', stream: { ...snap().stream, fromSeq: 1, toSeq: 1 }, projection: { version: 1, runId: 'run', sequence: 1, attempt: 0, operations: [{ type: 'run.status', phase: 'generating' }] } });
+    expect(s4.chatRecoveryNotice).toBeNull();
+
+    const s5 = host(); s5.chatSending = true; s5.chatRunId = 'run';
+    const live = snap(false, false);
+    live.snapshot = { ...createMessageProjection('run'), phase: 'generating', parts: [{ messageId: 'm1', part: { id: 'p1', type: 'text', text: 'partial live text', source: 'fact', status: 'partial' } }] };
+    handleDirectAdapterEvent(s5, live); expect(s5.chatStream).toBe('partial live text');
+    handleDirectAdapterEvent(s5, snap(true, false));
+    await vi.waitFor(() => expect(s5.chatLoading).toBe(false));
+    expect([s5.chatSending, s5.chatStream, s5.chatMessages]).toEqual([false, null, [{ role: 'assistant', content: 'saved history' }]]);
   });
 });

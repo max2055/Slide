@@ -1,128 +1,74 @@
 import { describe, expect, it, vi } from 'vitest';
 import { sendChatMessage, type ChatState } from './chat.ts';
 import { ChatAcceptanceTimeoutError, handleDirectAdapterEvent } from '../direct-gateway.ts';
+import { deferred, makeChatHost } from '../../../testing/test-harness.ts';
 
-function state(request: ReturnType<typeof vi.fn>): ChatState {
-  return { client: { request } as any, connected: true, sessionKey: '', chatLoading: false, chatMessages: [],
-    chatThinkingLevel: null, chatSending: false, chatMessage: '', chatAttachments: [], chatRunId: null,
-    chatStream: null, chatStreamStartedAt: null, lastError: null };
-}
+const state = (request: ReturnType<typeof vi.fn>): ChatState =>
+  makeChatHost({ client: { request } as any, sessionKey: '' }) as unknown as ChatState;
 
 describe('unconfirmed chat UI', () => {
   it.each(['', 'caption'])('deduplicates retries by image content as well as text (%j) (#716)', async text => {
     const retry = vi.fn().mockResolvedValue(undefined);
-    const request = vi.fn().mockRejectedValueOnce(new ChatAcceptanceTimeoutError('image-1', retry, () => ''))
-      .mockResolvedValue(undefined);
+    const request = vi.fn().mockRejectedValueOnce(new ChatAcceptanceTimeoutError('image-1', retry, () => '')).mockResolvedValue(undefined);
     const host = state(request);
-    const image = { id: 'first', dataUrl: 'data:image/png;base64,YQ==', mimeType: 'image/png' };
-    await sendChatMessage(host, text, [image]);
-    await sendChatMessage(host, text, [{ ...image, id: 'new-preview-id' }]);
-    expect(host.chatMessages).toHaveLength(1);
-    expect(retry).toHaveBeenCalledTimes(1);
+    const img = { id: 'first', dataUrl: 'data:image/png;base64,YQ==', mimeType: 'image/png' };
+    await sendChatMessage(host, text, [img]);
+    await sendChatMessage(host, text, [{ ...img, id: 'new-preview-id' }]);
+    expect([host.chatMessages.length, retry.mock.calls.length]).toEqual([1, 1]);
     host.chatRunId = null;
-    await sendChatMessage(host, text, [{ ...image, dataUrl: 'data:image/png;base64,Yg==' }]);
-    expect(host.chatMessages).toHaveLength(2);
-    expect(request).toHaveBeenCalledTimes(2);
-  });
-  it('send rejection keeps the user question without a fabricated assistant answer', async () => {
-    const host = state(vi.fn().mockRejectedValue(new Error('检查 API Key')));
-    await sendChatMessage(host, 'question');
-    expect(host.chatMessages).toHaveLength(1);
-    expect(host.chatMessages[0]).toMatchObject({ role: 'user' });
-    expect(host.lastError).toBe('检查 API Key');
-    expect(host.chatSending).toBe(false);
-  });
-  it('ordinary send failures cannot overwrite a different session', async () => {
-    let reject!: (error: Error) => void;
-    const host = state(vi.fn().mockImplementation(() => new Promise((_, r) => { reject = r; })));
-    const pending = sendChatMessage(host, 'old question');
-    host.sessionKey = 'other'; host.chatRunId = 'other-run'; host.chatSending = true;
-    host.chatMessages = []; host.lastError = 'other error';
-    reject(new Error('old error')); await pending;
-    expect(host.lastError).toBe('other error');
-    expect(host.chatRunId).toBe('other-run');
-    expect(host.chatSending).toBe(true);
-    expect(host.chatMessages).toEqual([]);
-  });
-  it('releases waiting state and retries the original operation for the same payload', async () => {
-    const retry = vi.fn().mockResolvedValue(undefined);
-    const request = vi.fn().mockRejectedValue(new ChatAcceptanceTimeoutError('message-1', retry, () => ''));
-    const host = state(request);
-    await sendChatMessage(host, 'hello');
-    expect(host.chatSending).toBe(false);
-    expect(host.chatRunId).toBeNull();
-    expect(host.chatReceiptNotice).toContain('发送结果尚未确认');
-    await sendChatMessage(host, 'hello');
-    expect(retry).toHaveBeenCalledTimes(1);
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(host.chatMessages).toHaveLength(1);
+    await sendChatMessage(host, text, [{ ...img, dataUrl: 'data:image/png;base64,Yg==' }]);
+    expect([host.chatMessages.length, request.mock.calls.length]).toEqual([2, 2]);
   });
 
-  it('releases waiting state again when a manual retry also expires', async () => {
-    const retry = vi.fn();
-    const error = new ChatAcceptanceTimeoutError('message-1', retry, () => '');
-    retry.mockRejectedValue(error);
-    const host = state(vi.fn().mockRejectedValue(error));
-    await sendChatMessage(host, 'hello');
-    await sendChatMessage(host, 'hello');
-    expect(retry).toHaveBeenCalledTimes(1);
-    expect(host.chatSending).toBe(false);
-    expect(host.chatRunId).toBeNull();
-    expect(host.chatReceiptNotice).toContain('发送结果尚未确认');
-  });
+  it('handles send rejection, unconfirmed retry/re-expiry, late acceptance, and cross-session isolation', async () => {
+    // Ordinary send rejection keeps user question without fabricating answer
+    const h1 = state(vi.fn().mockRejectedValue(new Error('检查 API Key')));
+    await sendChatMessage(h1, 'question');
+    expect([h1.chatMessages.length, h1.lastError, h1.chatSending]).toEqual([1, '检查 API Key', false]);
+    expect(h1.chatMessages[0]).toMatchObject({ role: 'user' });
 
-  it('clears uncertainty and adopts late acceptance for the same session', async () => {
-    const host = state(vi.fn().mockRejectedValue(new ChatAcceptanceTimeoutError('message-1', vi.fn(), () => 'assigned')));
-    await sendChatMessage(host, 'hello');
-    handleDirectAdapterEvent(host as any, { type: 'run.started', messageId: 'message-1', sessionKey: 'assigned', runId: 'server-run' });
-    expect(host.lastError).toBeNull();
-    expect(host.chatReceiptNotice).toBeNull();
-    expect(host.sessionKey).toBe('assigned');
-    expect(host.chatRunId).toBe('server-run');
-  });
+    // Ordinary send failure & timeout expiry cannot overwrite another session
+    for (const makeErr of [() => new Error('old error'), () => new ChatAcceptanceTimeoutError('message-1', vi.fn(), () => 'first')]) {
+      const d = deferred<void>();
+      const h = state(vi.fn().mockImplementation(() => d.promise));
+      h.sessionKey = 'first';
+      const pend = sendChatMessage(h, 'old question');
+      Object.assign(h, { sessionKey: 'other', chatRunId: 'other-run', chatSending: true, chatStream: 'new stream', chatMessages: [], lastError: null });
+      d.reject(makeErr()); await pend;
+      expect([h.lastError, h.chatRunId, h.chatSending, h.chatStream, h.chatMessages]).toEqual([null, 'other-run', true, 'new stream', []]);
+    }
 
-  it('does not adopt a late session allocation after the user changed sessions', async () => {
-    const request = vi.fn().mockRejectedValue(new ChatAcceptanceTimeoutError('message-1', vi.fn(), () => 'assigned'));
-    const host = state(request);
-    await sendChatMessage(host, 'hello');
-    host.sessionKey = 'other';
-    handleDirectAdapterEvent(host as any, { type: 'session.created', messageId: 'message-1', sessionKey: 'assigned' });
-    expect(host.sessionKey).toBe('other');
-    handleDirectAdapterEvent(host as any, { type: 'run.started', messageId: 'message-1', sessionKey: 'assigned', runId: 'old-run' });
-    expect(host.sessionKey).toBe('other');
-    expect(host.chatRunId).toBeNull();
-  });
+    // Retry reuses original operation, re-releases waiting state on second timeout, and never crosses sessions
+    const retry = vi.fn().mockResolvedValueOnce(undefined);
+    const req = vi.fn().mockRejectedValueOnce(new ChatAcceptanceTimeoutError('message-1', retry, () => '')).mockResolvedValue(undefined);
+    const h2 = state(req);
+    await sendChatMessage(h2, 'hello');
+    expect([h2.chatSending, h2.chatRunId, h2.chatReceiptNotice?.includes('发送结果尚未确认')]).toEqual([false, null, true]);
+    await sendChatMessage(h2, 'hello');
+    expect([retry.mock.calls.length, req.mock.calls.length, h2.chatMessages.length]).toEqual([1, 1, 1]);
 
-  it('does not clear a newer session when the old send expires', async () => {
-    let expire!: (error: Error) => void;
-    const request = vi.fn().mockImplementation(() => new Promise((_, reject) => { expire = reject; }));
-    const host = state(request);
-    host.sessionKey = 'first';
-    const sending = sendChatMessage(host, 'hello');
-    host.sessionKey = 'other';
-    host.chatRunId = 'new-run';
-    host.chatSending = true;
-    host.chatStream = 'new stream';
-    host.chatMessages = [];
-    expire(new ChatAcceptanceTimeoutError('message-1', vi.fn(), () => 'first'));
-    await sending;
-    expect(host.chatRunId).toBe('new-run');
-    expect(host.chatSending).toBe(true);
-    expect(host.chatStream).toBe('new stream');
-    expect(host.chatMessages).toEqual([]);
-    expect(host.lastError).toBeNull();
-  });
+    const retryExp = vi.fn(); const expErr = new ChatAcceptanceTimeoutError('message-1', retryExp, () => '');
+    retryExp.mockRejectedValue(expErr);
+    const h3 = state(vi.fn().mockRejectedValue(expErr));
+    await sendChatMessage(h3, 'hello'); await sendChatMessage(h3, 'hello');
+    expect([retryExp.mock.calls.length, h3.chatSending, h3.chatRunId, h3.chatReceiptNotice?.includes('发送结果尚未确认')]).toEqual([1, false, null, true]);
 
-  it('does not reuse an unconfirmed message in another session', async () => {
-    const retry = vi.fn();
-    const request = vi.fn().mockRejectedValueOnce(new ChatAcceptanceTimeoutError('message-1', retry, () => 'first'))
-      .mockResolvedValue(undefined);
-    const host = state(request);
-    host.sessionKey = 'first';
-    await sendChatMessage(host, 'hello');
-    host.sessionKey = 'other';
-    await sendChatMessage(host, 'hello');
-    expect(retry).not.toHaveBeenCalled();
-    expect(request).toHaveBeenCalledTimes(2);
+    const retryOther = vi.fn();
+    const reqOther = vi.fn().mockRejectedValueOnce(new ChatAcceptanceTimeoutError('message-1', retryOther, () => 'first')).mockResolvedValue(undefined);
+    const h4 = state(reqOther); h4.sessionKey = 'first';
+    await sendChatMessage(h4, 'hello'); h4.sessionKey = 'other'; await sendChatMessage(h4, 'hello');
+    expect([retryOther.mock.calls.length, reqOther.mock.calls.length]).toEqual([0, 2]);
+
+    // Adopts late acceptance on same session, ignores after switching sessions
+    const h5 = state(vi.fn().mockRejectedValue(new ChatAcceptanceTimeoutError('message-1', vi.fn(), () => 'assigned')));
+    await sendChatMessage(h5, 'hello');
+    handleDirectAdapterEvent(h5 as any, { type: 'run.started', messageId: 'message-1', sessionKey: 'assigned', runId: 'server-run' });
+    expect([h5.lastError, h5.chatReceiptNotice, h5.sessionKey, h5.chatRunId]).toEqual([null, null, 'assigned', 'server-run']);
+
+    const h6 = state(vi.fn().mockRejectedValue(new ChatAcceptanceTimeoutError('message-1', vi.fn(), () => 'assigned')));
+    await sendChatMessage(h6, 'hello'); h6.sessionKey = 'other';
+    handleDirectAdapterEvent(h6 as any, { type: 'session.created', messageId: 'message-1', sessionKey: 'assigned' });
+    handleDirectAdapterEvent(h6 as any, { type: 'run.started', messageId: 'message-1', sessionKey: 'assigned', runId: 'old-run' });
+    expect([h6.sessionKey, h6.chatRunId]).toEqual(['other', null]);
   });
 });
