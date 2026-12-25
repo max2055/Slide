@@ -1,233 +1,93 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AgentRunner, NoopHook } from '../runner.js';
+import { AgentRunner } from '../runner.js';
 import { ToolRegistry } from '../tool-registry.js';
-import type { AgentRunSpec, LLMProvider, LLMResponse, Message, StreamCallbacks, ToolSchema } from '../types.js';
+import { deferred, makeProvider, makeRunSpec, makeTool, makeToolReply } from './test-helpers.js';
 
-class ToolCallingProvider implements LLMProvider {
-  getDefaultModel() { return 'test'; }
-  async chat(_messages: Message[], _tools: ToolSchema[]): Promise<LLMResponse> {
-    return {
-      content: null, finishReason: 'tool_calls', usage: {}, shouldExecuteTools: true, hasToolCalls: true,
-      toolCalls: [{ id: 'call-1', name: 'wait', arguments: {} }],
-    };
-  }
-  async chatStream(messages: Message[], tools: ToolSchema[], _callbacks: StreamCallbacks): Promise<LLMResponse> {
-    return this.chat(messages, tools);
-  }
-}
-
-function spec(tools: ToolRegistry, signal: AbortSignal): AgentRunSpec {
-  return {
-    initialMessages: [{ role: 'user', content: 'go' }], tools, model: 'test', maxIterations: 1,
-    maxToolResultChars: 1024, hook: new NoopHook(), signal,
-  };
-}
+const toolProvider = (calls = [{ id: 'call-1', name: 'wait', arguments: {} }]) =>
+  makeProvider({ chat: async () => makeToolReply(calls) });
+const spec = (tools: ToolRegistry, signal = new AbortController().signal, extra = {}) =>
+  makeRunSpec({ tools, maxIterations: 1, maxToolResultChars: 1024, signal, ...extra });
 
 describe('AgentRunner lifecycle', () => {
-  it('keeps concurrent results in call order and exclusive calls between batches', async () => {
-    const tools = new ToolRegistry();
-    const order: string[] = [];
-    let finishFirst!: () => void;
-    const first = new Promise<void>(resolve => { finishFirst = resolve; });
+  it('orders concurrent/exclusive tool batches, passes abort signals, and closes checkpoints on fatal errors', async () => {
+    const tools = new ToolRegistry(), order: string[] = [], dFirst = deferred();
     for (const name of ['first', 'second', 'exclusive', 'last']) {
-      tools.register({
-        name, description: name, parameters: { type: 'object', properties: {} },
-        readOnly: true, concurrencySafe: name !== 'exclusive', exclusive: name === 'exclusive',
-        execute: async () => {
-          order.push(`start:${name}`);
-          if (name === 'first') await first;
-          if (name === 'second') finishFirst();
-          order.push(`end:${name}`);
-          return name;
-        },
-      });
+      tools.register(makeTool(name, async () => {
+        order.push(`start:${name}`);
+        if (name === 'first') await dFirst.promise;
+        if (name === 'second') dFirst.resolve();
+        order.push(`end:${name}`); return name;
+      }, { concurrencySafe: name !== 'exclusive', exclusive: name === 'exclusive' }));
     }
-    const chat = async () => ({
-      content: null, finishReason: 'tool_calls', usage: {}, shouldExecuteTools: true, hasToolCalls: true,
-      toolCalls: ['first', 'second', 'exclusive', 'last'].map(name => ({ id: name, name, arguments: {} })),
-    });
-    const result = await new AgentRunner({ chat, chatStream: chat, getDefaultModel: () => 'test' }).run({
-      ...spec(tools, new AbortController().signal), concurrentTools: true,
-    });
+    const r1 = await new AgentRunner(toolProvider(['first', 'second', 'exclusive', 'last'].map(name => ({ id: name, name, arguments: {} }))))
+      .run(spec(tools, undefined, { concurrentTools: true }));
     expect(order).toEqual(['start:first', 'start:second', 'end:second', 'end:first', 'start:exclusive', 'end:exclusive', 'start:last', 'end:last']);
-    expect(result.messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id, m.content]))
-      .toEqual(['first', 'second', 'exclusive', 'last'].map(name => [name, name]));
-  });
+    expect(r1.messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id, m.content])).toEqual(['first', 'second', 'exclusive', 'last'].map(n => [n, n]));
 
-  it('passes the run abort signal to tool execution', async () => {
-    const tools = new ToolRegistry();
-    const controller = new AbortController();
-    let receivedSignal: AbortSignal | undefined;
-    tools.register({
-      name: 'wait', description: 'wait', parameters: { type: 'object', properties: {} },
-      readOnly: true, concurrencySafe: false, exclusive: false,
-      execute: async (_params: Record<string, unknown>, context?: { signal?: AbortSignal }) => {
-        receivedSignal = context?.signal;
-        return 'done';
-      },
-    });
+    // Passes abort signal
+    const tSig = new ToolRegistry(), ctrl = new AbortController(); let received: AbortSignal | undefined;
+    tSig.register(makeTool('wait', async (_p, ctx) => { received = ctx?.signal; return 'done'; }, { concurrencySafe: false }));
+    const outSig = await new AgentRunner(toolProvider()).runTool(spec(tSig, ctrl.signal), { id: 'call-1', name: 'wait', arguments: {} }, {});
+    expect([outSig.event.status, received]).toEqual(['ok', ctrl.signal]);
 
-    const outcome = await new AgentRunner(new ToolCallingProvider()).runTool(
-      spec(tools, controller.signal),
-      { id: 'call-1', name: 'wait', arguments: {} },
-      {},
+    // Closes checkpoint before stopping on fatal tool error
+    const tFat = new ToolRegistry(); tFat.register(makeTool('mutate', async () => 'ok', { readOnly: false, concurrencySafe: false }));
+    vi.spyOn(tFat, 'execute').mockRejectedValue(new Error('database unavailable'));
+    const cps: Record<string, unknown>[] = [];
+    const rFat = await new AgentRunner(toolProvider([{ id: 'call-1', name: 'mutate', arguments: {} }])).run(
+      spec(tFat, undefined, { failOnToolError: true, checkpointCallback: async (p: Record<string, unknown>) => { cps.push(p); } }),
     );
-    expect(outcome.event.status).toBe('ok');
-    expect(receivedSignal).toBe(controller.signal);
+    expect(rFat.stopReason).toBe('tool_error');
+    expect(cps.at(-1)).toMatchObject({ phase: 'tools_completed', pendingToolCalls: [] });
   });
 
-  it('does not block consecutive calls when the tool arguments differ', async () => {
-    const tools = new ToolRegistry();
-    const execute = vi.fn().mockResolvedValue('created');
-    tools.register({
-      name: 'slide_add_database', description: 'add database', parameters: { type: 'object', properties: {} },
-      readOnly: false, concurrencySafe: true, exclusive: false, execute,
-    });
-    const runner = new AgentRunner(new ToolCallingProvider());
-    const counts: Record<string, number> = {};
-
-    for (let index = 0; index < 12; index++) {
-      const outcome = await runner.runTool(
-        { ...spec(tools, new AbortController().signal), failOnToolError: true },
-        { id: `call-${index}`, name: 'slide_add_database', arguments: { host: `db-${index}`, port: 3306 } },
-        counts,
-      );
-      expect(outcome.event.status).toBe('ok');
-      expect(outcome.error).toBeNull();
+  it('allows distinct sequential/concurrent calls, blocks repeated/alternating identical calls, and redacts loop-guard logs', async () => {
+    const tDb = new ToolRegistry(), ex = vi.fn().mockResolvedValue('created');
+    tDb.register(makeTool('slide_add_database', ex, { readOnly: false }));
+    const runner = new AgentRunner(toolProvider()), counts: Record<string, number> = {};
+    for (let i = 0; i < 12; i++) {
+      const o = await runner.runTool(spec(tDb, undefined, { failOnToolError: true }), { id: `call-${i}`, name: 'slide_add_database', arguments: { host: `db-${i}`, port: 3306 } }, counts);
+      expect([o.event.status, o.error]).toEqual(['ok', null]);
     }
-    expect(execute).toHaveBeenCalledTimes(12);
-  });
+    expect(ex).toHaveBeenCalledTimes(12);
 
-  it('keeps a concurrent batch of distinct calls non-fatal', async () => {
-    const tools = new ToolRegistry();
-    const execute = vi.fn().mockResolvedValue('created');
-    tools.register({
-      name: 'slide_add_database', description: 'add database', parameters: { type: 'object', properties: {} },
-      readOnly: false, concurrencySafe: true, exclusive: false, execute,
-    });
-    const provider: LLMProvider = {
-      getDefaultModel: () => 'test',
-      chat: async () => ({
-        content: null, finishReason: 'tool_calls', usage: {}, shouldExecuteTools: true, hasToolCalls: true,
-        toolCalls: Array.from({ length: 11 }, (_, index) => ({
-          id: `call-${index}`, name: 'slide_add_database', arguments: { host: `db-${index}`, port: 3306 },
-        })),
-      }),
-      chatStream: async () => {
-        throw new Error('streaming not expected');
-      },
-    };
-    const outcome = await new AgentRunner(provider).run({
-      ...spec(tools, new AbortController().signal),
-      maxIterations: 1,
-      concurrentTools: true,
-      failOnToolError: true,
-    });
-    expect(outcome.error).toBeNull();
-    expect(outcome.toolEvents).toHaveLength(11);
-    expect(outcome.toolEvents.every((event) => event.status === 'ok')).toBe(true);
-    expect(execute).toHaveBeenCalledTimes(11);
-  });
+    ex.mockClear();
+    const batch = Array.from({ length: 11 }, (_, i) => ({ id: `call-${i}`, name: 'slide_add_database', arguments: { host: `db-${i}`, port: 3306 } }));
+    const rBatch = await new AgentRunner(toolProvider(batch)).run(spec(tDb, undefined, { concurrentTools: true, failOnToolError: true }));
+    expect([rBatch.error, rBatch.toolEvents.length, rBatch.toolEvents.every(e => e.status === 'ok'), ex.mock.calls.length]).toEqual([null, 11, true, 11]);
 
-  it('blocks only the repeated call and keeps the guard error non-fatal', async () => {
-    const tools = new ToolRegistry();
-    tools.register({
-      name: 'probe', description: 'probe', parameters: { type: 'object', properties: {} },
-      readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => 'ok',
-    });
-    const runner = new AgentRunner(new ToolCallingProvider());
-    const counts: Record<string, number> = {};
-    const runSpec = { ...spec(tools, new AbortController().signal), failOnToolError: true, loopGuardThreshold: 2 };
+    // Repeated call guard & non-fatal recovery
+    const tProbe = new ToolRegistry(); let n = 0;
+    tProbe.register(makeTool('probe', async () => 'ok'));
+    tProbe.register(makeTool('probe_a', async () => 'same-a'));
+    tProbe.register(makeTool('probe_b', async () => 'same-b'));
+    tProbe.register(makeTool('probe_live', async () => `sample-${++n}`));
+    const cRep: Record<string, number> = {}, sRep = spec(tProbe, undefined, { failOnToolError: true, loopGuardThreshold: 2 });
+    expect((await runner.runTool(sRep, { id: '1', name: 'probe', arguments: { id: 7 } }, cRep)).error).toBeNull();
+    expect((await runner.runTool(sRep, { id: '2', name: 'probe', arguments: { id: 7 } }, cRep)).error).toBeNull();
+    const blk = await runner.runTool(sRep, { id: '3', name: 'probe', arguments: { id: 7 } }, cRep);
+    expect([blk.event.detail, String(blk.result).includes('same parameters'), blk.error]).toEqual(['repeated identical tool call blocked', true, null]);
+    expect((await runner.runTool(sRep, { id: '4', name: 'probe', arguments: { id: 8 } }, cRep)).event.status).toBe('ok');
+    expect((await runner.runTool(sRep, { id: '5', name: 'probe', arguments: { id: 7 } }, cRep)).event.status).toBe('ok');
 
-    expect((await runner.runTool(runSpec, { id: '1', name: 'probe', arguments: { id: 7 } }, counts)).error).toBeNull();
-    expect((await runner.runTool(runSpec, { id: '2', name: 'probe', arguments: { id: 7 } }, counts)).error).toBeNull();
-    const blocked = await runner.runTool(runSpec, { id: '3', name: 'probe', arguments: { id: 7 } }, counts);
-    expect(blocked.event.detail).toBe('repeated identical tool call blocked');
-    expect(blocked.result).toContain('same parameters');
-    expect(blocked.error).toBeNull();
-    expect((await runner.runTool(runSpec, { id: '4', name: 'probe', arguments: { id: 8 } }, counts)).event.status).toBe('ok');
-    expect((await runner.runTool(runSpec, { id: '5', name: 'probe', arguments: { id: 7 } }, counts)).event.status).toBe('ok');
-  });
-
-  it('blocks non-productive alternating A/B tool cycles while allowing productive retests with changed results', async () => {
-    let changingCounter = 0;
-    const tools = new ToolRegistry();
-    tools.register({
-      name: 'probe_a', description: 'a', parameters: { type: 'object', properties: {} },
-      readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => 'same-a',
-    });
-    tools.register({
-      name: 'probe_b', description: 'b', parameters: { type: 'object', properties: {} },
-      readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => 'same-b',
-    });
-    tools.register({
-      name: 'probe_live', description: 'live', parameters: { type: 'object', properties: {} },
-      readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => `sample-${++changingCounter}`,
-    });
-    const runner = new AgentRunner(new ToolCallingProvider());
-
-    // 1) Alternating A B A B ... with identical outputs (threshold 5) must be intercepted by call 11
-    const countsStatic: Record<string, number> = {};
-    const runSpec = { ...spec(tools, new AbortController().signal), loopGuardThreshold: 5 };
+    // Alternating static A/B blocked at call 11; alternating live retest allowed
+    const cAlt: Record<string, number> = {}, sAlt = spec(tProbe, undefined, { loopGuardThreshold: 5 });
     let blockedAt = -1;
     for (let i = 1; i <= 12; i++) {
-      const name = i % 2 === 1 ? 'probe_a' : 'probe_b';
-      const outcome = await runner.runTool(runSpec, { id: `alt-${i}`, name, arguments: { target: 1 } }, countsStatic);
-      if (outcome.event.detail === 'repeated identical tool call blocked') {
-        blockedAt = i;
-        break;
-      }
+      const o = await runner.runTool(sAlt, { id: `alt-${i}`, name: i % 2 ? 'probe_a' : 'probe_b', arguments: { target: 1 } }, cAlt);
+      if (o.event.detail === 'repeated identical tool call blocked') { blockedAt = i; break; }
     }
     expect(blockedAt).toBe(11);
+    const cLive: Record<string, number> = {};
+    for (let i = 1; i <= 12; i++) expect((await runner.runTool(sAlt, { id: `live-${i}`, name: i % 2 ? 'probe_live' : 'probe_b', arguments: { target: 1 } }, cLive)).event.status).toBe('ok');
 
-    // 2) Alternating calls where probe_live yields new evidence each time must NOT be blocked
-    const countsLive: Record<string, number> = {};
-    for (let i = 1; i <= 12; i++) {
-      const name = i % 2 === 1 ? 'probe_live' : 'probe_b';
-      const outcome = await runner.runTool(runSpec, { id: `live-${i}`, name, arguments: { target: 1 } }, countsLive);
-      expect(outcome.event.status).toBe('ok');
-    }
-  });
-
-  it('redacts sensitive values in loop-guard logs without conflating credential references', async () => {
-    const tools = new ToolRegistry();
-    tools.register({
-      name: 'probe', description: 'probe', parameters: { type: 'object', properties: {} },
-      readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => 'ok',
-    });
+    // Redacts sensitive values in loop-guard logs without conflating refs
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const runner = new AgentRunner(new ToolCallingProvider());
-    const counts: Record<string, number> = {};
-    const runSpec = { ...spec(tools, new AbortController().signal), loopGuardThreshold: 1 };
-    await runner.runTool(runSpec, { id: '1', name: 'probe', arguments: { credential_ref: 'ref-a' } }, counts);
-    await runner.runTool(runSpec, { id: '2', name: 'probe', arguments: { credential_ref: 'ref-b' } }, counts);
-    await runner.runTool(runSpec, { id: '3', name: 'probe', arguments: { credential_ref: 'ref-b' } }, counts);
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0][1]).toMatchObject({ signature: '{"credential_ref":"[REDACTED]"}' });
-  });
-
-  it('closes the checkpoint before stopping on a fatal tool error', async () => {
-    const tools = new ToolRegistry();
-    tools.register({
-      name: 'mutate', description: 'mutate', parameters: { type: 'object', properties: {} },
-      readOnly: false, concurrencySafe: false, exclusive: false, execute: async () => 'ok',
-    });
-    vi.spyOn(tools, 'execute').mockRejectedValue(new Error('database unavailable'));
-    const checkpoints: Record<string, unknown>[] = [];
-    const provider: LLMProvider = {
-      getDefaultModel: () => 'test',
-      chat: async () => ({
-        content: null, finishReason: 'tool_calls', usage: {}, shouldExecuteTools: true, hasToolCalls: true,
-        toolCalls: [{ id: 'call-1', name: 'mutate', arguments: {} }],
-      }),
-      chatStream: async () => { throw new Error('streaming not expected'); },
-    };
-    const outcome = await new AgentRunner(provider).run({
-      ...spec(tools, new AbortController().signal),
-      failOnToolError: true,
-      checkpointCallback: async (payload) => { checkpoints.push(payload); },
-    });
-    expect(outcome.stopReason).toBe('tool_error');
-    expect(checkpoints.at(-1)).toMatchObject({ phase: 'tools_completed', pendingToolCalls: [] });
+    const cRed: Record<string, number> = {}, sRed = spec(tProbe, undefined, { loopGuardThreshold: 1 });
+    await runner.runTool(sRed, { id: '1', name: 'probe', arguments: { credential_ref: 'ref-a' } }, cRed);
+    await runner.runTool(sRed, { id: '2', name: 'probe', arguments: { credential_ref: 'ref-b' } }, cRed);
+    await runner.runTool(sRed, { id: '3', name: 'probe', arguments: { credential_ref: 'ref-b' } }, cRed);
+    expect([warn.mock.calls.length, warn.mock.calls[0][1]]).toEqual([1, expect.objectContaining({ signature: '{"credential_ref":"[REDACTED]"}' })]);
+    warn.mockRestore();
   });
 });

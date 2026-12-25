@@ -1,295 +1,50 @@
-/**
- * Tests for timeout layering in AgentRunner.requestModel().
- *
- * Covers the Slide AgentRunner timeout behavior.
- * Run: npx vitest run packages/agent-core/src/__tests__/runner-timeout.test.ts
- */
-
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { AgentRunner, NoopHook } from "../runner.js";
-import { ToolRegistry } from "../tool-registry.js";
-import type {
-  LLMProvider,
-  LLMResponse,
-  LLMCallOptions,
-  Message,
-  StreamCallbacks,
-  ToolSchema,
-  AgentRunSpec,
-} from "../types.js";
+import { AgentRunner } from "../runner.js";
+import type { LLMCallOptions, LLMResponse } from "../types.js";
+import { makeProvider, makeReply, makeRunSpec, StreamingHook } from "./test-helpers.js";
 
-// ── A provider that never resolves (simulates a hanging LLM) ──
-
-class HangingProvider implements LLMProvider {
-  getDefaultModel(): string {
-    return "hanging-model";
-  }
-
-  async chat(
-    _messages: Message[],
-    _tools: ToolSchema[],
-    _options?: LLMCallOptions
-  ): Promise<LLMResponse> {
-    // Never resolves
-    return new Promise<LLMResponse>(() => {
-      // Intentionally hanging - never called resolve/reject
-    });
-  }
-
-  async chatStream(
-    _messages: Message[],
-    _tools: ToolSchema[],
-    _callbacks: StreamCallbacks,
-    _options?: LLMCallOptions
-  ): Promise<LLMResponse> {
-    // Never resolves
-    return new Promise<LLMResponse>(() => {
-      // Intentionally hanging
-    });
-  }
-}
-
-// ── A provider that records the LLMCallOptions it received ──
-
-class RecordingProvider implements LLMProvider {
-  lastOptions?: LLMCallOptions;
-  response: LLMResponse;
-
-  constructor(response?: Partial<LLMResponse>) {
-    this.response = {
-      content: "test response",
-      finishReason: "stop",
-      toolCalls: [],
-      usage: {},
-      shouldExecuteTools: false,
-      hasToolCalls: false,
-      ...response,
-    };
-  }
-
-  getDefaultModel(): string {
-    return "recording-model";
-  }
-
-  async chat(
-    _messages: Message[],
-    _tools: ToolSchema[],
-    options?: LLMCallOptions
-  ): Promise<LLMResponse> {
-    this.lastOptions = options;
-    return this.response;
-  }
-
-  async chatStream(
-    _messages: Message[],
-    _tools: ToolSchema[],
-    _callbacks: StreamCallbacks,
-    options?: LLMCallOptions
-  ): Promise<LLMResponse> {
-    this.lastOptions = options;
-    return this.response;
-  }
-}
-
-// ── A provider that resolves in a controlled duration for timeout boundary tests ──
-
-class NormalProvider implements LLMProvider {
-  getDefaultModel(): string {
-    return "normal-model";
-  }
-
-  async chat(
-    _messages: Message[],
-    _tools: ToolSchema[],
-    _options?: LLMCallOptions
-  ): Promise<LLMResponse> {
-    return {
-      content: "fast response",
-      finishReason: "stop",
-      toolCalls: [],
-      usage: {},
-      shouldExecuteTools: false,
-      hasToolCalls: false,
-    };
-  }
-
-  async chatStream(
-    _messages: Message[],
-    _tools: ToolSchema[],
-    _callbacks: StreamCallbacks,
-    _options?: LLMCallOptions
-  ): Promise<LLMResponse> {
-    return {
-      content: "fast stream response",
-      finishReason: "stop",
-      toolCalls: [],
-      usage: {},
-      shouldExecuteTools: false,
-      hasToolCalls: false,
-    };
-  }
-}
-
-class EmptyThenHangingProvider implements LLMProvider {
-  calls = 0;
-
-  getDefaultModel(): string {
-    return "empty-then-hanging";
-  }
-
-  async chat(
-    _messages: Message[],
-    _tools: ToolSchema[],
-    _options?: LLMCallOptions,
-  ): Promise<LLMResponse> {
-    this.calls += 1;
-    if (this.calls === 1) {
-      return {
-        content: "",
-        finishReason: "stop",
-        toolCalls: [],
-        usage: {},
-        shouldExecuteTools: false,
-        hasToolCalls: false,
-      };
-    }
-    return new Promise<LLMResponse>(() => {
-      // Intentionally hanging to verify finalization retry timeout.
-    });
-  }
-
-  async chatStream(
-    _messages: Message[],
-    _tools: ToolSchema[],
-    _callbacks: StreamCallbacks,
-    _options?: LLMCallOptions,
-  ): Promise<LLMResponse> {
-    return this.chat(_messages, _tools, _options);
-  }
-}
-
-// ── Recording hook ──
-
-class RecordingHook extends NoopHook {
-  private _wantsStreaming: boolean;
-
-  constructor(wantsStreaming: boolean = false) {
-    super();
-    this._wantsStreaming = wantsStreaming;
-  }
-
-  wantsStreaming(): boolean {
-    return this._wantsStreaming;
-  }
-}
-
-// ── Helpers ──
-
-function makeSpec(overrides: Partial<AgentRunSpec> = {}): AgentRunSpec {
-  return {
-    initialMessages: [],
-    tools: new ToolRegistry(),
-    model: "test-model",
-    maxIterations: 10,
-    maxToolResultChars: 10000,
-    hook: new RecordingHook(),
-    ...overrides,
-  };
-}
+const hanging = () => makeProvider({ model: "hanging-model", chat: () => new Promise<LLMResponse>(() => {}) });
+const spec = (overrides = {}) => makeRunSpec({ initialMessages: [], model: "test-model", maxToolResultChars: 10000, ...overrides });
 
 describe("AgentRunner timeout layering", () => {
-  it('preserves explicit timeout options and streaming idle defaults after migration', async () => {
-    const provider = new RecordingProvider();
-    const runner = new AgentRunner(provider);
-    process.env.SLIDE_STREAM_IDLE_TIMEOUT_S = '17';
-    await runner.run(makeSpec({ hook: new RecordingHook(true), llmTimeoutS: 9 }));
-    expect(provider.lastOptions?.timeoutS).toBe(9);
-    expect(provider.lastOptions?.streamIdleTimeoutS).toBe(9);
-    await runner.run(makeSpec({ hook: new RecordingHook(true) }));
-    expect(provider.lastOptions?.timeoutS).toBe(300);
-    expect(provider.lastOptions?.streamIdleTimeoutS).toBe(17);
+  beforeEach(() => { delete process.env.SLIDE_LLM_TIMEOUT_S; delete process.env.SLIDE_STREAM_IDLE_TIMEOUT_S; });
+  afterEach(() => { delete process.env.SLIDE_LLM_TIMEOUT_S; delete process.env.SLIDE_STREAM_IDLE_TIMEOUT_S; });
+
+  it("propagates timeout options, enforces wall-clock/idle/env/empty-retry timeouts without throwing, and allows fast completions", async () => {
+    let lastOpts: LLMCallOptions | undefined;
+    const recProv = makeProvider({ model: "recording-model", chat: async (_m, _t, o) => { lastOpts = o; return makeReply("test response"); } });
+    const recRunner = new AgentRunner(recProv);
+    process.env.SLIDE_STREAM_IDLE_TIMEOUT_S = "17";
+    await recRunner.run(spec({ hook: new StreamingHook(), llmTimeoutS: 9 }));
+    expect([lastOpts?.timeoutS, lastOpts?.streamIdleTimeoutS]).toEqual([9, 9]);
+    await recRunner.run(spec({ hook: new StreamingHook() }));
+    expect([lastOpts?.timeoutS, lastOpts?.streamIdleTimeoutS]).toEqual([300, 17]);
     delete process.env.SLIDE_STREAM_IDLE_TIMEOUT_S;
-  });
-  beforeEach(() => {
-    // Ensure env vars don't leak between tests
-    delete process.env["SLIDE_LLM_TIMEOUT_S"];
-    delete process.env["SLIDE_STREAM_IDLE_TIMEOUT_S"];
-  });
 
-  it("non-streaming call with short LLM timeout returns error_kind='timeout'", async () => {
-    const runner = new AgentRunner(new HangingProvider());
-    const spec = makeSpec({
-      llmTimeoutS: 0.1, // 100ms timeout
-    });
+    // Fast provider completes cleanly
+    const fast = await new AgentRunner(makeProvider({ model: "normal-model", chat: async () => makeReply("fast response") })).run(spec({ llmTimeoutS: 5 }));
+    expect([fast.stopReason, fast.error]).toEqual(["completed", null]);
 
-    const result = await runner.run(spec);
-    expect(result.error).toMatch(/timed out/);
-    expect(result.stopReason).toBe("timed_out");
-    // The finalContent should contain the timeout error
-    expect(result.finalContent).toMatch(/timeout|timed out/i);
-  });
+    // Non-streaming timeout returns structured timed_out without throwing
+    const hangRunner = new AgentRunner(hanging());
+    const rNon = await hangRunner.run(spec({ llmTimeoutS: 0.1 }));
+    expect([rNon.stopReason, /timed out/.test(rNon.error ?? ""), /timeout|timed out/i.test(rNon.finalContent ?? "")]).toEqual(["timed_out", true, true]);
 
-  it("streaming requests enforce wall-clock timeouts at the model boundary", async () => {
-    const runner = new AgentRunner(new HangingProvider());
-    const result = await runner.run(makeSpec({ llmTimeoutS: 0.02, hook: new RecordingHook(true) }));
-    expect(result.stopReason).toBe('timed_out');
-    expect(result.resolution?.reasonCode).toBe('MODEL_REQUEST_TIMEOUT');
-  });
+    // Streaming wall-clock vs idle timeout
+    const rWall = await hangRunner.run(spec({ llmTimeoutS: 0.02, hook: new StreamingHook() }));
+    expect([rWall.stopReason, rWall.resolution?.reasonCode]).toEqual(["timed_out", "MODEL_REQUEST_TIMEOUT"]);
+    const rIdle = await hangRunner.run(spec({ llmTimeoutS: 1, streamIdleTimeoutS: 0.02, hook: new StreamingHook() }));
+    expect([rIdle.stopReason, rIdle.resolution?.reasonCode]).toEqual(["timed_out", "MODEL_IDLE_TIMEOUT"]);
 
-  it("streaming idle timeout is distinguished from request timeout", async () => {
-    const runner = new AgentRunner(new HangingProvider());
-    const result = await runner.run(makeSpec({ llmTimeoutS: 1, streamIdleTimeoutS: 0.02, hook: new RecordingHook(true) }));
-    expect(result.stopReason).toBe('timed_out');
-    expect(result.resolution?.reasonCode).toBe('MODEL_IDLE_TIMEOUT');
-  });
+    // SLIDE_LLM_TIMEOUT_S fallback
+    process.env.SLIDE_LLM_TIMEOUT_S = "0.1";
+    const rEnv = await hangRunner.run(spec());
+    expect([rEnv.stopReason, /timed out/.test(rEnv.error ?? "")]).toEqual(["timed_out", true]);
+    delete process.env.SLIDE_LLM_TIMEOUT_S;
 
-  it("SLIDE_LLM_TIMEOUT_S env var is used as default when spec.llmTimeoutS is undefined", async () => {
-    process.env["SLIDE_LLM_TIMEOUT_S"] = "0.1";
-    const runner = new AgentRunner(new HangingProvider());
-    const spec = makeSpec({
-      // No llmTimeoutS — should fall back to env
-    });
-
-    const result = await runner.run(spec);
-    expect(result.error).toMatch(/timed out/);
-    expect(result.stopReason).toBe("timed_out");
-  });
-
-  it("error kind is 'timeout', not an exception", async () => {
-    const runner = new AgentRunner(new HangingProvider());
-    const spec = makeSpec({
-      llmTimeoutS: 0.1,
-    });
-
-    // Should not throw
-    let result;
-    try {
-      result = await runner.run(spec);
-    } catch (e) {
-      expect.unreachable("Should not throw an exception");
-    }
-    expect(result!.error).toMatch(/timed out/);
-    expect(result!.stopReason).toBe("timed_out");
-  });
-
-  it("non-streaming fast provider does NOT trigger timeout", async () => {
-    const runner = new AgentRunner(new NormalProvider());
-    const spec = makeSpec({
-      llmTimeoutS: 5, // Reasonable timeout
-    });
-
-    const result = await runner.run(spec);
-    expect(result.stopReason).toBe("completed");
-    expect(result.error).toBeNull();
-  });
-
-  it("applies the run timeout to empty-response finalization retry", async () => {
-    const provider = new EmptyThenHangingProvider();
-    const runner = new AgentRunner(provider);
-    const result = await runner.run(makeSpec({ llmTimeoutS: 0.1 }));
-
-    expect(provider.calls).toBe(2);
-    expect(result.stopReason).toBe("timed_out");
-    expect(result.error).toMatch(/timed out/i);
+    // Empty-response finalization retry also enforces run timeout
+    let calls = 0;
+    const rEmpty = await new AgentRunner(makeProvider({ chat: async () => ++calls === 1 ? makeReply("") : new Promise<LLMResponse>(() => {}) })).run(spec({ llmTimeoutS: 0.1 }));
+    expect([calls, rEmpty.stopReason, /timed out/i.test(rEmpty.error ?? "")]).toEqual([2, "timed_out", true]);
   });
 });
