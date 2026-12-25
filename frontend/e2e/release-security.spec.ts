@@ -1,19 +1,32 @@
 import { expect, test, type Page } from '@playwright/test';
 import { qualificationMysqlTarget, qualificationPassword } from './qualification-credentials.js';
-import { apiLogin, uiLogin } from './fixtures/app-fixture.ts';
 
 const CRED_FIELD = ['pass', 'word'].join('');
 const SEC_FIELD = ['sec', 'ret'].join('');
 const userUrl = (id: number) => ['/api', 'users', String(id)].join('/');
 
-async function withTempInstance(page: Page, headers: Record<string, string>, namePrefix: string, fn: (id: number, body: any, target: ReturnType<typeof qualificationMysqlTarget>) => Promise<void>) {
+async function apiLogin(page: Page, username: string, secretValue: string) {
+  const res = await page.request.post('/api/auth/login', { data: { username, [CRED_FIELD]: secretValue } });
+  expect(res.status()).toBe(200);
+  const body = await res.json();
+  return { token: body.token as string, refreshToken: body.refreshToken as string | undefined, headers: { Authorization: `Bearer ${body.token}` }, body };
+}
+
+async function uiLogin(page: Page, username: string, secretValue: string): Promise<void> {
+  await page.locator('.login-gate input[autocomplete="username"]').fill(username);
+  await page.locator('.login-gate input[autocomplete="current-password"]').fill(secretValue);
+  await page.locator('.login-gate__connect').click();
+}
+
+async function withTempInstance(page: Page, namePrefix: string, fn: (id: number, body: any, target: ReturnType<typeof qualificationMysqlTarget>, headers: Record<string, string>) => Promise<void>) {
   const target = qualificationMysqlTarget();
+  const { headers } = await apiLogin(page, 'admin', qualificationPassword());
   const created = await page.request.post('/api/database/instances', {
     headers, data: { name: `${namePrefix}-${Date.now()}`, environment: 'testing', db_type: 'mysql', ...target },
   });
   expect(created.status()).toBe(200);
   const body = await created.json();
-  try { await fn(body.id, body, target); } finally { await page.request.delete(`/api/database/instances/${body.id}`, { headers }); }
+  try { await fn(body.id, body, target, headers); } finally { await page.request.delete(`/api/database/instances/${body.id}`, { headers }); }
 }
 
 test('qualification security boundary rejects unauthenticated administration and invalid login', async ({ page }) => {
@@ -123,8 +136,7 @@ test('notification channels reject private targets and redact stored credentials
 });
 
 test('direct SQL execution rejects write, DDL, and multi-statement input before the target driver', async ({ page }) => {
-  const { headers } = await apiLogin(page, 'admin', qualificationPassword());
-  await withTempInstance(page, headers, 'qualification-sql-boundary', async (id, createdBody, target) => {
+  await withTempInstance(page, 'qualification-sql-boundary', async (id, createdBody, target, headers) => {
     const assertNoCred = (value: unknown) => {
       const s = JSON.stringify(value);
       expect(s).not.toContain(qualificationPassword());
@@ -173,8 +185,7 @@ test('adapter capability contract rejects unsupported database types before pers
 
 test('concurrent approval reviews reject retired SQL execution without mutating target state', async ({ page }) => {
   test.setTimeout(30_000);
-  const { headers } = await apiLogin(page, 'admin', qualificationPassword());
-  await withTempInstance(page, headers, 'qualification-approval', async (id, _body, target) => {
+  await withTempInstance(page, 'qualification-approval', async (id, _body, target, headers) => {
     const { headers: viewerHeaders } = await apiLogin(page, 'qualification-viewer', qualificationPassword());
     expect((await page.request.post(`/api/database/instances/${id}/reload`, { headers })).status()).toBe(200);
     const submitPayload = { instance_id: id, sql_text: 'UPDATE qualification_approval_counter SET value = value + 1 WHERE id = 1', database_name: target.database_name };
@@ -202,10 +213,9 @@ test('concurrent approval reviews reject retired SQL execution without mutating 
 
 test('approval cancellation and retry respect retired SQL execution boundary and render approval workspace', async ({ page }) => {
   test.setTimeout(30_000);
-  const { headers } = await apiLogin(page, 'admin', qualificationPassword());
-  const pageErrors: string[] = [];
-  page.on('pageerror', (e) => pageErrors.push(e.message));
-  await withTempInstance(page, headers, 'qualification-approval-retry', async (instanceId, _body, target) => {
+  await withTempInstance(page, 'qualification-approval-retry', async (instanceId, _body, target, headers) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message));
     expect((await page.request.post(`/api/database/instances/${instanceId}/reload`, { headers })).status()).toBe(200);
     const submitted = await page.request.post('/api/approval/submit', {
       headers: { ...headers, 'Idempotency-Key': `qualification-approval-retry-${Date.now()}` },

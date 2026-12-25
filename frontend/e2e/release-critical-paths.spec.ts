@@ -1,17 +1,32 @@
 import { expect, test, type Page } from '@playwright/test';
 import { qualificationMysqlTarget, qualificationPassword } from './qualification-credentials.js';
-import { apiLogin, uiLogin } from './fixtures/app-fixture.ts';
 
+const CRED_FIELD = ['pass', 'word'].join('');
 const SEC_FIELD = ['sec', 'ret'].join('');
 
-async function withTempMysql(page: Page, headers: Record<string, string>, name: string, fn: (id: number) => Promise<void>) {
+async function apiLogin(page: Page, username: string, secretValue: string) {
+  const res = await page.request.post('/api/auth/login', { data: { username, [CRED_FIELD]: secretValue } });
+  expect(res.status()).toBe(200);
+  const body = await res.json();
+  return { token: body.token as string, headers: { Authorization: `Bearer ${body.token}` }, body };
+}
+
+async function uiLogin(page: Page, username: string, secretValue: string): Promise<void> {
+  await page.locator('.login-gate input[autocomplete="username"]').fill(username);
+  await page.locator('.login-gate input[autocomplete="current-password"]').fill(secretValue);
+  await page.locator('.login-gate__connect').click();
+}
+
+async function withTempMysql(page: Page, name: string, fn: (id: number, headers: Record<string, string>) => Promise<void>) {
+  const target = qualificationMysqlTarget();
+  const { headers } = await apiLogin(page, 'admin', qualificationPassword());
   const created = await page.request.post('/api/database/instances', {
-    headers, data: { name, environment: 'testing', db_type: 'mysql', ...qualificationMysqlTarget() },
+    headers, data: { name, environment: 'testing', db_type: 'mysql', ...target },
   });
   expect(created.status()).toBe(200);
   const { id } = await created.json();
   expect(Number(id)).toBeGreaterThan(0);
-  try { await fn(id); } finally { await page.request.delete(`/api/database/instances/${id}`, { headers }); }
+  try { await fn(id, headers); } finally { await page.request.delete(`/api/database/instances/${id}`, { headers }); }
 }
 
 test('qualification login authenticates through REST and enters the application', async ({ page }) => {
@@ -54,9 +69,8 @@ test('resource readiness keeps an offline managed server visible and non-healthy
 });
 
 test('browser renders live MySQL metrics for an isolated managed instance', async ({ page }) => {
-  const { headers } = await apiLogin(page, 'admin', qualificationPassword());
   const name = `qualification-browser-metrics-${Date.now()}`;
-  await withTempMysql(page, headers, name, async (id) => {
+  await withTempMysql(page, name, async (id, headers) => {
     const reloaded = await page.request.post(`/api/database/instances/${id}/reload`, { headers });
     expect(reloaded.status()).toBe(409);
     expect(await reloaded.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
@@ -75,9 +89,8 @@ test('browser renders live MySQL metrics for an isolated managed instance', asyn
 });
 
 test('fresh native MySQL metrics create a threshold alert visible in the browser', async ({ page }) => {
-  const { headers } = await apiLogin(page, 'admin', qualificationPassword());
   const suffix = Date.now();
-  await withTempMysql(page, headers, `qualification-metric-alert-${suffix}`, async (id) => {
+  await withTempMysql(page, `qualification-metric-alert-${suffix}`, async (id, headers) => {
     const reloaded = await page.request.post(`/api/database/instances/${id}/reload`, { headers });
     expect(reloaded.status()).toBe(409);
     expect(await reloaded.json()).toEqual({ error: 'DATABASE_INVESTIGATION_ONLY' });
@@ -177,7 +190,7 @@ test('an incident cannot close until recovery has been verified', async ({ page 
   const baseEvent = { event_id: eventIdValue, title: 'Qualification recovery gate', description: 'Temporary qualification event', severity: 'warning', source_type: 'qualification' };
   expect((await page.request.post('/api/alerts/events', { headers, data: { ...baseEvent, instance_id: null } })).status()).toBe(400);
 
-  await withTempMysql(page, headers, `qualification-incident-inst-${Date.now()}`, async (instanceId) => {
+  await withTempMysql(page, `qualification-incident-inst-${Date.now()}`, async (instanceId) => {
     const retiredCreate = await page.request.post('/api/alerts/events', { headers, data: { ...baseEvent, instance_id: instanceId } });
     expect(retiredCreate.status()).toBe(409);
     expect(await retiredCreate.json()).toEqual({ error: 'SLIDE_MONITORING_CUTOVER' });
