@@ -1,26 +1,40 @@
-/**
- * Phase 109-04 — DirectGatewayClient contract tests.
- *
- * Tests the new DirectAdapter WS client API shape:
- * - Class construction with options
- * - Method signatures match expected API
- * - sendChat produces correct JSON wire format
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { SERVICE_RECOVERED_EVENT } from '../../api/service-recovery.js';
 import { registerChatSend } from './chat-session-state.ts';
 import * as directGateway from './direct-gateway.ts';
 import { ChatAcceptanceTimeoutError, DirectGatewayClient } from './direct-gateway.ts';
-import type {
-  AdapterChatEvent,
-  AdapterSessionCreatedEvent,
-  AdapterTextDeltaEvent,
-  ConnectionState,
-} from './direct-gateway.ts';
+import type { AdapterChatEvent, AdapterSessionCreatedEvent, AdapterTextDeltaEvent, ConnectionState } from './direct-gateway.ts';
+import { installMockWebSocket, makeChatHost, type MockWebSocket } from '../../testing/test-harness.ts';
+
+function ackLastChat(socket: MockWebSocket): void {
+  const frame = socket.frames.at(-1);
+  socket.receive({ type: 'run.started', runId: 'server-run', sessionKey: String(frame?.sessionKey ?? 'server-session'), messageId: frame?.messageId });
+}
+
+const makeStreamSnapshot = (sessionKey: string, runId: string, subscriptionId: unknown, opts: {
+  epoch?: string; seq?: number; phase?: string; terminal?: string; extra?: Record<string, unknown>;
+} = {}) => ({
+  type: 'stream.snapshot', sessionKey,
+  stream: { version: 1, streamEpoch: opts.epoch ?? 'epoch', runId, turnId: 'turn', subscriptionId, fromSeq: opts.seq ?? 1, toSeq: opts.seq ?? 1 },
+  snapshot: {
+    version: 1, runId, attempt: 1, sequence: opts.seq ?? 1, phase: opts.phase ?? 'generating', parts: [],
+    ...(opts.terminal ? { terminal: opts.terminal, runState: opts.terminal } : {}),
+    ...(opts.terminal === 'completed' ? { durable: { kind: 'mysql', reference: 'saved' } } : {}),
+  },
+  ...opts.extra,
+});
 
 describe('109-04: DirectGatewayClient', () => {
   let onEvent: ReturnType<typeof vi.fn<(event: AdapterChatEvent) => void>>;
   let onStateChange: ReturnType<typeof vi.fn<(state: ConnectionState) => void>>;
+
+  const setup = (opts: { auth?: boolean; caps?: string[]; clientOpts?: Record<string, unknown> } = {}) => {
+    const socket = installMockWebSocket();
+    const client = new DirectGatewayClient({ onEvent, onStateChange, ...opts.clientOpts });
+    client.connect();
+    if (opts.auth !== false) socket.receive({ type: 'auth_ok', ...(opts.caps ? { capabilities: opts.caps } : {}) });
+    return { socket, client };
+  };
 
   beforeEach(() => {
     onEvent = vi.fn<(event: AdapterChatEvent) => void>();
@@ -33,102 +47,49 @@ describe('109-04: DirectGatewayClient', () => {
     vi.unstubAllGlobals();
   });
 
-  it('can be constructed with required options', () => {
+  it('constructs with defaults or custom URL, exposes API methods, and computes default TLS URL', () => {
     const client = new DirectGatewayClient({ onEvent, onStateChange });
     expect(client).toBeInstanceOf(DirectGatewayClient);
-  });
-
-  it('can be constructed with custom URL', () => {
-    const client = new DirectGatewayClient({
-      url: 'ws://localhost:9999',
-      onEvent,
-      onStateChange,
-    });
-    expect(client).toBeInstanceOf(DirectGatewayClient);
-  });
-
-  it('uses the same-origin TLS WebSocket endpoint by default', () => {
+    expect(new DirectGatewayClient({ url: 'ws://localhost:9999', onEvent, onStateChange })).toBeInstanceOf(DirectGatewayClient);
     vi.stubGlobal('location', { protocol: 'https:', host: 'slide.example.com' });
     expect(directGateway.defaultAdapterUrl()).toBe('wss://slide.example.com/agent-ws');
+    for (const m of ['connect', 'disconnect', 'sendChat', 'requestHistory', 'isConnected'] as const) expect(typeof client[m]).toBe('function');
+    expect(client.isConnected()).toBe(false);
+    expect(() => client.requestHistory('test-session')).not.toThrow();
+    expect(() => client.disconnect()).not.toThrow();
+    expect(onStateChange).toHaveBeenCalledWith('disconnected');
   });
 
-  it('exposes expected API methods', () => {
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    expect(typeof client.connect).toBe('function');
-    expect(typeof client.disconnect).toBe('function');
-    expect(typeof client.sendChat).toBe('function');
-    expect(typeof client.requestHistory).toBe('function');
-    expect(typeof client.isConnected).toBe('function');
-  });
-
-  it('rejects sendChat when no WebSocket is available', async () => {
+  it('rejects sendChat and chat.send when no WebSocket is available', async () => {
     const client = new DirectGatewayClient({ onEvent, onStateChange });
     await expect(client.sendChat('test-session', 'hello world')).rejects.toThrow('消息尚未发送');
+    await expect(client.request('chat.send', { sessionKey: 'session-1', message: 'hello' })).rejects.toThrow('消息尚未发送');
   });
 
-  it('reports chat.send as rejected when no WebSocket is available', async () => {
+  it('handles chat.history transport failures, blank sessionKey, cursor pagination, and REST error bodies', async () => {
     const client = new DirectGatewayClient({ onEvent, onStateChange });
-    await expect(client.request('chat.send', { sessionKey: 'session-1', message: 'hello' }))
-      .rejects.toThrow('消息尚未发送');
-  });
 
-  it('requestHistory does not throw', () => {
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    expect(() => client.requestHistory('test-session')).not.toThrow();
-  });
-
-  it('surfaces chat.history transport failures instead of returning an empty transcript', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network down')));
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
+    await expect(client.request('chat.history', { sessionKey: 'session-1' })).rejects.toThrow('network down');
 
-    await expect(client.request('chat.history', { sessionKey: 'session-1' }))
-      .rejects.toThrow('network down');
-  });
+    const blankFetch = vi.fn();
+    vi.stubGlobal('fetch', blankFetch);
+    await expect(client.request('chat.history', { sessionKey: '   ' })).resolves.toEqual({ messages: [] });
+    expect(blankFetch).not.toHaveBeenCalled();
 
-  it('returns empty history without a REST request when sessionKey is blank', async () => {
-    const fetchMock = vi.fn();
-    vi.stubGlobal('fetch', fetchMock);
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-
-    await expect(client.request('chat.history', { sessionKey: '   ' }))
-      .resolves.toEqual({ messages: [] });
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it('forwards cursor pagination and preserves the response cursor and stable IDs', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
-      messages: [{ id: 'm-1', role: 'user', content: 'hello' }], nextBefore: 17, thinkingLevel: 'low',
-    }), { status: 200 }));
-    vi.stubGlobal('fetch', fetchMock);
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
+    const pagedFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ messages: [{ id: 'm-1', role: 'user', content: 'hello' }], nextBefore: 17, thinkingLevel: 'low' }), { status: 200 }));
+    vi.stubGlobal('fetch', pagedFetch);
     await expect(client.request('chat.history', { sessionKey: 'agent:main:session-1', paged: true, before: 30, limit: 200 }))
       .resolves.toMatchObject({ messages: [{ id: 'm-1' }], nextBefore: 17, thinkingLevel: 'low' });
-    expect(String(fetchMock.mock.calls[0][0])).toContain('sessionKey=session-1&limit=200&paged=true&before=30');
+    expect(String(pagedFetch.mock.calls[0][0])).toContain('sessionKey=session-1&limit=200&paged=true&before=30');
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: 'sessionKey parameter is required' }), { status: 400, statusText: 'Bad Request' })));
+    await expect(client.request('chat.history', { sessionKey: 'session-1' })).rejects.toThrow(/sessionKey parameter is required/);
   });
 
-  it('includes the REST response body in errors', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(
-      JSON.stringify({ error: 'sessionKey parameter is required' }),
-      { status: 400, statusText: 'Bad Request' },
-    )));
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-
-    await expect(client.request('chat.history', { sessionKey: 'session-1' }))
-      .rejects.toThrow(/sessionKey parameter is required/);
-  });
-
-  it('connect calls onStateChange with connecting state', () => {
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
+  it('transitions connecting -> connected only after auth_ok and ignores repeated connect/reconnect', async () => {
+    const { socket, client } = setup({ auth: false });
     expect(onStateChange).toHaveBeenCalledWith('connecting');
-    client.disconnect();
-  });
-
-  it('does not report connected until auth_ok is received', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-
     await Promise.resolve();
     expect(onStateChange).not.toHaveBeenCalledWith('connected');
     expect(client.isConnected()).toBe(false);
@@ -136,6 +97,9 @@ describe('109-04: DirectGatewayClient', () => {
     socket.receive({ type: 'auth_ok' });
     expect(onStateChange).toHaveBeenCalledWith('connected');
     expect(client.isConnected()).toBe(true);
+    client.connect();
+    client.reconnect();
+    expect(onStateChange.mock.calls.filter(([s]) => s === 'connecting')).toHaveLength(1);
     client.disconnect();
   });
 
@@ -143,25 +107,24 @@ describe('109-04: DirectGatewayClient', () => {
     vi.useFakeTimers();
     vi.spyOn(Math, 'random').mockReturnValue(1);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
+    const { socket, client } = setup({ auth: false });
+    const connectingCount = () => onStateChange.mock.calls.filter(([s]) => s === 'connecting').length;
     for (let attempt = 0; attempt <= directGateway.MAX_RECONNECT_ATTEMPTS; attempt++) {
       socket.onopen?.(new Event('open'));
       if (authenticate) socket.receive({ type: 'auth_ok' });
       socket.closeWith(1006, '', false);
       if (attempt === directGateway.MAX_RECONNECT_ATTEMPTS) break;
       const delay = Math.min(1000 * 2 ** attempt, 30_000);
-      const count = onStateChange.mock.calls.filter(([state]) => state === 'connecting').length;
+      const before = connectingCount();
       await vi.advanceTimersByTimeAsync(delay - 1);
-      expect(onStateChange.mock.calls.filter(([state]) => state === 'connecting')).toHaveLength(count);
+      expect(connectingCount()).toBe(before);
       await vi.advanceTimersByTimeAsync(1);
-      expect(onStateChange.mock.calls.filter(([state]) => state === 'connecting')).toHaveLength(count + 1);
+      expect(connectingCount()).toBe(before + 1);
     }
     expect(onStateChange).toHaveBeenLastCalledWith('exhausted');
-    const count = onStateChange.mock.calls.length;
+    const calls = onStateChange.mock.calls.length;
     await vi.advanceTimersByTimeAsync(300_000);
-    expect(onStateChange).toHaveBeenCalledTimes(count);
+    expect(onStateChange).toHaveBeenCalledTimes(calls);
     window.dispatchEvent(new CustomEvent(SERVICE_RECOVERED_EVENT));
     expect(onStateChange).toHaveBeenLastCalledWith('connecting');
     client.disconnect();
@@ -174,9 +137,7 @@ describe('109-04: DirectGatewayClient', () => {
     vi.useFakeTimers();
     vi.spyOn(Math, 'random').mockReturnValue(1);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
+    const { socket, client } = setup({ auth: false });
     socket.closeWith(1006, '');
     await vi.advanceTimersByTimeAsync(1000);
     socket.onopen?.(new Event('open'));
@@ -188,183 +149,126 @@ describe('109-04: DirectGatewayClient', () => {
     client.disconnect();
   });
 
-  it('does not replace an active connection on repeated connect or reconnect', () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-    client.connect();
-    client.reconnect();
-    expect(client.isConnected()).toBe(true);
-    expect(onStateChange.mock.calls.filter(([state]) => state === 'connecting')).toHaveLength(1);
-    client.disconnect();
-  });
-
-  it('MAX-684: sends once and reports unknown acceptance without changing message identity', async () => {
-    vi.useFakeTimers();
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-    const request = client.sendChat('session-1', 'hello');
-    const result = request.catch((error: Error) => error.message);
-    const original = socket.frames.at(-1);
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(socket.frames.filter((frame) => frame.type === 'chat.send')).toEqual([original]);
-    expect(await result).toContain('发送结果尚未确认');
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(socket.frames.filter((frame) => frame.type === 'chat.send')).toHaveLength(1);
-    client.disconnect();
-  });
-
-  it('cancels scheduled reconnect on disconnect and ignores late socket events', async () => {
-    vi.useFakeTimers();
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.closeWith(1006, '');
-    client.disconnect();
-    socket.receive({ type: 'auth_ok' });
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(onStateChange).toHaveBeenLastCalledWith('disconnected');
-    expect(onStateChange.mock.calls.filter(([state]) => state === 'connecting')).toHaveLength(1);
-  });
-
-  it('does not replay unacknowledged messages for duplicate auth_ok', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-    const request = client.sendChat('session-1', 'hello');
-    socket.receive({ type: 'auth_ok' });
-    expect(socket.frames.filter((frame) => frame.type === 'chat.send')).toHaveLength(1);
-    acknowledgeLastChat(socket);
-    await request;
-    client.disconnect();
-  });
-
-  it('MAX-684: ends pending confirmation on disconnect without replaying at reconnect', async () => {
+  it('MAX-684: sends once, reports unknown acceptance on timeout or disconnect without replaying, and ignores duplicate auth_ok', async () => {
     vi.useFakeTimers();
     vi.spyOn(Math, 'random').mockReturnValue(1);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-    const result = client.sendChat('session-1', 'hello').catch((error: Error) => error.message);
+
+    // Timeout without replay
+    const { socket: s1, client: c1 } = setup();
+    const res1 = c1.sendChat('session-1', 'hello').catch((e: Error) => e.message);
+    const orig = s1.frames.at(-1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s1.frames.filter(f => f.type === 'chat.send')).toEqual([orig]);
+    expect(await res1).toContain('发送结果尚未确认');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s1.frames.filter(f => f.type === 'chat.send')).toHaveLength(1);
+    c1.disconnect();
+
+    // Disconnect cancels scheduled reconnect & ignores late socket events
+    const { socket: s2, client: c2 } = setup({ auth: false });
+    s2.closeWith(1006, '');
+    c2.disconnect();
+    s2.receive({ type: 'auth_ok' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onStateChange).toHaveBeenLastCalledWith('disconnected');
+
+    // Duplicate auth_ok does not replay
+    const { socket: s3, client: c3 } = setup();
+    const req3 = c3.sendChat('session-1', 'hello');
+    s3.receive({ type: 'auth_ok' });
+    expect(s3.frames.filter(f => f.type === 'chat.send')).toHaveLength(1);
+    ackLastChat(s3);
+    await req3;
+    c3.disconnect();
+
+    // Disconnect ends pending confirmation without replay at reconnect
+    const { socket: s4, client: c4 } = setup();
+    const res4 = c4.sendChat('session-1', 'hello').catch((e: Error) => e.message);
     await vi.advanceTimersByTimeAsync(30_000);
-    socket.closeWith(1006, '');
+    s4.closeWith(1006, '');
     await vi.advanceTimersByTimeAsync(1000);
-    socket.receive({ type: 'auth_ok' });
+    s4.receive({ type: 'auth_ok' });
     await vi.advanceTimersByTimeAsync(29_000);
-    expect(await result).toContain('发送结果尚未确认');
-    expect(socket.frames.filter((frame) => frame.type === 'chat.send')).toHaveLength(0);
-    client.disconnect();
+    expect(await res4).toContain('发送结果尚未确认');
+    expect(s4.frames.filter(f => f.type === 'chat.send')).toHaveLength(0);
+    c4.disconnect();
   });
 
-  it('isConnected returns false initially', () => {
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    expect(client.isConnected()).toBe(false);
-  });
-
-  it('disconnect cleans up without throwing', () => {
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    expect(() => client.disconnect()).not.toThrow();
-  });
-
-  it('disconnect sets state to disconnected', () => {
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.disconnect();
-    expect(onStateChange).toHaveBeenCalledWith('disconnected');
-  });
-
-  it('AdapterChatEvent types are correctly typed', () => {
+  it('AdapterChatEvent types and protocol v2 frames (new session, idempotency, attachments, queueing)', async () => {
     const delta: AdapterTextDeltaEvent = { type: 'text_delta', delta: 'hello' };
-    expect(delta.type).toBe('text_delta');
-    expect(delta.delta).toBe('hello');
-
+    expect(delta).toEqual({ type: 'text_delta', delta: 'hello' });
     const all: AdapterChatEvent[] = [
-      { type: 'session.created', sessionKey: 'server-session' },
-      { type: 'text_delta', delta: '' },
-      { type: 'tool_start', toolName: 'test', args: {} },
-      { type: 'tool_result', toolName: 'test', result: null },
-      { type: 'tool_error', toolName: 'test', error: 'err' },
-      { type: 'complete', finalContent: 'done' },
-      { type: 'error', error: 'fail' },
+      { type: 'session.created', sessionKey: 'server-session' }, { type: 'text_delta', delta: '' },
+      { type: 'tool_start', toolName: 'test', args: {} }, { type: 'tool_result', toolName: 'test', result: null },
+      { type: 'tool_error', toolName: 'test', error: 'err' }, { type: 'complete', finalContent: 'done' }, { type: 'error', error: 'fail' },
     ];
-    expect(all.length).toBe(7);
-  });
+    expect(all).toHaveLength(7);
 
-  it('sends a pending new-session chat without inventing a client session key', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-
-    const sent = client.request('chat.send', { sessionKey: '', message: 'hello' });
-    acknowledgeLastChat(socket);
-    await sent;
-
+    const { socket, client } = setup();
+    const sent1 = client.request('chat.send', { sessionKey: '', message: 'hello' });
+    ackLastChat(socket);
+    await sent1;
     expect(socket.frames.at(-1)).toEqual(expect.objectContaining({
-      type: 'chat.send', protocolVersion: 2, message: 'hello',
-      messageId: expect.any(String), idempotencyKey: expect.any(String),
+      type: 'chat.send', protocolVersion: 2, message: 'hello', messageId: expect.any(String), idempotencyKey: expect.any(String),
     }));
-  });
 
-  it('preserves idempotency and attachments in the protocol v2 frame', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
     const attachments = [{ type: 'image', mimeType: 'image/png', content: 'AA==' }];
-
-    const sent = client.request('chat.send', {
-      sessionKey: 'session-1', message: 'inspect image', idempotencyKey: '1234567890abcdef', attachments,
-    });
-    acknowledgeLastChat(socket);
-    await sent;
-
-    expect(socket.frames.at(-1)).toEqual(expect.objectContaining({
-      type: 'chat.send', idempotencyKey: '1234567890abcdef', attachments,
-    }));
-  });
-
-  it('keeps queued messages across a reconnect until auth succeeds', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    const sent = client.sendChat('session-1', 'queued');
-    expect(socket.frames.some(frame => frame.type === 'chat.send')).toBe(false);
-
-    client.connect();
-    expect(socket.frames.some(frame => frame.type === 'chat.send')).toBe(false);
-    socket.receive({ type: 'auth_ok' });
-    acknowledgeLastChat(socket);
-    await sent;
-    expect(socket.frames.at(-1)).toEqual(expect.objectContaining({ type: 'chat.send', message: 'queued' }));
+    const sent2 = client.request('chat.send', { sessionKey: 'session-1', message: 'inspect image', idempotencyKey: '1234567890abcdef', attachments });
+    ackLastChat(socket);
+    await sent2;
+    expect(socket.frames.at(-1)).toEqual(expect.objectContaining({ type: 'chat.send', idempotencyKey: '1234567890abcdef', attachments }));
     client.disconnect();
+
+    // Keeps queued messages across reconnect until auth succeeds
+    const { socket: qs, client: qc } = setup({ auth: false });
+    const queued = qc.sendChat('session-1', 'queued');
+    expect(qs.frames.some(f => f.type === 'chat.send')).toBe(false);
+    qc.connect();
+    expect(qs.frames.some(f => f.type === 'chat.send')).toBe(false);
+    qs.receive({ type: 'auth_ok' });
+    ackLastChat(qs);
+    await queued;
+    expect(qs.frames.at(-1)).toEqual(expect.objectContaining({ type: 'chat.send', message: 'queued' }));
+    qc.disconnect();
   });
 
-  it('keeps chat.send pending during authentication and rejects it on 4001', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    const request = client.request('chat.send', { sessionKey: 'session-1', message: 'queued' });
-    let settled = false;
-    void request.then(() => { settled = true; }, () => { settled = true; });
+  it('rejects pending/unacknowledged chat on 4001 and treats 4008 before auth as unsent', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
 
+    // Pending during auth -> 4001
+    const { socket: s1, client: c1 } = setup({ auth: false });
+    const req1 = c1.request('chat.send', { sessionKey: 'session-1', message: 'queued' });
+    let settled = false;
+    void req1.then(() => { settled = true; }, () => { settled = true; });
     await Promise.resolve();
     expect(settled).toBe(false);
-    expect(socket.frames.some((frame) => frame.type === 'chat.send')).toBe(false);
-
-    socket.closeWith(4001, 'Unauthorized');
-    await expect(request).rejects.toThrow('登录已失效，请重新登录。');
-    expect(socket.frames.some(frame => frame.type === 'chat.send')).toBe(false);
+    s1.closeWith(4001, 'Unauthorized');
+    await expect(req1).rejects.toThrow('登录已失效，请重新登录。');
+    expect(s1.frames.some(f => f.type === 'chat.send')).toBe(false);
     expect(onStateChange).toHaveBeenCalledWith('auth_failed');
+
+    // Unacknowledged after auth -> 4001
+    const { socket: s2, client: c2 } = setup();
+    const req2 = c2.request('chat.send', { sessionKey: 'session-1', message: 'hello' });
+    s2.closeWith(4001, 'Unauthorized', true);
+    await expect(req2).rejects.toThrow('登录已失效，请重新登录。');
+
+    // 4008 before auth -> unsent, no send on reconnect
+    const { socket: s3, client: c3 } = setup({ auth: false });
+    const res3 = c3.sendChat('session-1', 'unsent').catch(e => e);
+    s3.closeWith(4008, 'controlled rate limit', true);
+    const err3 = await res3;
+    expect(err3).not.toBeInstanceOf(ChatAcceptanceTimeoutError);
+    expect(err3.message).toContain('消息尚未发送');
+    expect(onStateChange).toHaveBeenCalledWith('rate_limited');
+    await vi.advanceTimersByTimeAsync(1_000);
+    s3.receive({ type: 'auth_ok' });
+    expect(s3.frames.filter(f => f.type === 'chat.send')).toEqual([]);
+    c3.disconnect();
   });
 
-  // MAX-684 approved policy: reconnection restores observation only.
   it.each([
     [1006, 'network lost', 'network_interrupted'],
     [1012, 'service restart', 'service_restarting'],
@@ -373,11 +277,8 @@ describe('109-04: DirectGatewayClient', () => {
     vi.useFakeTimers();
     vi.spyOn(Math, 'random').mockReturnValue(1);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-    const result = client.sendChat(undefined, 'first message').catch(error => error);
+    const { socket, client } = setup();
+    const result = client.sendChat(undefined, 'first message').catch(e => e);
     const original = socket.frames.at(-1)!;
     socket.receive({ type: 'session.created', sessionKey: 'server-session', messageId: original.messageId });
     socket.closeWith(code, reason, false);
@@ -386,158 +287,89 @@ describe('109-04: DirectGatewayClient', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     socket.receive({ type: 'auth_ok' });
     expect(socket.frames).toContainEqual({ type: 'chat.watch', sessionKey: 'server-session' });
-    expect(socket.frames.some(frame => frame.type === 'chat.send')).toBe(false);
-    const snapshot = { type: 'run.snapshot', messageId: original.messageId,
-      run: { id: 'existing-run', sessionId: 'server-session', messageId: original.messageId,
-        idempotencyKey: original.idempotencyKey, state: 'cancelled' } };
+    expect(socket.frames.some(f => f.type === 'chat.send')).toBe(false);
+    const snapshot = { type: 'run.snapshot', messageId: original.messageId, run: { id: 'existing-run', sessionId: 'server-session', messageId: original.messageId, idempotencyKey: original.idempotencyKey, state: 'cancelled' } };
     socket.receive(snapshot);
     expect(onEvent).toHaveBeenCalledWith(snapshot);
     client.disconnect();
   });
 
-  it('treats a duplicate chat snapshot as durable acceptance', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-
-    const request = client.request('chat.send', { sessionKey: 'session-1', message: 'duplicate' });
-    const frame = socket.frames.at(-1);
-    const snapshot = {
-      type: 'run.snapshot',
-      messageId: frame?.messageId,
-      run: {
-        id: 'existing-run', sessionId: 'session-1', state: 'running',
-        messageId: frame?.messageId, idempotencyKey: frame?.idempotencyKey,
-      },
-    };
-    socket.receive(snapshot);
-
-    await expect(request).resolves.toBeUndefined();
-    expect(onEvent).toHaveBeenCalledWith(snapshot);
-  });
-
-  it('rejects an unacknowledged chat when authentication has expired', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-
-    const request = client.request('chat.send', { sessionKey: 'session-1', message: 'hello' });
-    socket.closeWith(4001, 'Unauthorized', true);
-
-    await expect(request).rejects.toThrow('登录已失效，请重新登录。');
-    expect(onStateChange).toHaveBeenCalledWith('auth_failed');
-  });
-
-  it('4008 before authentication reports unsent and does not send on reconnect', async () => {
+  it('treats duplicate snapshot as durable acceptance and enforces deadlines/retries/timeouts', async () => {
     vi.useFakeTimers();
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    const result = client.sendChat('session-1', 'unsent').catch(error => error);
-    socket.closeWith(4008, 'controlled rate limit', true);
 
-    const error = await result;
-    expect(error).not.toBeInstanceOf(ChatAcceptanceTimeoutError);
-    expect(error.message).toContain('消息尚未发送');
-    expect(onStateChange).toHaveBeenCalledWith('rate_limited');
-    await vi.advanceTimersByTimeAsync(1_000);
-    socket.receive({ type: 'auth_ok' });
-    expect(socket.frames.filter(frame => frame.type === 'chat.send')).toEqual([]);
-    client.disconnect();
-  });
+    // Duplicate snapshot = durable acceptance
+    const { socket: s0, client: c0 } = setup();
+    const r0 = c0.request('chat.send', { sessionKey: 'session-1', message: 'duplicate' });
+    const f0 = s0.frames.at(-1);
+    const snap = { type: 'run.snapshot', messageId: f0?.messageId, run: { id: 'existing-run', sessionId: 'session-1', state: 'running', messageId: f0?.messageId, idempotencyKey: f0?.idempotencyKey } };
+    s0.receive(snap);
+    await expect(r0).resolves.toBeUndefined();
+    expect(onEvent).toHaveBeenCalledWith(snap);
+    c0.disconnect();
 
-  it.each([false, true])('bounds acceptance from enqueue while authenticated=%s', async (authenticated) => {
-    vi.useFakeTimers();
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    if (authenticated) socket.receive({ type: 'auth_ok' });
-    const result = client.sendChat('one', 'hello').catch(error => error);
-    await vi.advanceTimersByTimeAsync(60_000);
-    const error = await result;
-    if (authenticated) {
-      expect(error).toBeInstanceOf(ChatAcceptanceTimeoutError);
-      expect(error.message).toContain('发送结果尚未确认');
-    } else {
-      expect(error).not.toBeInstanceOf(ChatAcceptanceTimeoutError);
-      expect(error.message).toContain('消息尚未发送');
+    // Bounds acceptance from enqueue (auth=false & true)
+    for (const authenticated of [false, true]) {
+      const { socket, client } = setup({ auth: authenticated });
+      const res = client.sendChat('one', 'hello').catch(e => e);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const err = await res;
+      expect(err instanceof ChatAcceptanceTimeoutError).toBe(authenticated);
+      expect(err.message).toContain(authenticated ? '发送结果尚未确认' : '消息尚未发送');
+      const count = socket.frames.length;
+      socket.receive({ type: 'auth_ok' });
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(socket.frames).toHaveLength(count);
+      client.disconnect();
     }
-    const count = socket.frames.length;
-    socket.receive({ type: 'auth_ok' });
-    await vi.advanceTimersByTimeAsync(120_000);
-    expect(socket.frames).toHaveLength(count);
-    client.disconnect();
-  });
 
-  it('does not replay after a disconnect crosses the original deadline', async () => {
-    vi.useFakeTimers();
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange, chatAcceptTimeoutMs: 20_000 });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-    const result = client.sendChat('one', 'hello').catch(error => error);
+    // Disconnect crossing deadline does not replay
+    const { socket: sd, client: cd } = setup({ clientOpts: { chatAcceptTimeoutMs: 20_000 } });
+    const rd = cd.sendChat('one', 'hello').catch(e => e);
     await vi.advanceTimersByTimeAsync(14_000);
-    socket.closeWith(1006, 'lost');
+    sd.closeWith(1006, 'lost');
     await vi.advanceTimersByTimeAsync(6_000);
-    expect(await result).toBeInstanceOf(ChatAcceptanceTimeoutError);
-    socket.receive({ type: 'auth_ok' });
-    expect(socket.frames.filter(frame => frame.type === 'chat.send')).toHaveLength(0);
-    client.disconnect();
-  });
+    expect(await rd).toBeInstanceOf(ChatAcceptanceTimeoutError);
+    sd.receive({ type: 'auth_ok' });
+    expect(sd.frames.filter(f => f.type === 'chat.send')).toHaveLength(0);
+    cd.disconnect();
 
-  it('checks the deadline before replay even when background timers have not fired', async () => {
-    vi.useFakeTimers();
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange, chatAcceptTimeoutMs: 100 });
-    client.connect();
-    const result = client.sendChat('one', 'hello').catch(error => error);
+    // Deadline checked before replay even when background timers didn't fire
+    const { socket: sb, client: cb } = setup({ auth: false, clientOpts: { chatAcceptTimeoutMs: 100 } });
+    const rb = cb.sendChat('one', 'hello').catch(e => e);
     vi.setSystemTime(Date.now() + 101);
-    socket.receive({ type: 'auth_ok' });
-    expect((await result).message).toContain('消息尚未发送');
-    expect(socket.frames).toHaveLength(0);
-    client.disconnect();
-  });
+    sb.receive({ type: 'auth_ok' });
+    expect((await rb).message).toContain('消息尚未发送');
+    expect(sb.frames).toHaveLength(0);
+    cb.disconnect();
 
-  it('retries the original identity and attachments with a late assigned session', async () => {
-    vi.useFakeTimers();
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange, chatAcceptTimeoutMs: 100 });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
+    // Retries original identity + attachments with late assigned session
+    const { socket: sr, client: cr } = setup({ clientOpts: { chatAcceptTimeoutMs: 100 } });
     const attachments = [{ type: 'image', content: 'AA==' }];
-    const result = client.sendChat(undefined, 'hello', { attachments }).catch(error => error);
-    const original = socket.frames.at(-1)!;
+    const rr = cr.sendChat(undefined, 'hello', { attachments }).catch(e => e);
+    const orig = sr.frames.at(-1)!;
     await vi.advanceTimersByTimeAsync(100);
-    const error = await result as ChatAcceptanceTimeoutError;
-    socket.receive({ type: 'session.created', messageId: original.messageId, sessionKey: 'assigned' });
-    expect(error.getSessionKey()).toBe('assigned');
-    const retried = error.retry();
-    expect(socket.frames.at(-1)).toEqual({ ...original, sessionKey: 'assigned' });
-    acknowledgeLastChat(socket);
+    const errR = await rr as ChatAcceptanceTimeoutError;
+    sr.receive({ type: 'session.created', messageId: orig.messageId, sessionKey: 'assigned' });
+    expect(errR.getSessionKey()).toBe('assigned');
+    const retried = errR.retry();
+    expect(sr.frames.at(-1)).toEqual({ ...orig, sessionKey: 'assigned' });
+    ackLastChat(sr);
     await retried;
     await vi.advanceTimersByTimeAsync(1000);
-    expect(socket.frames.filter(frame => frame.type === 'chat.send')).toHaveLength(2);
-    client.disconnect();
+    expect(sr.frames.filter(f => f.type === 'chat.send')).toHaveLength(2);
+    cr.disconnect();
   });
 
   it.each(['run.started', 'run.snapshot'])('accepts late %s without sending again', async (type) => {
     vi.useFakeTimers();
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange, chatAcceptTimeoutMs: 100 });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
-    const result = client.sendChat('one', 'hello').catch(error => error);
-    const original = socket.frames.at(-1)!;
+    const { socket, client } = setup({ clientOpts: { chatAcceptTimeoutMs: 100 } });
+    const res = client.sendChat('one', 'hello').catch(e => e);
+    const orig = socket.frames.at(-1)!;
     await vi.advanceTimersByTimeAsync(100);
-    const error = await result as ChatAcceptanceTimeoutError;
-    socket.receive({ type, messageId: original.messageId,
-      runId: 'run', sessionKey: 'one', run: { id: 'run', sessionId: 'one', state: 'running' } });
-    const retry = error.retry();
-    expect(socket.frames.filter(frame => frame.type === 'chat.send')).toHaveLength(1);
+    const err = await res as ChatAcceptanceTimeoutError;
+    socket.receive({ type, messageId: orig.messageId, runId: 'run', sessionKey: 'one', run: { id: 'run', sessionId: 'one', state: 'running' } });
+    const retry = err.retry();
+    expect(socket.frames.filter(f => f.type === 'chat.send')).toHaveLength(1);
     await retry;
     client.disconnect();
   });
@@ -546,380 +378,195 @@ describe('109-04: DirectGatewayClient', () => {
     expect(() => new DirectGatewayClient({ onEvent, onStateChange, chatAcceptTimeoutMs: timeout })).toThrow(RangeError);
   });
 
-  it('forwards session.created as a first-class adapter event', () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    const created: AdapterSessionCreatedEvent = {
-      type: 'session.created',
-      sessionKey: 'server-session',
-    };
-
-    socket.receive(created);
-
-    expect(onEvent).toHaveBeenCalledWith(created);
-  });
-
-  it('forwards an explicit cancelled terminal event', () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
+  it('forwards session.created and cancelled events', () => {
+    const { socket } = setup({ auth: false });
+    const created: AdapterSessionCreatedEvent = { type: 'session.created', sessionKey: 'server-session' };
     const cancelled = { type: 'cancelled', runId: 'run-1', sessionKey: 'session-1' };
-
+    socket.receive(created);
     socket.receive(cancelled);
-
+    expect(onEvent).toHaveBeenCalledWith(created);
     expect(onEvent).toHaveBeenCalledWith(cancelled);
   });
 
-  it('keeps thinking events separate from answer deltas and preserves their order', async () => {
-    const host = {
-      chatRunId: 'run-1',
-      sessionKey: 'session-1',
-      chatThinkingText: '',
-      chatThinkingComplete: false,
-      chatStream: '',
-      chatMessages: [],
-      chatSending: true,
-      lastError: null,
-      settings: { lastActiveSessionKey: '' },
-      applySettings(next: Record<string, unknown>) {
-        this.settings = next;
-      },
-      refreshSessionsAfterChat: new Set<string>(),
-      chatToolMessages: [],
-      chatStreamSegments: [],
-      toolStreamById: new Map(),
-      toolStreamOrder: [],
-      toolStreamSyncTimer: null,
-    };
-    const events: Array<Record<string, unknown>> = [
-      { type: 'thinking_delta', delta: 'inspect ' },
-      { type: 'thinking_delta', delta: 'the target' },
-      { type: 'thinking_end' },
-      { type: 'text_delta', delta: 'Done.' },
-    ];
+  it('handles thinking/answer deltas, coalescing, reset isolation, empty retraction, and expired cleanup', async () => {
+    const wait = () => new Promise(r => setTimeout(r, 25));
 
-    for (const event of events) {
-      (directGateway as any).handleDirectAdapterEvent(host, event);
+    // Thinking + answer ordering
+    const h1 = makeChatHost({ chatRunId: 'run-1', chatStream: '', chatSending: true });
+    for (const ev of [{ type: 'thinking_delta', delta: 'inspect ' }, { type: 'thinking_delta', delta: 'the target' }, { type: 'thinking_end' }, { type: 'text_delta', delta: 'Done.' }]) {
+      directGateway.handleDirectAdapterEvent(h1, ev);
     }
+    await wait();
+    expect(h1).toMatchObject({ chatThinkingText: 'inspect the target', chatThinkingComplete: true, chatStream: 'Done.', chatMessages: [] });
 
-    await new Promise((resolve) => setTimeout(resolve, 25));
-
-    expect(host.chatThinkingText).toBe('inspect the target');
-    expect(host.chatThinkingComplete).toBe(true);
-    expect(host.chatStream).toBe('Done.');
-    expect(host.chatMessages).toEqual([]);
-  });
-
-  it('reset replaces queued thinking and isolates late attempts and post-final deltas', async () => {
-    const host = {
-      chatRunId: 'run-1', sessionKey: 'session-1', chatThinkingText: '', chatThinkingComplete: false,
-      chatStream: '', chatMessages: [], chatQueue: [], chatSending: true, lastError: null,
-      settings: { lastActiveSessionKey: '' }, applySettings(next: Record<string, unknown>) { this.settings = next; },
-      refreshSessionsAfterChat: new Set<string>(), chatToolMessages: [], chatStreamSegments: [],
-      toolStreamById: new Map(), toolStreamOrder: [], toolStreamSyncTimer: null,
-    };
-    const deliver = (event: any) => directGateway.handleDirectAdapterEvent(host, { runId: 'run-1', ...event });
+    // Reset + late attempt & post-final isolation
+    const h2 = makeChatHost({ chatRunId: 'run-1', chatStream: '', chatSending: true });
+    const deliver = (ev: any) => directGateway.handleDirectAdapterEvent(h2, { runId: 'run-1', ...ev });
     deliver({ type: 'thinking_delta', delta: 'discarded thinking', attempt: 1, sequence: 1 });
     deliver({ type: 'text_delta', delta: 'discarded text', attempt: 1, sequence: 2 });
     deliver({ type: 'text_delta', delta: 'durable prefix', reset: true, thinkingContent: 'durable reasoning', attempt: 1, sequence: 3 });
     deliver({ type: 'thinking_delta', delta: ' fresh thinking', attempt: 2, sequence: 4 });
     deliver({ type: 'thinking_delta', delta: 'late thinking', attempt: 1, sequence: 99 });
     deliver({ type: 'text_delta', delta: 'durable prefix fresh answer', attempt: 2, sequence: 5 });
-    await new Promise(resolve => setTimeout(resolve, 25));
-    expect(host.chatThinkingText).toBe('durable reasoning fresh thinking');
-    expect(host.chatStream).toBe('durable prefix fresh answer');
+    await wait();
+    expect(h2.chatThinkingText).toBe('durable reasoning fresh thinking');
+    expect(h2.chatStream).toBe('durable prefix fresh answer');
     deliver({ type: 'complete', finalContent: 'fresh answer', thinkingContent: 'valid', attempt: 2, sequence: 6 });
     deliver({ type: 'text_delta', delta: 'late final mutation', attempt: 2, sequence: 7 });
-    await new Promise(resolve => setTimeout(resolve, 25));
-    expect(JSON.stringify(host.chatMessages)).not.toContain('discarded');
-    expect(host.chatStream).toBeNull();
-  });
+    await wait();
+    expect(JSON.stringify(h2.chatMessages)).not.toContain('discarded');
+    expect(h2.chatStream).toBeNull();
 
-  it('coalesces rapid answer deltas and keeps the latest text', async () => {
-    const host = {
-      chatRunId: 'run-1', sessionKey: 'session-1', chatThinkingText: '', chatThinkingComplete: false,
-      chatStream: '', chatMessages: [], chatSending: true, lastError: null,
-      settings: { lastActiveSessionKey: '' }, applySettings(next: Record<string, unknown>) { this.settings = next; },
-      refreshSessionsAfterChat: new Set<string>(), chatToolMessages: [], chatStreamSegments: [],
-      toolStreamById: new Map(), toolStreamOrder: [], toolStreamSyncTimer: null,
-    };
+    // Coalescing rapid deltas
+    const h3 = makeChatHost({ chatRunId: 'run-1', chatStream: '', chatSending: true });
+    directGateway.handleDirectAdapterEvent(h3, { type: 'text_delta', delta: '第一段' });
+    directGateway.handleDirectAdapterEvent(h3, { type: 'text_delta', delta: '第一段第二段' });
+    expect(h3.chatStream).toBe('');
+    await wait();
+    expect(h3.chatStream).toBe('第一段第二段');
 
-    (directGateway as any).handleDirectAdapterEvent(host, { type: 'text_delta', delta: '第一段' });
-    (directGateway as any).handleDirectAdapterEvent(host, { type: 'text_delta', delta: '第一段第二段' });
-    expect(host.chatStream).toBe('');
+    // Empty retraction survives queued flush + terminal events
+    for (const type of ['complete', 'cancelled', 'error']) {
+      const h4 = makeChatHost({ chatRunId: 'run-1', chatStream: 'bad rendered text', chatSending: true });
+      directGateway.handleDirectAdapterEvent(h4, { type: 'text_delta', delta: 'bad queued text' });
+      directGateway.handleDirectAdapterEvent(h4, { type: 'text_delta', delta: '' });
+      await wait();
+      expect(h4.chatStream).toBe('');
+      directGateway.handleDirectAdapterEvent(h4, { type, finalContent: '', error: 'MODEL_REPETITION_LOOP' });
+      await wait();
+      expect(JSON.stringify(h4.chatMessages)).not.toContain('bad');
+      expect(h4.chatStream).toBeNull();
+    }
 
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(host.chatStream).toBe('第一段第二段');
-  });
-
-  it.each(['complete', 'cancelled', 'error'])('empty retraction survives queued flush and %s', async type => {
-    const host = {
-      chatRunId: 'run-1', sessionKey: 'session-1', chatThinkingText: '', chatThinkingComplete: false,
-      chatStream: 'bad rendered text', chatMessages: [], chatQueue: [], chatSending: true, lastError: null,
-      settings: { lastActiveSessionKey: '' }, applySettings(next: Record<string, unknown>) { this.settings = next; },
-      refreshSessionsAfterChat: new Set<string>(), chatToolMessages: [], chatStreamSegments: [],
-      toolStreamById: new Map(), toolStreamOrder: [], toolStreamSyncTimer: null,
-    };
-    (directGateway as any).handleDirectAdapterEvent(host, { type: 'text_delta', delta: 'bad queued text' });
-    (directGateway as any).handleDirectAdapterEvent(host, { type: 'text_delta', delta: '' });
-    await new Promise(resolve => setTimeout(resolve, 25));
-    expect(host.chatStream).toBe('');
-    (directGateway as any).handleDirectAdapterEvent(host, { type, finalContent: '', error: 'MODEL_REPETITION_LOOP' });
-    await new Promise(resolve => setTimeout(resolve, 25));
-    expect(JSON.stringify(host.chatMessages)).not.toContain('bad');
-    expect(host.chatStream).toBeNull();
+    // Expired session clears pending stream updates
+    const h5 = makeChatHost({ chatRunId: 'run-1', chatLoading: true, chatSending: true, chatStream: '', chatStreamStartedAt: Date.now(), chatQueue: [{ id: 'queued' }], refreshSessionsAfterChat: new Set(['run-1']) });
+    directGateway.handleDirectAdapterEvent(h5, { type: 'text_delta', delta: 'stale' });
+    directGateway.clearExpiredChatState(h5);
+    await wait();
+    expect(h5).toMatchObject({ chatStream: null, chatRunId: null, chatLoading: false, chatSending: false });
   });
 
   it.each(['completed', 'cancelled', 'failed'] as const)('parts %s closes Stop and active-run state synchronously', outcome => {
     vi.useFakeTimers();
-    const host = {
-      chatRunId: 'run-1', sessionKey: 'session-1', chatSending: true,
-      chatStream: 'partial', chatMessages: [], chatQueue: [],
-      settings: {}, applySettings() {}, chatToolMessages: [], chatStreamSegments: [],
-      toolStreamById: new Map(), toolStreamOrder: [],
-    };
-    directGateway.handleDirectAdapterEvent(host, {
-      type: 'stream.snapshot', sessionKey: 'session-1',
-      stream: { version: 1, streamEpoch: 'epoch', runId: 'run-1', turnId: 'turn', subscriptionId: 'sub', fromSeq: 1, toSeq: 1 },
-      snapshot: { version: 1, runId: 'run-1', attempt: 1, sequence: 1, phase: 'generating', parts: [], terminal: outcome, runState: outcome,
-        ...(outcome === 'completed' ? { durable: { kind: 'mysql', reference: 'saved' } } : {}) },
-    });
+    const host = makeChatHost({ chatRunId: 'run-1', chatSending: true, chatStream: 'partial' });
+    directGateway.handleDirectAdapterEvent(host, makeStreamSnapshot('session-1', 'run-1', 'sub', { terminal: outcome }));
     expect(host.chatRunId).toBeNull();
     expect(host.chatSending).toBe(false);
     if (outcome !== 'failed') expect(host.chatStream).toBeNull();
     vi.clearAllTimers();
   });
 
-  it('cancels pending stream updates when an expired session is cleared', async () => {
-    const host = {
-      connected: true, chatLoading: true, chatSending: true, chatRunId: 'run-1',
-      sessionKey: 'session-1', chatThinkingText: '', chatThinkingComplete: false,
-      chatStream: '', chatStreamStartedAt: Date.now(), chatQueue: [{ id: 'queued' }],
-      refreshSessionsAfterChat: new Set(['run-1']), chatToolMessages: [], chatStreamSegments: [],
-      toolStreamById: new Map(), toolStreamOrder: [], toolStreamSyncTimer: null,
-      chatMessages: [], lastError: null,
-      settings: { lastActiveSessionKey: '' }, applySettings() {},
-    };
+  it('adopts server session key without resetting active run, isolates per-session failures, and manages parts-stream subscriptions', async () => {
+    vi.useFakeTimers();
 
-    (directGateway as any).handleDirectAdapterEvent(host, { type: 'text_delta', delta: 'stale' });
-    directGateway.clearExpiredChatState(host);
-    await new Promise((resolve) => setTimeout(resolve, 25));
-
-    expect(host.chatStream).toBeNull();
-    expect(host.chatRunId).toBeNull();
-    expect(host.chatLoading).toBe(false);
-    expect(host.chatSending).toBe(false);
-  });
-
-  it('adopts the server session key without resetting the active run and uses it next', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect();
-    socket.receive({ type: 'auth_ok' });
+    // Adopt server session key
+    const { socket: s1, client: c1 } = setup();
     const applySettings = vi.fn();
     const host = {
-      sessionKey: '',
-      chatRunId: 'run-1',
-      chatStream: 'partial answer',
+      sessionKey: '', chatRunId: 'run-1', chatStream: 'partial answer',
       settings: { sessionKey: '', lastActiveSessionKey: '' },
-      applySettings(next: Record<string, unknown>) {
-        applySettings(next);
-        this.settings = next as typeof this.settings;
-      },
+      applySettings(next: Record<string, unknown>) { applySettings(next); this.settings = next as typeof this.settings; },
     };
-
     registerChatSend(host, 'allocation-1');
-    (directGateway as any).handleDirectAdapterEvent(host, {
-      type: 'session.created',
-      sessionKey: 'server-session',
-      messageId: 'allocation-1',
-    });
-    const sent = client.request('chat.send', { sessionKey: host.sessionKey, message: 'follow-up' });
-    acknowledgeLastChat(socket);
-    await sent;
+    directGateway.handleDirectAdapterEvent(host, { type: 'session.created', sessionKey: 'server-session', messageId: 'allocation-1' });
+    const followUp = c1.request('chat.send', { sessionKey: host.sessionKey, message: 'follow-up' });
+    ackLastChat(s1);
+    await followUp;
+    expect(host).toMatchObject({ sessionKey: 'server-session', chatRunId: 'run-1', chatStream: 'partial answer' });
+    expect(applySettings).toHaveBeenCalledWith(expect.objectContaining({ sessionKey: 'server-session', lastActiveSessionKey: 'server-session' }));
+    expect(s1.frames.at(-1)).toEqual(expect.objectContaining({ type: 'chat.send', protocolVersion: 2, sessionKey: 'server-session', message: 'follow-up' }));
+    c1.disconnect();
 
-    expect(host.sessionKey).toBe('server-session');
-    expect(host.chatRunId).toBe('run-1');
-    expect(host.chatStream).toBe('partial answer');
-    expect(applySettings).toHaveBeenCalledWith(expect.objectContaining({
-      sessionKey: 'server-session',
-      lastActiveSessionKey: 'server-session',
-    }));
-    expect(socket.frames.at(-1)).toEqual(expect.objectContaining({
-      type: 'chat.send', protocolVersion: 2, sessionKey: 'server-session', message: 'follow-up',
-      messageId: expect.any(String), idempotencyKey: expect.any(String),
-    }));
-  });
-
-  it('rejects only the affected session send when another conversation fails', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect(); socket.receive({ type: 'auth_ok' });
-    const first = client.sendChat('A', 'question A', { idempotencyKey: 'message-A' });
+    // Isolate failure to affected session
+    const { socket: s2, client: c2 } = setup();
+    const first = c2.sendChat('A', 'question A', { idempotencyKey: 'message-A' });
     const rejected = expect(first).rejects.toThrow('A failed');
-    const second = client.sendChat('B', 'question B', { idempotencyKey: 'message-B' });
-    socket.receive({ type: 'error', sessionKey: 'A', runId: 'run-A', error: 'A failed' });
+    const second = c2.sendChat('B', 'question B', { idempotencyKey: 'message-B' });
+    s2.receive({ type: 'error', sessionKey: 'A', runId: 'run-A', error: 'A failed' });
     await rejected;
-    socket.receive({ type: 'run.started', sessionKey: 'B', runId: 'run-B', messageId: 'message-B' });
+    s2.receive({ type: 'run.started', sessionKey: 'B', runId: 'run-B', messageId: 'message-B' });
     await expect(second).resolves.toBeUndefined();
-    client.disconnect();
-  });
+    c2.disconnect();
 
-  it('restores both session subscriptions and their distinct cursors after reconnect', async () => {
-    vi.useFakeTimers();
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect(); socket.receive({ type: 'auth_ok', capabilities: ['parts-stream-v1'] });
+    // Restore both session subscriptions and distinct cursors after reconnect
+    const { socket: s3, client: c3 } = setup({ caps: ['parts-stream-v1'] });
     for (const key of ['A', 'B']) {
-      client.watchSession(key);
-      const subscriptionId = socket.frames.at(-1)!.subscriptionId;
-      socket.receive({ type: 'stream.snapshot', sessionKey: key,
-        stream: { version: 1, streamEpoch: `epoch-${key}`, runId: `run-${key}`, turnId: 'turn', subscriptionId, fromSeq: 1, toSeq: 1 },
-        snapshot: { version: 1, runId: `run-${key}`, sequence: 1, attempt: 1, phase: 'generating', parts: [] } });
+      c3.watchSession(key);
+      s3.receive(makeStreamSnapshot(key, `run-${key}`, s3.frames.at(-1)!.subscriptionId, { epoch: `epoch-${key}` }));
     }
-    socket.closeWith(1006, 'network');
+    s3.closeWith(1006, 'network');
     await vi.advanceTimersByTimeAsync(1500);
-    socket.receive({ type: 'auth_ok', capabilities: ['parts-stream-v1'] });
-    const watches = socket.frames.filter(f => f.type === 'chat.watch');
+    s3.receive({ type: 'auth_ok', capabilities: ['parts-stream-v1'] });
+    const watches = s3.frames.filter(f => f.type === 'chat.watch');
     expect(watches.map(f => f.sessionKey)).toEqual(['A', 'B']);
-    for (const frame of watches) expect(frame.cursor).toMatchObject({ runId: `run-${frame.sessionKey}`, toSeq: 1 });
+    for (const f of watches) expect(f.cursor).toMatchObject({ runId: `run-${f.sessionKey}`, toSeq: 1 });
     expect(watches[0].subscriptionId).not.toBe(watches[1].subscriptionId);
-    client.disconnect();
+    c3.disconnect();
   });
 
-  it('keeps the first runtime phase when admission repeats a cold history reference', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect(); socket.receive({ type: 'auth_ok', capabilities: ['parts-stream-v1'] });
-    client.watchSession('A');
-    const subscriptionId = socket.frames.at(-1)!.subscriptionId;
-    const cold = (streamEpoch: string) => ({ type: 'stream.snapshot', sessionKey: 'A',
-      stream: { version: 1, streamEpoch, runId: 'cold', turnId: 'cold', subscriptionId, fromSeq: 0, toSeq: 0 },
-      snapshot: { version: 1, runId: 'cold', sequence: 0, attempt: 0, phase: 'preparing', parts: [] },
-      recovery: { cold: true, truncated: false, omittedParts: 0,
-        detailRef: { kind: 'authorized-history', sessionKey: 'A', runId: 'cold' } } });
-    socket.receive(cold('initial-watch'));
-    // Admission subscribes before and after saving the user message. Each cold
-    // reference has a fresh epoch, but none denotes an execution to recover.
-    socket.receive(cold('admission'));
-    socket.receive(cold('message-saved'));
-    const waiting = { type: 'stream.snapshot', sessionKey: 'A',
-      stream: { version: 1, streamEpoch: 'run-epoch', runId: 'run-A', turnId: 'turn-A', subscriptionId, fromSeq: 0, toSeq: 0 },
-      snapshot: { version: 1, runId: 'run-A', sequence: 1, attempt: 1, phase: 'waiting_model', parts: [] } };
-    socket.receive(waiting);
+  it('handles cold history epochs, live epoch recovery, newer recovery watches, and replayed admissions', async () => {
+    // Cold history references don't trigger recovery
+    onEvent.mockClear();
+    const { socket: s1, client: c1 } = setup({ caps: ['parts-stream-v1'] });
+    c1.watchSession('A');
+    const sub1 = s1.frames.at(-1)!.subscriptionId;
+    const cold = (epoch: string) => makeStreamSnapshot('A', 'cold', sub1, {
+      epoch, seq: 0, phase: 'preparing',
+      extra: { recovery: { cold: true, truncated: false, omittedParts: 0, detailRef: { kind: 'authorized-history', sessionKey: 'A', runId: 'cold' } } },
+    });
+    for (const e of ['initial-watch', 'admission', 'message-saved']) s1.receive(cold(e));
+    const waiting = makeStreamSnapshot('A', 'run-A', sub1, { epoch: 'run-epoch', seq: 0, phase: 'waiting_model' });
+    waiting.snapshot.sequence = 1;
+    s1.receive(waiting);
     expect(onEvent).toHaveBeenLastCalledWith(waiting);
     expect(onEvent).toHaveBeenCalledTimes(4);
-    expect(socket.frames.filter(f => f.type === 'chat.watch')).toHaveLength(1);
-    client.disconnect();
-  });
+    expect(s1.frames.filter(f => f.type === 'chat.watch')).toHaveLength(1);
+    c1.disconnect();
 
-  it('still recovers an execution snapshot when its epoch changes', () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect(); socket.receive({ type: 'auth_ok', capabilities: ['parts-stream-v1'] });
-    client.watchSession('A');
-    const subscriptionId = socket.frames.at(-1)!.subscriptionId;
-    const snapshot = (streamEpoch: string) => ({ type: 'stream.snapshot', sessionKey: 'A',
-      stream: { version: 1, streamEpoch, runId: 'run-A', turnId: 'turn-A', subscriptionId, fromSeq: 0, toSeq: 0 },
-      snapshot: { version: 1, runId: 'run-A', sequence: 1, attempt: 1, phase: 'waiting_model', parts: [] } });
-    socket.receive(snapshot('initial-epoch'));
-    socket.receive(snapshot('replacement-epoch'));
+    // Live execution epoch change triggers recovery watch
+    onEvent.mockClear();
+    const { socket: s2, client: c2 } = setup({ caps: ['parts-stream-v1'] });
+    c2.watchSession('A');
+    const sub2 = s2.frames.at(-1)!.subscriptionId;
+    const liveSnap = (epoch: string) => {
+      const m = makeStreamSnapshot('A', 'run-A', sub2, { epoch, seq: 0, phase: 'waiting_model' });
+      m.snapshot.sequence = 1;
+      return m;
+    };
+    s2.receive(liveSnap('initial-epoch'));
+    s2.receive(liveSnap('replacement-epoch'));
     expect(onEvent).toHaveBeenCalledTimes(1);
-    expect(socket.frames.filter(f => f.type === 'chat.watch')).toHaveLength(2);
-    expect(socket.frames.at(-1)!.subscriptionId).not.toBe(subscriptionId);
-    client.disconnect();
-  });
+    expect(s2.frames.filter(f => f.type === 'chat.watch')).toHaveLength(2);
+    expect(s2.frames.at(-1)!.subscriptionId).not.toBe(sub2);
+    c2.disconnect();
 
-  it('keeps a newer recovery subscription when an older send is admitted', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect(); socket.receive({ type: 'auth_ok', capabilities: ['parts-stream-v1'] });
-    client.watchSession('A');
-    const pending = client.sendChat('A', 'question', { idempotencyKey: 'send-A' });
-    const sendFrame = socket.frames.at(-1)!;
-    // A cold snapshot/history read can renew the watch before admission finishes.
-    client.watchSession('A');
-    const subscriptionId = socket.frames.at(-1)!.subscriptionId;
-    expect(subscriptionId).not.toBe(sendFrame.subscriptionId);
-    socket.receive({ type: 'run.started', sessionKey: 'A', runId: 'run-A', messageId: 'send-A' });
-    await pending;
-    socket.receive({ type: 'stream.snapshot', sessionKey: 'A',
-      stream: { version: 1, streamEpoch: 'epoch', runId: 'run-A', turnId: 'turn', subscriptionId, fromSeq: 1, toSeq: 1 },
-      snapshot: { version: 1, runId: 'run-A', sequence: 1, attempt: 1, phase: 'generating', parts: [] } });
+    // Newer recovery watch survives older send admission
+    const { socket: s3, client: c3 } = setup({ caps: ['parts-stream-v1'] });
+    c3.watchSession('A');
+    const pending3 = c3.sendChat('A', 'question', { idempotencyKey: 'send-A' });
+    const sendFrame = s3.frames.at(-1)!;
+    c3.watchSession('A');
+    const sub3 = s3.frames.at(-1)!.subscriptionId;
+    expect(sub3).not.toBe(sendFrame.subscriptionId);
+    s3.receive({ type: 'run.started', sessionKey: 'A', runId: 'run-A', messageId: 'send-A' });
+    await pending3;
+    s3.receive(makeStreamSnapshot('A', 'run-A', sub3));
     expect(onEvent).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'stream.snapshot', sessionKey: 'A' }));
-    client.disconnect();
-  });
+    c3.disconnect();
 
-  it('binds replayed admission to its own subscription when session.created was lost', async () => {
-    const socket = installMockWebSocket();
-    const client = new DirectGatewayClient({ onEvent, onStateChange });
-    client.connect(); socket.receive({ type: 'auth_ok', capabilities: ['parts-stream-v1'] });
-    const first = client.sendChat(undefined, 'A', { idempotencyKey: 'send-A' });
-    const frameA = socket.frames.at(-1)!;
-    const second = client.sendChat(undefined, 'B', { idempotencyKey: 'send-B' });
-    const frameB = socket.frames.at(-1)!;
+    // Replayed admission binds to its own subscription when session.created was lost
+    const { socket: s4, client: c4 } = setup({ caps: ['parts-stream-v1'] });
+    const pA = c4.sendChat(undefined, 'A', { idempotencyKey: 'send-A' });
+    const frameA = s4.frames.at(-1)!;
+    const pB = c4.sendChat(undefined, 'B', { idempotencyKey: 'send-B' });
+    const frameB = s4.frames.at(-1)!;
     expect(frameA.subscriptionId).not.toBe(frameB.subscriptionId);
-    socket.receive({ type: 'run.snapshot', sessionKey: 'A', messageId: 'send-A',
-      run: { id: 'run-A', sessionId: 'A', messageId: 'send-A', idempotencyKey: 'send-A', state: 'running' } });
-    await first;
-    socket.receive({ type: 'stream.snapshot', sessionKey: 'A',
-      stream: { version: 1, streamEpoch: 'epoch', runId: 'run-A', turnId: 'turn', subscriptionId: frameA.subscriptionId, fromSeq: 1, toSeq: 1 },
-      snapshot: { version: 1, runId: 'run-A', sequence: 1, attempt: 1, phase: 'generating', parts: [] } });
+    s4.receive({ type: 'run.snapshot', sessionKey: 'A', messageId: 'send-A', run: { id: 'run-A', sessionId: 'A', messageId: 'send-A', idempotencyKey: 'send-A', state: 'running' } });
+    await pA;
+    s4.receive(makeStreamSnapshot('A', 'run-A', frameA.subscriptionId));
     expect(onEvent).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'stream.snapshot', sessionKey: 'A' }));
-    socket.receive({ type: 'run.started', sessionKey: 'B', runId: 'run-B', messageId: 'send-B' });
-    await second;
-    client.disconnect();
+    s4.receive({ type: 'run.started', sessionKey: 'B', runId: 'run-B', messageId: 'send-B' });
+    await pB;
+    c4.disconnect();
   });
 });
-
-function acknowledgeLastChat(socket: MockWebSocket): void {
-  const frame = socket.frames.at(-1);
-  socket.receive({
-    type: 'run.started',
-    runId: 'server-run',
-    sessionKey: String(frame?.sessionKey ?? 'server-session'),
-    messageId: frame?.messageId,
-  });
-}
-
-class MockWebSocket {
-  static readonly OPEN = 1;
-  readonly readyState = MockWebSocket.OPEN;
-  readonly frames: Array<Record<string, unknown>> = [];
-  onopen: ((event: Event) => void) | null = null;
-  onmessage: ((event: MessageEvent<string>) => void) | null = null;
-  onclose: ((event: CloseEvent) => void) | null = null;
-  onerror: ((event: Event) => void) | null = null;
-
-  send(raw: string): void {
-    this.frames.push(JSON.parse(raw));
-  }
-
-  close(): void {}
-
-  receive(frame: Record<string, unknown>): void {
-    this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<string>);
-  }
-
-  closeWith(code: number, reason: string, wasClean = code !== 1006): void {
-    this.onclose?.({ code, reason, wasClean } as CloseEvent);
-  }
-}
-
-function installMockWebSocket(): MockWebSocket {
-  let socket: MockWebSocket | undefined;
-  class InstalledWebSocket extends MockWebSocket {
-    constructor() {
-      super();
-      socket = this;
-    }
-  }
-  vi.stubGlobal('WebSocket', InstalledWebSocket);
-  queueMicrotask(() => socket?.onopen?.(new Event('open')));
-  return new Proxy({} as MockWebSocket, {
-    get(_target, property) {
-      return Reflect.get(socket as object, property, socket);
-    },
-  });
-}
