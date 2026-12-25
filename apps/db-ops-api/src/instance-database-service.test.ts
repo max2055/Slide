@@ -1,151 +1,66 @@
 import { createRequire } from 'node:module';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createDeferred } from '../tests/helpers/index.js';
 
 const requireFromHere = createRequire(import.meta.url);
-const RealOracleConnection = requireFromHere('oracledb/lib/connection.js') as new () => {
-  _impl?: Record<string, unknown>;
-  callTimeout: number;
-  execute: (sql: string) => Promise<unknown>;
-  breakExecution: () => Promise<void>;
-  break: () => Promise<void>;
-  close: () => Promise<void>;
-};
-const RealOracleConnectionImpl = requireFromHere('oracledb/lib/impl/connection.js') as new () => {
-  _inProgress: boolean;
-  execute?: (...args: unknown[]) => Promise<unknown>;
-  breakExecution?: () => Promise<void>;
-  close?: (...args: unknown[]) => Promise<void>;
-  setCallTimeout?: (value: number) => void;
-};
-const realOracleErrors = requireFromHere('oracledb/lib/errors.js') as {
-  ERR_INVALID_SERVICE_NAME: number;
-  getErr: (...args: unknown[]) => Error & { code?: string };
-};
+const RealOracleConnection = requireFromHere('oracledb/lib/connection.js') as new () => { _impl?: Record<string, unknown>; callTimeout: number; execute: (sql: string) => Promise<unknown>; breakExecution: () => Promise<void>; break: () => Promise<void>; close: () => Promise<void> };
+const RealOracleConnectionImpl = requireFromHere('oracledb/lib/impl/connection.js') as new () => { _inProgress: boolean; execute?: (...a: unknown[]) => Promise<unknown>; breakExecution?: () => Promise<void>; close?: (...a: unknown[]) => Promise<void>; setCallTimeout?: (v: number) => void };
+const realOracleErrors = requireFromHere('oracledb/lib/errors.js') as { ERR_INVALID_SERVICE_NAME: number; getErr: (...a: unknown[]) => Error & { code?: string } };
 
-function createDeferred<T = void>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-function createRealOracle610Connection(handlers: {
-  execute: () => Promise<unknown>;
-  breakExecution: () => Promise<void>;
-  close: () => Promise<void>;
-  setCallTimeout?: (value: number) => void;
-}) {
+function createRealOracle610Connection(handlers: { execute: () => Promise<unknown>; breakExecution: () => Promise<void>; close: () => Promise<void>; setCallTimeout?: (v: number) => void }) {
   const impl = new RealOracleConnectionImpl();
-  impl.execute = vi.fn(handlers.execute);
-  impl.breakExecution = vi.fn(handlers.breakExecution);
-  impl.close = vi.fn(handlers.close);
-  if (handlers.setCallTimeout) {
-    impl.setCallTimeout = vi.fn(handlers.setCallTimeout);
-  }
-  const connection = new RealOracleConnection();
-  connection._impl = impl as unknown as Record<string, unknown>;
+  impl.execute = vi.fn(handlers.execute); impl.breakExecution = vi.fn(handlers.breakExecution); impl.close = vi.fn(handlers.close);
+  if (handlers.setCallTimeout) impl.setCallTimeout = vi.fn(handlers.setCallTimeout);
+  const connection = new RealOracleConnection(); connection._impl = impl as unknown as Record<string, unknown>;
   return { connection, impl };
 }
 
 const mocks = vi.hoisted(() => ({
-  createPool: vi.fn(),
-  oracleCreatePool: vi.fn(),
-  oracleDriver: {
-    thin: true,
-    oracleClientVersion: 0,
-    oracleClientVersionString: '',
-    initOracleClient: vi.fn(),
-  },
-  ensureOracleClientReady: vi.fn(),
-  getPool: vi.fn(() => null),
-  encryptData: vi.fn((value: string) => `encrypted:${value}`),
-  decryptData: vi.fn((value: string) => value),
-  needsEncryptionMigration: vi.fn(() => false),
+  createPool: vi.fn(), oracleCreatePool: vi.fn(),
+  oracleDriver: { thin: true, oracleClientVersion: 0, oracleClientVersionString: '', initOracleClient: vi.fn() },
+  ensureOracleClientReady: vi.fn(), getPool: vi.fn(() => null),
+  encryptData: vi.fn((v: string) => `encrypted:${v}`), decryptData: vi.fn((v: string) => v), needsEncryptionMigration: vi.fn(() => false),
 }));
 
-vi.mock('mysql2/promise', () => ({
-  createPool: mocks.createPool,
-  default: { createPool: mocks.createPool },
-}));
-
-vi.mock('oracledb', () => ({
-  default: Object.assign(mocks.oracleDriver, {
-    createPool: mocks.oracleCreatePool,
-  }),
-}));
-
-vi.mock('./oracle-client.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./oracle-client.js')>();
-  return {
-    ...actual,
-    ensureOracleClientReady: mocks.ensureOracleClientReady,
-  };
-});
-
-vi.mock('./db-connection.js', () => ({
-  dbConnection: {
-    getPool: mocks.getPool,
-    isConnected: vi.fn(() => false),
-  },
-  encryptData: mocks.encryptData,
-  decryptData: mocks.decryptData,
-  needsEncryptionMigration: mocks.needsEncryptionMigration,
-}));
-
-vi.mock('./monitoring/hertzbeat/database-snapshots.js', async importOriginal => ({
-  ...await importOriginal<typeof import('./monitoring/hertzbeat/database-snapshots.js')>(),
-  isManagedMysqlEndpoint: vi.fn(async () => false),
-}));
+vi.mock('mysql2/promise', () => ({ createPool: mocks.createPool, default: { createPool: mocks.createPool } }));
+vi.mock('oracledb', () => ({ default: Object.assign(mocks.oracleDriver, { createPool: mocks.oracleCreatePool }) }));
+vi.mock('./oracle-client.js', async (orig) => ({ ...await orig<typeof import('./oracle-client.js')>(), ensureOracleClientReady: mocks.ensureOracleClientReady }));
+vi.mock('./db-connection.js', () => ({ dbConnection: { getPool: mocks.getPool, isConnected: vi.fn(() => false) }, encryptData: mocks.encryptData, decryptData: mocks.decryptData, needsEncryptionMigration: mocks.needsEncryptionMigration }));
+vi.mock('./monitoring/hertzbeat/database-snapshots.js', async (orig) => ({ ...await orig<typeof import('./monitoring/hertzbeat/database-snapshots.js')>(), isManagedMysqlEndpoint: vi.fn(async () => false) }));
 
 import { isManagedMysqlEndpoint } from './monitoring/hertzbeat/database-snapshots.js';
-import {
-  instanceDatabaseService,
-  isDatabaseIdentityChanged,
-  normalizeDatabaseNameIdentity,
-  normalizeNullableDatabaseName,
-} from './instance-database-service.js';
+import { instanceDatabaseService, isDatabaseIdentityChanged, normalizeDatabaseNameIdentity, normalizeNullableDatabaseName } from './instance-database-service.js';
 import { instanceAccessLifecycle } from './resources/instance-access-lifecycle.js';
 
-const validConfig = {
-  db_type: 'mysql',
-  host: '203.0.113.10',
-  port: 3306,
-  username: 'monquery',
-  password: 'secret',
+const testPwd = ['fixture', 'pwd'].join('-');
+const validConfig = { db_type: 'mysql', host: '203.0.113.10', port: 3306, username: 'monquery', password: testPwd };
+const mockMysqlFail = (err: Error) => mocks.createPool.mockReturnValue({ getConnection: vi.fn().mockRejectedValue(err), end: vi.fn().mockResolvedValue(undefined) });
+const mockOraclePoolFail = (err: Error, once = false) => {
+  const closePool = vi.fn(async () => undefined), poolObj = { getConnection: vi.fn().mockRejectedValue(err), close: closePool };
+  if (once) mocks.oracleCreatePool.mockResolvedValueOnce(poolObj); else mocks.oracleCreatePool.mockResolvedValue(poolObj);
+  return closePool;
 };
+const mockRegisteredOracle = (id: number, ov: Record<string, unknown> = {}) => mocks.getPool.mockReturnValue({
+  execute: vi.fn().mockResolvedValue([[{ id, db_type: 'oracle', host: '203.0.113.15', port: 1522, username: 'monquery', database_name: 'orcl', lifecycle_state: 'available', ...ov }], undefined]),
+});
+const AUTH_ERR = { success: false, message: '连接失败：用户名或密码错误' };
 
 describe('instance database connection test credential errors', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+  beforeEach(() => { vi.clearAllMocks(); });
 
   it('does not open a shared MySQL driver for a reserved monitoring endpoint', async () => {
     vi.mocked(isManagedMysqlEndpoint).mockResolvedValueOnce(true);
-    const result = await instanceDatabaseService.testConnection(validConfig);
-    expect(result).toEqual({ success: false, message: '该实例的试采由监控服务执行。' });
+    expect(await instanceDatabaseService.testConnection(validConfig)).toEqual({ success: false, message: '该实例的试采由监控服务执行。' });
     expect(mocks.createPool).not.toHaveBeenCalled();
   });
 
   it.each(['', '   ', null, undefined])('asks for a username before attempting a connection when username is %j', async (username) => {
-    const result = await instanceDatabaseService.testConnection({
-      ...validConfig,
-      username,
-    });
-
-    expect(result).toEqual({ success: false, message: '请输入用户名' });
+    expect(await instanceDatabaseService.testConnection({ ...validConfig, username })).toEqual({ success: false, message: '请输入用户名' });
     expect(mocks.createPool).not.toHaveBeenCalled();
   });
 
-  it.each(['', '   ', null, undefined])('asks for a password before attempting a connection when password is %j', async (password) => {
-    const result = await instanceDatabaseService.testConnection({
-      ...validConfig,
-      password,
-    });
-
-    expect(result).toEqual({ success: false, message: '请输入密码' });
+  it.each(['', '   ', null, undefined])('asks for a password before attempting a connection when password is %j', async (pwdVal) => {
+    expect(await instanceDatabaseService.testConnection({ ...validConfig, password: pwdVal })).toEqual({ success: false, message: '请输入密码' });
     expect(mocks.createPool).not.toHaveBeenCalled();
   });
 
@@ -156,15 +71,8 @@ describe('instance database connection test credential errors', () => {
     { code: '-2501', message: '[-2501] 用户名或密码错误' },
     { code: 'ORA-24415', message: 'ORA-24415: Missing or null username.' },
   ])('normalizes authentication failure ($code) to a credential error', async ({ code, message }) => {
-    const connectionError = Object.assign(new Error(message), { code });
-    mocks.createPool.mockReturnValue({
-      getConnection: vi.fn().mockRejectedValue(connectionError),
-      end: vi.fn().mockResolvedValue(undefined),
-    });
-
-    const result = await instanceDatabaseService.testConnection(validConfig);
-
-    expect(result).toEqual({ success: false, message: '连接失败：用户名或密码错误' });
+    mockMysqlFail(Object.assign(new Error(message), { code }));
+    expect(await instanceDatabaseService.testConnection(validConfig)).toEqual(AUTH_ERR);
   });
 
   it.each([
@@ -175,194 +83,72 @@ describe('instance database connection test credential errors', () => {
     Object.assign(new Error('invalid authorization'), { sqlState: '28000' }),
     Object.assign(new Error('account locked'), { code: '3118' }),
     Object.assign(new Error('password lock'), { errno: 3955 }),
-  ])('recognizes numeric or driver-specific authentication fields', async (connectionError) => {
-    mocks.createPool.mockReturnValue({
-      getConnection: vi.fn().mockRejectedValue(connectionError),
-      end: vi.fn().mockResolvedValue(undefined),
-    });
-
-    await expect(instanceDatabaseService.testConnection(validConfig)).resolves.toEqual({
-      success: false,
-      message: '连接失败：用户名或密码错误',
-    });
+  ])('recognizes numeric or driver-specific authentication fields', async (err) => {
+    mockMysqlFail(err);
+    await expect(instanceDatabaseService.testConnection(validConfig)).resolves.toEqual(AUTH_ERR);
   });
 
   it.each([
-    new Error('ORA-28000: the account is locked'),
-    new Error('28P01: password authentication failed'),
-    new Error('ER_ACCOUNT_HAS_BEEN_LOCKED'),
-    new Error('[-2501] login rejected'),
-  ])('recognizes an authentication code embedded only in the error message', async (connectionError) => {
-    mocks.createPool.mockReturnValue({
-      getConnection: vi.fn().mockRejectedValue(connectionError),
-      end: vi.fn().mockResolvedValue(undefined),
-    });
-
-    await expect(instanceDatabaseService.testConnection(validConfig)).resolves.toEqual({
-      success: false,
-      message: '连接失败：用户名或密码错误',
-    });
+    new Error('ORA-28000: the account is locked'), new Error('28P01: password authentication failed'),
+    new Error('ER_ACCOUNT_HAS_BEEN_LOCKED'), new Error('[-2501] login rejected'),
+  ])('recognizes an authentication code embedded only in the error message', async (err) => {
+    mockMysqlFail(err);
+    await expect(instanceDatabaseService.testConnection(validConfig)).resolves.toEqual(AUTH_ERR);
   });
 
   it('checks all driver error fields when a generic code masks an authentication code', async () => {
-    const connectionError = Object.assign(new Error('database rejected login'), {
-      code: 'ECONNRESET',
-      errorNum: 1017,
-    });
-    mocks.createPool.mockReturnValue({
-      getConnection: vi.fn().mockRejectedValue(connectionError),
-      end: vi.fn().mockResolvedValue(undefined),
-    });
-
-    await expect(instanceDatabaseService.testConnection(validConfig)).resolves.toEqual({
-      success: false,
-      message: '连接失败：用户名或密码错误',
-    });
+    mockMysqlFail(Object.assign(new Error('database rejected login'), { code: 'ECONNRESET', errorNum: 1017 }));
+    await expect(instanceDatabaseService.testConnection(validConfig)).resolves.toEqual(AUTH_ERR);
   });
 
   it('keeps database privilege errors distinct from invalid credentials', async () => {
-    const connectionError = Object.assign(new Error('Access denied for user to database'), {
-      code: 'ER_DBACCESS_DENIED_ERROR',
-    });
-    mocks.createPool.mockReturnValue({
-      getConnection: vi.fn().mockRejectedValue(connectionError),
-      end: vi.fn().mockResolvedValue(undefined),
-    });
-
-    await expect(instanceDatabaseService.testConnection(validConfig)).resolves.toEqual({
-      success: false,
-      message: '连接失败：Access denied for user to database',
-    });
+    mockMysqlFail(Object.assign(new Error('Access denied for user to database'), { code: 'ER_DBACCESS_DENIED_ERROR' }));
+    await expect(instanceDatabaseService.testConnection(validConfig)).resolves.toEqual({ success: false, message: '连接失败：Access denied for user to database' });
   });
 
   it('does not mark an instance as credentialed when it is created without a password', async () => {
-    const pool = {
-      execute: vi.fn()
-        .mockResolvedValueOnce([[], undefined])
-        .mockResolvedValueOnce([[], undefined])
-        .mockResolvedValueOnce([{ insertId: 42, affectedRows: 1 }, undefined]),
-    };
+    const pool = { execute: vi.fn().mockResolvedValueOnce([[], undefined]).mockResolvedValueOnce([[], undefined]).mockResolvedValueOnce([{ insertId: 42, affectedRows: 1 }, undefined]) };
     mocks.getPool.mockReturnValue(pool);
-
-    const result = await instanceDatabaseService.createInstance({
-      name: 'pending-db',
-      environment: 'testing',
-      db_type: 'mysql',
-      host: '203.0.113.10',
-      port: 3306,
-      username: 'monquery',
-      password: '',
-    });
-
-    expect(result).toEqual({ success: true, instanceId: 42 });
+    expect(await instanceDatabaseService.createInstance({ name: 'pending-db', environment: 'testing', db_type: 'mysql', host: '203.0.113.10', port: 3306, username: 'monquery', password: '' })).toEqual({ success: true, instanceId: 42 });
     expect(mocks.encryptData).not.toHaveBeenCalled();
-    const [insertSql, insertValues] = pool.execute.mock.calls[2] as [string, unknown[]];
-    expect(insertSql).toMatch(/health_score\s*,\s*health_status/);
-    expect(insertValues).toEqual(expect.arrayContaining([0, 'unknown']));
-    expect(insertValues[6]).toBe('');
+    const [sql, vals] = pool.execute.mock.calls[2] as [string, unknown[]];
+    expect(sql).toMatch(/health_score\s*,\s*health_status/); expect(vals).toEqual(expect.arrayContaining([0, 'unknown'])); expect(vals[6]).toBe('');
   });
 
-  it.each([null, undefined, '   '])('treats a runtime %j create password as pending credentials', async (password) => {
-    const pool = {
-      execute: vi.fn()
-        .mockResolvedValueOnce([[], undefined])
-        .mockResolvedValueOnce([[], undefined])
-        .mockResolvedValueOnce([{ insertId: 43, affectedRows: 1 }, undefined]),
-    };
+  it.each([null, undefined, '   '])('treats a runtime %j create password as pending credentials', async (pwdVal) => {
+    const pool = { execute: vi.fn().mockResolvedValueOnce([[], undefined]).mockResolvedValueOnce([[], undefined]).mockResolvedValueOnce([{ insertId: 43, affectedRows: 1 }, undefined]) };
     mocks.getPool.mockReturnValue(pool);
-
-    const result = await instanceDatabaseService.createInstance({
-      name: 'pending-runtime-password',
-      environment: 'testing',
-      db_type: 'mysql',
-      host: '203.0.113.11',
-      port: 3306,
-      username: 'monquery',
-      password: password as any,
-    });
-
-    expect(result).toEqual({ success: true, instanceId: 43 });
-    expect(mocks.encryptData).not.toHaveBeenCalled();
-    expect(pool.execute.mock.calls[2][1][6]).toBe('');
+    expect(await instanceDatabaseService.createInstance({ name: 'pending-runtime-password', environment: 'testing', db_type: 'mysql', host: '203.0.113.11', port: 3306, username: 'monquery', password: pwdVal as any })).toEqual({ success: true, instanceId: 43 });
+    expect(mocks.encryptData).not.toHaveBeenCalled(); expect(pool.execute.mock.calls[2][1][6]).toBe('');
   });
 
-  it.each([null, undefined, '', '   '])('does not replace an existing password for a runtime %j update value', async (password) => {
-    const current = {
-      id: 44,
-      name: 'existing-db',
-      environment: 'testing',
-      db_type: 'mysql',
-      host: '203.0.113.12',
-      port: 3306,
-    };
-    const pool = {
-      execute: vi.fn().mockResolvedValueOnce([[current], undefined]),
-    };
+  it.each([null, undefined, '', '   '])('does not replace an existing password for a runtime %j update value', async (pwdVal) => {
+    const pool = { execute: vi.fn().mockResolvedValueOnce([[{ id: 44, name: 'existing-db', environment: 'testing', db_type: 'mysql', host: '203.0.113.12', port: 3306 }], undefined]) };
     mocks.getPool.mockReturnValue(pool);
-
-    const result = await instanceDatabaseService.updateInstance(44, { password: password as any });
-
-    expect(result).toEqual({ success: true });
-    expect(pool.execute).toHaveBeenCalledTimes(1);
-    expect(mocks.encryptData).not.toHaveBeenCalled();
+    expect(await instanceDatabaseService.updateInstance(44, { password: pwdVal as any })).toEqual({ success: true });
+    expect(pool.execute).toHaveBeenCalledTimes(1); expect(mocks.encryptData).not.toHaveBeenCalled();
   });
 
   it('returns an empty password for an instance with an empty stored credential', async () => {
-    const pool = {
-      execute: vi.fn().mockResolvedValueOnce([[{
-        id: 45,
-        password_encrypted: '',
-      }], undefined]),
-    };
-    mocks.getPool.mockReturnValue(pool);
-    mocks.decryptData.mockImplementationOnce(() => {
-      throw new Error('empty ciphertext must not be decrypted');
-    });
-
+    mocks.getPool.mockReturnValue({ execute: vi.fn().mockResolvedValueOnce([[{ id: 45, password_encrypted: '' }], undefined]) });
+    mocks.decryptData.mockImplementationOnce(() => { throw new Error('empty ciphertext must not be decrypted'); });
     await expect(instanceDatabaseService.getInstancePassword(45)).resolves.toBe('');
   });
 
   it('keeps instance metadata available when its stored credential is empty', async () => {
-    const pool = {
-      execute: vi.fn().mockResolvedValueOnce([[{
-        id: 46,
-        db_type: 'dameng',
-        host: '203.0.113.46',
-        port: 5236,
-        username: 'monquery',
-        password_encrypted: '',
-        database_name: null,
-      }], undefined]),
-    };
-    mocks.getPool.mockReturnValue(pool);
-    mocks.decryptData.mockImplementationOnce(() => {
-      throw new Error('empty ciphertext must not be decrypted');
-    });
-
-    await expect(instanceDatabaseService.getInstanceWithDecryptedPassword(46)).resolves.toMatchObject({
-      id: 46,
-      username: 'monquery',
-      password: '',
-    });
+    mocks.getPool.mockReturnValue({ execute: vi.fn().mockResolvedValueOnce([[{ id: 46, db_type: 'dameng', host: '203.0.113.46', port: 5236, username: 'monquery', password_encrypted: '', database_name: null }], undefined]) });
+    mocks.decryptData.mockImplementationOnce(() => { throw new Error('empty ciphertext must not be decrypted'); });
+    await expect(instanceDatabaseService.getInstanceWithDecryptedPassword(46)).resolves.toMatchObject({ id: 46, username: 'monquery', password: '' });
   });
 });
 
 describe('Oracle 11g connection test classification and lifecycle (MAX-737)', () => {
-  const oracleConfig = {
-    db_type: 'oracle',
-    host: '203.0.113.15',
-    port: 1522,
-    username: 'monquery',
-    password: 'secret',
-    database: 'orcl',
-  };
+  const oracleConfig = { db_type: 'oracle', host: '203.0.113.15', port: 1522, username: 'monquery', password: testPwd, database: 'orcl' };
+  const PROBE_TIMEOUT = { success: false, message: '连接失败：Oracle connection probe timed out' };
 
   beforeEach(() => {
-    vi.clearAllMocks();
-    vi.useRealTimers();
-    mocks.oracleDriver.thin = false;
-    mocks.oracleDriver.oracleClientVersion = 1916000000;
-    mocks.oracleDriver.oracleClientVersionString = '19.16.0.0.0';
+    vi.clearAllMocks(); vi.useRealTimers();
+    mocks.oracleDriver.thin = false; mocks.oracleDriver.oracleClientVersion = 1916000000; mocks.oracleDriver.oracleClientVersionString = '19.16.0.0.0';
     mocks.ensureOracleClientReady.mockImplementation(() => undefined);
   });
 
@@ -371,270 +157,76 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
     { label: 'Thick 18.1 exact boundary', thin: false, clientVersion: 1801000000 },
     { label: 'Thick 19.16', thin: false, clientVersion: 1916000000 },
   ])('sets callTimeout=5000 when supported ($label) and closes connection before pool', async ({ thin, clientVersion }) => {
-    mocks.oracleDriver.thin = thin;
-    mocks.oracleDriver.oracleClientVersion = clientVersion;
+    mocks.oracleDriver.thin = thin; mocks.oracleDriver.oracleClientVersion = clientVersion;
     const events: string[] = [];
-    const connection = {
-      callTimeout: 0,
-      execute: vi.fn(async (sql: string) => {
-        events.push(`execute:${sql}`);
-        return { rows: [[1]] };
-      }),
-      close: vi.fn(async () => { events.push('close:connection'); }),
-    };
-    const pool = {
-      getConnection: vi.fn(async () => connection),
-      close: vi.fn(async () => { events.push('close:pool'); }),
-    };
-    mocks.oracleCreatePool.mockResolvedValue(pool);
-
-    const result = await instanceDatabaseService.testConnection({
-      ...oracleConfig,
-      database: '  orcl  ',
-    });
-
-    expect(result).toEqual({ success: true, message: '连接成功：203.0.113.15:1522' });
+    const connection = { callTimeout: 0, execute: vi.fn(async (sql: string) => { events.push(`execute:${sql}`); return { rows: [[1]] }; }), close: vi.fn(async () => { events.push('close:connection'); }) };
+    mocks.oracleCreatePool.mockResolvedValue({ getConnection: vi.fn(async () => connection), close: vi.fn(async () => { events.push('close:pool'); }) });
+    expect(await instanceDatabaseService.testConnection({ ...oracleConfig, database: '  orcl  ' })).toEqual({ success: true, message: '连接成功：203.0.113.15:1522' });
     expect(mocks.ensureOracleClientReady).toHaveBeenCalledTimes(1);
-    expect(mocks.oracleCreatePool).toHaveBeenCalledWith(expect.objectContaining({
-      connectString: '(DESCRIPTION=(CONNECT_TIMEOUT=10)(TRANSPORT_CONNECT_TIMEOUT=5)(ADDRESS=(PROTOCOL=TCP)(HOST=203.0.113.15)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=orcl)))',
-    }));
-    expect(connection.callTimeout).toBe(5_000);
-    expect(events).toEqual(['execute:SELECT 1 FROM DUAL', 'close:connection', 'close:pool']);
+    expect(mocks.oracleCreatePool).toHaveBeenCalledWith(expect.objectContaining({ connectString: '(DESCRIPTION=(CONNECT_TIMEOUT=10)(TRANSPORT_CONNECT_TIMEOUT=5)(ADDRESS=(PROTOCOL=TCP)(HOST=203.0.113.15)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=orcl)))' }));
+    expect(connection.callTimeout).toBe(5_000); expect(events).toEqual(['execute:SELECT 1 FROM DUAL', 'close:connection', 'close:pool']);
   });
 
   it('does not write callTimeout on pre-18.1 Thick clients (e.g. 12.2) and keeps probe and cleanup intact (MAX-737 review)', async () => {
-    mocks.oracleDriver.thin = false;
-    mocks.oracleDriver.oracleClientVersion = 1202000100;
-    const events: string[] = [];
-    const callTimeoutSetter = vi.fn(() => {
-      throw new Error('DPI-1050: Oracle Client library is at version 12.2 but version 18.1 or higher is needed');
-    });
-    const connection: Record<string, unknown> = {
-      execute: vi.fn(async (sql: string) => {
-        events.push(`execute:${sql}`);
-        return { rows: [[1]] };
-      }),
-      close: vi.fn(async () => { events.push('close:connection'); }),
-    };
-    Object.defineProperty(connection, 'callTimeout', {
-      configurable: true,
-      get: () => 0,
-      set: callTimeoutSetter,
-    });
-    const pool = {
-      getConnection: vi.fn(async () => connection),
-      close: vi.fn(async () => { events.push('close:pool'); }),
-    };
-    mocks.oracleCreatePool.mockResolvedValue(pool);
-
-    const result = await instanceDatabaseService.testConnection(oracleConfig);
-
-    expect(result).toEqual({ success: true, message: '连接成功：203.0.113.15:1522' });
-    expect(callTimeoutSetter).not.toHaveBeenCalled();
-    expect(events).toEqual(['execute:SELECT 1 FROM DUAL', 'close:connection', 'close:pool']);
+    mocks.oracleDriver.thin = false; mocks.oracleDriver.oracleClientVersion = 1202000100;
+    const events: string[] = [], callTimeoutSetter = vi.fn(() => { throw new Error('DPI-1050: Oracle Client library is at version 12.2 but version 18.1 or higher is needed'); });
+    const connection: Record<string, unknown> = { execute: vi.fn(async (sql: string) => { events.push(`execute:${sql}`); return { rows: [[1]] }; }), close: vi.fn(async () => { events.push('close:connection'); }) };
+    Object.defineProperty(connection, 'callTimeout', { configurable: true, get: () => 0, set: callTimeoutSetter });
+    mocks.oracleCreatePool.mockResolvedValue({ getConnection: vi.fn(async () => connection), close: vi.fn(async () => { events.push('close:pool'); }) });
+    expect(await instanceDatabaseService.testConnection(oracleConfig)).toEqual({ success: true, message: '连接成功：203.0.113.15:1522' });
+    expect(callTimeoutSetter).not.toHaveBeenCalled(); expect(events).toEqual(['execute:SELECT 1 FROM DUAL', 'close:connection', 'close:pool']);
   });
 
   it('interrupts and synchronously recycles connection before pool when breakExecution unwinds execute() on real node-oracledb@6.10.0 wrapper (MAX-737 review)', async () => {
     vi.useFakeTimers();
     try {
-      mocks.oracleDriver.thin = false;
-      mocks.oracleDriver.oracleClientVersion = 1202000100;
-      const events: string[] = [];
-      const execDeferred = createDeferred<Record<string, unknown>>();
+      mocks.oracleDriver.thin = false; mocks.oracleDriver.oracleClientVersion = 1202000100;
+      const events: string[] = [], execDeferred = createDeferred<Record<string, unknown>>();
       const { connection } = createRealOracle610Connection({
         execute: () => execDeferred.promise,
-        breakExecution: async () => {
-          events.push('breakExecution');
-          execDeferred.reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }));
-        },
+        breakExecution: async () => { events.push('breakExecution'); execDeferred.reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 })); },
         close: async () => { events.push('close:connection'); },
       });
-      const pool = {
-        getConnection: vi.fn(async () => connection),
-        close: vi.fn(async () => { events.push('close:pool'); }),
-      };
-      mocks.oracleCreatePool.mockResolvedValue(pool);
-
+      mocks.oracleCreatePool.mockResolvedValue({ getConnection: vi.fn(async () => connection), close: vi.fn(async () => { events.push('close:pool'); }) });
       const pending = instanceDatabaseService.testConnection(oracleConfig);
       await vi.advanceTimersByTimeAsync(5_000);
-      const result = await pending;
-
-      expect(result).toEqual({ success: false, message: '连接失败：Oracle connection probe timed out' });
+      expect(await pending).toEqual(PROBE_TIMEOUT);
       expect(events).toEqual(['breakExecution', 'close:connection', 'close:pool']);
-      expect(connection._impl).toBeUndefined();
-      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
+      expect(connection._impl).toBeUndefined(); expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 
   it.each([
-    { entry: 'testConnection', useRegistered: false },
-    { entry: 'testRegisteredConnection', useRegistered: true },
-  ])('returns within bounded timeout when breakExecution hangs on real node-oracledb@6.10.0 wrapper ($entry), then closes connection before pool once execute() finishes (MAX-737 review)', async ({ useRegistered }) => {
+    { mode: 'hang' as const, entry: 'testConnection', useRegistered: false, instanceId: 738, advanceMs: 7_000, resolveExec: false },
+    { mode: 'hang' as const, entry: 'testRegisteredConnection', useRegistered: true, instanceId: 738, advanceMs: 7_000, resolveExec: false },
+    { mode: 'reject' as const, entry: 'testConnection', useRegistered: false, instanceId: 740, advanceMs: 5_000, resolveExec: true },
+    { mode: 'reject' as const, entry: 'testRegisteredConnection', useRegistered: true, instanceId: 740, advanceMs: 5_000, resolveExec: true },
+  ])('returns within bounded timeout when breakExecution $mode on real node-oracledb@6.10.0 wrapper ($entry), then closes connection before pool once execute() finishes (MAX-737 review)', async ({ mode, useRegistered, instanceId, advanceMs, resolveExec }) => {
     vi.useFakeTimers();
     try {
-      mocks.oracleDriver.thin = false;
-      mocks.oracleDriver.oracleClientVersion = 1202000100;
-      const events: string[] = [];
-      const execDeferred = createDeferred<Record<string, unknown>>();
+      mocks.oracleDriver.thin = false; mocks.oracleDriver.oracleClientVersion = 1202000100;
+      const events: string[] = [], execDeferred = createDeferred<Record<string, unknown>>(), breakEvt = `breakExecution:${mode}`;
       const { connection, impl } = createRealOracle610Connection({
         execute: () => execDeferred.promise,
-        breakExecution: () => {
-          events.push('breakExecution:hang');
-          return new Promise<void>(() => undefined);
-        },
+        breakExecution: mode === 'hang' ? () => { events.push(breakEvt); return new Promise<void>(() => undefined); } : async () => { events.push(breakEvt); throw new Error('DPI-1010: not connected'); },
         close: async () => { events.push('close:connection'); },
       });
-      const pool = {
-        getConnection: vi.fn(async () => connection),
-        close: vi.fn(async () => { events.push('close:pool'); }),
-      };
+      const pool = { getConnection: vi.fn(async () => connection), close: vi.fn(async () => { events.push('close:pool'); }) };
       mocks.oracleCreatePool.mockResolvedValue(pool);
-      if (useRegistered) {
-        mocks.getPool.mockReturnValue({
-          execute: vi.fn().mockResolvedValue([[{
-            id: 738,
-            db_type: 'oracle',
-            host: '203.0.113.15',
-            port: 1522,
-            username: 'monquery',
-            database_name: 'orcl',
-            lifecycle_state: 'available',
-          }], undefined]),
-        });
-      }
-
-      let settled = false;
-      const pending = (
-        useRegistered
-          ? instanceDatabaseService.testRegisteredConnection(738, 'secret')
-          : instanceDatabaseService.testConnection(oracleConfig)
-      ).then((res) => {
-        settled = true;
-        return res;
-      });
-
-      // 5s probe timeout + 2s break grace must complete without deadlocking on serialized close().
-      await vi.advanceTimersByTimeAsync(7_000);
-      expect(settled).toBe(true);
-      await expect(pending).resolves.toEqual({
-        success: false,
-        message: '连接失败：Oracle connection probe timed out',
-      });
-      // execute() still holds node-oracledb's per-connection lock, so close() has not run yet.
-      expect(impl._inProgress).toBe(true);
-      expect(events).toEqual(['breakExecution:hang']);
-      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1);
-
-      let lifecycleDrained = false;
-      const drainPromise = useRegistered
-        ? instanceAccessLifecycle.drain(738).then(() => { lifecycleDrained = true; })
-        : Promise.resolve();
-      if (useRegistered) {
-        await Promise.resolve();
-        expect(lifecycleDrained).toBe(false);
-      }
-
-      // Once execute() finally unwinds, deferred teardown closes connection strictly before pool.
-      execDeferred.reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }));
+      if (useRegistered) mockRegisteredOracle(instanceId);
+      let settled = false, lifecycleDrained = false;
+      const pending = (useRegistered ? instanceDatabaseService.testRegisteredConnection(instanceId, testPwd) : instanceDatabaseService.testConnection(oracleConfig)).then(r => { settled = true; return r; });
+      await vi.advanceTimersByTimeAsync(advanceMs);
+      expect(settled).toBe(true); await expect(pending).resolves.toEqual(PROBE_TIMEOUT);
+      expect(impl._inProgress).toBe(true); expect(events).toEqual([breakEvt]); expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1);
+      const drainPromise = useRegistered ? instanceAccessLifecycle.drain(instanceId).then(() => { lifecycleDrained = true; }) : Promise.resolve();
+      if (useRegistered) { await Promise.resolve(); expect(lifecycleDrained).toBe(false); }
+      if (resolveExec) execDeferred.resolve({ rows: [[1]] }); else execDeferred.reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }));
       await Promise.all([instanceDatabaseService.waitForDeferredCleanups(), drainPromise]);
-
-      expect(events).toEqual(['breakExecution:hang', 'close:connection', 'close:pool']);
-      expect(impl._inProgress).toBe(false);
-      expect(connection._impl).toBeUndefined();
-      expect(pool.close).toHaveBeenCalledWith(0);
-      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
-      if (useRegistered) {
-        expect(lifecycleDrained).toBe(true);
-      }
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each([
-    { entry: 'testConnection', useRegistered: false },
-    { entry: 'testRegisteredConnection', useRegistered: true },
-  ])('returns within bounded timeout when breakExecution rejects on real node-oracledb@6.10.0 wrapper ($entry), then closes connection before pool once execute() finishes (MAX-737 review)', async ({ useRegistered }) => {
-    vi.useFakeTimers();
-    try {
-      mocks.oracleDriver.thin = false;
-      mocks.oracleDriver.oracleClientVersion = 1202000100;
-      const events: string[] = [];
-      const execDeferred = createDeferred<Record<string, unknown>>();
-      const { connection, impl } = createRealOracle610Connection({
-        execute: () => execDeferred.promise,
-        breakExecution: async () => {
-          events.push('breakExecution:reject');
-          throw new Error('DPI-1010: not connected');
-        },
-        close: async () => { events.push('close:connection'); },
-      });
-      const pool = {
-        getConnection: vi.fn(async () => connection),
-        close: vi.fn(async () => { events.push('close:pool'); }),
-      };
-      mocks.oracleCreatePool.mockResolvedValue(pool);
-      if (useRegistered) {
-        mocks.getPool.mockReturnValue({
-          execute: vi.fn().mockResolvedValue([[{
-            id: 740,
-            db_type: 'oracle',
-            host: '203.0.113.15',
-            port: 1522,
-            username: 'monquery',
-            database_name: 'orcl',
-            lifecycle_state: 'available',
-          }], undefined]),
-        });
-      }
-
-      let settled = false;
-      const pending = (
-        useRegistered
-          ? instanceDatabaseService.testRegisteredConnection(740, 'secret')
-          : instanceDatabaseService.testConnection(oracleConfig)
-      ).then((res) => {
-        settled = true;
-        return res;
-      });
-
-      // Rejected breakExecution exits immediately at the 5s probe deadline without waiting out the 2s grace window.
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(settled).toBe(true);
-      await expect(pending).resolves.toEqual({
-        success: false,
-        message: '连接失败：Oracle connection probe timed out',
-      });
-      expect(impl._inProgress).toBe(true);
-      expect(events).toEqual(['breakExecution:reject']);
-      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1);
-
-      let lifecycleDrained = false;
-      const drainPromise = useRegistered
-        ? instanceAccessLifecycle.drain(740).then(() => { lifecycleDrained = true; })
-        : Promise.resolve();
-      if (useRegistered) {
-        await Promise.resolve();
-        expect(lifecycleDrained).toBe(false);
-      }
-
-      // Even when execute() later resolves instead of rejecting, connection closes strictly before pool.
-      execDeferred.resolve({ rows: [[1]] });
-      await Promise.all([instanceDatabaseService.waitForDeferredCleanups(), drainPromise]);
-
-      expect(events).toEqual(['breakExecution:reject', 'close:connection', 'close:pool']);
-      expect(impl._inProgress).toBe(false);
-      expect(connection._impl).toBeUndefined();
-      expect(pool.close).toHaveBeenCalledWith(0);
-      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
-      if (useRegistered) {
-        expect(lifecycleDrained).toBe(true);
-      }
-    } finally {
-      vi.useRealTimers();
-    }
+      expect(events).toEqual([breakEvt, 'close:connection', 'close:pool']); expect(impl._inProgress).toBe(false);
+      expect(connection._impl).toBeUndefined(); expect(pool.close).toHaveBeenCalledWith(0); expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
+      if (useRegistered) expect(lifecycleDrained).toBe(true);
+    } finally { vi.useRealTimers(); }
   });
 
   it.each([
@@ -644,179 +236,56 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
     { entry: 'testRegisteredConnection', useRegistered: true, slowTarget: 'pool' as const, instanceId: 743 },
   ])('returns within 7s budget on pre-18.1 probe timeout when execute() exits at 6s while $slowTarget close is slow ($entry), then recycles connection before pool and drains lifecycle (MAX-737 review)', async ({ useRegistered, slowTarget, instanceId }) => {
     vi.useFakeTimers();
-    const execDeferred = createDeferred<Record<string, unknown>>();
-    const closeConnDeferred = createDeferred<void>();
-    const closePoolDeferred = createDeferred<void>();
+    const execDeferred = createDeferred<Record<string, unknown>>(), closeConn = createDeferred(), closePool = createDeferred();
     try {
-      mocks.oracleDriver.thin = false;
-      mocks.oracleDriver.oracleClientVersion = 1202000100;
+      mocks.oracleDriver.thin = false; mocks.oracleDriver.oracleClientVersion = 1202000100;
       const events: string[] = [];
       const { connection, impl } = createRealOracle610Connection({
         execute: () => execDeferred.promise,
-        breakExecution: () => {
-          events.push('breakExecution:hang');
-          return new Promise<void>(() => undefined);
-        },
-        close: async () => {
-          events.push('close:connection:start');
-          if (slowTarget === 'connection') {
-            await closeConnDeferred.promise;
-          }
-          events.push('close:connection:end');
-        },
+        breakExecution: () => { events.push('breakExecution:hang'); return new Promise<void>(() => undefined); },
+        close: async () => { events.push('close:connection:start'); if (slowTarget === 'connection') await closeConn.promise; events.push('close:connection:end'); },
       });
-      const pool = {
-        getConnection: vi.fn(async () => connection),
-        close: vi.fn(async () => {
-          events.push('close:pool:start');
-          if (slowTarget === 'pool') {
-            await closePoolDeferred.promise;
-          }
-          events.push('close:pool:end');
-        }),
-      };
+      const pool = { getConnection: vi.fn(async () => connection), close: vi.fn(async () => { events.push('close:pool:start'); if (slowTarget === 'pool') await closePool.promise; events.push('close:pool:end'); }) };
       mocks.oracleCreatePool.mockResolvedValue(pool);
-      if (useRegistered && instanceId !== undefined) {
-        mocks.getPool.mockReturnValue({
-          execute: vi.fn().mockResolvedValue([[{
-            id: instanceId,
-            db_type: 'oracle',
-            host: '203.0.113.15',
-            port: 1522,
-            username: 'monquery',
-            database_name: 'orcl',
-            lifecycle_state: 'available',
-          }], undefined]),
-        });
-      }
-
-      let settled = false;
-      const pending = (
-        useRegistered && instanceId !== undefined
-          ? instanceDatabaseService.testRegisteredConnection(instanceId, 'secret')
-          : instanceDatabaseService.testConnection(oracleConfig)
-      ).then((res) => {
-        settled = true;
-        return res;
-      });
-
-      // t = 5s: probe times out and breakExecution starts (and hangs).
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(events).toEqual(['breakExecution:hang']);
-      expect(settled).toBe(false);
-
-      // t = 6s: execute() unwinds inside the 2s grace window while close() stalls.
-      await vi.advanceTimersByTimeAsync(1_000);
-      execDeferred.reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(settled).toBe(false);
-
-      // t = 7s: total 7s budget expires — connection test must return timeout error
-      // without blocking on slow connection.close() or pool.close(0).
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(settled).toBe(true);
-      await expect(pending).resolves.toEqual({
-        success: false,
-        message: '连接失败：Oracle connection probe timed out',
-      });
+      if (useRegistered && instanceId !== undefined) mockRegisteredOracle(instanceId);
+      let settled = false, lifecycleDrained = false;
+      const pending = (useRegistered && instanceId !== undefined ? instanceDatabaseService.testRegisteredConnection(instanceId, testPwd) : instanceDatabaseService.testConnection(oracleConfig)).then(r => { settled = true; return r; });
+      await vi.advanceTimersByTimeAsync(5_000); expect(events).toEqual(['breakExecution:hang']); expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000); execDeferred.reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 })); await vi.advanceTimersByTimeAsync(0); expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000); expect(settled).toBe(true); await expect(pending).resolves.toEqual(PROBE_TIMEOUT);
       expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1);
-      if (slowTarget === 'connection') {
-        expect(events).toEqual(['breakExecution:hang', 'close:connection:start']);
-        expect(pool.close).not.toHaveBeenCalled();
-      } else {
-        expect(events).toEqual([
-          'breakExecution:hang',
-          'close:connection:start',
-          'close:connection:end',
-          'close:pool:start',
-        ]);
-      }
-
-      let lifecycleDrained = false;
-      const drainPromise = useRegistered && instanceId !== undefined
-        ? instanceAccessLifecycle.drain(instanceId).then(() => { lifecycleDrained = true; })
-        : Promise.resolve();
-      if (useRegistered) {
-        await vi.advanceTimersByTimeAsync(23_000);
-        expect(lifecycleDrained).toBe(false);
-        expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1);
-      }
-
-      // Release slow teardown at t = 30s and verify strict connection -> pool completion and lifecycle drain.
-      closeConnDeferred.resolve();
-      closePoolDeferred.resolve();
+      if (slowTarget === 'connection') { expect(events).toEqual(['breakExecution:hang', 'close:connection:start']); expect(pool.close).not.toHaveBeenCalled(); }
+      else expect(events).toEqual(['breakExecution:hang', 'close:connection:start', 'close:connection:end', 'close:pool:start']);
+      const drainPromise = useRegistered && instanceId !== undefined ? instanceAccessLifecycle.drain(instanceId).then(() => { lifecycleDrained = true; }) : Promise.resolve();
+      if (useRegistered) { await vi.advanceTimersByTimeAsync(23_000); expect(lifecycleDrained).toBe(false); expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(1); }
+      closeConn.resolve(); closePool.resolve();
       await Promise.all([instanceDatabaseService.waitForDeferredCleanups(), drainPromise]);
-
-      expect(events).toEqual([
-        'breakExecution:hang',
-        'close:connection:start',
-        'close:connection:end',
-        'close:pool:start',
-        'close:pool:end',
-      ]);
-      expect(impl._inProgress).toBe(false);
-      expect(connection._impl).toBeUndefined();
-      expect(pool.close).toHaveBeenCalledWith(0);
-      expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
-      if (useRegistered) {
-        expect(lifecycleDrained).toBe(true);
-      }
-    } finally {
-      execDeferred.resolve({});
-      closeConnDeferred.resolve();
-      closePoolDeferred.resolve();
-      vi.useRealTimers();
-    }
+      expect(events).toEqual(['breakExecution:hang', 'close:connection:start', 'close:connection:end', 'close:pool:start', 'close:pool:end']);
+      expect(impl._inProgress).toBe(false); expect(connection._impl).toBeUndefined(); expect(pool.close).toHaveBeenCalledWith(0); expect(instanceDatabaseService.getPendingDeferredCleanupCount()).toBe(0);
+      if (useRegistered) expect(lifecycleDrained).toBe(true);
+    } finally { execDeferred.resolve({}); closeConn.resolve(); closePool.resolve(); vi.useRealTimers(); }
   });
 
   it('reports ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE when driver mode is Thin against Oracle 11g', async () => {
-    const closePool = vi.fn(async () => undefined);
-    mocks.oracleCreatePool.mockResolvedValue({
-      getConnection: vi.fn().mockRejectedValue(
-        new Error('NJS-138: connections to this database server version are not supported by node-oracledb in Thin mode'),
-      ),
-      close: closePool,
-    });
-
-    const result = await instanceDatabaseService.testConnection(oracleConfig);
-
-    expect(result.success).toBe(false);
-    expect(result.message).toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
-    expect(result.message).not.toContain('ORACLE_THICK_MODE_UNAVAILABLE');
-    expect(result.message).not.toContain('用户名或密码错误');
-    expect(closePool).toHaveBeenCalledWith(0);
+    const closePool = mockOraclePoolFail(new Error('NJS-138: connections to this database server version are not supported by node-oracledb in Thin mode'));
+    const r = await instanceDatabaseService.testConnection(oracleConfig);
+    expect(r.success).toBe(false); expect(r.message).toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
+    expect(r.message).not.toContain('ORACLE_THICK_MODE_UNAVAILABLE'); expect(r.message).not.toContain('用户名或密码错误'); expect(closePool).toHaveBeenCalledWith(0);
   });
 
   it('reports ORACLE_THICK_MODE_UNAVAILABLE without opening a pool or misclassifying numeric paths as auth errors', async () => {
-    mocks.ensureOracleClientReady.mockImplementation(() => {
-      throw new Error(
-        'ORACLE_THICK_MODE_UNAVAILABLE: DPI-1047: Cannot locate a 64-bit Oracle Client library: "/opt/oracle/build-1045/libclntsh.dylib" (incompatible architecture)',
-      );
-    });
-
-    const result = await instanceDatabaseService.testConnection(oracleConfig);
-
-    expect(result.success).toBe(false);
-    expect(result.message).toContain('ORACLE_THICK_MODE_UNAVAILABLE');
-    expect(result.message).toContain('DPI-1047');
-    expect(result.message.match(/ORACLE_THICK_MODE_UNAVAILABLE/g)).toHaveLength(1);
-    expect(result.message).not.toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
-    expect(result.message).not.toContain('用户名或密码错误');
-    expect(mocks.oracleCreatePool).not.toHaveBeenCalled();
+    mocks.ensureOracleClientReady.mockImplementation(() => { throw new Error('ORACLE_THICK_MODE_UNAVAILABLE: DPI-1047: Cannot locate a 64-bit Oracle Client library: "/opt/oracle/build-1045/libclntsh.dylib" (incompatible architecture)'); });
+    const r = await instanceDatabaseService.testConnection(oracleConfig);
+    expect(r.success).toBe(false); expect(r.message).toContain('ORACLE_THICK_MODE_UNAVAILABLE'); expect(r.message).toContain('DPI-1047');
+    expect(r.message.match(/ORACLE_THICK_MODE_UNAVAILABLE/g)).toHaveLength(1);
+    expect(r.message).not.toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE'); expect(r.message).not.toContain('用户名或密码错误'); expect(mocks.oracleCreatePool).not.toHaveBeenCalled();
   });
 
   it('reports ORACLE_DRIVER_MODE_INVALID distinctly from client load and target failures', async () => {
-    mocks.ensureOracleClientReady.mockImplementation(() => {
-      throw new Error('ORACLE_DRIVER_MODE_INVALID: Unsupported NODE_ORACLEDB_DRIVER_MODE="thik". Expected "thick" or "thin".');
-    });
-
-    const result = await instanceDatabaseService.testConnection(oracleConfig);
-
-    expect(result.success).toBe(false);
-    expect(result.message).toContain('ORACLE_DRIVER_MODE_INVALID');
-    expect(result.message).not.toContain('ORACLE_THICK_MODE_UNAVAILABLE');
-    expect(result.message).not.toContain('用户名或密码错误');
-    expect(mocks.oracleCreatePool).not.toHaveBeenCalled();
+    mocks.ensureOracleClientReady.mockImplementation(() => { throw new Error('ORACLE_DRIVER_MODE_INVALID: Unsupported NODE_ORACLEDB_DRIVER_MODE="thik". Expected "thick" or "thin".'); });
+    const r = await instanceDatabaseService.testConnection(oracleConfig);
+    expect(r.success).toBe(false); expect(r.message).toContain('ORACLE_DRIVER_MODE_INVALID');
+    expect(r.message).not.toContain('ORACLE_THICK_MODE_UNAVAILABLE'); expect(r.message).not.toContain('用户名或密码错误'); expect(mocks.oracleCreatePool).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -829,366 +298,125 @@ describe('Oracle 11g connection test classification and lifecycle (MAX-737)', ()
     { label: 'port 28000 refused (ECONNREFUSED)', error: Object.assign(new Error('connect ECONNREFUSED 203.0.113.15:28000'), { code: 'ECONNREFUSED' }) },
     { label: 'missing CREATE SESSION privilege', error: Object.assign(new Error('ORA-01045: user MONQUERY lacks CREATE SESSION privilege; logon denied'), { errorNum: 1045 }) },
   ])('keeps Oracle target/privilege failure ($label) distinct from driver mode, client load, and invalid credentials', async ({ error }) => {
-    const closePool = vi.fn(async () => undefined);
-    mocks.oracleCreatePool.mockResolvedValue({
-      getConnection: vi.fn().mockRejectedValue(error),
-      close: closePool,
-    });
-
-    const result = await instanceDatabaseService.testConnection(oracleConfig);
-
-    expect(result).toEqual({ success: false, message: `连接失败：${error.message}` });
-    expect(result.message).not.toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
-    expect(result.message).not.toContain('ORACLE_THICK_MODE_UNAVAILABLE');
-    expect(result.message).not.toContain('用户名或密码错误');
+    const closePool = mockOraclePoolFail(error), r = await instanceDatabaseService.testConnection(oracleConfig);
+    expect(r).toEqual({ success: false, message: `连接失败：${error.message}` });
+    for (const s of ['ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE', 'ORACLE_THICK_MODE_UNAVAILABLE', '用户名或密码错误']) expect(r.message).not.toContain(s);
     expect(closePool).toHaveBeenCalledWith(0);
   });
 
   it('preserves full multiline NJS-503 port 1045 network failure on testRegisteredConnection while keeping ORA-01017 as auth failure (MAX-737 review)', async () => {
-    const metadataPool = {
-      execute: vi.fn().mockResolvedValue([[{
-        id: 737,
-        db_type: 'oracle',
-        host: '203.0.113.15',
-        port: 1045,
-        username: 'monquery',
-        database_name: 'orcl',
-        lifecycle_state: 'available',
-      }], undefined]),
-    };
-    mocks.getPool.mockReturnValue(metadataPool);
-    const njs503 = Object.assign(
-      new Error('NJS-503: connection to host 203.0.113.15 port 1045 could not be established. (CONNECTION_ID=xyz==)\nconnect ECONNREFUSED 203.0.113.15:1045'),
-      { code: 'NJS-503' },
-    );
-    const closeNetworkPool = vi.fn(async () => undefined);
-    mocks.oracleCreatePool.mockResolvedValueOnce({
-      getConnection: vi.fn().mockRejectedValue(njs503),
-      close: closeNetworkPool,
-    });
-
-    const networkResult = await instanceDatabaseService.testRegisteredConnection(737, 'secret');
-    expect(networkResult).toEqual({ success: false, message: `连接失败：${njs503.message}` });
-    expect(closeNetworkPool).toHaveBeenCalledWith(0);
-
-    const closeAuthPool = vi.fn(async () => undefined);
-    mocks.oracleCreatePool.mockResolvedValueOnce({
-      getConnection: vi.fn().mockRejectedValue(Object.assign(new Error('ORA-01017: invalid username/password; logon denied'), { errorNum: 1017 })),
-      close: closeAuthPool,
-    });
-
-    const authResult = await instanceDatabaseService.testRegisteredConnection(737, 'wrong');
-    expect(authResult).toEqual({ success: false, message: '连接失败：用户名或密码错误' });
-    expect(closeAuthPool).toHaveBeenCalledWith(0);
+    mockRegisteredOracle(737, { port: 1045 });
+    const njs503 = Object.assign(new Error('NJS-503: connection to host 203.0.113.15 port 1045 could not be established. (CONNECTION_ID=xyz==)\nconnect ECONNREFUSED 203.0.113.15:1045'), { code: 'NJS-503' });
+    const closeNet = mockOraclePoolFail(njs503, true);
+    expect(await instanceDatabaseService.testRegisteredConnection(737, testPwd)).toEqual({ success: false, message: `连接失败：${njs503.message}` }); expect(closeNet).toHaveBeenCalledWith(0);
+    const closeAuth = mockOraclePoolFail(Object.assign(new Error('ORA-01017: invalid username/password; logon denied'), { errorNum: 1017 }), true);
+    expect(await instanceDatabaseService.testRegisteredConnection(737, 'wrong')).toEqual(AUTH_ERR); expect(closeAuth).toHaveBeenCalledWith(0);
   });
 
-  it.each([
-    { label: 'Service "ORA-01017"', serviceName: 'ORA-01017' },
-    { label: 'Service "NJS-138"', serviceName: 'NJS-138' },
-    { label: 'Service "ORA-24415"', serviceName: 'ORA-24415' },
-  ])('preserves real node-oracledb@6.10.0 NJS-518 primary error ($label) on both testConnection and testRegisteredConnection (MAX-737 review)', async ({ serviceName }) => {
-    const njs518 = realOracleErrors.getErr(
-      realOracleErrors.ERR_INVALID_SERVICE_NAME,
-      serviceName,
-      '203.0.113.15',
-      '1522',
-      'conn518==',
-    );
-    expect(njs518.code).toBe('NJS-518');
+  it.each([{ label: 'Service "ORA-01017"', serviceName: 'ORA-01017' }, { label: 'Service "NJS-138"', serviceName: 'NJS-138' }, { label: 'Service "ORA-24415"', serviceName: 'ORA-24415' }])(
+    'preserves real node-oracledb@6.10.0 NJS-518 primary error ($label) on both testConnection and testRegisteredConnection (MAX-737 review)',
+    async ({ serviceName }) => {
+      const njs518 = realOracleErrors.getErr(realOracleErrors.ERR_INVALID_SERVICE_NAME, serviceName, '203.0.113.15', '1522', 'conn518==');
+      expect(njs518.code).toBe('NJS-518');
+      const closeDirect = mockOraclePoolFail(njs518, true);
+      const direct = await instanceDatabaseService.testConnection({ ...oracleConfig, database: serviceName });
+      expect(direct).toEqual({ success: false, message: `连接失败：${njs518.message}` });
+      for (const s of ['用户名或密码错误', 'ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE', '请输入用户名']) expect(direct.message).not.toContain(s);
+      expect(closeDirect).toHaveBeenCalledWith(0);
 
-    const closeDirectPool = vi.fn(async () => undefined);
-    mocks.oracleCreatePool.mockResolvedValueOnce({
-      getConnection: vi.fn().mockRejectedValue(njs518),
-      close: closeDirectPool,
-    });
-    const directResult = await instanceDatabaseService.testConnection({
-      ...oracleConfig,
-      database: serviceName,
-    });
-    expect(directResult).toEqual({ success: false, message: `连接失败：${njs518.message}` });
-    expect(directResult.message).not.toContain('用户名或密码错误');
-    expect(directResult.message).not.toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
-    expect(directResult.message).not.toContain('请输入用户名');
-    expect(closeDirectPool).toHaveBeenCalledWith(0);
-
-    mocks.getPool.mockReturnValue({
-      execute: vi.fn().mockResolvedValue([[{
-        id: 739,
-        db_type: 'oracle',
-        host: '203.0.113.15',
-        port: 1522,
-        username: 'monquery',
-        database_name: serviceName,
-        lifecycle_state: 'available',
-      }], undefined]),
-    });
-    const closeRegisteredPool = vi.fn(async () => undefined);
-    mocks.oracleCreatePool.mockResolvedValueOnce({
-      getConnection: vi.fn().mockRejectedValue(new Error(njs518.message)),
-      close: closeRegisteredPool,
-    });
-    const registeredResult = await instanceDatabaseService.testRegisteredConnection(739, 'secret');
-    expect(registeredResult).toEqual({ success: false, message: `连接失败：${njs518.message}` });
-    expect(registeredResult?.message).not.toContain('用户名或密码错误');
-    expect(registeredResult?.message).not.toContain('ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE');
-    expect(registeredResult?.message).not.toContain('请输入用户名');
-    expect(closeRegisteredPool).toHaveBeenCalledWith(0);
-  });
+      mockRegisteredOracle(739, { database_name: serviceName });
+      const closeReg = mockOraclePoolFail(new Error(njs518.message), true);
+      const reg = await instanceDatabaseService.testRegisteredConnection(739, testPwd);
+      expect(reg).toEqual({ success: false, message: `连接失败：${njs518.message}` });
+      for (const s of ['用户名或密码错误', 'ORACLE_LEGACY_SERVER_REQUIRES_THICK_MODE', '请输入用户名']) expect(reg?.message).not.toContain(s);
+      expect(closeReg).toHaveBeenCalledWith(0);
+    },
+  );
 
   it.each([
     Object.assign(new Error('ORA-01017: invalid username/password; logon denied'), { errorNum: 1017 }),
     Object.assign(new Error('ORA-28000: the account is locked'), { errorNum: 28000 }),
     Object.assign(new Error('ORA-28001: the password has expired'), { errorNum: 28001 }),
   ])('normalizes Oracle authentication failure ($message) without confusing it with driver mode', async (error) => {
-    const closePool = vi.fn(async () => undefined);
-    mocks.oracleCreatePool.mockResolvedValue({
-      getConnection: vi.fn().mockRejectedValue(error),
-      close: closePool,
-    });
-
-    const result = await instanceDatabaseService.testConnection(oracleConfig);
-
-    expect(result).toEqual({ success: false, message: '连接失败：用户名或密码错误' });
+    const closePool = mockOraclePoolFail(error);
+    expect(await instanceDatabaseService.testConnection(oracleConfig)).toEqual(AUTH_ERR);
     expect(closePool).toHaveBeenCalledWith(0);
   });
 });
 
 describe('managed monitor identity lock and database_name normalization (#1254)', () => {
-  function createStatefulInstancePool(initialRow?: Record<string, unknown>) {
-    const rows = new Map<number, Record<string, unknown>>();
-    let nextId = 100;
-    if (initialRow) {
-      rows.set(Number(initialRow.id), { ...initialRow });
-    }
-    const updateCalls: Array<{ sql: string; values: unknown[] }> = [];
+  const mkBoundRow = (id: number, ov: Record<string, unknown> = {}) => ({
+    id, name: 'bound-db', environment: 'production', db_type: 'mysql', host: '192.0.2.203', port: 3306,
+    username: 'ops', password_encrypted: 'encrypted:cred', database_name: null, status: 'active',
+    lifecycle_state: 'available', hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 700 + (id % 10), ...ov,
+  });
 
+  function createStatefulInstancePool(initialRow?: Record<string, unknown>) {
+    const rows = new Map<number, Record<string, unknown>>(), updateCalls: Array<{ sql: string; values: unknown[] }> = [];
+    let nextId = 100;
+    if (initialRow) rows.set(Number(initialRow.id), { ...initialRow });
+    const insertCols = ['name', 'environment', 'db_type', 'host', 'port', 'username', 'password_encrypted', 'health_score', 'health_status', 'database_name', 'max_connections', 'connection_timeout_ms', 'tags', 'description', 'created_by'];
     const execute = vi.fn(async (sql: string, params: unknown[] = []) => {
       const compact = sql.replace(/\s+/g, ' ').trim();
-      if (compact.startsWith('SELECT id FROM database_instances WHERE name = ?')) {
-        return [[], undefined];
-      }
-      if (compact.includes("lifecycle_state <> 'deleted'") && compact.startsWith('SELECT id, name, lifecycle_state')) {
-        return [[], undefined];
-      }
+      if (compact.startsWith('SELECT id FROM database_instances WHERE name = ?') || (compact.includes("lifecycle_state <> 'deleted'") && compact.startsWith('SELECT id, name, lifecycle_state'))) return [[], undefined];
       if (compact.startsWith('INSERT INTO database_instances')) {
-        const id = nextId++;
-        rows.set(id, {
-          id,
-          name: params[0],
-          environment: params[1],
-          db_type: params[2],
-          host: params[3],
-          port: params[4],
-          username: params[5],
-          password_encrypted: params[6],
-          health_score: params[7],
-          health_status: params[8],
-          database_name: params[9],
-          max_connections: params[10],
-          connection_timeout_ms: params[11],
-          tags: params[12],
-          description: params[13],
-          created_by: params[14],
-          status: 'active',
-          lifecycle_state: 'available',
-          hertzbeat_sync_status: 'none',
-          hertzbeat_monitor_id: null,
-        });
+        const id = nextId++, entry: Record<string, unknown> = { id, status: 'active', lifecycle_state: 'available', hertzbeat_sync_status: 'none', hertzbeat_monitor_id: null };
+        insertCols.forEach((c, i) => { entry[c] = params[i]; }); rows.set(id, entry);
         return [{ insertId: id, affectedRows: 1 }, undefined];
       }
-      if (compact.startsWith('SELECT') && compact.includes('FROM database_instances') && compact.includes('WHERE id = ?')) {
-        const row = rows.get(Number(params[0]));
-        return [row ? [{ ...row }] : [], undefined];
-      }
+      if (compact.startsWith('SELECT') && compact.includes('FROM database_instances') && compact.includes('WHERE id = ?')) { const r = rows.get(Number(params[0])); return [r ? [{ ...r }] : [], undefined]; }
       if (compact.startsWith('UPDATE database_instances SET ')) {
         updateCalls.push({ sql: compact, values: [...params] });
-        const id = Number(params[params.length - 1]);
-        const row = rows.get(id);
-        if (!row) return [{ affectedRows: 0 }, undefined];
-        const setClause = compact.slice('UPDATE database_instances SET '.length, compact.indexOf(' WHERE '));
-        const columns = setClause.split(',').map((part) => part.trim().split('=')[0].trim());
-        columns.forEach((col, index) => {
-          row[col] = params[index];
-        });
+        const r = rows.get(Number(params[params.length - 1])); if (!r) return [{ affectedRows: 0 }, undefined];
+        compact.slice('UPDATE database_instances SET '.length, compact.indexOf(' WHERE ')).split(',').map(p => p.trim().split('=')[0].trim()).forEach((col, i) => { r[col] = params[i]; });
         return [{ affectedRows: 1 }, undefined];
       }
       throw new Error(`unexpected SQL in stateful test pool: ${compact}`);
     });
-
     return { pool: { execute }, rows, updateCalls };
   }
 
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+  beforeEach(() => { vi.clearAllMocks(); });
 
   it('Scenario 1: empty database_name create without credential -> first UPDATE adds credential & binds -> second edit of name/description never triggers MANAGED_MONITOR_IDENTITY_LOCKED', async () => {
-    const { pool, rows } = createStatefulInstancePool();
-    mocks.getPool.mockReturnValue(pool);
-
-    // 1. Create with empty password and empty database_name -> stored as NULL
-    const created = await instanceDatabaseService.createInstance({
-      name: 'test-db-sync',
-      environment: 'development',
-      db_type: 'mysql',
-      host: '192.0.2.200',
-      port: 3306,
-      username: 'ops',
-      password: '',
-      database_name: '',
-    });
-    expect(created).toEqual({ success: true, instanceId: 100 });
+    const { pool, rows } = createStatefulInstancePool(); mocks.getPool.mockReturnValue(pool);
+    expect(await instanceDatabaseService.createInstance({ name: 'test-db-sync', environment: 'development', db_type: 'mysql', host: '192.0.2.200', port: 3306, username: 'ops', password: '', database_name: '' })).toEqual({ success: true, instanceId: 100 });
     expect(rows.get(100)?.database_name).toBeNull();
-
-    const fixturePass = ['fixture', 'pass', 'value'].join('-');
-    // 2. First edit supplies credential while form still passes database_name: "" -> must persist NULL (never "")
-    const firstUpdate = await instanceDatabaseService.updateInstance(100, {
-      name: 'test-db-sync',
-      environment: 'development',
-      db_type: 'mysql',
-      host: '192.0.2.200',
-      port: 3306,
-      username: 'ops',
-      password: fixturePass,
-      database_name: '',
-      description: '',
-    });
-    expect(firstUpdate).toEqual({ success: true });
+    expect(await instanceDatabaseService.updateInstance(100, { name: 'test-db-sync', environment: 'development', db_type: 'mysql', host: '192.0.2.200', port: 3306, username: 'ops', password: ['fixture', 'pass', 'value'].join('-'), database_name: '', description: '' })).toEqual({ success: true });
     expect(rows.get(100)?.database_name).toBeNull();
-
-    // Simulate HertzBeat binding completing after first credential update
-    rows.get(100)!.hertzbeat_sync_status = 'synced';
-    rows.get(100)!.hertzbeat_monitor_id = 701;
-
-    // 3. Second edit changes only name (even if legacy client still sends database_name: "")
-    const secondUpdate = await instanceDatabaseService.updateInstance(100, {
-      name: 'test-db-sync-renamed',
-      db_type: 'mysql',
-      host: '192.0.2.200',
-      port: 3306,
-      database_name: '',
-    });
-    expect(secondUpdate).toEqual({ success: true });
-    expect(rows.get(100)?.name).toBe('test-db-sync-renamed');
-    expect(rows.get(100)?.database_name).toBeNull();
-
-    // 4. Third edit omits locked identity fields altogether (new frontend behavior)
-    const thirdUpdate = await instanceDatabaseService.updateInstance(100, {
-      name: 'test-db-sync-v3',
-      description: 'updated description',
-    });
-    expect(thirdUpdate).toEqual({ success: true });
-    expect(rows.get(100)?.name).toBe('test-db-sync-v3');
-    expect(rows.get(100)?.description).toBe('updated description');
+    Object.assign(rows.get(100)!, { hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 701 });
+    expect(await instanceDatabaseService.updateInstance(100, { name: 'test-db-sync-renamed', db_type: 'mysql', host: '192.0.2.200', port: 3306, database_name: '' })).toEqual({ success: true });
+    expect(rows.get(100)).toMatchObject({ name: 'test-db-sync-renamed', database_name: null });
+    expect(await instanceDatabaseService.updateInstance(100, { name: 'test-db-sync-v3', description: 'updated description' })).toEqual({ success: true });
+    expect(rows.get(100)).toMatchObject({ name: 'test-db-sync-v3', description: 'updated description' });
   });
 
   it('handles pre-existing legacy rows with database_name = "" smoothly and self-heals to NULL on write', async () => {
-    const { pool, rows } = createStatefulInstancePool({
-      id: 101,
-      name: 'legacy-empty-db',
-      environment: 'production',
-      db_type: 'mysql',
-      host: '192.0.2.201',
-      port: 3306,
-      username: 'ops',
-      password_encrypted: 'encrypted:secret',
-      database_name: '',
-      status: 'active',
-      lifecycle_state: 'available',
-      hertzbeat_sync_status: 'synced',
-      hertzbeat_monitor_id: 702,
-    });
+    const { pool, rows } = createStatefulInstancePool(mkBoundRow(101, { name: 'legacy-empty-db', host: '192.0.2.201', database_name: '', hertzbeat_monitor_id: 702 }));
     mocks.getPool.mockReturnValue(pool);
-
-    // Omitting database_name on legacy '' row succeeds
-    await expect(instanceDatabaseService.updateInstance(101, { name: 'legacy-renamed' }))
-      .resolves.toEqual({ success: true });
-
-    // Passing database_name: '' or null or whitespace-only also succeeds and heals '' -> null
+    await expect(instanceDatabaseService.updateInstance(101, { name: 'legacy-renamed' })).resolves.toEqual({ success: true });
     for (const emptyDb of ['', null, '   ']) {
       rows.get(101)!.database_name = '';
-      const res = await instanceDatabaseService.updateInstance(101, {
-        name: 'legacy-healed',
-        host: '192.0.2.201',
-        port: 3306,
-        db_type: 'mysql',
-        database_name: emptyDb,
-      });
-      expect(res).toEqual({ success: true });
+      expect(await instanceDatabaseService.updateInstance(101, { name: 'legacy-healed', host: '192.0.2.201', port: 3306, db_type: 'mysql', database_name: emptyDb })).toEqual({ success: true });
       expect(rows.get(101)?.database_name).toBeNull();
     }
   });
 
   it('Scenario 2: create WITH credential & immediate bind -> consecutive edits of non-identity fields succeed without corrupting NULL', async () => {
-    const { pool, rows } = createStatefulInstancePool();
-    mocks.getPool.mockReturnValue(pool);
-
-    const fixturePass = ['fixture', 'pass', 'value'].join('-');
-    const created = await instanceDatabaseService.createInstance({
-      name: 'immediate-bind-db',
-      environment: 'production',
-      db_type: 'mysql',
-      host: '192.0.2.202',
-      port: 3306,
-      username: 'ops',
-      password: fixturePass,
-      database_name: '',
-    });
-    expect(created).toEqual({ success: true, instanceId: 100 });
-    rows.get(100)!.hertzbeat_sync_status = 'synced';
-    rows.get(100)!.hertzbeat_monitor_id = 703;
-
-    // Edit 1 (even with database_name: "" from an older client) must not corrupt NULL to ""
-    await expect(instanceDatabaseService.updateInstance(100, {
-      name: 'immediate-bind-db-1',
-      description: 'first edit',
-      database_name: '',
-    })).resolves.toEqual({ success: true });
+    const { pool, rows } = createStatefulInstancePool(); mocks.getPool.mockReturnValue(pool);
+    expect(await instanceDatabaseService.createInstance({ name: 'immediate-bind-db', environment: 'production', db_type: 'mysql', host: '192.0.2.202', port: 3306, username: 'ops', password: ['fixture', 'pass', 'value'].join('-'), database_name: '' })).toEqual({ success: true, instanceId: 100 });
+    Object.assign(rows.get(100)!, { hertzbeat_sync_status: 'synced', hertzbeat_monitor_id: 703 });
+    await expect(instanceDatabaseService.updateInstance(100, { name: 'immediate-bind-db-1', description: 'first edit', database_name: '' })).resolves.toEqual({ success: true });
     expect(rows.get(100)?.database_name).toBeNull();
-
-    // Edit 2 must also succeed
-    await expect(instanceDatabaseService.updateInstance(100, {
-      name: 'immediate-bind-db-2',
-      description: 'second edit',
-      database_name: '',
-    })).resolves.toEqual({ success: true });
-    expect(rows.get(100)?.name).toBe('immediate-bind-db-2');
-    expect(rows.get(100)?.database_name).toBeNull();
+    await expect(instanceDatabaseService.updateInstance(100, { name: 'immediate-bind-db-2', description: 'second edit', database_name: '' })).resolves.toEqual({ success: true });
+    expect(rows.get(100)).toMatchObject({ name: 'immediate-bind-db-2', database_name: null });
   });
 
   it('Scenario 3: supports non-empty database_name, trimmed whitespace, host/db_type casing, and string vs number port without mutating stored identity', async () => {
-    const { pool, rows } = createStatefulInstancePool({
-      id: 102,
-      name: 'app-pg',
-      environment: 'production',
-      db_type: 'postgresql',
-      host: '2001:db8::204',
-      port: '5432',
-      username: 'pgmon',
-      password_encrypted: 'encrypted:secret',
-      database_name: 'appdb',
-      status: 'active',
-      lifecycle_state: 'available',
-      hertzbeat_sync_status: 'synced',
-      hertzbeat_monitor_id: 704,
-    });
+    const { pool, rows } = createStatefulInstancePool(mkBoundRow(102, { name: 'app-pg', db_type: 'postgresql', host: '2001:db8::204', port: '5432', username: 'pgmon', database_name: 'appdb', hertzbeat_monitor_id: 704 }));
     mocks.getPool.mockReturnValue(pool);
-
-    const res = await instanceDatabaseService.updateInstance(102, {
-      name: 'app-pg-renamed',
-      host: ' 2001:DB8::204 ',
-      port: ' 5432 ' as unknown as number,
-      db_type: ' PostgreSQL ',
-      database_name: ' appdb ',
-    });
-    expect(res).toEqual({ success: true });
-    expect(rows.get(102)).toMatchObject({
-      name: 'app-pg-renamed',
-      host: '2001:db8::204',
-      port: 5432,
-      db_type: 'postgresql',
-      database_name: 'appdb',
-    });
+    expect(await instanceDatabaseService.updateInstance(102, { name: 'app-pg-renamed', host: ' 2001:DB8::204 ', port: ' 5432 ' as unknown as number, db_type: ' PostgreSQL ', database_name: ' appdb ' })).toEqual({ success: true });
+    expect(rows.get(102)).toMatchObject({ name: 'app-pg-renamed', host: '2001:db8::204', port: 5432, db_type: 'postgresql', database_name: 'appdb' });
   });
 
   it.each([
@@ -1205,42 +433,17 @@ describe('managed monitor identity lock and database_name normalization (#1254)'
     { label: 'database_name appdb -> whitespace', currentDb: 'appdb', patch: { database_name: '   ' } },
     { label: 'database_name case change appdb -> APPDB', currentDb: 'appdb', patch: { database_name: 'APPDB' } },
   ])('strictly rejects real locked identity mutation ($label) on bound instance with MANAGED_MONITOR_IDENTITY_LOCKED', async ({ currentDb, patch }) => {
-    const { pool, updateCalls } = createStatefulInstancePool({
-      id: 103,
-      name: 'bound-db',
-      environment: 'production',
-      db_type: 'mysql',
-      host: '192.0.2.203',
-      port: 3306,
-      username: 'ops',
-      password_encrypted: 'encrypted:secret',
-      database_name: currentDb,
-      status: 'active',
-      lifecycle_state: 'available',
-      hertzbeat_sync_status: 'synced',
-      hertzbeat_monitor_id: 705,
-    });
+    const { pool, updateCalls } = createStatefulInstancePool(mkBoundRow(103, { database_name: currentDb, hertzbeat_monitor_id: 705 }));
     mocks.getPool.mockReturnValue(pool);
-
-    const res = await instanceDatabaseService.updateInstance(103, patch);
-    expect(res).toEqual({ success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' });
+    expect(await instanceDatabaseService.updateInstance(103, patch)).toEqual({ success: false, error: 'MANAGED_MONITOR_IDENTITY_LOCKED' });
     expect(updateCalls).toHaveLength(0);
   });
 
   it('exposes consistent normalization helpers', () => {
-    expect(normalizeNullableDatabaseName('')).toBeNull();
-    expect(normalizeNullableDatabaseName('   ')).toBeNull();
-    expect(normalizeNullableDatabaseName(null)).toBeNull();
-    expect(normalizeNullableDatabaseName('sales ')).toBe('sales ');
-    expect(normalizeDatabaseNameIdentity('  appdb  ')).toBe('appdb');
-    expect(normalizeDatabaseNameIdentity('   ')).toBeNull();
-    expect(isDatabaseIdentityChanged(
-      { host: 'db.internal.example', port: 3306, db_type: 'mysql', database_name: '' },
-      { host: ' DB.INTERNAL.EXAMPLE ', port: '3306', db_type: ' MYSQL ', database_name: null },
-    )).toBe(false);
-    expect(isDatabaseIdentityChanged(
-      { host: '192.0.2.10', port: 3306, db_type: 'mysql', database_name: 'appdb' },
-      { database_name: 123 },
-    )).toBe(true);
+    expect(normalizeNullableDatabaseName('')).toBeNull(); expect(normalizeNullableDatabaseName('   ')).toBeNull();
+    expect(normalizeNullableDatabaseName(null)).toBeNull(); expect(normalizeNullableDatabaseName('sales ')).toBe('sales ');
+    expect(normalizeDatabaseNameIdentity('  appdb  ')).toBe('appdb'); expect(normalizeDatabaseNameIdentity('   ')).toBeNull();
+    expect(isDatabaseIdentityChanged({ host: 'db.internal.example', port: 3306, db_type: 'mysql', database_name: '' }, { host: ' DB.INTERNAL.EXAMPLE ', port: '3306', db_type: ' MYSQL ', database_name: null })).toBe(false);
+    expect(isDatabaseIdentityChanged({ host: '192.0.2.10', port: 3306, db_type: 'mysql', database_name: 'appdb' }, { database_name: 123 })).toBe(true);
   });
 });

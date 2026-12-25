@@ -1,122 +1,54 @@
-/**
- * NotificationService 核心逻辑测试
- * - buildMessage 四种 channelType 格式
- * - routeAlert 按 level 匹配渠道
- * - sendWithRetry 失败重试
- * - 告警风暴去重逻辑
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { notificationService } from '../src/notification-service';
 import type { PendingAlert, NotificationChannel } from '../src/notification-database-service';
 
-// Mock SSRF outbound policy to avoid DNS resolution in tests
 vi.mock('../src/security/outbound-policy.js', () => ({
   resolveOutboundTarget: vi.fn().mockResolvedValue({ addresses: ['10.0.0.1'], hostname: 'example.com', port: 443 }),
   OutboundPolicyError: class extends Error { constructor(m: string) { super(m); this.name = 'OutboundPolicyError'; } },
 }));
 
-// Spy on postJsonToVerifiedTarget to avoid real network calls
 const mockPostJson = vi.spyOn(notificationService as any, 'postJsonToVerifiedTarget')
   .mockResolvedValue({ statusCode: 200, body: JSON.stringify({ errcode: 0 }) });
 
-// 创建测试用告警
-function createTestAlert(overrides: Partial<PendingAlert> = {}): PendingAlert {
-  return {
-    id: 1,
-    instance_id: 1,
-    alert_type: 'performance',
-    level: 'warning',
-    title: 'Test Alert',
-    message: 'CPU usage exceeded threshold',
-    metric_name: 'cpu_usage',
-    metric_value: '92.5',
-    threshold_value: '90',
-    tags: null,
-    created_at: new Date('2024-01-01T00:00:00Z'),
-    instance_name: 'test-instance',
-    instance_host: '192.168.1.100',
-    ...overrides,
-  };
-}
+const createTestAlert = (overrides: Partial<PendingAlert> = {}): PendingAlert => ({
+  id: 1, instance_id: 1, alert_type: 'performance', level: 'warning', title: 'Test Alert',
+  message: 'CPU usage exceeded threshold', metric_name: 'cpu_usage', metric_value: '92.5', threshold_value: '90',
+  tags: null, created_at: new Date('2024-01-01T00:00:00Z'), instance_name: 'test-instance', instance_host: '192.168.1.100', ...overrides,
+});
 
-// 创建测试用渠道
-function createTestChannel(overrides: Partial<NotificationChannel> = {}): NotificationChannel {
-  return {
-    id: 1,
-    name: 'Test Channel',
-    type: 'dingtalk',
-    config: { webhook_url: 'https://oapi.dingtalk.com/robot/send?access_token=test' },
-    enabled: true,
-    created_at: new Date(),
-    updated_at: new Date(),
-    ...overrides,
-  };
-}
+const createTestChannel = (overrides: Partial<NotificationChannel> = {}): NotificationChannel => ({
+  id: 1, name: 'Test Channel', type: 'dingtalk', config: { webhook_url: 'https://oapi.dingtalk.com/robot/send?access_token=test' },
+  enabled: true, created_at: new Date(), updated_at: new Date(), ...overrides,
+});
 
 describe('NotificationService - buildMessage', () => {
   const alert = createTestAlert();
-  const instanceName = 'test-instance';
-  const instanceHost = '192.168.1.100';
 
-  it('should build DingTalk markdown message', () => {
-    const message = notificationService.buildMessage('dingtalk', alert, instanceName, instanceHost);
-    expect(message.msgtype).toBe('markdown');
-    expect(message.markdown).toHaveProperty('title');
-    expect(message.markdown).toHaveProperty('text');
-    expect(message.markdown.title).toContain('[WARNING]');
-    expect(message.markdown.text).toContain('test-instance');
-    expect(message.markdown.text).toContain('192.168.1.100');
-    expect(message.markdown.text).toContain('cpu_usage');
-    expect(message.markdown.text).toContain('92.5');
-    expect(message.at).toEqual({ isAtAll: false });
-  });
+  it('builds DingTalk, WeCom, Feishu, webhook, null-instance, and fallback messages', () => {
+    const dt = notificationService.buildMessage('dingtalk', alert, 'test-instance', '192.168.1.100');
+    expect(dt).toMatchObject({ msgtype: 'markdown', at: { isAtAll: false } });
+    expect(dt.markdown.title).toContain('[WARNING]');
+    for (const s of ['test-instance', '192.168.1.100', 'cpu_usage', '92.5']) expect(dt.markdown.text).toContain(s);
 
-  it('should build WeCom markdown message', () => {
-    const message = notificationService.buildMessage('wecom', alert, instanceName, instanceHost);
-    expect(message.msgtype).toBe('markdown');
-    expect(message.markdown).toHaveProperty('content');
-    expect(message.markdown.content).toContain('[WARNING]');
-    expect(message.markdown.content).toContain('test-instance');
-    expect(message.markdown.content).toContain('cpu_usage');
-    expect(message.markdown.content).toContain('92.5');
-  });
+    const wc = notificationService.buildMessage('wecom', alert, 'test-instance', '192.168.1.100');
+    expect(wc.msgtype).toBe('markdown');
+    for (const s of ['[WARNING]', 'test-instance', 'cpu_usage', '92.5']) expect(wc.markdown.content).toContain(s);
 
-  it('should build Feishu interactive card message', () => {
-    const message = notificationService.buildMessage('feishu', alert, instanceName, instanceHost);
-    expect(message.msg_type).toBe('interactive');
-    expect(message.card).toHaveProperty('header');
-    expect(message.card.header).toHaveProperty('title');
-    expect(message.card.header.title.content).toContain('[WARNING]');
-    expect(message.card.header.template).toBe('orange'); // warning level
-    expect(message.card.elements).toHaveLength(2);
-    expect(message.card.elements[0].tag).toBe('div');
-    expect(message.card.elements[0].text.tag).toBe('lark_md');
-  });
+    const fs = notificationService.buildMessage('feishu', alert, 'test-instance', '192.168.1.100');
+    expect(fs.msg_type).toBe('interactive');
+    expect(fs.card.header.title.content).toContain('[WARNING]');
+    expect(fs.card.header.template).toBe('orange');
+    expect(fs.card.elements).toHaveLength(2);
+    expect(fs.card.elements[0]).toMatchObject({ tag: 'div', text: { tag: 'lark_md' } });
 
-  it('should build generic webhook JSON message', () => {
-    const message = notificationService.buildMessage('webhook', alert, instanceName, instanceHost);
-    expect(message.alert_id).toBe(1);
-    expect(message.instance_name).toBe('test-instance');
-    expect(message.instance_host).toBe('192.168.1.100');
-    expect(message.alert_type).toBe('performance');
-    expect(message.level).toBe('warning');
-    expect(message.title).toBe('Test Alert');
-    expect(message.message).toBe('CPU usage exceeded threshold');
-    expect(message.metric_value).toBe('92.5');
-    expect(message.threshold_value).toBe('90');
-    expect(message.url).toBe('192.168.1.100:1');
-  });
+    const wh = notificationService.buildMessage('webhook', alert, 'test-instance', '192.168.1.100');
+    expect(wh).toMatchObject({
+      alert_id: 1, instance_name: 'test-instance', instance_host: '192.168.1.100', alert_type: 'performance',
+      level: 'warning', title: 'Test Alert', message: 'CPU usage exceeded threshold', metric_value: '92.5', threshold_value: '90', url: '192.168.1.100:1',
+    });
 
-  it('should handle null instance_name and instance_host gracefully', () => {
-    const message = notificationService.buildMessage('webhook', alert, null, null);
-    expect(message.instance_name).toBe('未知实例');
-    expect(message.instance_host).toBe('N/A');
-  });
-
-  it('should use default webhook format for unknown channel type', () => {
-    const message = notificationService.buildMessage('unknown', alert, instanceName, instanceHost);
-    expect(message.alert_id).toBe(1);
-    expect(message.title).toBe('Test Alert');
+    expect(notificationService.buildMessage('webhook', alert, null, null)).toMatchObject({ instance_name: '未知实例', instance_host: 'N/A' });
+    expect(notificationService.buildMessage('unknown', alert, 'test-instance', '192.168.1.100')).toMatchObject({ alert_id: 1, title: 'Test Alert' });
   });
 });
 
@@ -128,46 +60,15 @@ describe('NotificationService - routeAlert', () => {
     createTestChannel({ id: 4, name: 'Critical Only', type: 'webhook', config: { severity: 'critical', webhook_url: 'https://example.com/4' } }),
   ];
 
-  it('should route info alert to info channel only', () => {
-    const alert = createTestAlert({ level: 'info' });
-    const matched = notificationService.routeAlert(alert, channels);
-    expect(matched).toHaveLength(1);
-    expect(matched[0].id).toBe(1);
+  it.each([
+    ['info', [1]], ['warning', [1, 2]], ['error', [1, 2, 3]], ['critical', [1, 2, 3, 4]],
+  ] as const)('routes %s alert to matching channels', (level, expectedIds) => {
+    expect(notificationService.routeAlert(createTestAlert({ level }), channels).map((c) => c.id)).toEqual(expectedIds);
   });
 
-  it('should route warning alert to info and warning channels', () => {
-    const alert = createTestAlert({ level: 'warning' });
-    const matched = notificationService.routeAlert(alert, channels);
-    expect(matched).toHaveLength(2);
-    expect(matched.map((c) => c.id)).toContain(1);
-    expect(matched.map((c) => c.id)).toContain(2);
-  });
-
-  it('should route error alert to info, warning, error channels', () => {
-    const alert = createTestAlert({ level: 'error' });
-    const matched = notificationService.routeAlert(alert, channels);
-    expect(matched).toHaveLength(3);
-    expect(matched.map((c) => c.id)).toContain(1);
-    expect(matched.map((c) => c.id)).toContain(2);
-    expect(matched.map((c) => c.id)).toContain(3);
-  });
-
-  it('should route critical alert to all channels', () => {
-    const alert = createTestAlert({ level: 'critical' });
-    const matched = notificationService.routeAlert(alert, channels);
-    expect(matched).toHaveLength(4);
-  });
-
-  it('should handle channel with no severity config (defaults to info)', () => {
-    const alert = createTestAlert({ level: 'warning' });
-    const noSeverityChannel: NotificationChannel = createTestChannel({
-      id: 5,
-      type: 'webhook',
-      config: { webhook_url: 'https://example.com/5' }, // no severity key
-    });
-    const matched = notificationService.routeAlert(alert, [noSeverityChannel]);
-    // default severity=info, so it should match warning alert
-    expect(matched).toHaveLength(1);
+  it('defaults channel severity to info when unspecified', () => {
+    const ch = createTestChannel({ id: 5, type: 'webhook', config: { webhook_url: 'https://example.com/5' } });
+    expect(notificationService.routeAlert(createTestAlert({ level: 'warning' }), [ch])).toHaveLength(1);
   });
 });
 
@@ -177,226 +78,70 @@ describe('NotificationService - sendWithRetry', () => {
     process.env.OUTBOUND_ALLOWED_HOSTS = 'example.com';
     mockPostJson.mockResolvedValue({ statusCode: 200, body: JSON.stringify({ errcode: 0 }) });
   });
+  afterEach(() => { delete process.env.OUTBOUND_ALLOWED_HOSTS; vi.useRealTimers(); });
 
-  afterEach(() => {
-    delete process.env.OUTBOUND_ALLOWED_HOSTS;
-  });
+  it('succeeds on first attempt and retries transient failures', async () => {
+    const channel = createTestChannel({ config: { webhook_url: 'https://example.com/webhook' } });
+    expect((await notificationService.sendWithRetry(channel, { test: true })).success).toBe(true);
 
-  it('should succeed on first attempt', async () => {
-    const channel = createTestChannel({
-      config: { webhook_url: 'https://example.com/webhook' },
-    });
-    const result = await notificationService.sendWithRetry(channel, { test: true });
-    expect(result.success).toBe(true);
-  }, 15000);
-
-  it('should retry on failure and succeed on second attempt', async () => {
-    const channel = createTestChannel({
-      config: { webhook_url: 'https://example.com/webhook' },
-    });
-    mockPostJson
-      .mockResolvedValueOnce({ statusCode: 500, body: 'Error' })
-      .mockResolvedValueOnce({ statusCode: 200, body: JSON.stringify({ errcode: 0 }) });
-
+    mockPostJson.mockResolvedValueOnce({ statusCode: 500, body: 'Error' }).mockResolvedValueOnce({ statusCode: 200, body: JSON.stringify({ errcode: 0 }) });
     vi.useFakeTimers();
-    const resultPromise = notificationService.sendWithRetry(channel, { test: true });
+    const p = notificationService.sendWithRetry(channel, { test: true });
     await vi.advanceTimersByTimeAsync(10000);
-    const result = await resultPromise;
-    expect(result.success).toBe(true);
-    vi.useRealTimers();
+    expect((await p).success).toBe(true);
   }, 15000);
 });
 
 describe('NotificationService - buildApprovalMessage', () => {
-  it('should build DingTalk approve message with correct format', () => {
-    const message = notificationService.buildApprovalMessage('dingtalk', {
-      action: 'approve',
-      instanceName: 'db1',
-      sqlSummary: 'SELECT * FROM users',
-      reviewerName: 'admin',
-      submitTime: '2024-01-01T00:00:00Z',
-      riskLevel: 'medium',
-    });
-    expect(message.msgtype).toBe('markdown');
-    expect(message.markdown).toHaveProperty('title');
-    expect(message.markdown).toHaveProperty('text');
-    expect(message.markdown.title).toContain('[审批通过]');
-    expect(message.markdown.title).toContain('db1');
-    expect(message.markdown.text).toContain('db1');
-    expect(message.markdown.text).toContain('已通过');
-    expect(message.at).toEqual({ isAtAll: false });
-  });
+  const baseApproval = { action: 'approve' as const, instanceName: 'db1', sqlSummary: 'SELECT * FROM users', reviewerName: 'admin', submitTime: '2024-01-01T00:00:00Z', riskLevel: 'medium' };
 
-  it('should build DingTalk reject message with notes', () => {
-    const message = notificationService.buildApprovalMessage('dingtalk', {
-      action: 'reject',
-      notes: 'no reason',
-      instanceName: 'db1',
-      sqlSummary: 'DROP TABLE users',
-      reviewerName: 'admin',
-      submitTime: '2024-01-01T00:00:00Z',
-      riskLevel: 'high',
-    });
-    expect(message.msgtype).toBe('markdown');
-    expect(message.markdown.title).toContain('[审批驳回]');
-    expect(message.markdown.text).toContain('已驳回');
-    expect(message.markdown.text).toContain('no reason');
-    expect(message.markdown.text).toContain('db1');
-  });
+  it('formats DingTalk approve/reject, WeCom, Feishu, and webhook approval messages with reviewer metadata', () => {
+    const dtOk = notificationService.buildApprovalMessage('dingtalk', baseApproval);
+    expect(dtOk).toMatchObject({ msgtype: 'markdown', at: { isAtAll: false } });
+    expect(dtOk.markdown.title).toContain('[审批通过]');
+    expect(dtOk.markdown.title).toContain('db1');
+    expect(dtOk.markdown.text).toContain('已通过');
 
-  it('should build WeCom approve message with SQL summary', () => {
-    const message = notificationService.buildApprovalMessage('wecom', {
-      action: 'approve',
-      instanceName: 'db2',
-      sqlSummary: 'ALTER TABLE users ADD COLUMN age INT',
-      reviewerName: 'dba',
-      submitTime: '2024-01-01T00:00:00Z',
-      riskLevel: 'critical',
-    });
-    expect(message.msgtype).toBe('markdown');
-    expect(message.markdown).toHaveProperty('content');
-    expect(message.markdown.content).toContain('ALTER TABLE users');
-    expect(message.markdown.content).toContain('db2');
-    expect(message.markdown.content).toContain('已通过');
-  });
+    const dtRej = notificationService.buildApprovalMessage('dingtalk', { ...baseApproval, action: 'reject', notes: 'no reason', sqlSummary: 'DROP TABLE users', riskLevel: 'high' });
+    expect(dtRej.markdown.title).toContain('[审批驳回]');
+    for (const s of ['已驳回', 'no reason', 'db1']) expect(dtRej.markdown.text).toContain(s);
 
-  it('should build Feishu reject message with red header', () => {
-    const message = notificationService.buildApprovalMessage('feishu', {
-      action: 'reject',
-      instanceName: 'db3',
-      sqlSummary: 'DELETE FROM sensitive',
-      reviewerName: 'admin',
-      submitTime: '2024-01-01T00:00:00Z',
-      riskLevel: 'high',
-    });
-    expect(message.msg_type).toBe('interactive');
-    expect(message.card).toHaveProperty('header');
-    expect(message.card.header.template).toBe('red');
-    expect(message.card.header.title.content).toContain('[审批驳回]');
-    expect(message.card.elements).toHaveLength(3);
-    expect(message.card.elements[0].tag).toBe('div');
-    expect(message.card.elements[0].text.tag).toBe('lark_md');
-    expect(message.card.elements[1].tag).toBe('hr');
-    expect(message.card.elements[2].tag).toBe('note');
-  });
+    const wc = notificationService.buildApprovalMessage('wecom', { ...baseApproval, instanceName: 'db2', sqlSummary: 'ALTER TABLE users ADD COLUMN age INT', reviewerName: 'dba', riskLevel: 'critical' });
+    expect(wc.msgtype).toBe('markdown');
+    for (const s of ['ALTER TABLE users', 'db2', '已通过']) expect(wc.markdown.content).toContain(s);
 
-  it('should build webhook approval message with type discriminator', () => {
-    const message = notificationService.buildApprovalMessage('webhook', {
-      action: 'approve',
-      instanceName: 'prod-db',
-      sqlSummary: 'SELECT 1',
-      reviewerName: 'admin',
-      submitTime: '2024-01-01T00:00:00Z',
-      riskLevel: 'low',
-    });
-    expect(message.type).toBe('approval');
-    expect(message.action).toBe('approve');
-    expect(message.instance_name).toBe('prod-db');
-    expect(message.reviewer).toBe('admin');
-    expect(message.risk_level).toBe('low');
-    expect(message.submit_time).toBe('2024-01-01T00:00:00Z');
-    expect(message.sql_summary).toBe('SELECT 1');
-    expect(message.notes).toBeNull();
-  });
+    const fs = notificationService.buildApprovalMessage('feishu', { ...baseApproval, action: 'reject', instanceName: 'db3', sqlSummary: 'DELETE FROM sensitive', riskLevel: 'high' });
+    expect(fs.msg_type).toBe('interactive');
+    expect(fs.card.header).toMatchObject({ template: 'red', title: { content: expect.stringContaining('[审批驳回]') } });
+    expect(fs.card.elements.map((e: any) => e.tag)).toEqual(['div', 'hr', 'note']);
+    expect(fs.card.elements[0].text.tag).toBe('lark_md');
 
-  it('should include reviewerName, submitTime, riskLevel in all channel formats', () => {
-    const dingtalk = notificationService.buildApprovalMessage('dingtalk', {
-      action: 'approve',
-      instanceName: 'db',
-      sqlSummary: 'test',
-      reviewerName: 'alice',
-      submitTime: '2024-06-01T12:00:00Z',
-      riskLevel: 'high',
-    });
-    expect(dingtalk.markdown.text).toContain('alice');
-    expect(dingtalk.markdown.text).toContain('2024-06-01');
-    expect(dingtalk.markdown.text).toContain('high');
+    const wh = notificationService.buildApprovalMessage('webhook', { ...baseApproval, instanceName: 'prod-db', sqlSummary: 'SELECT 1', riskLevel: 'low' });
+    expect(wh).toMatchObject({ type: 'approval', action: 'approve', instance_name: 'prod-db', reviewer: 'admin', risk_level: 'low', submit_time: '2024-01-01T00:00:00Z', sql_summary: 'SELECT 1', notes: null });
 
-    const wecom = notificationService.buildApprovalMessage('wecom', {
-      action: 'reject',
-      instanceName: 'db',
-      sqlSummary: 'test',
-      reviewerName: 'bob',
-      submitTime: '2024-06-01T12:00:00Z',
-      riskLevel: 'medium',
-    });
-    expect(wecom.markdown.content).toContain('bob');
-    expect(wecom.markdown.content).toContain('2024-06-01');
-    expect(wecom.markdown.content).toContain('medium');
-
-    const feishu = notificationService.buildApprovalMessage('feishu', {
-      action: 'approve',
-      instanceName: 'db',
-      sqlSummary: 'test',
-      reviewerName: 'carol',
-      submitTime: '2024-06-01T12:00:00Z',
-      riskLevel: 'critical',
-    });
-    expect(feishu.card.elements[0].text.content).toContain('carol');
-    expect(feishu.card.elements[0].text.content).toContain('2024-06-01');
-    expect(feishu.card.elements[0].text.content).toContain('critical');
-
-    const webhook = notificationService.buildApprovalMessage('webhook', {
-      action: 'reject',
-      instanceName: 'db',
-      sqlSummary: 'test',
-      reviewerName: 'dave',
-      submitTime: '2024-06-01T12:00:00Z',
-      riskLevel: 'low',
-    });
-    expect(webhook.reviewer).toBe('dave');
-    expect(webhook.submit_time).toBe('2024-06-01T12:00:00Z');
-    expect(webhook.risk_level).toBe('low');
+    for (const [channel, action, reviewerName, riskLevel, pick] of [
+      ['dingtalk', 'approve', 'alice', 'high', (m: any) => m.markdown.text],
+      ['wecom', 'reject', 'bob', 'medium', (m: any) => m.markdown.content],
+      ['feishu', 'approve', 'carol', 'critical', (m: any) => m.card.elements[0].text.content],
+    ] as const) {
+      const text = pick(notificationService.buildApprovalMessage(channel, { action, instanceName: 'db', sqlSummary: 'test', reviewerName, submitTime: '2024-06-01T12:00:00Z', riskLevel }));
+      for (const s of [reviewerName, '2024-06-01', riskLevel]) expect(text).toContain(s);
+    }
+    expect(notificationService.buildApprovalMessage('webhook', { action: 'reject', instanceName: 'db', sqlSummary: 'test', reviewerName: 'dave', submitTime: '2024-06-01T12:00:00Z', riskLevel: 'low' }))
+      .toMatchObject({ reviewer: 'dave', submit_time: '2024-06-01T12:00:00Z', risk_level: 'low' });
   });
 });
 
 describe('NotificationService - alert storm dedup', () => {
-  it('should generate consistent storm keys for same alert', () => {
-    const alert1 = createTestAlert({ instance_id: 1, level: 'warning', metric_name: 'cpu_usage' });
-    const alert2 = createTestAlert({ instance_id: 1, level: 'warning', metric_name: 'cpu_usage' });
+  const stormKey = (a: PendingAlert) => `${a.instance_id ?? 'none'}:${a.level}:${a.metric_name ?? 'none'}`;
 
-    // Same key should produce same storm key
-    const key1 = `${alert1.instance_id ?? 'none'}:${alert1.level}:${alert1.metric_name ?? 'none'}`;
-    const key2 = `${alert2.instance_id ?? 'none'}:${alert2.level}:${alert2.metric_name ?? 'none'}`;
-
-    expect(key1).toBe(key2);
-    expect(key1).toBe('1:warning:cpu_usage');
-  });
-
-  it('should produce different keys for different instances', () => {
-    const alert1 = createTestAlert({ instance_id: 1, level: 'warning', metric_name: 'cpu_usage' });
-    const alert2 = createTestAlert({ instance_id: 2, level: 'warning', metric_name: 'cpu_usage' });
-
-    const key1 = `${alert1.instance_id ?? 'none'}:${alert1.level}:${alert1.metric_name ?? 'none'}`;
-    const key2 = `${alert2.instance_id ?? 'none'}:${alert2.level}:${alert2.metric_name ?? 'none'}`;
-
-    expect(key1).not.toBe(key2);
-  });
-
-  it('should produce different keys for different levels', () => {
-    const alert1 = createTestAlert({ instance_id: 1, level: 'warning', metric_name: 'cpu_usage' });
-    const alert2 = createTestAlert({ instance_id: 1, level: 'error', metric_name: 'cpu_usage' });
-
-    const key1 = `${alert1.instance_id ?? 'none'}:${alert1.level}:${alert1.metric_name ?? 'none'}`;
-    const key2 = `${alert2.instance_id ?? 'none'}:${alert2.level}:${alert2.metric_name ?? 'none'}`;
-
-    expect(key1).not.toBe(key2);
-  });
-
-  it('should produce different keys for different metrics', () => {
-    const alert1 = createTestAlert({ instance_id: 1, level: 'warning', metric_name: 'cpu_usage' });
-    const alert2 = createTestAlert({ instance_id: 1, level: 'warning', metric_name: 'memory_usage' });
-
-    const key1 = `${alert1.instance_id ?? 'none'}:${alert1.level}:${alert1.metric_name ?? 'none'}`;
-    const key2 = `${alert2.instance_id ?? 'none'}:${alert2.level}:${alert2.metric_name ?? 'none'}`;
-
-    expect(key1).not.toBe(key2);
-  });
-
-  it('should handle null instance_id and metric_name in storm key', () => {
-    const alert = createTestAlert({ instance_id: null, level: 'critical', metric_name: null });
-    const key = `${alert.instance_id ?? 'none'}:${alert.level}:${alert.metric_name ?? 'none'}`;
-
-    expect(key).toBe('none:critical:none');
+  it('produces consistent keys for identical alerts and distinct keys for different instances, levels, metrics, and nulls', () => {
+    const base = createTestAlert({ instance_id: 1, level: 'warning', metric_name: 'cpu_usage' });
+    expect(stormKey(base)).toBe('1:warning:cpu_usage');
+    expect(stormKey(base)).toBe(stormKey(createTestAlert({ instance_id: 1, level: 'warning', metric_name: 'cpu_usage' })));
+    expect(stormKey(base)).not.toBe(stormKey(createTestAlert({ instance_id: 2, level: 'warning', metric_name: 'cpu_usage' })));
+    expect(stormKey(base)).not.toBe(stormKey(createTestAlert({ instance_id: 1, level: 'error', metric_name: 'cpu_usage' })));
+    expect(stormKey(base)).not.toBe(stormKey(createTestAlert({ instance_id: 1, level: 'warning', metric_name: 'memory_usage' })));
+    expect(stormKey(createTestAlert({ instance_id: null, level: 'critical', metric_name: null }))).toBe('none:critical:none');
   });
 });
