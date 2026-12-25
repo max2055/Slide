@@ -1,120 +1,78 @@
-import {expect,it} from 'vitest';
-import {OpenAIProvider} from '../openai-provider.js';
-import {autoCompact} from '../runtime/auto-compact.js';
-import {ContextManager} from '../runtime/context-manager.js';
-import {RecoveryPolicy} from '../runtime/recovery-policy.js';
-import {RapidRefill} from '../runtime/rapid-refill.js';
-import {ToolRegistry} from '../tool-registry.js';
-import {AgentRunner, NoopHook} from '../runner.js';
-import type {AgentRunSpec, Message} from '../types.js';
+import { expect, it } from 'vitest';
+import { OpenAIProvider } from '../openai-provider.js';
+import { autoCompact } from '../runtime/auto-compact.js';
+import { ContextManager } from '../runtime/context-manager.js';
+import { RecoveryPolicy } from '../runtime/recovery-policy.js';
+import { RapidRefill } from '../runtime/rapid-refill.js';
+import { AgentRunner } from '../runner.js';
+import type { Message } from '../types.js';
+import { FIXTURE_OPENAI_AUTH, makeRunSpec } from './test-helpers.js';
 
-const summary={goal:['inspect db-42'],constraints:['read only'],done:[],pending:['verify'],evidence:['e-1'],uncertain:[]};
+const summary = { goal: ['inspect db-42'], constraints: ['read only'], done: [], pending: ['verify'], evidence: ['e-1'], uncertain: [] };
 
-/** Chat-shaped spec: no contextPolicy, no explicit window, ordinary output resolved by capability. */
-function fixture(summaryMaxTokens?:number,{maxOutputTokens=8192,maxTokens=4096,history='observations '.repeat(1000)}:{maxOutputTokens?:number;maxTokens?:number;history?:string}={}) {
-  const raw:Message[]=[{id:'policy',role:'system',content:'Read only.'},{id:'goal',role:'user',content:'inspect db-42'},
-    {id:'history',role:'assistant',content:history},{id:'latest',role:'user',content:'report evidence'}];
-  const provider=new OpenAIProvider({apiKey:'fixture',model:'chat-model',baseURL:'https://llm.invalid/v1'});
-  provider.getModelCapabilities=()=>({model:'chat-model',contextWindowTokens:32768,maxOutputTokens,preferredOutputTokens:4096,source:'configuration',version:'fixture'});
-  const bodies:any[]=[],options:Array<number|undefined>=[];
-  const chatStream=provider.chatStream.bind(provider);
-  provider.chatStream=async(messages,tools,callbacks,option)=>{options.push(option?.maxTokens);return chatStream(messages,tools,callbacks,option);};
-  (provider as any).client.chat.completions.create=async(body:any)=>{
+function fixture(summaryMaxTokens?: number, { maxOutputTokens = 8192, maxTokens = 4096, history = 'observations '.repeat(1000) }: { maxOutputTokens?: number; maxTokens?: number; history?: string } = {}) {
+  const raw: Message[] = [
+    { id: 'policy', role: 'system', content: 'Read only.' }, { id: 'goal', role: 'user', content: 'inspect db-42' },
+    { id: 'history', role: 'assistant', content: history }, { id: 'latest', role: 'user', content: 'report evidence' },
+  ];
+  const provider = new OpenAIProvider({ ...FIXTURE_OPENAI_AUTH, model: 'chat-model', baseURL: 'https://llm.invalid/v1' });
+  provider.getModelCapabilities = () => ({ model: 'chat-model', contextWindowTokens: 32768, maxOutputTokens, preferredOutputTokens: 4096, source: 'configuration', version: 'fixture' });
+  const bodies: any[] = [], options: Array<number | undefined> = [];
+  const orig = provider.chatStream.bind(provider);
+  provider.chatStream = async (m, t, c, o) => { options.push(o?.maxTokens); return orig(m, t, c, o); };
+  (provider as any).client.chat.completions.create = async (body: any) => {
     bodies.push(structuredClone(body));
-    const content=String(body.messages?.[0]?.content).startsWith('Summarize historical data')?JSON.stringify(summary):'Final report.';
-    if(!body.stream)return {id:'fixture',choices:[{message:{role:'assistant',content},finish_reason:'stop'}],usage:{prompt_tokens:4000,completion_tokens:120}};
-    return (async function*(){
-      yield {choices:[{delta:{content},finish_reason:null}]};
-      yield {choices:[{delta:{},finish_reason:'stop'}],usage:{prompt_tokens:4000,completion_tokens:120,prompt_tokens_details:{cached_tokens:0}}};
+    const content = String(body.messages?.[0]?.content).startsWith('Summarize historical data') ? JSON.stringify(summary) : 'Final report.';
+    if (!body.stream) return { id: 'fixture', choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }], usage: { prompt_tokens: 4000, completion_tokens: 120 } };
+    return (async function* () {
+      yield { choices: [{ delta: { content }, finish_reason: null }] };
+      yield { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 4000, completion_tokens: 120, prompt_tokens_details: { cached_tokens: 0 } } };
     })();
   };
-  const spec:AgentRunSpec={initialMessages:raw,tools:new ToolRegistry(),model:'chat-model',maxIterations:6,maxToolResultChars:128000,
-    hook:new NoopHook(),maxTokens,checkpointCallback:async()=>{},
-    ...(summaryMaxTokens===undefined?{}:{contextPolicy:{summaryMaxTokens}})};
-  const recovery=new RecoveryPolicy(),receipts:any[]=[];
-  const manager=new ContextManager(spec,provider);
-  const run=()=>autoCompact(manager,raw,provider,recovery,new RapidRefill(),async(record,_state,receipt)=>{if(receipt)receipts.push({record,receipt});});
-  return {spec,provider,raw,manager,recovery,receipts,bodies,options,run};
+  const spec = makeRunSpec({ initialMessages: raw, model: 'chat-model', maxIterations: 6, maxToolResultChars: 128000, maxTokens, checkpointCallback: async () => {}, ...(summaryMaxTokens === undefined ? {} : { contextPolicy: { summaryMaxTokens } }) });
+  const recovery = new RecoveryPolicy(), receipts: any[] = [], manager = new ContextManager(spec, provider);
+  const run = () => autoCompact(manager, raw, provider, recovery, new RapidRefill(), async (record, _st, receipt) => { if (receipt) receipts.push({ record, receipt }); });
+  return { spec, provider, manager, recovery, receipts, bodies, options, run };
 }
 
-it('summarizes with a compatible default when a chat runtime has no explicit summary allocation',async()=>{
-  const f=fixture();await f.run();
-  expect(f.bodies).toHaveLength(1);expect(f.bodies[0].max_tokens).toBe(2048);
-  expect(f.options).toEqual([2048]);
-  expect(f.bodies[0].messages[0].content).toContain('2048 output tokens');
-  expect(f.manager.summary?.summary).toEqual(summary);
-  expect(f.receipts[0].receipt.status).toBe('accepted');
-  // The ordinary output allocation is independent and unchanged by compaction.
-  expect(f.spec.maxTokens).toBe(4096);
-  expect(f.recovery.state).toMatchObject({providerAttempts:1,unknownRequests:0,reservedTokens:0,usage:{completion_tokens:120}});
+it('resolves default and explicit summary allocations during compaction and rejects oversized limits before dispatch', async () => {
+  const f1 = fixture(); await f1.run();
+  expect([f1.bodies.length, f1.bodies[0].max_tokens, f1.options, f1.bodies[0].messages[0].content.includes('2048 output tokens'), f1.manager.summary?.summary, f1.receipts[0].receipt.status, f1.spec.maxTokens]).toEqual([1, 2048, [2048], true, summary, 'accepted', 4096]);
+  expect(f1.recovery.state).toMatchObject({ providerAttempts: 1, unknownRequests: 0, reservedTokens: 0, usage: { completion_tokens: 120 } });
+
+  const f2 = fixture(undefined, { maxOutputTokens: 1024, maxTokens: 1024 }); await f2.run();
+  expect([f2.bodies.length, f2.bodies[0].max_tokens, Boolean(f2.manager.summary)]).toEqual([1, 1024, true]);
+
+  const f3 = fixture(10240), err3 = await f3.run().catch(v => v);
+  expect([err3, String(err3.message).includes('8192'), f3.bodies.length, f3.options.length, f3.receipts.length, f3.manager.summary]).toEqual([expect.objectContaining({ code: 'CONTEXT_UNRECOVERABLE' }), true, 0, 0, 0, undefined]);
+  expect(f3.recovery.state).toMatchObject({ providerAttempts: 0, unknownRequests: 0, reservedTokens: 0 });
+
+  for (const alloc of [1024, 6000, 8192]) {
+    const f = fixture(alloc); await f.run();
+    expect([f.bodies.length, f.bodies[0].max_tokens, f.bodies[0].messages[0].content.includes(`${alloc} output tokens`)]).toEqual([1, alloc, true]);
+  }
 });
 
-it('bounds the default summary allocation by verified model output',async()=>{
-  const f=fixture(undefined,{maxOutputTokens:1024,maxTokens:1024});await f.run();
-  expect(f.bodies).toHaveLength(1);expect(f.bodies[0].max_tokens).toBe(1024);
-  expect(f.manager.summary).toBeDefined();
-});
+it('applies default and explicit summary limits across full AgentRunner runs (long, short, and resumed)', async () => {
+  const fLong = fixture(undefined, { history: 'historical record '.repeat(1500) }), savedLong: any[] = [];
+  const rLong = await new AgentRunner(fLong.provider).run({ ...fLong.spec, checkpointCallback: async c => { savedLong.push(structuredClone(c)); } });
+  expect([rLong.stopReason, fLong.bodies.map(b => b.max_tokens), JSON.stringify(fLong.bodies[1].messages).includes('report evidence'), savedLong.find(c => c.context_summary_v1)?.context_summary_v1?.summary]).toEqual(['completed', [2048, 4096], true, summary]);
+  expect(rLong.runtimeState).toMatchObject({ providerAttempts: 2, unknownRequests: 0, reservedTokens: 0 });
 
-it('rejects an explicit summary allocation above the model output limit before any transport',async()=>{
-  const f=fixture(10240);
-  const error=await f.run().catch(value=>value);
-  expect(error).toMatchObject({code:'CONTEXT_UNRECOVERABLE'});
-  expect(String(error.message)).toContain('8192');
-  expect(f.bodies).toHaveLength(0);expect(f.options).toHaveLength(0);expect(f.receipts).toHaveLength(0);
-  expect(f.recovery.state).toMatchObject({providerAttempts:0,unknownRequests:0,reservedTokens:0});
-  expect(f.manager.summary).toBeUndefined();
-});
+  const fBad = fixture(10240, { history: 'short history' }), savedBad: any[] = [];
+  const errBad = await new AgentRunner(fBad.provider).run({ ...fBad.spec, checkpointCallback: async c => { savedBad.push(structuredClone(c)); } }).catch(v => v);
+  expect([errBad, String(errBad.message).includes('8192'), fBad.bodies.length, fBad.options.length, savedBad.length]).toEqual([expect.objectContaining({ code: 'CONTEXT_UNRECOVERABLE' }), true, 0, 0, 0]);
 
-it.each([1024,6000,8192])('sends an explicit summary allocation of %s unchanged',async allocation=>{
-  const f=fixture(allocation);await f.run();
-  expect(f.bodies).toHaveLength(1);expect(f.bodies[0].max_tokens).toBe(allocation);
-  expect(f.bodies[0].messages[0].content).toContain(`${allocation} output tokens`);
-});
+  const fRes = fixture(10240, { history: 'short history' });
+  const rtState = { schemaVersion: 1, modelSteps: 0, providerAttempts: 0, toolCalls: 0, total: 0, unknownRequests: 0, reservedTokens: 0, counts: { empty: 0, continuation: 0, stream: 0, repetition: 0, context: 0 }, usage: {} };
+  expect(await new AgentRunner(fRes.provider).run({ ...fRes.spec, resumeCheckpoint: { runtime_state_v1: rtState } }).catch(v => v)).toMatchObject({ code: 'CONTEXT_UNRECOVERABLE' });
+  expect(fRes.bodies).toHaveLength(0);
 
-it('compacts a chat-shaped run without an explicit summary allocation before the ordinary request',async()=>{
-  // ~27k conservative input tokens exceed the default 80% watermark of this 32768 window.
-  const f=fixture(undefined,{history:'historical record '.repeat(1500)});
-  const saved:any[]=[];
-  const result=await new AgentRunner(f.provider).run({...f.spec,checkpointCallback:async checkpoint=>{saved.push(structuredClone(checkpoint));}});
-  expect(result.stopReason).toBe('completed');
-  expect(f.bodies.map(body=>body.max_tokens)).toEqual([2048,4096]);
-  expect(JSON.stringify(f.bodies[1].messages)).toContain('report evidence');
-  const record=saved.find(checkpoint=>checkpoint.context_summary_v1)?.context_summary_v1;
-  expect(record?.summary).toEqual(summary);
-  expect(result.runtimeState).toMatchObject({providerAttempts:2,unknownRequests:0,reservedTokens:0});
-});
+  const fDef = fixture(undefined, { history: 'short history' });
+  const rDef = await new AgentRunner(fDef.provider).run(fDef.spec);
+  expect([rDef.stopReason, fDef.bodies.length, fDef.bodies[0].max_tokens]).toEqual(['completed', 1, 4096]);
+  expect(rDef.runtimeState).toMatchObject({ providerAttempts: 1, unknownRequests: 0, reservedTokens: 0 });
 
-it('fails an explicit oversized summary allocation before any send on a short ordinary history',async()=>{
-  // No compaction is due, so only runtime startup can reject the frozen allocation.
-  const f=fixture(10240,{history:'short history'});
-  const saved:any[]=[];
-  const error=await new AgentRunner(f.provider).run({...f.spec,checkpointCallback:async checkpoint=>{saved.push(structuredClone(checkpoint));}}).catch(value=>value);
-  expect(error).toMatchObject({code:'CONTEXT_UNRECOVERABLE'});
-  expect(String(error.message)).toContain('8192');
-  expect(f.bodies).toHaveLength(0);expect(f.options).toHaveLength(0);
-  expect(saved).toHaveLength(0);
-});
-
-it('fails an explicit oversized summary allocation on a resumed short history',async()=>{
-  const f=fixture(10240,{history:'short history'});
-  const runtime_state_v1={schemaVersion:1,modelSteps:0,providerAttempts:0,toolCalls:0,total:0,unknownRequests:0,reservedTokens:0,
-    counts:{empty:0,continuation:0,stream:0,repetition:0,context:0},usage:{}};
-  const error=await new AgentRunner(f.provider).run({...f.spec,resumeCheckpoint:{runtime_state_v1}}).catch(value=>value);
-  expect(error).toMatchObject({code:'CONTEXT_UNRECOVERABLE'});
-  expect(f.bodies).toHaveLength(0);
-});
-
-it('sends a short ordinary history with the compatible default allocation unchanged',async()=>{
-  const f=fixture(undefined,{history:'short history'});
-  const result=await new AgentRunner(f.provider).run(f.spec);
-  expect(result.stopReason).toBe('completed');
-  expect(f.bodies).toHaveLength(1);expect(f.bodies[0].max_tokens).toBe(4096);
-  expect(result.runtimeState).toMatchObject({providerAttempts:1,unknownRequests:0,reservedTokens:0});
-});
-
-it('admits an explicit summary allocation within verified output on a short history',async()=>{
-  const f=fixture(10240,{history:'short history',maxOutputTokens:16384});
-  const result=await new AgentRunner(f.provider).run(f.spec);
-  expect(result.stopReason).toBe('completed');
-  expect(f.bodies).toHaveLength(1);expect(f.bodies[0].max_tokens).toBe(4096);
+  const fOk = fixture(10240, { history: 'short history', maxOutputTokens: 16384 });
+  expect([(await new AgentRunner(fOk.provider).run(fOk.spec)).stopReason, fOk.bodies.length, fOk.bodies[0].max_tokens]).toEqual(['completed', 1, 4096]);
 });
