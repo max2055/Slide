@@ -1,419 +1,150 @@
-/**
- * 技能加载器单元测试
- */
-
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, it, expect, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createTempDirTracker } from '../../tests/helpers/index.js';
 import { parseSkillFrontmatter, normalizeFrontmatter, extractSlideSkillMetadata } from './frontmatter.js';
 import { loadSkillFromFile, loadSkillsFromDirectory, PREDEFINED_SKILL_DIRS, skillRegistry } from './loader.js';
 import type { SkillEntry } from './types.js';
 
-const tempDirs: string[] = [];
+const tempDirs = createTempDirTracker('slide-skill-');
+const makeEntry = (name: string, description = '测试技能'): SkillEntry => ({
+  skill: { name, description, filePath: '/test/SKILL.md' },
+  frontmatter: { name, description },
+  invocation: { userInvocable: true, disableModelInvocation: false },
+  exposure: { includeInRuntimeRegistry: true, includeInAvailableSkillsPrompt: true, userInvocable: true },
+});
 
 afterEach(() => {
   delete (globalThis as Record<string, unknown>).__slideSkillToolsExecuted;
-  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  tempDirs.cleanup();
 });
 
 describe('Skill Frontmatter', () => {
-  describe('parseSkillFrontmatter', () => {
-    it('应该解析有效的 frontmatter', () => {
-      const content = `---
-name: test-skill
-description: 测试技能
----
+  it('parses valid frontmatter with arrays, booleans, and numbers, and rejects missing required fields', () => {
+    const valid = parseSkillFrontmatter('---\nname: test-skill\ndescription: 测试技能\nos:\n  - linux\n  - macos\nuser-invocable: true\nalways: false\nversion: 1.0\n---\n\n这是技能内容');
+    expect(valid).toMatchObject({ valid: true, body: '这是技能内容', frontmatter: { name: 'test-skill', description: '测试技能', os: ['linux', 'macos'], 'user-invocable': true, always: false, version: 1 } });
 
-这是技能内容`;
+    const inlineArr = parseSkillFrontmatter('---\nname: test-skill\ndescription: 测试技能\nos: [linux, macos]\n---\n\n内容');
+    expect(inlineArr.valid).toBe(true);
+    expect(inlineArr.frontmatter.os).toEqual(['linux', 'macos']);
 
-      const result = parseSkillFrontmatter(content);
-      expect(result.valid).toBe(true);
-      expect(result.frontmatter.name).toBe('test-skill');
-      expect(result.frontmatter.description).toBe('测试技能');
-      expect(result.body).toBe('这是技能内容');
-    });
-
-    it('应该拒绝缺少 name 的 frontmatter', () => {
-      const content = `---
-description: 测试技能
----
-
-内容`;
-
-      const result = parseSkillFrontmatter(content);
-      expect(result.valid).toBe(false);
-      expect(result.error).toContain('name');
-    });
-
-    it('应该拒绝缺少 description 的 frontmatter', () => {
-      const content = `---
-name: test-skill
----
-
-内容`;
-
-      const result = parseSkillFrontmatter(content);
-      expect(result.valid).toBe(false);
-      expect(result.error).toContain('description');
-    });
-
-    it('应该处理没有 frontmatter 的内容', () => {
-      const content = '这是内容';
-      const result = parseSkillFrontmatter(content);
-      expect(result.valid).toBe(false);
-    });
-
-    it('应该解析数组字段', () => {
-      const content = `---
-name: test-skill
-description: 测试技能
-os:
-  - linux
-  - macos
----
-
-内容`;
-
-      const result = parseSkillFrontmatter(content);
-      expect(result.valid).toBe(true);
-      expect(result.frontmatter.os).toEqual(['linux', 'macos']);
-    });
-
-    it('应该解析行内数组', () => {
-      const content = `---
-name: test-skill
-description: 测试技能
-os: [linux, macos]
----
-
-内容`;
-
-      const result = parseSkillFrontmatter(content);
-      expect(result.valid).toBe(true);
-      expect(result.frontmatter.os).toEqual(['linux', 'macos']);
-    });
-
-    // Regression: #382 / OCR-0274, including the production metadata path.
-    it.each([
-      'os: [linux,\n  macos]',
-      'os: [\n  linux,\n  macos,\n]',
-      'os: [linux, macos]',
-      'os:\n  - linux\n  - macos',
-      'os: [linux, # first platform\n  macos] # platforms',
-    ])('preserves all platforms and subsequent keys: %s', (yaml) => {
-      const result = parseSkillFrontmatter(`---\nname: test-skill\ndescription: Test\n${yaml}\nalways: true\ncommand-tool: next_tool\n---\nBody`);
-      expect(result.valid).toBe(true);
-      expect(extractSlideSkillMetadata(result.frontmatter).os).toEqual(['linux', 'macos']);
-      expect(result.frontmatter.always).toBe(true);
-      expect(result.frontmatter['command-tool']).toBe('next_tool');
-      expect(result.body).toBe('Body');
-    });
-
-    it.each([
-      `os: ["linux,gnu", 'mac]os', "say \\"hi\\"", 'it''s unix']`,
-      `os: ["linux,gnu",\n  'mac]os',\n  "say \\"hi\\"", 'it''s unix',\n]`,
-    ])('preserves quoted commas, brackets and escaped quotes: %s', (yaml) => {
-      const result = parseSkillFrontmatter(`---\nname: test\ndescription: Test\n${yaml}\nalways: false\n---\nBody`);
-      expect(result.valid).toBe(true);
-      expect(result.frontmatter.os).toEqual(['linux,gnu', 'mac]os', 'say "hi"', "it's unix"]);
-      expect(result.frontmatter.always).toBe(false);
-    });
-
-    it.each([
-      'os: [linux,\n  macos',
-      'os: ["linux, macos]',
-      'os: [linux, macos] trailing',
-      'os: [linux,\nalways: true',
-      '- name: test\n- description: Test',
-    ])('returns an identifiable error for malformed YAML: %s', (yaml) => {
-      const result = parseSkillFrontmatter(`---\nname: test\ndescription: Test\n${yaml}\n---\nBody`);
-      expect(result.valid).toBe(false);
-      expect(result.error).toContain('YAML');
-      expect(result.body).toBe('Body');
-    });
-
-    it('应该解析布尔值', () => {
-      const content = `---
-name: test-skill
-description: 测试技能
-user-invocable: true
-always: false
----
-
-内容`;
-
-      const result = parseSkillFrontmatter(content);
-      expect(result.valid).toBe(true);
-      expect(result.frontmatter['user-invocable']).toBe(true);
-      expect(result.frontmatter.always).toBe(false);
-    });
-
-    it('应该解析数字', () => {
-      const content = `---
-name: test-skill
-description: 测试技能
-version: 1.0
----
-
-内容`;
-
-      const result = parseSkillFrontmatter(content);
-      expect(result.valid).toBe(true);
-      expect(result.frontmatter.version).toBe(1);
-    });
+    expect(parseSkillFrontmatter('---\ndescription: 测试技能\n---\n\n内容')).toMatchObject({ valid: false, error: expect.stringContaining('name') });
+    expect(parseSkillFrontmatter('---\nname: test-skill\n---\n\n内容')).toMatchObject({ valid: false, error: expect.stringContaining('description') });
+    expect(parseSkillFrontmatter('这是内容').valid).toBe(false);
   });
 
-  describe('normalizeFrontmatter', () => {
-    it('应该规范化 kebab-case 和 snake_case 混用', () => {
-      const frontmatter = {
-        name: 'test',
-        'user-invocable': true,
-      };
+  // Regression: #382 / OCR-0274, including the production metadata path.
+  it.each([
+    'os: [linux,\n  macos]', 'os: [\n  linux,\n  macos,\n]', 'os: [linux, macos]', 'os:\n  - linux\n  - macos', 'os: [linux, # first platform\n  macos] # platforms',
+  ])('preserves all platforms and subsequent keys: %s', (yaml) => {
+    const res = parseSkillFrontmatter(`---\nname: test-skill\ndescription: Test\n${yaml}\nalways: true\ncommand-tool: next_tool\n---\nBody`);
+    expect(res.valid).toBe(true);
+    expect(extractSlideSkillMetadata(res.frontmatter).os).toEqual(['linux', 'macos']);
+    expect(res.frontmatter).toMatchObject({ always: true, 'command-tool': 'next_tool' });
+    expect(res.body).toBe('Body');
+  });
 
-      const normalized = normalizeFrontmatter(frontmatter);
-      expect(normalized.user_invocable).toBe(true);
-      expect(normalized['user-invocable']).toBe(true);
-    });
+  it.each([
+    `os: ["linux,gnu", 'mac]os', "say \\"hi\\"", 'it''s unix']`,
+    `os: ["linux,gnu",\n  'mac]os',\n  "say \\"hi\\"", 'it''s unix',\n]`,
+  ])('preserves quoted commas, brackets and escaped quotes: %s', (yaml) => {
+    const res = parseSkillFrontmatter(`---\nname: test\ndescription: Test\n${yaml}\nalways: false\n---\nBody`);
+    expect(res).toMatchObject({ valid: true, frontmatter: { os: ['linux,gnu', 'mac]os', 'say "hi"', "it's unix"], always: false } });
+  });
 
-    it('应该规范化 command-工具字段', () => {
-      const frontmatter = {
-        name: 'test',
-        'command-tool': 'my_tool',
-      };
+  it.each([
+    'os: [linux,\n  macos', 'os: ["linux, macos]', 'os: [linux, macos] trailing', 'os: [linux,\nalways: true', '- name: test\n- description: Test',
+  ])('returns an identifiable error for malformed YAML: %s', (yaml) => {
+    const res = parseSkillFrontmatter(`---\nname: test\ndescription: Test\n${yaml}\n---\nBody`);
+    expect(res).toMatchObject({ valid: false, error: expect.stringContaining('YAML'), body: 'Body' });
+  });
 
-      const normalized = normalizeFrontmatter(frontmatter);
-      expect(normalized.command_tool).toBe('my_tool');
-      expect(normalized['command-tool']).toBe('my_tool');
-    });
-
-    it('应该保留原始值', () => {
-      const frontmatter = {
-        name: 'test',
-        description: '描述',
-      };
-
-      const normalized = normalizeFrontmatter(frontmatter);
-      expect(normalized.name).toBe('test');
-      expect(normalized.description).toBe('描述');
+  it('normalizes kebab-case and snake_case keys while preserving original values', () => {
+    expect(normalizeFrontmatter({ name: 'test', 'user-invocable': true, 'command-tool': 'my_tool', description: '描述' })).toMatchObject({
+      name: 'test', description: '描述', user_invocable: true, 'user-invocable': true, command_tool: 'my_tool', 'command-tool': 'my_tool',
     });
   });
 });
 
 describe('SkillRegistry', () => {
-  beforeEach(() => {
-    skillRegistry.clear();
-  });
+  beforeEach(() => skillRegistry.clear());
 
-  it('应该注册技能', () => {
-    const entry: SkillEntry = {
-      skill: {
-        name: 'test-skill',
-        description: '测试技能',
-        filePath: '/test/SKILL.md',
-      },
-      frontmatter: {
-        name: 'test-skill',
-        description: '测试技能',
-      },
-      invocation: {
-        userInvocable: true,
-        disableModelInvocation: false,
-      },
-      exposure: {
-        includeInRuntimeRegistry: true,
-        includeInAvailableSkillsPrompt: true,
-        userInvocable: true,
-      },
-    };
-
-    skillRegistry.register(entry);
-    expect(skillRegistry.has('test-skill')).toBe(true);
-  });
-
-  it('应该返回已注册的技能', () => {
-    const entry: SkillEntry = {
-      skill: {
-        name: 'test-skill',
-        description: '测试技能',
-        filePath: '/test/SKILL.md',
-      },
-      frontmatter: {
-        name: 'test-skill',
-        description: '测试技能',
-      },
-      invocation: {
-        userInvocable: true,
-        disableModelInvocation: false,
-      },
-      exposure: {
-        includeInRuntimeRegistry: true,
-        includeInAvailableSkillsPrompt: true,
-        userInvocable: true,
-      },
-    };
-
-    skillRegistry.register(entry);
-    const retrieved = skillRegistry.get('test-skill');
-    expect(retrieved).toBeDefined();
-    expect(retrieved?.skill.name).toBe('test-skill');
-  });
-
-  it('应该批量注册技能', () => {
-    const entries: SkillEntry[] = [
-      {
-        skill: { name: 'skill1', description: '技能 1', filePath: '/test/SKILL.md' },
-        frontmatter: { name: 'skill1', description: '技能 1' },
-        invocation: { userInvocable: true, disableModelInvocation: false },
-        exposure: { includeInRuntimeRegistry: true, includeInAvailableSkillsPrompt: true, userInvocable: true },
-      },
-      {
-        skill: { name: 'skill2', description: '技能 2', filePath: '/test/SKILL.md' },
-        frontmatter: { name: 'skill2', description: '技能 2' },
-        invocation: { userInvocable: true, disableModelInvocation: false },
-        exposure: { includeInRuntimeRegistry: true, includeInAvailableSkillsPrompt: true, userInvocable: true },
-      },
-    ];
-
-    skillRegistry.registerAll(entries);
-    expect(skillRegistry.getAll().length).toBe(2);
-  });
-
-  it('应该处理大小写不敏感查询', () => {
-    const entry: SkillEntry = {
-      skill: {
-        name: 'Test-Skill',
-        description: '测试技能',
-        filePath: '/test/SKILL.md',
-      },
-      frontmatter: {
-        name: 'Test-Skill',
-        description: '测试技能',
-      },
-      invocation: {
-        userInvocable: true,
-        disableModelInvocation: false,
-      },
-      exposure: {
-        includeInRuntimeRegistry: true,
-        includeInAvailableSkillsPrompt: true,
-        userInvocable: true,
-      },
-    };
-
-    skillRegistry.register(entry);
+  it('registers, retrieves, batch-registers, and matches skills case-insensitively', () => {
+    skillRegistry.register(makeEntry('Test-Skill'));
     expect(skillRegistry.has('test-skill')).toBe(true);
     expect(skillRegistry.has('TEST-SKILL')).toBe(true);
+    expect(skillRegistry.get('test-skill')?.skill.name).toBe('Test-Skill');
+
+    skillRegistry.clear();
+    skillRegistry.registerAll([makeEntry('skill1', '技能 1'), makeEntry('skill2', '技能 2')]);
+    expect(skillRegistry.getAll()).toHaveLength(2);
   });
 });
 
-describe('Skill code isolation', () => {
-  it('loads SKILL.md metadata without importing adjacent tools.ts into the API process', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slide-skill-isolation-'));
-    tempDirs.push(dir);
+describe('Skill code isolation & #382 loader regressions', () => {
+  it('loads SKILL.md without importing adjacent tools.ts, records digest, blocks symlinks, and packages bundled skills', async () => {
+    const dir = tempDirs.make();
     const skillFile = path.join(dir, 'SKILL.md');
     fs.writeFileSync(skillFile, '---\nname: isolated\ndescription: isolated skill\n---\n\nInstructions');
-    fs.writeFileSync(
-      path.join(dir, 'tools.ts'),
-      '(globalThis as any).__slideSkillToolsExecuted = true; export const generatedTools = [];',
-    );
-
+    fs.writeFileSync(path.join(dir, 'tools.ts'), '(globalThis as any).__slideSkillToolsExecuted = true; export const generatedTools = [];');
     const loaded = await loadSkillFromFile(skillFile);
-
     expect(loaded?.skill.name).toBe('isolated');
     expect((globalThis as Record<string, unknown>).__slideSkillToolsExecuted).toBeUndefined();
     expect((loaded as SkillEntry & { tools?: unknown[] })?.tools).toBeUndefined();
-  });
 
-  it('records a content digest and trusted source for validated skill metadata', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slide-skill-digest-'));
-    tempDirs.push(dir);
-    const skillDir = path.join(dir, 'trusted');
-    fs.mkdirSync(skillDir);
-    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: trusted\ndescription: trusted skill\n---\nBody');
+    const digestDir = tempDirs.make();
+    const trustedDir = path.join(digestDir, 'trusted');
+    fs.mkdirSync(trustedDir);
+    fs.writeFileSync(path.join(trustedDir, 'SKILL.md'), '---\nname: trusted\ndescription: trusted skill\n---\nBody');
+    const [trusted] = await loadSkillsFromDirectory(digestDir, { source: 'bundled' });
+    expect(trusted.security).toMatchObject({ source: 'bundled', trusted: true });
+    expect(trusted.security?.digest).toMatch(/^[a-f0-9]{64}$/);
 
-    const [loaded] = await loadSkillsFromDirectory(dir, { source: 'bundled' });
-
-    expect(loaded.security).toMatchObject({ source: 'bundled', trusted: true });
-    expect(loaded.security?.digest).toMatch(/^[a-f0-9]{64}$/);
-  });
-
-  it('does not follow a symlinked skill directory outside the trusted root', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slide-skill-root-'));
-    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'slide-skill-outside-'));
-    tempDirs.push(root, outside);
+    const root = tempDirs.make(), outside = tempDirs.make();
     fs.writeFileSync(path.join(outside, 'SKILL.md'), '---\nname: escaped\ndescription: escaped\n---\nBody');
     fs.symlinkSync(outside, path.join(root, 'escaped'));
-
     await expect(loadSkillsFromDirectory(root, { source: 'bundled' })).resolves.toEqual([]);
+
+    expect(PREDEFINED_SKILL_DIRS.some((d) => d.startsWith('~'))).toBe(false);
+    expect(fs.readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')).toContain('COPY apps/db-ops-skills ./apps/db-ops-skills');
   });
 
-  it('does not include mutable home-directory skills in production defaults', () => {
-    expect(PREDEFINED_SKILL_DIRS.some((dir) => dir.startsWith('~'))).toBe(false);
-  });
-
-  it('packages the external bundled skills directory in the API image', () => {
-    const dockerfile = fs.readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
-    expect(dockerfile).toContain('COPY apps/db-ops-skills ./apps/db-ops-skills');
-  });
-});
-
-// Exercise the real loader with task-owned files, without a database or Provider.
-describe('#382 frontmatter loader regression', () => {
-  it('loads multiline flow arrays and rejects an unterminated array', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slide-flow-array-'));
-    tempDirs.push(root);
-    const file = path.join(root, 'SKILL.md');
-    fs.writeFileSync(file, '---\nname: flow-test\ndescription: Test\nos: [linux,\n  macos]\nalways: true\n---\nBody');
-    const entry = await loadSkillFromFile(file);
-    expect(entry?.metadata?.os).toEqual(['linux', 'macos']);
-    expect(entry?.metadata?.always).toBe(true);
+  it('loads multiline flow arrays, rejects unterminated arrays, and validates all checked-in and generated skills', async () => {
+    const flowFile = path.join(tempDirs.make(), 'SKILL.md');
+    fs.writeFileSync(flowFile, '---\nname: flow-test\ndescription: Test\nos: [linux,\n  macos]\nalways: true\n---\nBody');
+    const entry = await loadSkillFromFile(flowFile);
+    expect(entry?.metadata).toMatchObject({ os: ['linux', 'macos'], always: true });
     expect(entry?.skill.source).toBe('Body');
-    fs.writeFileSync(file, '---\nname: flow-test\ndescription: Test\nos: [linux,\n  macos\n---\nBody');
-    expect(await loadSkillFromFile(file)).toBeNull();
-  });
+    fs.writeFileSync(flowFile, '---\nname: flow-test\ndescription: Test\nos: [linux,\n  macos\n---\nBody');
+    expect(await loadSkillFromFile(flowFile)).toBeNull();
 
-  it('loads every checked-in bundled SKILL.md through the production loader', async () => {
     const files: string[] = [];
-    const scan = (dir: string) => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const fullPath = path.join(dir, entry.name);
-        if (entry.isDirectory() && !entry.name.startsWith('.')) scan(fullPath);
-        else if (entry.isFile() && entry.name === 'SKILL.md') files.push(fullPath);
+    const scan = (d: string) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const full = path.join(d, e.name);
+        if (e.isDirectory() && !e.name.startsWith('.')) scan(full);
+        else if (e.isFile() && e.name === 'SKILL.md') files.push(full);
       }
     };
-    for (const dir of PREDEFINED_SKILL_DIRS) if (fs.existsSync(dir)) scan(dir);
+    for (const d of PREDEFINED_SKILL_DIRS) if (fs.existsSync(d)) scan(d);
     expect(files.length).toBeGreaterThan(0);
     for (const file of files) {
-      const entry = await loadSkillFromFile(file, { source: 'bundled' });
-      expect(entry, file).not.toBeNull();
-      expect(entry?.skill.name).toBeTruthy();
-      expect(entry?.skill.description).toBeTruthy();
-      expect(entry?.security?.trusted).toBe(true);
+      const loaded = await loadSkillFromFile(file, { source: 'bundled' });
+      expect(loaded, file).not.toBeNull();
+      expect(loaded?.skill.name).toBeTruthy();
+      expect(loaded?.skill.description).toBeTruthy();
+      expect(loaded?.security?.trusted).toBe(true);
     }
-  });
 
-  it('loads all 4 generated built-in skills without deleted tools, internal completion tool, or legacy metric IDs', async () => {
     const generatedRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'generated');
-    const entries = await loadSkillsFromDirectory(generatedRoot, { source: 'bundled' });
-    const names = entries.map((entry) => entry.skill.name).sort();
-    expect(names).toEqual(['alert-rca', 'check_health', 'fault-diagnosis', 'topsql-analysis']);
-    const forbidden = [
-      /\bcheck_health_health\b/,
-      /\bcheck_health_metrics\b/,
-      /\bcheck_health_instance\b/,
-      /\bslide_complete_analysis\b/,
-      /\bslow_queries\b/,
-      /\bqps\b/i,
-      /\bcpu_usage\b/,
-    ];
-    for (const entry of entries) {
-      const body = entry.skill.source ?? '';
+    const generated = await loadSkillsFromDirectory(generatedRoot, { source: 'bundled' });
+    expect(generated.map((e) => e.skill.name).sort()).toEqual(['alert-rca', 'check_health', 'fault-diagnosis', 'topsql-analysis']);
+    const forbidden = [/\bcheck_health_health\b/, /\bcheck_health_metrics\b/, /\bcheck_health_instance\b/, /\bslide_complete_analysis\b/, /\bslow_queries\b/, /\bqps\b/i, /\bcpu_usage\b/];
+    for (const e of generated) {
+      const body = e.skill.source ?? '';
       expect(body).toContain('query_metrics');
       expect(body).toContain("mode='discover'");
-      for (const pattern of forbidden) {
-        expect(body, `${entry.skill.name} must not match ${pattern}`).not.toMatch(pattern);
-      }
+      for (const pat of forbidden) expect(body, `${e.skill.name} must not match ${pat}`).not.toMatch(pat);
     }
   });
 });
