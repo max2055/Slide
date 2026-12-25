@@ -279,7 +279,10 @@ describe.skipIf(!port)('T02-C real investigation HTTP/JWT/MySQL', () => {
   });
 
   it('GET /api/investigations returns derivedRunState matching GET /api/investigations/:id across states (#1162)', async () => {
-    const [queued, completed, failed, unknown] = await Promise.all(['queued', 'completed', 'failed', 'unknown'].map(async s => (await post(`list-state-${s}`)).json()));
+    const queued = (await post('list-state-queued')).json();
+    const completed = (await post('list-state-completed')).json();
+    const failed = (await post('list-state-failed')).json();
+    const unknown = (await post('list-state-unknown')).json();
     const draft = (await bridge.create(owner, { ...create(), title: 'No run draft', idempotencyKey: 'list-state-draft' })).investigation;
     const attachRun = async (invId: string, requestId: string, state: string, resultJson: unknown = null) => {
       const [invRows] = await pool.execute<RowDataPacket[]>('SELECT session_id FROM investigations WHERE id = ?', [invId]);
