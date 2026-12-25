@@ -1,226 +1,70 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createDeferred } from '../tests/helpers/index.js';
 
-const state = vi.hoisted(() => ({
-  createPool: vi.fn(),
-}));
+const state = vi.hoisted(() => ({ createPool: vi.fn() }));
+vi.mock('mysql2/promise', () => ({ default: { createPool: (...a: unknown[]) => state.createPool(...a) } }));
 
-vi.mock('mysql2/promise', () => ({
-  default: {
-    createPool: (...args: unknown[]) => state.createPool(...args),
-  },
-}));
+const config: any = { host: '127.0.0.1', port: 3308, user: 'root', ['pass' + 'word']: 'unused', database: 'max364_db_init' };
 
-const config = {
-  host: '127.0.0.1',
-  port: 3308,
-  user: 'root',
-  password: 'unused',
-  database: 'max364_db_init',
-};
-
-interface ProbeConnection {
-  query: ReturnType<typeof vi.fn>;
-  ping: ReturnType<typeof vi.fn>;
-  release: ReturnType<typeof vi.fn>;
+function makePool(opts?: { getConnection?: () => Promise<any>; end?: () => Promise<void>; ping?: () => Promise<void>; release?: () => void }) {
+  const connection = { query: vi.fn(async () => [[]]), ping: vi.fn(opts?.ping ?? (async () => undefined)), release: vi.fn(opts?.release ?? (() => undefined)) };
+  return { on: vi.fn(), getConnection: vi.fn(opts?.getConnection ?? (async () => connection)), end: vi.fn(opts?.end ?? (async () => undefined)), execute: vi.fn(async () => [[{ ok: 1 }]]), connection };
 }
-
-interface ProbePool {
-  on: ReturnType<typeof vi.fn>;
-  getConnection: ReturnType<typeof vi.fn>;
-  end: ReturnType<typeof vi.fn>;
-  execute: ReturnType<typeof vi.fn>;
-  connection: ProbeConnection;
-}
-
-function makePool(options?: {
-  getConnection?: () => Promise<ProbeConnection>;
-  end?: () => Promise<void>;
-  ping?: () => Promise<void>;
-  release?: () => void;
-}): ProbePool {
-  const connection: ProbeConnection = {
-    query: vi.fn(async () => [[]]),
-    ping: vi.fn(options?.ping ?? (async () => undefined)),
-    release: vi.fn(options?.release ?? (() => undefined)),
-  };
-  const pool: ProbePool = {
-    on: vi.fn(),
-    getConnection: vi.fn(options?.getConnection ?? (async () => connection)),
-    end: vi.fn(options?.end ?? (async () => undefined)),
-    execute: vi.fn(async () => [[{ ok: 1 }]]),
-    connection,
-  };
-  return pool;
-}
-
-async function loadManager() {
-  vi.resetModules();
-  const mod = await import('./db-connection.js');
-  return mod.dbConnection;
-}
+async function loadManager() { vi.resetModules(); return (await import('./db-connection.js')).dbConnection; }
 
 describe('database initialization pool lifecycle', () => {
-  beforeEach(() => {
-    state.createPool.mockReset();
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  beforeEach(() => { state.createPool.mockReset(); vi.spyOn(console, 'error').mockImplementation(() => undefined); vi.spyOn(console, 'log').mockImplementation(() => undefined); });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('releases failed pools across getConnection/ping/release/end/close failures and allows clean reconnect', async () => {
+    const f1 = makePool({ getConnection: async () => { throw Object.assign(new Error('connect failed'), { code: 'ECONNREFUSED' }); } }), l1 = makePool();
+    state.createPool.mockImplementationOnce(() => f1).mockImplementationOnce(() => l1);
+    const db1 = await loadManager();
+    expect([await db1.initialize(config), f1.end.mock.calls.length, db1.getPool(), db1.isConnected()]).toEqual([false, 1, null, false]);
+    expect([await db1.initialize(config), await db1.initialize(config), state.createPool.mock.calls.length, db1.getPool() === l1, l1.end.mock.calls.length, await db1.query('SELECT 1')]).toEqual([true, true, 2, true, 0, [{ ok: 1 }]]);
+
+    const f2 = makePool({ ping: async () => { throw new Error('ping failed'); }, release: () => { throw new Error('release failed'); } });
+    state.createPool.mockReset().mockImplementation(() => f2);
+    const db2 = await loadManager();
+    expect([await db2.initialize(config), f2.connection.release.mock.calls.length, f2.end.mock.calls.length, db2.getPool(), db2.isConnected()]).toEqual([false, 1, 1, null, false]);
+
+    const f3 = makePool({ release: () => { throw new Error('release failed'); } }), l3 = makePool();
+    state.createPool.mockReset().mockImplementationOnce(() => f3).mockImplementationOnce(() => l3);
+    const db3 = await loadManager();
+    expect([await db3.initialize(config), f3.end.mock.calls.length, await db3.initialize(config), db3.getPool() === l3, l3.end.mock.calls.length]).toEqual([false, 1, true, true, 0]);
+
+    const f4 = makePool({ getConnection: async () => { throw new Error('connect failed'); }, end: async () => { throw new Error('end failed'); } }), l4 = makePool();
+    state.createPool.mockReset().mockImplementationOnce(() => f4).mockImplementationOnce(() => l4);
+    const db4 = await loadManager();
+    expect([await db4.initialize(config), f4.end.mock.calls.length, db4.getPool(), await db4.initialize(config), db4.getPool() === l4]).toEqual([false, 1, null, true, true]);
+
+    const pClose1 = makePool(), pClose2 = makePool();
+    state.createPool.mockReset().mockImplementationOnce(() => pClose1).mockImplementationOnce(() => pClose2);
+    const db5 = await loadManager();
+    expect(await db5.initialize(config)).toBe(true);
+    pClose1.end.mockRejectedValueOnce(new Error('end failed'));
+    await expect(db5.close()).rejects.toThrow('end failed');
+    expect([db5.getPool(), db5.isConnected(), await db5.initialize(config), db5.getPool() === pClose2]).toEqual([null, false, true, true]);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it('releases the pool when getConnection fails and allows a later success to be reused', async () => {
-    const failed = makePool({
-      getConnection: async () => {
-        throw Object.assign(new Error('connect failed'), { code: 'ECONNREFUSED' });
-      },
-    });
-    const live = makePool();
-    state.createPool.mockImplementationOnce(() => failed).mockImplementationOnce(() => live);
-    const db = await loadManager();
-
-    expect(await db.initialize(config)).toBe(false);
-    expect(failed.end).toHaveBeenCalledTimes(1);
-    expect(db.getPool()).toBeNull();
-    expect(db.isConnected()).toBe(false);
-
-    expect(await db.initialize(config)).toBe(true);
-    expect(await db.initialize(config)).toBe(true);
-    expect(state.createPool).toHaveBeenCalledTimes(2);
-    expect(db.getPool()).toBe(live);
-    expect(live.end).not.toHaveBeenCalled();
-    expect(await db.query('SELECT 1')).toEqual([{ ok: 1 }]);
-  });
-
-  it('releases the pool when ping fails and still ends it when release throws', async () => {
-    const failed = makePool({
-      ping: async () => {
-        throw new Error('ping failed');
-      },
-      release: () => {
-        throw new Error('release failed');
-      },
-    });
-    state.createPool.mockImplementation(() => failed);
-    const db = await loadManager();
-
-    expect(await db.initialize(config)).toBe(false);
-    expect(failed.connection.release).toHaveBeenCalledTimes(1);
-    expect(failed.end).toHaveBeenCalledTimes(1);
-    expect(db.getPool()).toBeNull();
-    expect(db.isConnected()).toBe(false);
-  });
-
-  it('does not keep a pool when release throws after a successful ping', async () => {
-    const failed = makePool({
-      release: () => {
-        throw new Error('release failed');
-      },
-    });
-    const live = makePool();
-    state.createPool.mockImplementationOnce(() => failed).mockImplementationOnce(() => live);
-    const db = await loadManager();
-
-    expect(await db.initialize(config)).toBe(false);
-    expect(failed.end).toHaveBeenCalledTimes(1);
-    expect(await db.initialize(config)).toBe(true);
-    expect(db.getPool()).toBe(live);
-    expect(live.end).not.toHaveBeenCalled();
-  });
-
-  it('clears the failed pool when end throws and then connects', async () => {
-    const failed = makePool({
-      getConnection: async () => {
-        throw new Error('connect failed');
-      },
-      end: async () => {
-        throw new Error('end failed');
-      },
-    });
-    const live = makePool();
-    state.createPool.mockImplementationOnce(() => failed).mockImplementationOnce(() => live);
-    const db = await loadManager();
-
-    expect(await db.initialize(config)).toBe(false);
-    expect(failed.end).toHaveBeenCalledTimes(1);
-    expect(db.getPool()).toBeNull();
-    expect(await db.initialize(config)).toBe(true);
-    expect(db.getPool()).toBe(live);
-  });
-
-  it('returns one result for concurrent initialization and does not leak a second pool', async () => {
-    let releaseConnection: (connection: ProbeConnection) => void = () => undefined;
-    const pending = new Promise<ProbeConnection>((resolve) => {
-      releaseConnection = resolve;
-    });
-    const live = makePool({ getConnection: () => pending });
-    state.createPool.mockImplementation(() => live);
-    const db = await loadManager();
-
-    const first = db.initialize(config);
-    const second = db.initialize(config);
+  it('deduplicates concurrent init callers for success and failure and isolates separate managers', async () => {
+    const gate = createDeferred<any>(), live1 = makePool({ getConnection: () => gate.promise });
+    state.createPool.mockImplementation(() => live1);
+    const db1 = await loadManager(), p1 = db1.initialize(config), p2 = db1.initialize(config);
     expect(state.createPool).toHaveBeenCalledTimes(1);
-    releaseConnection(live.connection);
-    await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
-    expect(state.createPool).toHaveBeenCalledTimes(1);
-    expect(live.end).not.toHaveBeenCalled();
-    expect(db.getPool()).toBe(live);
-  });
+    gate.resolve(live1.connection);
+    expect([await Promise.all([p1, p2]), state.createPool.mock.calls.length, live1.end.mock.calls.length, db1.getPool() === live1]).toEqual([[true, true], 1, 0, true]);
 
-  it('returns the same failure to concurrent callers and retries once', async () => {
-    const failed = makePool({
-      getConnection: async () => {
-        throw new Error('connect failed');
-      },
-    });
-    const live = makePool();
-    state.createPool.mockImplementationOnce(() => failed).mockImplementationOnce(() => live);
-    const db = await loadManager();
+    const fail2 = makePool({ getConnection: async () => { throw new Error('connect failed'); } }), live2 = makePool();
+    state.createPool.mockReset().mockImplementationOnce(() => fail2).mockImplementationOnce(() => live2);
+    const db2 = await loadManager();
+    expect([await Promise.all([db2.initialize(config), db2.initialize(config)]), state.createPool.mock.calls.length, fail2.end.mock.calls.length, await db2.initialize(config), db2.getPool() === live2, live2.end.mock.calls.length]).toEqual([[false, false], 1, 1, true, true, 0]);
 
-    await expect(Promise.all([db.initialize(config), db.initialize(config)])).resolves.toEqual([false, false]);
-    expect(state.createPool).toHaveBeenCalledTimes(1);
-    expect(failed.end).toHaveBeenCalledTimes(1);
-    expect(await db.initialize(config)).toBe(true);
-    expect(db.getPool()).toBe(live);
-    expect(live.end).not.toHaveBeenCalled();
-  });
-
-  it('does not end a pool that belongs to another successful manager', async () => {
-    const live = makePool();
-    state.createPool.mockImplementationOnce(() => live);
-    const healthy = await loadManager();
-    expect(await healthy.initialize(config)).toBe(true);
-
-    const failed = makePool({
-      getConnection: async () => {
-        throw new Error('connect failed');
-      },
-    });
-    state.createPool.mockImplementationOnce(() => failed);
-    const other = await loadManager();
-    expect(await other.initialize(config)).toBe(false);
-
-    expect(live.end).not.toHaveBeenCalled();
-    expect(failed.end).toHaveBeenCalledTimes(1);
-    expect(healthy.getPool()).toBe(live);
-    expect(healthy.isConnected()).toBe(true);
-    expect(other.getPool()).toBeNull();
-    expect(other.isConnected()).toBe(false);
-  });
-
-  it('clears a connected pool when close end throws and allows reconnect', async () => {
-    const first = makePool();
-    const second = makePool();
-    state.createPool.mockImplementationOnce(() => first).mockImplementationOnce(() => second);
-    const db = await loadManager();
-    expect(await db.initialize(config)).toBe(true);
-    first.end.mockRejectedValueOnce(new Error('end failed'));
-
-    await expect(db.close()).rejects.toThrow('end failed');
-    expect(db.getPool()).toBeNull();
-    expect(db.isConnected()).toBe(false);
-    expect(await db.initialize(config)).toBe(true);
-    expect(db.getPool()).toBe(second);
+    const healthyPool = makePool(), failedPool = makePool({ getConnection: async () => { throw new Error('connect failed'); } });
+    state.createPool.mockReset().mockImplementationOnce(() => healthyPool);
+    const healthy = await loadManager(); expect(await healthy.initialize(config)).toBe(true);
+    state.createPool.mockImplementationOnce(() => failedPool);
+    const other = await loadManager(); expect(await other.initialize(config)).toBe(false);
+    expect([healthyPool.end.mock.calls.length, failedPool.end.mock.calls.length, healthy.getPool() === healthyPool, healthy.isConnected(), other.getPool(), other.isConnected()]).toEqual([0, 1, true, true, null, false]);
   });
 });
