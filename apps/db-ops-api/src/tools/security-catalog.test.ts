@@ -1,246 +1,83 @@
 import { describe, expect, it } from 'vitest';
 import type { AnyAgentTool } from './types.js';
-import {
-  assertToolSecurityCatalogCoverage,
-  getToolSecurityDefinition,
-  isActorFacingTool,
-} from './security-catalog.js';
+import { assertToolSecurityCatalogCoverage, getToolSecurityDefinition, isActorFacingTool } from './security-catalog.js';
 
-function tool(name: string): AnyAgentTool {
-  return {
-    name,
-    description: 'test tool',
-    parameters: { type: 'object', properties: {} },
-    handler: async () => ({ success: true }),
-  };
-}
+const tool = (name: string): AnyAgentTool => ({ name, description: 'test tool', parameters: { type: 'object', properties: {} }, handler: async () => ({ success: true }) });
+const def = (effect: string, resource: string, permissions: string[], approval: string, network: string, credentials: string, extra: Record<string, unknown> = {}) =>
+  ({ audience: 'actor', effect, resource, permissions, approval, network, credentials, ...extra });
 
 describe('agent tool security catalog', () => {
   it('fails closed when a registered tool has no operator-owned security definition', () => {
-    expect(() => assertToolSecurityCatalogCoverage([tool('unclassified_tool')]))
-      .toThrow(/unclassified_tool/);
+    expect(() => assertToolSecurityCatalogCoverage([tool('unclassified_tool')])).toThrow(/unclassified_tool/);
   });
 
   it('defines the complete security posture for active actor-facing tools and removes retired zombie tools', () => {
-    expect(getToolSecurityDefinition('slide_update_db_config')).toMatchObject({
-      audience: 'actor',
-      effect: 'write',
-      resource: 'instance',
-      permissions: ['instance:update'],
-      approval: 'always',
-      network: 'registered-database',
-      credentials: 'use',
-    });
+    expect(getToolSecurityDefinition('slide_update_db_config')).toMatchObject(def('write', 'instance', ['instance:update'], 'always', 'registered-database', 'use'));
     expect(isActorFacingTool('slide_update_db_config')).toBe(true);
     for (const retired of ['slide_add_database_batch', 'slide_test_connection']) {
       expect(getToolSecurityDefinition(retired)).toBeUndefined();
       expect(isActorFacingTool(retired)).toBe(false);
     }
-    expect(getToolSecurityDefinition('slide_add_database')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'database-target',
-      permissions: ['instance:create'], approval: 'always',
-      network: 'none', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('slide_delete_database')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'instance',
-      permissions: ['instance:delete'], requiredInstanceLevel: 'admin',
-      approval: 'mandatory', network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_probe_database')).toEqual({
-      audience: 'actor', effect: 'execute', resource: 'instance',
-      permissions: ['instance:manage'], requiredInstanceLevel: 'read-write',
-      approval: 'never', network: 'registered-database', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('slide_add_server')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'server',
-      permissions: ['servers:manage'], approval: 'always',
-      network: 'none', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('slide_update_server')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'server',
-      permissions: ['servers:manage'], approval: 'always',
-      network: 'none', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('slide_delete_server')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'server',
-      permissions: ['servers:manage'], approval: 'mandatory',
-      network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_add_network_device')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'network_device',
-      permissions: ['network_devices:manage'], approval: 'always',
-      network: 'none', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_update_network_device')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'network_device',
-      permissions: ['network_devices:manage'], approval: 'always',
-      network: 'none', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_delete_network_device')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'network_device',
-      permissions: ['network_devices:manage'], approval: 'mandatory',
-      network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_list_unclaimed_monitors')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'none',
-      permissions: [], anyPermissions: ['instance:manage', 'servers:manage', 'network_devices:manage'],
-      approval: 'never', network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_adopt_monitor')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'none',
-      resourceTypes: ['instance', 'server', 'network_device'],
-      permissions: [], anyPermissions: ['instance:manage', 'servers:manage', 'network_devices:manage'],
-      requiredInstanceLevel: 'read-write',
-      approval: 'always', network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_delete_unclaimed_monitor')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'none',
-      permissions: [], anyPermissions: ['instance:manage', 'servers:manage', 'network_devices:manage'],
-      approval: 'mandatory', network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_sync_monitor')).toEqual({
-      audience: 'actor', effect: 'execute', resource: 'none',
-      resourceTypes: ['instance', 'server', 'network_device'],
-      permissions: [], anyPermissions: ['instance:update', 'servers:manage', 'network_devices:manage'],
-      requiredInstanceLevel: 'read-write',
-      approval: 'always', network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_rebuild_monitor')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'none',
-      resourceTypes: ['instance', 'server', 'network_device'],
-      permissions: [], anyPermissions: ['instance:update', 'servers:manage', 'network_devices:manage'],
-      requiredInstanceLevel: 'read-write',
-      approval: 'always', network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_get_hertzbeat_config')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'none',
-      permissions: ['config:view'], approval: 'never',
-      network: 'none', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_get_alert_rule_bindings')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'none',
-      permissions: ['config:view'], approval: 'never',
-      network: 'none', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('slide_update_alert_rule_bindings')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'none',
-      permissions: ['config:manage'], approval: 'always',
-      network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('execute_sql_readonly')).toEqual({
-      audience: 'actor', effect: 'execute', resource: 'instance',
-      permissions: ['instance:query'], requiredInstanceLevel: 'read-only',
-      approval: 'never', network: 'registered-database', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('slide_explain_sql')).toEqual({
-      audience: 'actor', effect: 'execute', resource: 'instance',
-      permissions: ['instance:query'], requiredInstanceLevel: 'read-only',
-      approval: 'never', network: 'registered-database', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('slide_get_schema_objects')).toEqual({
-      audience: 'actor', effect: 'execute', resource: 'instance',
-      permissions: ['instance:view'], requiredInstanceLevel: 'read-only',
-      approval: 'never', network: 'registered-database', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('slide_get_db_snapshots')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'instance',
-      permissions: ['instance:view'], requiredInstanceLevel: 'read-only',
-      approval: 'never', network: 'internal', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('read_oracle_activity')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'instance',
-      permissions: ['instance:query'],
-      approval: 'never', network: 'registered-database', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('read_dameng_activity')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'instance',
-      permissions: ['instance:query'],
-      approval: 'never', network: 'registered-database', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('read_linux_diagnostics')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'server',
-      permissions: ['servers:manage'],
-      approval: 'never', network: 'registered-server', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('read_network_device_status')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'network_device',
-      permissions: ['network_devices:manage'],
-      approval: 'never', network: 'registered-network-device', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('collect_server_diagnostics')).toEqual({
-      audience: 'actor', effect: 'execute', resource: 'server',
-      permissions: ['servers:manage'],
-      approval: 'never', network: 'registered-server', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('execute_ssh_readonly')).toEqual({
-      audience: 'actor', effect: 'execute', resource: 'server',
-      permissions: ['servers:manage'],
-      approval: 'never', network: 'registered-server', credentials: 'use',
-    });
-    expect(getToolSecurityDefinition('list_server_instances')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'server',
-      permissions: ['servers:view'], approval: 'never',
-      network: 'none', credentials: 'none',
-    });
-    expect(getToolSecurityDefinition('get_server_diagnostics')).toEqual({
-      audience: 'actor', effect: 'read', resource: 'server',
-      permissions: ['servers:view'], approval: 'never',
-      network: 'none', credentials: 'none',
-    });
-    for (const metricTool of ['get_server_metrics', 'get_server_alerts', 'analyze_server_health']) {
-      expect(getToolSecurityDefinition(metricTool)).toEqual({
-        audience: 'actor', effect: 'read', resource: 'server',
-        permissions: ['servers:view'], approval: 'never',
-        network: 'internal', credentials: 'none',
-      });
-    }
+
+    const hbManage = ['instance:manage', 'servers:manage', 'network_devices:manage'];
+    const hbSync = ['instance:update', 'servers:manage', 'network_devices:manage'];
+    const allRes = ['instance', 'server', 'network_device'];
+    const expected: Array<[string, Record<string, unknown>]> = [
+      ['slide_add_database', def('write', 'database-target', ['instance:create'], 'always', 'none', 'use')],
+      ['slide_delete_database', def('write', 'instance', ['instance:delete'], 'mandatory', 'internal', 'none', { requiredInstanceLevel: 'admin' })],
+      ['slide_probe_database', def('execute', 'instance', ['instance:manage'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-write' })],
+      ['slide_add_server', def('write', 'server', ['servers:manage'], 'always', 'none', 'use')],
+      ['slide_update_server', def('write', 'server', ['servers:manage'], 'always', 'none', 'use')],
+      ['slide_delete_server', def('write', 'server', ['servers:manage'], 'mandatory', 'internal', 'none')],
+      ['slide_add_network_device', def('write', 'network_device', ['network_devices:manage'], 'always', 'none', 'none')],
+      ['slide_update_network_device', def('write', 'network_device', ['network_devices:manage'], 'always', 'none', 'none')],
+      ['slide_delete_network_device', def('write', 'network_device', ['network_devices:manage'], 'mandatory', 'internal', 'none')],
+      ['slide_list_unclaimed_monitors', def('read', 'none', [], 'never', 'internal', 'none', { anyPermissions: hbManage })],
+      ['slide_adopt_monitor', def('write', 'none', [], 'always', 'internal', 'none', { resourceTypes: allRes, anyPermissions: hbManage, requiredInstanceLevel: 'read-write' })],
+      ['slide_delete_unclaimed_monitor', def('write', 'none', [], 'mandatory', 'internal', 'none', { anyPermissions: hbManage })],
+      ['slide_sync_monitor', def('execute', 'none', [], 'always', 'internal', 'none', { resourceTypes: allRes, anyPermissions: hbSync, requiredInstanceLevel: 'read-write' })],
+      ['slide_rebuild_monitor', def('write', 'none', [], 'always', 'internal', 'none', { resourceTypes: allRes, anyPermissions: hbSync, requiredInstanceLevel: 'read-write' })],
+      ['slide_get_hertzbeat_config', def('read', 'none', ['config:view'], 'never', 'none', 'none')],
+      ['slide_get_alert_rule_bindings', def('read', 'none', ['config:view'], 'never', 'none', 'none')],
+      ['slide_update_alert_rule_bindings', def('write', 'none', ['config:manage'], 'always', 'internal', 'none')],
+      ['execute_sql_readonly', def('execute', 'instance', ['instance:query'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-only' })],
+      ['slide_explain_sql', def('execute', 'instance', ['instance:query'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-only' })],
+      ['slide_get_schema_objects', def('execute', 'instance', ['instance:view'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-only' })],
+      ['slide_get_db_snapshots', def('read', 'instance', ['instance:view'], 'never', 'internal', 'none', { requiredInstanceLevel: 'read-only' })],
+      ['read_oracle_activity', def('read', 'instance', ['instance:query'], 'never', 'registered-database', 'use')],
+      ['read_dameng_activity', def('read', 'instance', ['instance:query'], 'never', 'registered-database', 'use')],
+      ['read_linux_diagnostics', def('read', 'server', ['servers:manage'], 'never', 'registered-server', 'use')],
+      ['read_network_device_status', def('read', 'network_device', ['network_devices:manage'], 'never', 'registered-network-device', 'use')],
+      ['collect_server_diagnostics', def('execute', 'server', ['servers:manage'], 'never', 'registered-server', 'use')],
+      ['execute_ssh_readonly', def('execute', 'server', ['servers:manage'], 'never', 'registered-server', 'use')],
+      ['list_server_instances', def('read', 'server', ['servers:view'], 'never', 'none', 'none')],
+      ['get_server_diagnostics', def('read', 'server', ['servers:view'], 'never', 'none', 'none')],
+      ...(['get_server_metrics', 'get_server_alerts', 'analyze_server_health'] as const).map((m): [string, Record<string, unknown>] => [m, def('read', 'server', ['servers:view'], 'never', 'internal', 'none')]),
+    ];
+    for (const [name, posture] of expected) expect(getToolSecurityDefinition(name), name).toEqual(posture);
   });
 
   it('keeps completion internal and retires legacy subagent delegation and evidence tools', () => {
     expect(getToolSecurityDefinition('slide_complete_cron')?.audience).toBe('internal');
-    expect(getToolSecurityDefinition('slide_complete_analysis')).toBeUndefined();
-    expect(getToolSecurityDefinition('record_evidence_decision')).toBeUndefined();
-    expect(getToolSecurityDefinition('spawn_subagent')).toBeUndefined();
-    expect(getToolSecurityDefinition('access_subagent')).toBeUndefined();
+    for (const retired of ['slide_complete_analysis', 'record_evidence_decision', 'spawn_subagent', 'access_subagent']) {
+      expect(getToolSecurityDefinition(retired)).toBeUndefined();
+    }
   });
 
   it('requires approval and forbids network and credentials for arbitrary code execution', () => {
-    expect(getToolSecurityDefinition('execute_code')).toEqual({
-      audience: 'actor',
-      effect: 'execute',
-      resource: 'none',
-      permissions: ['ai:execute'],
-      approval: 'always',
-      network: 'none',
-      credentials: 'none',
-    });
+    expect(getToolSecurityDefinition('execute_code')).toEqual(def('execute', 'none', ['ai:execute'], 'always', 'none', 'none'));
   });
 
   it('gives database discovery a separate network-scanning permission and profile', () => {
-    expect(getToolSecurityDefinition('discover_database_endpoints')).toEqual({
-      audience: 'actor', effect: 'execute', resource: 'network-scan', permissions: ['network:discover'],
-      approval: 'always', network: 'restricted', credentials: 'none',
-    });
+    expect(getToolSecurityDefinition('discover_database_endpoints')).toEqual(def('execute', 'network-scan', ['network:discover'], 'always', 'restricted', 'none'));
   });
 
   it('allows authenticated feedback recording without network, credentials, or approval', () => {
-    expect(getToolSecurityDefinition('slide_record_feedback')).toEqual({
-      audience: 'actor', effect: 'write', resource: 'none', permissions: [],
-      approval: 'never', network: 'none', credentials: 'none',
-    });
+    expect(getToolSecurityDefinition('slide_record_feedback')).toEqual(def('write', 'none', [], 'never', 'none', 'none'));
   });
 
   it('defines query_tier2_monitor as read-only internal tool with OR monitoring/config/admin permissions', () => {
-    expect(getToolSecurityDefinition('query_tier2_monitor')).toEqual({
-      audience: 'actor',
-      effect: 'read',
-      resource: 'none',
-      permissions: [],
-      anyPermissions: ['metric:view', 'config:view', 'admin:*'],
-      approval: 'never',
-      network: 'internal',
-      credentials: 'none',
-    });
+    expect(getToolSecurityDefinition('query_tier2_monitor')).toEqual(def('read', 'none', [], 'never', 'internal', 'none', { anyPermissions: ['metric:view', 'config:view', 'admin:*'] }));
     expect(isActorFacingTool('query_tier2_monitor')).toBe(true);
   });
 });
