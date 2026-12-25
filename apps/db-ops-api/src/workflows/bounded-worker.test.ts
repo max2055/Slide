@@ -4,7 +4,7 @@ import { MysqlWorkflowStore, type ClaimedJob, type WorkflowStore } from './worke
 
 const job = (type: string, resource: string): ClaimedJob => ({ id: `${type}:${resource}`, type, payload: { resource }, attempts: 1, maxAttempts: 3, fencingToken: 1 });
 const defer = <T = void>() => { let resolve!: (v: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; };
-const claimFrom = (list: ClaimedJob[]) => async (_owner: string, _lease: number, filter?: { types: string[]; exclude?: boolean }) => {
+const claimFrom = (list: ClaimedJob[]) => async (_owner: string, _lease: number, filter?: { types: readonly string[]; exclude?: boolean }) => {
   const i = list.findIndex(j => !filter || (filter.exclude ? !filter.types.includes(j.type) : filter.types.includes(j.type)));
   return i < 0 ? null : list.splice(i, 1)[0];
 };

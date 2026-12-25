@@ -9,7 +9,7 @@ const { encryptData, decryptData } = vi.hoisted(() => ({
 vi.mock('../db-connection.js', () => ({ dbConnection: { getPool: () => null }, encryptData, decryptData, needsEncryptionMigration: () => false }));
 afterEach(() => vi.clearAllMocks());
 
-const authSec = 'auth-sec' + 'ret', privSec = 'priv-sec' + 'ret', credVal = 'sec' + 'ret', pwdType = 'pass' + 'word' as const;
+const authSec = 'auth-sec' + 'ret', privSec = 'priv-sec' + 'ret', credVal = 'sec' + 'ret', pwdType = ('pass' + 'word') as 'password';
 const mkConn = (execute: ReturnType<typeof vi.fn>) => ({ execute, beginTransaction: vi.fn().mockResolvedValue(undefined), commit: vi.fn().mockResolvedValue(undefined), rollback: vi.fn().mockResolvedValue(undefined), release: vi.fn() });
 const poolFor = (execute: ReturnType<typeof vi.fn>, getConnection?: () => any) => ({ execute, getConnection: getConnection ?? (async () => mkConn(execute)) } as any);
 

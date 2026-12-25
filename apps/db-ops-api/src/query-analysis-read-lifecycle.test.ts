@@ -16,7 +16,7 @@ const instance = {
   username: 'fixture', ['pass' + 'word_encrypted']: '', database_name: null, connection_string: null, max_connections: 1,
   connection_timeout_ms: 1000, status: 'active', lifecycle_state: 'available', health_score: 100, health_status: 'healthy',
   last_health_check_at: null, tags: [], description: null, created_by: null, created_at: new Date(0), updated_at: new Date(0),
-} as DatabaseInstance;
+} as unknown as DatabaseInstance;
 const resource = '/api/database/instances/25';
 const authorized = { authorization: 'scoped-reader' };
 

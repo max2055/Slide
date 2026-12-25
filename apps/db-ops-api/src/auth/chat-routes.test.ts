@@ -9,6 +9,7 @@ const actor: ActorContext = Object.freeze(createTestActor({ userId: 7, username:
 function routeDependencies() {
   const service = {
     getMessages: vi.fn().mockResolvedValue([{ role: 'user', content: 'hello', created_at: new Date('2026-07-17T00:00:00.000Z') }]),
+    getMessagePage: vi.fn(), getSessionMetadata: vi.fn().mockResolvedValue(null),
     getSessions: vi.fn().mockResolvedValue([{ session_id: 'owner-session', title: 'Owner session', last_message_at: new Date('2026-07-17T00:00:00.000Z'), message_count: 1, metadata: null, instance_id: null }]),
     updateSessionSettings: vi.fn().mockResolvedValue(true), deleteSession: vi.fn().mockResolvedValue(true), enforceMessageCap: vi.fn().mockResolvedValue(2),
   };

@@ -18,7 +18,7 @@ const conv = (): Message[] => [
 ];
 
 describe.each(['chat', 'chatStream'] as const)('AnthropicProvider.%s tool results & thinking budget (#476)', method => {
-  const call = (p: AnthropicProvider, msgs: Message[], onDelta: ReturnType<typeof vi.fn>, opts?: any) =>
+  const call = (p: AnthropicProvider, msgs: Message[], onDelta: (delta: string) => void, opts?: any) =>
     method === 'chat' ? p.chat(msgs, [], opts) : p.chatStream(msgs, [], { onContentDelta: onDelta }, opts);
 
   it('rejects empty/duplicate tool_call_ids, preserves single & grouped pairs, and enforces thinking max_tokens ceiling', async () => {

@@ -26,7 +26,7 @@ describe('Agent tool approval routes', () => {
     securityCatalogOverride.current = n => n === 'slide_delete_database_fixture' ? Object.freeze({ audience: 'actor', effect: 'write', resource: 'instance', permissions: ['instance:delete'], requiredInstanceLevel: 'admin', approval: 'mandatory', network: 'internal', credentials: 'none' }) : undefined;
     vi.spyOn(agentExecutionConfigService, 'get').mockResolvedValue({ approvalEnabled: false, restrictedNetworkEnabled: false, reasonCode: 'EXECUTION_CONFIG_READY' });
 
-    const h1 = await createTestApp(registerAgentToolApprovalRoutes, { actor: { userId: 9, username: 'admin', roles: ['admin'], permissions: ['*'], instanceScopes: { 12: 'admin' } } });
+    const h1 = await createTestApp((app, verifyToken) => registerAgentToolApprovalRoutes(app, verifyToken as any), { actor: { userId: 9, username: 'admin', roles: ['admin'], permissions: ['*'], instanceScopes: { 12: 'admin' } } });
     try {
       const rSub = await h1.app.inject({ method: 'POST', url: '/api/agent/approvals', payload: { toolName: 'slide_delete_database_fixture', args: { instance_id: 12 } } });
       expect([rSub.statusCode, rSub.json()]).toEqual([201, { approvalId: '77', toolName: 'slide_delete_database_fixture', resource: { type: 'instance', instanceId: 12 }, riskLevel: 'high', approvalScope: 'once', expiresAt: expiresAt.toISOString() }]);

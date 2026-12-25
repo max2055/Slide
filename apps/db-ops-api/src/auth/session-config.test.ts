@@ -9,7 +9,7 @@ import {
 } from './session-config.js';
 
 const actor = (permissions: string[]): ActorContext => ({ userId: 7, username: 'alice', roles: [], permissions, sessionVersion: 1, instanceScopes: {}, requestId: 'session-config-test' });
-const svcFor = (execute: ReturnType<typeof vi.fn>) => new AuthSessionConfigService(() => ({ execute }));
+const svcFor = (execute: any) => new AuthSessionConfigService(() => ({ execute }));
 
 describe('AuthSessionConfigService & routes', () => {
   afterEach(() => vi.restoreAllMocks());

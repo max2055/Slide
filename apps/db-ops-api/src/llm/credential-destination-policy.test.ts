@@ -22,7 +22,7 @@ describe.each(['/api/llm/test', '/api/llm/models'])('%s saved credential boundar
     await app.register(rateLimit, { max: 200, timeWindow: '1 minute' });
     const provider = { name: 'custom', api_base_url: 'http://127.0.0.1:28801/approved/v1', api_format: 'openai-completions', deployment_type: 'api', ['api_' + 'key_encrypted']: 'fake-encrypted', default_model: 'test-model' };
     const store = { getProviderByName: vi.fn(async () => ({ ...provider })), getProviderApiKey: vi.fn().mockResolvedValue(savedKey) };
-    const outbound = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'test-model' }] })));
+    const outbound = vi.fn(async (..._args: unknown[]) => new Response(JSON.stringify({ data: [{ id: 'test-model' }] })));
     const service = { testConnectionWithConfig: vi.fn(async (...args: unknown[]) => { await outbound(...args); return { success: true }; }) };
     const auth = async (req: any, reply: any) => {
       if (!req.headers.authorization) return reply.code(401).send({});
