@@ -3,14 +3,9 @@ export const DEFAULT_AUTHORITY_WATCH_MAX_MS = 2_000;
 
 const requestWakeListeners = new Map<string, Set<() => void>>();
 
-/** Subscribe to in-process wake hints for an active investigation request.
- * Wakes are advisory only: callers must still re-verify authoritative DB state. */
 export function onInvestigationRequestWake(requestId: string, listener: () => void): () => void {
   let listeners = requestWakeListeners.get(requestId);
-  if (!listeners) {
-    listeners = new Set();
-    requestWakeListeners.set(requestId, listeners);
-  }
+  if (!listeners) requestWakeListeners.set(requestId, listeners = new Set());
   listeners.add(listener);
   return () => {
     const current = requestWakeListeners.get(requestId);
@@ -20,134 +15,56 @@ export function onInvestigationRequestWake(requestId: string, listener: () => vo
   };
 }
 
-/** Notify active in-process watchers after committing a durable change (e.g. cancel). */
 export function notifyInvestigationRequestWake(requestId: string): void {
   const listeners = requestWakeListeners.get(requestId);
-  if (!listeners || listeners.size === 0) return;
-  for (const listener of Array.from(listeners)) {
-    try {
-      listener();
-    } catch {
-      /* isolate wake listeners; durable DB state remains authoritative */
-    }
+  if (!listeners?.size) return;
+  for (const listener of [...listeners]) {
+    try { listener(); } catch { /* isolate wake listeners */ }
   }
 }
 
 export interface ExecutionAuthorityWatchOptions {
-  requestId: string;
-  signal: AbortSignal;
-  check: () => Promise<unknown>;
-  onFailure: (error: unknown) => void;
-  initialIntervalMs?: number;
-  maxIntervalMs?: number;
+  requestId: string; signal: AbortSignal; check: () => Promise<unknown>;
+  onFailure: (error: unknown) => void; initialIntervalMs?: number; maxIntervalMs?: number;
 }
+export interface ExecutionAuthorityWatcher { wake(): void; stop(): Promise<void>; }
 
-export interface ExecutionAuthorityWatcher {
-  wake(): void;
-  stop(): Promise<void>;
-}
-
-/** Event-driven authority/cancel watcher with bounded exponential backoff fallback
- * for cross-process DB updates (external cancel, ACL withdrawal, or lease loss). */
 export function watchExecutionAuthority(options: ExecutionAuthorityWatchOptions): ExecutionAuthorityWatcher {
-  const initialIntervalMs = Number.isFinite(options.initialIntervalMs)
-    ? Math.max(1, Math.floor(options.initialIntervalMs!))
-    : DEFAULT_AUTHORITY_WATCH_INITIAL_MS;
-  const maxIntervalMs = Number.isFinite(options.maxIntervalMs)
-    ? Math.max(initialIntervalMs, Math.floor(options.maxIntervalMs!))
-    : Math.max(initialIntervalMs, DEFAULT_AUTHORITY_WATCH_MAX_MS);
+  const initialMs = Number.isFinite(options.initialIntervalMs) ? Math.max(1, Math.floor(options.initialIntervalMs!)) : DEFAULT_AUTHORITY_WATCH_INITIAL_MS;
+  const maxMs = Math.max(initialMs, Number.isFinite(options.maxIntervalMs) ? Math.floor(options.maxIntervalMs!) : DEFAULT_AUTHORITY_WATCH_MAX_MS);
   const { requestId, signal, check, onFailure } = options;
+  let stopped = false, checking = false, recheck = false, nextDelay = initialMs;
+  let timer: ReturnType<typeof setTimeout> | undefined, pending: Promise<void> = Promise.resolve(), unsub = () => {};
 
-  let stopped = false;
-  let checking = false;
-  let recheckRequested = false;
-  let nextDelayMs = initialIntervalMs;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let pending: Promise<void> = Promise.resolve();
-  let unsubscribe = () => {};
-
-  const clearTimer = () => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-  };
-
-  const cleanup = () => {
-    clearTimer();
-    unsubscribe();
-    unsubscribe = () => {};
-    signal.removeEventListener('abort', onAbort);
-  };
-
-  const schedule = (delayMs: number) => {
+  const clearTimer = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
+  const cleanup = () => { clearTimer(); unsub(); unsub = () => {}; signal.removeEventListener('abort', cleanup); };
+  const schedule = (ms: number) => {
     if (stopped || signal.aborted) return;
     clearTimer();
-    timer = setTimeout(() => {
-      timer = undefined;
-      run(false);
-    }, delayMs);
+    timer = setTimeout(() => { timer = undefined; run(false); }, ms);
     timer.unref?.();
   };
-
   const run = (fromWake: boolean) => {
     if (stopped || signal.aborted || checking) return;
-    checking = true;
-    recheckRequested = false;
-    clearTimer();
-    let succeeded = false;
-    pending = Promise.resolve()
-      .then(() => check())
-      .then(
-        () => {
-          succeeded = true;
-        },
-        (error) => {
-          if (stopped || signal.aborted) return;
-          try {
-            onFailure(error);
-          } catch {
-            /* avoid unhandled rejection in background watcher */
-          }
-        },
-      )
-      .then(() => {
-        checking = false;
-        if (stopped || signal.aborted || !succeeded) return;
-        if (recheckRequested) {
-          run(true);
-          return;
-        }
-        nextDelayMs = fromWake ? initialIntervalMs : Math.min(maxIntervalMs, nextDelayMs * 2);
-        schedule(nextDelayMs);
-      });
+    checking = true; recheck = false; clearTimer();
+    let ok = false;
+    pending = Promise.resolve().then(() => check()).then(
+      () => { ok = true; },
+      error => { if (!stopped && !signal.aborted) try { onFailure(error); } catch { /* isolate */ } },
+    ).then(() => {
+      checking = false;
+      if (stopped || signal.aborted || !ok) return;
+      if (recheck) { run(true); return; }
+      nextDelay = fromWake ? initialMs : Math.min(maxMs, nextDelay * 2);
+      schedule(nextDelay);
+    });
   };
-
-  const wake = () => {
-    if (stopped || signal.aborted) return;
-    if (checking) {
-      recheckRequested = true;
-      return;
-    }
-    run(true);
-  };
-
-  const onAbort = () => {
-    cleanup();
-  };
+  const wake = () => { if (!stopped && !signal.aborted) checking ? (recheck = true) : run(true); };
 
   if (!signal.aborted) {
-    signal.addEventListener('abort', onAbort, { once: true });
-    unsubscribe = onInvestigationRequestWake(requestId, wake);
-    schedule(nextDelayMs);
+    signal.addEventListener('abort', cleanup, { once: true });
+    unsub = onInvestigationRequestWake(requestId, wake);
+    schedule(nextDelay);
   }
-
-  return {
-    wake,
-    stop() {
-      stopped = true;
-      cleanup();
-      return pending;
-    },
-  };
+  return { wake, stop: () => { stopped = true; cleanup(); return pending; } };
 }

@@ -10,25 +10,24 @@ import { appendObservation, decode, isId, observationRows, invalidObservation, a
 import { SYSTEM_EVENT_JOB, type SystemErrorFact } from './system-event-bridge.js';
 import { stableHash } from './trigger-policy.js';
 
-/** Live System authority does not grant membership of service-owned investigations. */
 export async function systemEventOn(c: TransactionConnection, actor: ActorContext, id: string, authorization: InvestigationAuthorization) {
   if (!isId(id)) throw invalidObservation();
-  const subject: AdmissionInvestigation = { id: 'system-event-read', sessionId: 'system-event-read', profileId: 'system',
-    profileVersion: 1, scopeVersion: 'system-event-read', version: 1, lifecycle: 'open',
-    owner: { kind: actor.principalKind ?? 'user', id: actor.userId }, resources: [] };
+  const subject: AdmissionInvestigation = {
+    id: 'system-event-read', sessionId: 'system-event-read', profileId: 'system', profileVersion: 1,
+    scopeVersion: 'system-event-read', version: 1, lifecycle: 'open', owner: { kind: actor.principalKind ?? 'user', id: actor.userId }, resources: [],
+  };
   await authorization.authorize(c, actor, subject, 'create');
   const [row] = await observationRows(c as never, `SELECT e.*, j.payload AS fact FROM operational_events e
     JOIN workflow_jobs j ON JSON_UNQUOTE(JSON_EXTRACT(e.envelope,'$.rawRef'))=CONCAT('workflow-job:',j.id)
     WHERE e.id=? AND j.job_type=? FOR SHARE`, [id, SYSTEM_EVENT_JOB]);
   if (!row) throw absentObservation();
   const fact = decode(row.fact) as SystemErrorFact, { contentHash, ...prepared } = fact;
-  if (fact.schemaVersion !== 1 || !['slide.system.api','slide.system.collector','slide.system.queue','slide.system.agent'].includes(fact.source)
+  if (fact.schemaVersion !== 1 || !['slide.system.api', 'slide.system.collector', 'slide.system.queue', 'slide.system.agent'].includes(fact.source)
     || fact.source !== String(row.source) || fact.event.subject.kind !== 'platform' || fact.event.sourceEventId !== String(row.source_event_id)
     || stableHash(prepared) !== contentHash) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
   return { row, fact, subject };
 }
 
-/** Explicit read-only draft and no-action verification on the existing owner. */
 export class SystemEventWorkflow extends InvestigationObservationDatabase {
   private readonly bridge: InvestigationSessionBridge;
   constructor(pool: () => Pool | null, authorization = new InvestigationAuthorization(), bridge?: InvestigationSessionBridge,
@@ -49,7 +48,8 @@ export class SystemEventWorkflow extends InvestigationObservationDatabase {
         return { id: inv.id, eventId, modelInvoked: false as const };
       }
       const created = await this.bridge.createOnConnection(actor, c, append, {
-        idempotencyKey: `platform-event:${eventId}`, title: 'Slide 平台诊断', goal: '核对原平台异常、故障部署版本与后续观测，保留证据不足；分析完成不代表恢复。',
+        idempotencyKey: `platform-event:${eventId}`, title: 'Slide 平台诊断',
+        goal: '核对原平台异常、故障部署版本与后续观测，保留证据不足；分析完成不代表恢复。',
         profileId: 'system', profileVersion: 1, resources: [],
         context: { subject: fact.event.subject, from: fact.event.occurredAt, to: new Date(row.received_at).toISOString() },
       });
@@ -99,17 +99,17 @@ export class SystemEventWorkflow extends InvestigationObservationDatabase {
       catch { evidence = { from: fact.event.occurredAt, to: new Date().toISOString(), conclusion: 'insufficient_evidence', gaps: ['LOG_EVIDENCE_UNAVAILABLE'], observation: null, persistence: 'process-local' }; }
       const [clock] = await observationRows(c, 'SELECT CURRENT_TIMESTAMP(3) AS now');
       const occurredAt = new Date(clock.now).toISOString(), version = inv.version + 1;
-      const receipt = { id: randomUUID(), eventId, investigationId: inv.id, actorId: actor.userId, version,
+      const receipt = {
+        id: randomUUID(), eventId, investigationId: inv.id, actorId: actor.userId, version,
         originalHash: fact.contentHash, releaseId: fact.event.releaseId ?? null, commitSha: fact.event.commitSha ?? null,
-        ...evidence, verifiedAt: occurredAt, modelInvoked: false as const };
+        ...evidence, verifiedAt: occurredAt, modelInvoked: false as const,
+      };
       await c.execute('INSERT INTO platform_event_verifications (id,event_id,investigation_id,actor_id,idempotency_key,command_hash,payload) VALUES (?,?,?,?,?,?,?)',
-        [receipt.id,eventId,inv.id,actor.userId,Buffer.from(key),commandHash,JSON.stringify(receipt)]);
+        [receipt.id, eventId, inv.id, actor.userId, Buffer.from(key), commandHash, JSON.stringify(receipt)]);
       const problemStatus = evidence.conclusion === 'recovered' ? 'resolved' : evidence.conclusion === 'not_improved' ? 'in_progress' : 'unconfirmed';
-      await c.execute('UPDATE investigations SET problem_status=?,version=? WHERE id=?', [problemStatus,version,inv.id]);
+      await c.execute('UPDATE investigations SET problem_status=?,version=? WHERE id=?', [problemStatus, version, inv.id]);
       await appendObservation(c, inv.id, `platform-verification:${receipt.id}`, { type: 'investigation.changed', occurredAt, payload: { version, lifecycle: inv.lifecycle, problemStatus } });
       await this.authorization.authorize(c as never, actor, inv, 'patch');
-      // MySQL JSON can change a floating-point measurement's representation.
-      // First response, retries and detail reads must share the durable receipt.
       const [saved] = await observationRows(c, 'SELECT payload FROM platform_event_verifications WHERE id=?', [receipt.id]);
       return decode(saved.payload);
     });
