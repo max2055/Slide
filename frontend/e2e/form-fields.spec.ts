@@ -1,10 +1,11 @@
-import { test, expect, type Locator, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { writeFile } from 'node:fs/promises';
+import { createDeferred, expectNoOverflow, mountHarness, setupMockedShell } from './fixtures/app-fixture.ts';
 
-async function harness(page: import('@playwright/test').Page, body: string, modules = 'components/app-form-field') {
-  await page.route('**/form-field-harness', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="/src/app/styles/tokens.css"></head><body>${body}<script type="module">import '/src/app/ui/${modules}.ts';</script></body></html>` }));
-  await page.goto('/form-field-harness');
-}
+const harness = (page: Page, body: string, modules = 'components/app-form-field') =>
+  mountHarness(page, '/form-field-harness', body, modules, { stylesCss: false, head: '<link rel="stylesheet" href="/src/app/styles/tokens.css">' });
+
+const WEIGHTS = { availability: 0.4, performance: 0.3, capacity: 0.2, security: 0.1 };
 
 test('native accessible names, isolated labels, keyboard and changing error descriptions', async ({ page }, info) => {
   await harness(page, '<app-form-field label="用户名" hint="输入登录名"><input></app-form-field><app-form-field label="用户名"><input></app-form-field>');
@@ -15,18 +16,18 @@ test('native accessible names, isolated labels, keyboard and changing error desc
   await fields.nth(1).locator('label.form-label').click(); await expect(second).toBeFocused();
   await fields.nth(0).locator('label.form-label').click(); await expect(first).toBeFocused();
   await page.keyboard.press('Tab'); await expect(second).toBeFocused();
-  await fields.nth(0).evaluate((field: any) => { field.error = '用户名不能为空'; });
+  await fields.nth(0).evaluate((f: any) => { f.error = '用户名不能为空'; });
   await expect(first).toHaveAttribute('aria-invalid', 'true');
   await expect(first).toHaveAccessibleDescription('用户名不能为空');
   expect(await first.ariaSnapshot()).toContain('textbox "用户名"');
   const cdp = await page.context().newCDPSession(page);
   const tree = await cdp.send('Accessibility.getFullAXTree');
-  const input = tree.nodes.find(node => node.role?.value === 'textbox' && node.name?.value === '用户名' && node.description?.value === '用户名不能为空');
+  const input = tree.nodes.find((n) => n.role?.value === 'textbox' && n.name?.value === '用户名' && n.description?.value === '用户名不能为空');
   expect(input?.properties).toContainEqual(expect.objectContaining({ name: 'invalid', value: expect.objectContaining({ value: 'true' }) }));
   await info.attach('browser-accessibility-tree.json', { body: JSON.stringify(tree, null, 2), contentType: 'application/json' });
   await writeFile(info.outputPath('browser-accessibility-tree.json'), JSON.stringify(tree, null, 2));
   await page.screenshot({ path: info.outputPath('field-error.png') });
-  await fields.nth(0).evaluate((field: any) => { field.error = ''; });
+  await fields.nth(0).evaluate((f: any) => { f.error = ''; });
   await expect(first).not.toHaveAttribute('aria-invalid');
   await expect(first).toHaveAccessibleDescription('输入登录名');
 });
@@ -40,7 +41,7 @@ test('caller labels and descriptions survive, and replaced controls acquire asso
   await expect(input).toHaveAccessibleDescription('现有说明 字段错误');
   await field.evaluate((el: any) => { el.error = ''; });
   await expect(input).toHaveAttribute('aria-invalid', 'grammar');
-  await field.evaluate(el => el.querySelector('input')!.replaceWith(document.createElement('textarea')));
+  await field.evaluate((el) => el.querySelector('input')!.replaceWith(document.createElement('textarea')));
   input = field.getByRole('textbox', { name: '容器标签' });
   await expect(input).toHaveAccessibleDescription('补充说明');
   await field.locator('label.form-label').click(); await expect(input).toBeFocused();
@@ -48,10 +49,9 @@ test('caller labels and descriptions survive, and replaced controls acquire asso
 
 for (const status of [200, 403, 500]) {
   test(`audit filter names remain available during loading and response ${status} (controlled API)`, async ({ page }, info) => {
-    let finish!: () => void;
-    const pending = new Promise<void>(resolve => { finish = resolve; });
-    await page.route('**/api/audit/logs?**', async route => {
-      await pending;
+    const gate = createDeferred();
+    await page.route('**/api/audit/logs?**', async (route) => {
+      await gate.promise;
       await route.fulfill({ status, json: status === 200 ? { items: [], total: 0 } : { error: status === 403 ? '无权限' : '加载失败' } });
     });
     await harness(page, '<system-audit-page></system-audit-page>', 'views/system-audit');
@@ -63,7 +63,7 @@ for (const status of [200, 403, 500]) {
       await expect(control).toHaveAccessibleName(name);
       await view.locator('label.form-label').filter({ hasText: name }).click(); await expect(control).toBeFocused();
     }
-    finish();
+    gate.resolve();
     await expect(view.getByRole('button', { name: '刷新', exact: true })).toBeEnabled();
     await expect(view.getByRole('searchbox', { name: '关键字', exact: true })).toBeVisible();
     await page.screenshot({ path: info.outputPath(`audit-${status}.png`), fullPage: true });
@@ -72,17 +72,16 @@ for (const status of [200, 403, 500]) {
 
 for (const state of ['failed', 'forbidden', 'unknown']) {
   test(`scoring ${state} keeps names and loading state honest (controlled API)`, async ({ page }) => {
-    let finish!: () => void;
-    const pending = new Promise<void>(resolve => { finish = resolve; });
-    await page.route('**/api/scoring/config', async route => {
-      await pending;
+    const gate = createDeferred();
+    await page.route('**/api/scoring/config', async (route) => {
+      await gate.promise;
       if (route.request().method() === 'PUT') return route.fulfill({ status: state === 'forbidden' ? 403 : 500, json: { error: '受控保存失败' } });
-      return route.fulfill({ json: state === 'unknown' ? null : { availability: .4, performance: .3, capacity: .2, security: .1 } });
+      return route.fulfill({ json: state === 'unknown' ? null : WEIGHTS });
     });
     await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
     await expect(page.getByRole('status', { name: '正在加载评分权重' })).toBeVisible();
     await expect(page.getByRole('slider')).toHaveCount(0);
-    finish();
+    gate.resolve();
     if (state === 'unknown') {
       await expect(page.getByRole('alert')).toContainText('未读取到评分权重配置');
       await expect(page.getByRole('slider')).toHaveCount(0);
@@ -96,7 +95,7 @@ for (const state of ['failed', 'forbidden', 'unknown']) {
 }
 
 test('scoring sliders have names, native click focus and percentage values', async ({ page }) => {
-  await page.route('**/api/scoring/config', route => route.fulfill({ json: { availability: .4, performance: .3, capacity: .2, security: .1 } }));
+  await page.route('**/api/scoring/config', (r) => r.fulfill({ json: WEIGHTS }));
   await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
   for (const name of ['可用性', '性能', '容量', '安全性']) {
     const slider = page.getByRole('slider', { name, exact: true });
@@ -111,15 +110,11 @@ test('scoring sliders have names, native click focus and percentage values', asy
 });
 
 test('scoring total uses percent and keyboard errors remain associated until corrected', async ({ page }, info) => {
-  const weights = { availability: .35, performance: .35, capacity: .2, security: .1 };
+  const weights = { availability: 0.35, performance: 0.35, capacity: 0.2, security: 0.1 };
   let saved: unknown;
-  let finishSave!: () => void;
-  const pendingSave = new Promise<void>(resolve => { finishSave = resolve; });
-  await page.route('**/api/scoring/config', async route => {
-    if (route.request().method() === 'PUT') {
-      await pendingSave;
-      saved = route.request().postDataJSON();
-    }
+  const saveGate = createDeferred();
+  await page.route('**/api/scoring/config', async (route) => {
+    if (route.request().method() === 'PUT') { await saveGate.promise; saved = route.request().postDataJSON(); }
     await route.fulfill({ json: route.request().method() === 'PUT' ? { success: true } : weights });
   });
   await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
@@ -147,30 +142,25 @@ test('scoring total uses percent and keyboard errors remain associated until cor
   await expect(available).not.toHaveAttribute('aria-invalid');
   await expect(available).toHaveAccessibleDescription('实例在线时长与连接成功率');
   await save.click();
-  // #904 CI regression: click completion does not imply the asynchronous save settled.
-  try {
-    await expect(view.getByRole('button', { name: '保存中...', exact: true })).toBeDisabled();
-  } finally { finishSave(); }
+  try { await expect(view.getByRole('button', { name: '保存中...', exact: true })).toBeDisabled(); } finally { saveGate.resolve(); }
   await expect(view.getByRole('status').filter({ hasText: '权重配置已保存' })).toBeVisible();
-  expect(saved).toEqual({ ...weights, availability: .3, performance: .4 });
+  expect(saved).toEqual({ ...weights, availability: 0.3, performance: 0.4 });
 });
 
 for (const scenario of ['empty', 'partial', 'invalid', 'forbidden', 'failed']) {
   test(`scoring ${scenario} response never fabricates valid weights (controlled API)`, async ({ page }, info) => {
-    let finish!: () => void;
-    const pending = new Promise<void>(resolve => { finish = resolve; });
-    await page.route('**/api/scoring/config', async route => {
-      await pending;
+    const gate = createDeferred();
+    await page.route('**/api/scoring/config', async (route) => {
+      await gate.promise;
       const status = scenario === 'forbidden' ? 403 : scenario === 'failed' ? 500 : 200;
       const json = scenario === 'empty' ? null : scenario === 'partial' ? {} : scenario === 'invalid'
-        ? { availability: .4, performance: .3, capacity: .2, security: '0.1' }
-        : { error: scenario === 'forbidden' ? '无权限查看评分权重' : '加载评分权重失败' };
+        ? { ...WEIGHTS, security: '0.1' } : { error: scenario === 'forbidden' ? '无权限查看评分权重' : '加载评分权重失败' };
       await route.fulfill({ status, json });
     });
     await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
     await expect(page.getByRole('status', { name: '正在加载评分权重' })).toBeVisible();
     await expect(page.getByRole('slider')).toHaveCount(0);
-    finish();
+    gate.resolve();
     await expect(page.getByRole('alert')).toContainText(scenario === 'empty' ? '未读取到评分权重配置'
       : scenario === 'forbidden' ? '无权限查看评分权重' : scenario === 'failed' ? '加载评分权重失败' : '评分权重配置不完整或无效');
     await expect(page.getByRole('slider')).toHaveCount(0);
@@ -183,18 +173,18 @@ for (const mode of [{ theme: 'light', width: 1440 }, { theme: 'light', width: 12
   const tag = mode.width === 1440 ? [] : ['@visual-compat'];
   test(`scoring percentages and validation remain readable ${mode.theme} ${mode.width}`, { tag }, async ({ page }, info) => {
     await page.setViewportSize({ width: mode.width, height: 800 });
-    await page.route('**/api/scoring/config', route => route.fulfill({ json: { availability: .345, performance: .35, capacity: .2, security: .1 } }));
+    await page.route('**/api/scoring/config', (r) => r.fulfill({ json: { availability: 0.345, performance: 0.35, capacity: 0.2, security: 0.1 } }));
     await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
-    await page.evaluate(theme => { document.documentElement.dataset.themeMode = theme; }, mode.theme);
+    await page.evaluate((t) => { document.documentElement.dataset.themeMode = t; }, mode.theme);
     await expect(page.locator('.total-value')).toHaveText('99.5%');
     await expect(page.getByRole('button', { name: '保存配置' })).toBeDisabled();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await expectNoOverflow(page);
     await page.screenshot({ path: info.outputPath('scoring-theme.png'), fullPage: true });
   });
 }
 
 test('same-name scoring forms remain isolated in their existing shadow roots', async ({ page }) => {
-  await page.route('**/api/scoring/config', route => route.fulfill({ json: { availability: .4, performance: .3, capacity: .2, security: .1 } }));
+  await page.route('**/api/scoring/config', (r) => r.fulfill({ json: WEIGHTS }));
   await harness(page, '<scoring-settings-page></scoring-settings-page><scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
   const forms = page.locator('scoring-settings-page');
   await forms.nth(1).locator('label').filter({ hasText: '可用性' }).click();
@@ -207,11 +197,11 @@ for (const mode of [{ theme: 'light', width: 1440 }, { theme: 'light', width: 12
   test(`existing field layout remains usable ${mode.theme} ${mode.width}`, { tag }, async ({ page }, info) => {
     await page.setViewportSize({ width: mode.width, height: 800 });
     await harness(page, '<app-form-field label="资源名称" hint="保留现有名称" inline><input value="业务数据库"></app-form-field>');
-    await page.evaluate(theme => { document.documentElement.dataset.themeMode = theme; }, mode.theme);
+    await page.evaluate((t) => { document.documentElement.dataset.themeMode = t; }, mode.theme);
     const input = page.getByRole('textbox', { name: '资源名称' });
     await expect(input).toBeVisible();
     await page.locator('label.form-label').click(); await expect(input).toBeFocused();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await expectNoOverflow(page);
     await page.screenshot({ path: info.outputPath('field-theme-viewport.png'), fullPage: true });
   });
 }
@@ -220,25 +210,11 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
   test.use({ viewport: { width: 1440, height: 900 } });
 
   async function openPage(page: Page, path: string, responses: Record<string, unknown> = {}) {
-    await page.addInitScript(() => {
-      localStorage.setItem('token', 'controlled-form-fields');
-      localStorage.setItem('slide.control.session_token.v1', 'controlled-form-fields');
-      localStorage.setItem('slide.i18n.locale', 'zh-CN');
-      localStorage.setItem('slide.control.settings.v1:default', JSON.stringify({
-        locale: 'zh-CN', themeMode: 'light', accentColor: '#409eff', autoRefreshEnabled: false,
-      }));
+    await setupMockedShell(page, {
+      token: 'controlled-form-fields', themeMode: 'light',
+      extraStorage: { 'slide.control.settings.v1:default': JSON.stringify({ locale: 'zh-CN', themeMode: 'light', accentColor: '#409eff', autoRefreshEnabled: false }) },
+      routes: { '/api/user/preferences': { preferences: {} }, ...responses },
     });
-    await page.routeWebSocket('**/agent-ws', socket => socket.onMessage(message => {
-      if (JSON.parse(String(message)).type === 'auth') socket.send(JSON.stringify({ type: 'auth_ok' }));
-    }));
-    await page.route('**/__slide/control-ui-config.json', route => route.fulfill({ json: {} }));
-    await page.route('**/api/**', route => {
-      const pathname = new URL(route.request().url()).pathname;
-      if (!pathname.startsWith('/api/')) return route.fallback();
-      return route.fulfill({ json: responses[pathname] ?? {} });
-    });
-    await page.route('**/api/auth/permissions', route => route.fulfill({ json: ['*'] }));
-    await page.route('**/api/user/preferences', route => route.fulfill({ json: { preferences: {} } }));
     await page.goto(path);
   }
 
@@ -246,52 +222,32 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
     await page.keyboard.press('Tab');
     await expect(control).toBeFocused();
     await expect(control).toBeInViewport();
-    await expect.poll(() => control.evaluate(el => el.matches(':focus-visible'))).toBe(true);
+    await expect.poll(() => control.evaluate((el) => el.matches(':focus-visible'))).toBe(true);
   }
 
-  function appDialog(page: Page, name: string) {
-    // The shared dialog projects form fields through a slot.
-    return page.locator('app-dialog').filter({ has: page.getByRole('dialog', { name, exact: true }) });
-  }
-
+  const appDialog = (page: Page, name: string) => page.locator('app-dialog').filter({ has: page.getByRole('dialog', { name, exact: true }) });
   async function closeWithEscape(page: Page, dialog: Locator, trigger: Locator) {
-    await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
-    await expect(trigger).toBeFocused();
+    await page.keyboard.press('Escape'); await expect(dialog).toBeHidden(); await expect(trigger).toBeFocused();
   }
 
   test('branding settings fields keep accessible names stable and validate keyboard flow', async ({ page }, info) => {
-    await openPage(page, '/settings/platform/branding', {
-      '/api/branding/config': {
-        cli_name: 'slide',
-        product_name: 'Slide',
-        env_prefix: 'SLIDE',
-        state_dir: '.slide',
-      },
-    });
+    await openPage(page, '/settings/platform/branding', { '/api/branding/config': { cli_name: 'slide', product_name: 'Slide', env_prefix: 'SLIDE', state_dir: '.slide' } });
     const branding = page.locator('branding-settings');
     const productName = branding.getByRole('textbox', { name: /产品名称/ });
     const cliName = branding.getByRole('textbox', { name: /CLI 命令名称/ });
-    const envPrefix = branding.getByRole('textbox', { name: /环境变量前缀/ });
-    const stateDir = branding.getByRole('textbox', { name: /数据目录名称/ });
-
     await expect(productName).toHaveValue('Slide');
     await expect(cliName).toHaveValue('slide');
-    await expect(envPrefix).toHaveValue('SLIDE');
-    await expect(stateDir).toHaveValue('.slide');
-
-    await productName.focus();
-    await productName.fill('Slide Ops');
+    await expect(branding.getByRole('textbox', { name: /环境变量前缀/ })).toHaveValue('SLIDE');
+    await expect(branding.getByRole('textbox', { name: /数据目录名称/ })).toHaveValue('.slide');
+    await productName.focus(); await productName.fill('Slide Ops');
     await expect(productName).toHaveValue('Slide Ops');
     await expect(productName).toHaveAccessibleName(/产品名称/);
     await expect(branding.getByRole('button', { name: '保存品牌', exact: true })).toBeEnabled();
-
     await expectTabFocus(page, cliName);
     await cliName.fill('Invalid_CLI');
     await expect(cliName).toHaveAttribute('aria-invalid', 'true');
     await expect(branding).toContainText('仅允许小写字母开头');
     await page.screenshot({ path: info.outputPath('branding-validation-focus.png') });
-
     await branding.getByRole('button', { name: '撤销修改', exact: true }).click();
     await expect(productName).toHaveValue('Slide');
     await expect(cliName).toHaveValue('slide');
@@ -302,9 +258,7 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
     await openPage(page, '/events', {
       '/api/monitoring/hertzbeat/capabilities': { configured: false, managedInventory: false },
       '/api/monitoring/hertzbeat/events': { enabled: true, upstreamStatus: 'fresh', items: [], nextOffset: null },
-      '/api/monitoring/hertzbeat/integration-incidents': {
-        enabled: true, sourceId: 'hb-main', activeCount: 0, resolvedCount: 0, total: 0, items: [], nextOffset: null,
-      },
+      '/api/monitoring/hertzbeat/integration-incidents': { enabled: true, sourceId: 'hb-main', activeCount: 0, resolvedCount: 0, total: 0, items: [], nextOffset: null },
       '/api/servers': [{ id: 7, host: 'server-test' }],
     });
     const center = page.locator('event-center-page');
@@ -316,7 +270,6 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
     await expectTabFocus(page, historyTab);
     await expectTabFocus(page, aggregateTab);
     await page.screenshot({ path: info.outputPath('alert-filters-focus.png') });
-
     await aggregateTab.click();
     await expect(aggregateTab).toHaveAttribute('aria-selected', 'true');
     await expect(center.locator('hertzbeat-event-list').getByRole('group', { name: '事件状态筛选', exact: true })).toBeVisible();
@@ -325,36 +278,8 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
   for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     test(`#1238 event center renders HertzBeat integration incidents across desktop states at ${width}×${height}`, async ({ page }, info) => {
       await page.setViewportSize({ width, height });
-      const activeIncident = {
-        id: 201,
-        sourceId: 'hb-prod',
-        incidentKind: 'auth_failed',
-        status: 'active',
-        severity: 'critical',
-        reasonCode: 'HERTZBEAT_AUTH_FAILED',
-        summary: 'HertzBeat 认证失败，请核对监控集成凭据或令牌配置。',
-        firstSeenAt: 1_700_000_000_000,
-        lastSeenAt: 1_700_000_300_000,
-        resolvedAt: null,
-        resolutionCode: null,
-        occurrenceCount: 5,
-        consecutiveFailures: 5,
-      };
-      const resolvedIncident = {
-        id: 200,
-        sourceId: 'hb-prod',
-        incidentKind: 'warehouse_unavailable',
-        status: 'resolved',
-        severity: 'warning',
-        reasonCode: 'HERTZBEAT_WAREHOUSE_UNAVAILABLE',
-        summary: 'HertzBeat 时序仓库状态不可用，历史指标查询可能受影响。',
-        firstSeenAt: 1_699_990_000_000,
-        lastSeenAt: 1_699_990_600_000,
-        resolvedAt: 1_699_991_200_000,
-        resolutionCode: 'RECOVERED',
-        occurrenceCount: 3,
-        consecutiveFailures: 3,
-      };
+      const activeInc = { id: 201, sourceId: 'hb-prod', incidentKind: 'auth_failed', status: 'active', severity: 'critical', reasonCode: 'HERTZBEAT_AUTH_FAILED', summary: 'HertzBeat 认证失败，请核对监控集成凭据或令牌配置。', firstSeenAt: 1_700_000_000_000, lastSeenAt: 1_700_000_300_000, resolvedAt: null, resolutionCode: null, occurrenceCount: 5, consecutiveFailures: 5 };
+      const resolvedInc = { id: 200, sourceId: 'hb-prod', incidentKind: 'warehouse_unavailable', status: 'resolved', severity: 'warning', reasonCode: 'HERTZBEAT_WAREHOUSE_UNAVAILABLE', summary: 'HertzBeat 时序仓库状态不可用，历史指标查询可能受影响。', firstSeenAt: 1_699_990_000_000, lastSeenAt: 1_699_990_600_000, resolvedAt: 1_699_991_200_000, resolutionCode: 'RECOVERED', occurrenceCount: 3, consecutiveFailures: 3 };
       let incidentMode: 'active' | 'empty' | 'error' = 'active';
       await openPage(page, '/events', {
         '/api/monitoring/hertzbeat/capabilities': { configured: true, managedInventory: true },
@@ -362,34 +287,12 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
         '/api/servers': [{ id: 7, host: 'server-test' }],
       });
       await page.route('**/api/monitoring/hertzbeat/integration-incidents*', (route) => {
-        if (incidentMode === 'error') {
-          return route.fulfill({ status: 503, json: { error: 'HERTZBEAT_INCIDENT_UNAVAILABLE' } });
-        }
+        if (incidentMode === 'error') return route.fulfill({ status: 503, json: { error: 'HERTZBEAT_INCIDENT_UNAVAILABLE' } });
         const status = new URL(route.request().url()).searchParams.get('status') ?? 'active';
-        if (incidentMode === 'empty') {
-          return route.fulfill({
-            json: {
-              enabled: true,
-              sourceId: 'hb-prod',
-              activeCount: 0,
-              resolvedCount: 1,
-              total: status === 'resolved' ? 1 : 0,
-              items: status === 'resolved' ? [resolvedIncident] : [],
-              nextOffset: null,
-            },
-          });
-        }
-        return route.fulfill({
-          json: {
-            enabled: true,
-            sourceId: 'hb-prod',
-            activeCount: 1,
-            resolvedCount: 1,
-            total: status === 'all' ? 2 : 1,
-            items: status === 'resolved' ? [resolvedIncident] : status === 'all' ? [activeIncident, resolvedIncident] : [activeIncident],
-            nextOffset: null,
-          },
-        });
+        const items = incidentMode === 'empty'
+          ? (status === 'resolved' ? [resolvedInc] : [])
+          : (status === 'resolved' ? [resolvedInc] : status === 'all' ? [activeInc, resolvedInc] : [activeInc]);
+        return route.fulfill({ json: { enabled: true, sourceId: 'hb-prod', activeCount: incidentMode === 'empty' ? 0 : 1, resolvedCount: 1, total: items.length, items, nextOffset: null } });
       });
 
       await page.goto('/events?view=active');
@@ -398,36 +301,27 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
       await expect(panel.getByText('活跃异常 1 项', { exact: true })).toBeVisible();
       await expect(panel.getByText('认证失效', { exact: true })).toBeVisible();
       await expect(panel.getByText('HERTZBEAT_AUTH_FAILED', { exact: true })).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await expectNoOverflow(page);
       await page.screenshot({ path: info.outputPath(`incidents-active-${width}x${height}.png`), animations: 'disabled' });
 
-      // Resolved records
       await panel.getByRole('button', { name: /^已恢复/ }).click();
       await expect(panel.getByText('时序仓库不可用', { exact: true })).toBeVisible();
       await expect(panel.getByText('自动恢复', { exact: true })).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      if (width === 1440) {
-        await page.screenshot({ path: info.outputPath(`incidents-resolved-${width}x${height}.png`), animations: 'disabled' });
-      }
+      await expectNoOverflow(page);
+      if (width === 1440) await page.screenshot({ path: info.outputPath(`incidents-resolved-${width}x${height}.png`), animations: 'disabled' });
 
-      // Empty healthy state
       incidentMode = 'empty';
       await panel.getByRole('button', { name: /^活跃异常/ }).click();
       await expect(panel.getByText('集成正常', { exact: true })).toBeVisible();
       await expect(panel.getByText('暂无活跃集成异常', { exact: false })).toBeVisible();
-      if (width === 1440) {
-        await page.screenshot({ path: info.outputPath(`incidents-empty-${width}x${height}.png`), animations: 'disabled' });
-      }
+      if (width === 1440) await page.screenshot({ path: info.outputPath(`incidents-empty-${width}x${height}.png`), animations: 'disabled' });
 
-      // Error 503 state (honest failure, never claims healthy)
       incidentMode = 'error';
       await panel.getByRole('button', { name: '刷新', exact: true }).click();
       await expect(panel.getByRole('alert')).toContainText('503');
       await expect(panel.getByText('状态未知', { exact: true })).toBeVisible();
       await expect(panel.getByText('集成正常', { exact: true })).toHaveCount(0);
-      if (width === 1440) {
-        await page.screenshot({ path: info.outputPath(`incidents-error-${width}x${height}.png`), animations: 'disabled' });
-      }
+      if (width === 1440) await page.screenshot({ path: info.outputPath(`incidents-error-${width}x${height}.png`), animations: 'disabled' });
     });
   }
 
@@ -439,8 +333,7 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
           { id: 1, name: '巡检', enabled: true, task_type: 'agent', cron_expr: '0 * * * *' },
           { id: 2, name: '汇总', enabled: false, task_type: 'script', cron_expr: '0 * * * *' },
         ],
-        '/api/cron/jobs/1/toggle': { success: true },
-        '/api/cron/scripts': [],
+        '/api/cron/jobs/1/toggle': { success: true }, '/api/cron/scripts': [],
         '/api/database/instances': [{ id: 7, name: '测试实例', db_type: 'mysql' }],
       });
       const cron = page.locator('cron-jobs-settings');
@@ -449,30 +342,25 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
       const first = cron.getByRole('button', { name: '启用任务：巡检', exact: true });
       const second = cron.getByRole('button', { name: '启用任务：汇总', exact: true });
       const table = cron.getByRole('region', { name: '定时任务表格，可横向滚动' });
-      await create.focus();
-      await expectTabFocus(page, filter);
-      await filter.selectOption('script');
-      await expect(first).toHaveCount(0);
+      await create.focus(); await expectTabFocus(page, filter);
+      await filter.selectOption('script'); await expect(first).toHaveCount(0);
       await expectTabFocus(page, table);
       await expectTabFocus(page, cron.getByRole('button', { name: '查看执行记录：汇总', exact: true }));
       await expectTabFocus(page, second);
       await expect(second).toHaveAttribute('aria-pressed', 'false');
-      await filter.focus();
-      await filter.selectOption('all');
+      await filter.focus(); await filter.selectOption('all');
       await expectTabFocus(page, table);
       await expectTabFocus(page, cron.getByRole('button', { name: '查看执行记录：巡检', exact: true }));
       await expectTabFocus(page, first);
       await page.keyboard.press('Space');
       await expect(first).toHaveAttribute('aria-pressed', 'false');
 
-      await create.focus();
-      await page.keyboard.press('Enter');
+      await create.focus(); await page.keyboard.press('Enter');
       const dialog = appDialog(page, '新建任务');
       await expect(dialog.getByRole('textbox', { name: '任务名称', exact: true })).toBeVisible();
       await expect(dialog.getByRole('textbox', { name: '任务内容（自然语言）', exact: true })).toBeVisible();
       const mode = dialog.getByRole('combobox', { name: '执行模式', exact: true });
-      await mode.focus();
-      await mode.selectOption('script');
+      await mode.focus(); await mode.selectOption('script');
       const editor = dialog.getByRole('textbox', { name: 'SQL 脚本', exact: true });
       await expectTabFocus(page, editor);
       await page.keyboard.type('select 1');
@@ -482,10 +370,8 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
       await expect(dialog.locator('script-editor .editor-wrapper')).toHaveCSS('outline-style', 'solid');
       const cdp = await page.context().newCDPSession(page);
       const { nodes } = await cdp.send('Accessibility.getFullAXTree');
-      const axEditor = nodes.find(node => node.role?.value === 'textbox' && node.name?.value === 'SQL 脚本');
-      expect(axEditor?.properties).toContainEqual(expect.objectContaining({
-        name: 'focused', value: expect.objectContaining({ value: true }),
-      }));
+      expect(nodes.find((n) => n.role?.value === 'textbox' && n.name?.value === 'SQL 脚本')?.properties)
+        .toContainEqual(expect.objectContaining({ name: 'focused', value: expect.objectContaining({ value: true }) }));
       await cdp.detach();
       await page.screenshot({ path: info.outputPath('cron-editor-focus.png') });
 
@@ -507,33 +393,25 @@ test.describe('MAX-710: accessible names on application routes (controlled HTTP)
       '/api/users': [{ id: 7, username: 'fixture-user', email: 'user@example.test', status: 'inactive', created_at: '2026-11-01T00:00:00Z' }],
     });
     const create = page.getByRole('button', { name: '新建角色', exact: true });
-    await create.focus();
-    await page.keyboard.press('Enter');
+    await create.focus(); await page.keyboard.press('Enter');
     const role = appDialog(page, '新建角色');
     const name = role.getByRole('textbox', { name: '角色名称', exact: true });
     const description = role.getByRole('textbox', { name: '描述', exact: true });
-    await expectTabFocus(page, name);
-    await page.keyboard.type('DBA');
-    await expect(name).toHaveValue('DBA');
-    await expectTabFocus(page, description);
-    await page.keyboard.type('Role details');
-    await expect(description).toHaveValue('Role details');
+    await expectTabFocus(page, name); await page.keyboard.type('DBA'); await expect(name).toHaveValue('DBA');
+    await expectTabFocus(page, description); await page.keyboard.type('Role details'); await expect(description).toHaveValue('Role details');
     await page.screenshot({ path: info.outputPath('role-form-focus.png') });
     await closeWithEscape(page, role, create);
 
     await page.goto('/settings/access/users');
     const edit = page.getByRole('row', { name: /fixture-user/ }).getByRole('button', { name: '编辑', exact: true });
-    await edit.focus();
-    await page.keyboard.press('Enter');
+    await edit.focus(); await page.keyboard.press('Enter');
     const user = appDialog(page, '编辑用户');
     await expect(user.getByRole('textbox', { name: '用户名', exact: true })).toBeDisabled();
     await expectTabFocus(page, user.getByRole('textbox', { name: '邮箱', exact: true }));
     await expectTabFocus(page, user.getByRole('checkbox', { name: '观察者', exact: true }));
     const status = user.getByRole('combobox', { name: '状态', exact: true });
-    await expectTabFocus(page, status);
-    await expect(status).toHaveValue('inactive');
-    await status.selectOption('locked');
-    await expect(status).toHaveValue('locked');
+    await expectTabFocus(page, status); await expect(status).toHaveValue('inactive');
+    await status.selectOption('locked'); await expect(status).toHaveValue('locked');
     await page.screenshot({ path: info.outputPath('user-status-focus.png') });
     await closeWithEscape(page, user, edit);
   });
