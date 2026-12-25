@@ -73,10 +73,11 @@ export async function createMysqlTestSchema(opts: MysqlTestSchemaOptions): Promi
     ...(opts.multipleStatements !== undefined ? { multipleStatements: opts.multipleStatements } : {}),
   };
   const admin = mysql.createPool(base);
+  let handle: MysqlTestSchema | undefined;
   let pool: Pool | undefined;
   const close = async () => {
     try {
-      await pool?.end().catch(() => undefined);
+      await (handle?.pool ?? pool)?.end().catch(() => undefined);
       await admin.query(`DROP DATABASE IF EXISTS \`${database}\``).catch(() => undefined);
       await admin.end().catch(() => undefined);
     } finally {
@@ -108,15 +109,14 @@ export async function createMysqlTestSchema(opts: MysqlTestSchemaOptions): Promi
     } else if (mode === 'efficient' || mode === 'efficient-verify') {
       await initializeEfficientMysqlFixtureSchema(pool, options, mode === 'efficient-verify');
     }
-    const activePool = pool;
     const rows = async <T extends RowDataPacket = RowDataPacket>(sql: string, values: unknown[] = []) =>
-      (await activePool.query<T[]>(sql, values))[0];
+      (await handle!.pool.query<T[]>(sql, values))[0];
     const count = async (table: string) => Number((await rows(`SELECT COUNT(*) AS n FROM ${table}`))[0].n);
     const clearTables = async (tables: readonly string[]) => {
-      for (const table of tables) await activePool.query(`DELETE FROM ${table}`);
+      for (const table of tables) await handle!.pool.query(`DELETE FROM ${table}`);
     };
     const tx = async <T>(work: (connection: PoolConnection) => Promise<T>, lostAck = false): Promise<T> => {
-      const conn = await activePool.getConnection();
+      const conn = await handle!.pool.getConnection();
       try {
         await conn.beginTransaction();
         const value = await work(conn);
@@ -130,7 +130,8 @@ export async function createMysqlTestSchema(opts: MysqlTestSchemaOptions): Promi
         conn.release();
       }
     };
-    return { admin, pool: activePool, database, port, options, rows, count, clearTables, tx, close };
+    handle = { admin, pool, database, port, options, rows, count, clearTables, tx, close };
+    return handle;
   } catch (error) {
     await close();
     throw error;
