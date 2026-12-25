@@ -16,7 +16,7 @@ export interface MysqlTestSchemaOptions {
   host?: string;
   user?: string;
   password?: string;
-  passwordEnv?: string;
+  passwordEnv?: string | readonly string[];
   prefix: string;
   connectionLimit?: number;
   timezone?: string;
@@ -58,11 +58,14 @@ export async function createMysqlTestSchema(opts: MysqlTestSchemaOptions): Promi
   }
   const database = `${opts.prefix}_${process.pid}_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
   if (!SAFE_DB_RE.test(database)) throw new Error(`UNSAFE_TEST_SCHEMA:${database}`);
+  const envPwd = typeof opts.passwordEnv === 'string'
+    ? process.env[opts.passwordEnv]
+    : opts.passwordEnv?.map(name => process.env[name]).find(v => v !== undefined);
   const base: PoolOptions = {
     host: opts.host ?? '127.0.0.1',
     port,
     user: opts.user ?? 'root',
-    password: container ? '' : (opts.password ?? (opts.passwordEnv ? process.env[opts.passwordEnv] : undefined) ?? ''),
+    password: container ? '' : (opts.password ?? envPwd ?? ''),
     timezone: opts.timezone ?? 'Z',
     ...(opts.charset ? { charset: opts.charset } : {}),
     ...(opts.supportBigNumbers ? { supportBigNumbers: true } : {}),
