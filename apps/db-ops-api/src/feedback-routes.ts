@@ -1,105 +1,52 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import type { ActorContext } from './auth/actor-context.js';
-import {
-  feedbackService,
-  type FeedbackItem,
-  type FeedbackService,
-  type FeedbackStatus,
-} from './feedback-service.js';
+import { feedbackService, type FeedbackItem, type FeedbackService, type FeedbackStatus } from './feedback-service.js';
 
 type FeedbackRouteService = Pick<FeedbackService, 'list' | 'create' | 'update' | 'delete'>;
 
-function actorFrom(request: { user?: ActorContext }): ActorContext {
-  if (!request.user) throw new Error('AUTHENTICATION_REQUIRED');
-  return request.user;
-}
+const actorFrom = (req: { user?: ActorContext }): ActorContext => { if (!req.user) throw new Error('AUTHENTICATION_REQUIRED'); return req.user; };
+const parseId = (v: unknown): number | null => (typeof v === 'string' && /^[1-9]\d*$/.test(v) && Number.isSafeInteger(Number(v)) ? Number(v) : null);
+const serialize = (item: FeedbackItem) => ({ ...item, createdAt: item.createdAt.toISOString(), updatedAt: item.updatedAt.toISOString() });
 
-function parseId(value: unknown): number | null {
-  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return null;
-  const id = Number(value);
-  return Number.isSafeInteger(id) ? id : null;
-}
-
-function parseBody(
-  body: unknown,
-  allowStatus = false,
-): { title: string; description: string; status?: FeedbackStatus } | null {
+function parseBody(body: unknown, allowStatus = false): { title: string; description: string; status?: FeedbackStatus } | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
-  const record = body as Record<string, unknown>;
-  const allowedKeys = allowStatus ? ['title', 'description', 'status'] : ['title', 'description'];
-  if (Object.keys(record).some((key) => !allowedKeys.includes(key))) return null;
-  if (typeof record.title !== 'string' || typeof record.description !== 'string') return null;
-  const title = record.title.trim();
-  const description = record.description.trim();
+  const r = body as Record<string, unknown>, allowed = allowStatus ? ['title', 'description', 'status'] : ['title', 'description'];
+  if (Object.keys(r).some(k => !allowed.includes(k)) || typeof r.title !== 'string' || typeof r.description !== 'string') return null;
+  const title = r.title.trim(), description = r.description.trim();
   if (!title || title.length > 160 || !description || description.length > 5000) return null;
-  if (record.status !== undefined && !['pending', 'accepted', 'resolved'].includes(String(record.status))) return null;
-  return {
-    title,
-    description,
-    ...(record.status === undefined ? {} : { status: record.status as FeedbackStatus }),
-  };
-}
-
-function serialize(item: FeedbackItem) {
-  return {
-    ...item,
-    createdAt: item.createdAt.toISOString(),
-    updatedAt: item.updatedAt.toISOString(),
-  };
+  if (r.status !== undefined && !['pending', 'accepted', 'resolved'].includes(String(r.status))) return null;
+  return { title, description, ...(r.status === undefined ? {} : { status: r.status as FeedbackStatus }) };
 }
 
 function sendError(reply: any, error: unknown) {
   const reason = error instanceof Error ? error.message : '';
-  if (reason === 'FEEDBACK_NOT_FOUND') return reply.code(404).send({ error: reason });
-  if (reason === 'FEEDBACK_PAYLOAD_INVALID') return reply.code(400).send({ error: reason });
-  return reply.code(500).send({ error: 'FEEDBACK_OPERATION_FAILED' });
+  return reply.code(reason === 'FEEDBACK_NOT_FOUND' ? 404 : reason === 'FEEDBACK_PAYLOAD_INVALID' ? 400 : 500).send({ error: reason === 'FEEDBACK_NOT_FOUND' || reason === 'FEEDBACK_PAYLOAD_INVALID' ? reason : 'FEEDBACK_OPERATION_FAILED' });
 }
 
-export async function registerFeedbackRoutes(
-  fastify: FastifyInstance,
-  verifyToken: preHandlerHookHandler,
-  service: FeedbackRouteService = feedbackService,
-): Promise<void> {
-  fastify.get('/api/feedback', { preHandler: [verifyToken] }, async (request, reply) => {
-    try {
-      const items = await service.list(actorFrom(request as any));
-      return reply.send({ feedback: items.map(serialize) });
-    } catch (error) {
-      return sendError(reply, error);
-    }
+export async function registerFeedbackRoutes(fastify: FastifyInstance, verifyToken: preHandlerHookHandler, service: FeedbackRouteService = feedbackService): Promise<void> {
+  fastify.get('/api/feedback', { preHandler: [verifyToken] }, async (req, reply) => {
+    try { return reply.send({ feedback: (await service.list(actorFrom(req as any))).map(serialize) }); }
+    catch (err) { return sendError(reply, err); }
   });
 
-  fastify.post('/api/feedback', { preHandler: [verifyToken] }, async (request, reply) => {
-    const body = parseBody(request.body);
+  fastify.post('/api/feedback', { preHandler: [verifyToken] }, async (req, reply) => {
+    const body = parseBody(req.body);
     if (!body) return reply.code(400).send({ error: 'FEEDBACK_PAYLOAD_INVALID' });
-    try {
-      const item = await service.create(actorFrom(request as any), { ...body, source: 'manual' });
-      return reply.code(201).send({ feedback: serialize(item) });
-    } catch (error) {
-      return sendError(reply, error);
-    }
+    try { return reply.code(201).send({ feedback: serialize(await service.create(actorFrom(req as any), { ...body, source: 'manual' })) }); }
+    catch (err) { return sendError(reply, err); }
   });
 
-  fastify.put('/api/feedback/:id', { preHandler: [verifyToken] }, async (request, reply) => {
-    const id = parseId((request.params as { id?: string }).id);
-    const body = parseBody(request.body, true);
+  fastify.put('/api/feedback/:id', { preHandler: [verifyToken] }, async (req, reply) => {
+    const id = parseId((req.params as { id?: string }).id), body = parseBody(req.body, true);
     if (id === null || !body) return reply.code(400).send({ error: 'FEEDBACK_PAYLOAD_INVALID' });
-    try {
-      const item = await service.update(actorFrom(request as any), id, body);
-      return reply.send({ feedback: serialize(item) });
-    } catch (error) {
-      return sendError(reply, error);
-    }
+    try { return reply.send({ feedback: serialize(await service.update(actorFrom(req as any), id, body)) }); }
+    catch (err) { return sendError(reply, err); }
   });
 
-  fastify.delete('/api/feedback/:id', { preHandler: [verifyToken] }, async (request, reply) => {
-    const id = parseId((request.params as { id?: string }).id);
+  fastify.delete('/api/feedback/:id', { preHandler: [verifyToken] }, async (req, reply) => {
+    const id = parseId((req.params as { id?: string }).id);
     if (id === null) return reply.code(400).send({ error: 'FEEDBACK_PAYLOAD_INVALID' });
-    try {
-      await service.delete(actorFrom(request as any), id);
-      return reply.send({ success: true });
-    } catch (error) {
-      return sendError(reply, error);
-    }
+    try { await service.delete(actorFrom(req as any), id); return reply.send({ success: true }); }
+    catch (err) { return sendError(reply, err); }
   });
 }
