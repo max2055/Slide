@@ -1,300 +1,184 @@
-import { chatAuthorization, ChatForbiddenError, assertChatCredential } from './auth/chat-authorization.js';
-import { ActorAuthenticationError } from './auth/actor-context.js';
-import { PlatformUnavailableError, platformUnavailableResponse } from './lifecycle/platform-unavailable.js';
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
-import type { ActorContext } from './auth/actor-context.js';
-import {
-  ChatSessionNotFoundError,
-  parseSessionMetadata,
-  type ChatDatabaseService,
-} from './chat-database-service.js';
+import { chatAuthorization, ChatForbiddenError, assertChatCredential } from './auth/chat-authorization.js';
+import { ActorAuthenticationError, type ActorContext } from './auth/actor-context.js';
+import { PlatformUnavailableError, platformUnavailableResponse } from './lifecycle/platform-unavailable.js';
+import { ChatSessionNotFoundError, parseSessionMetadata, type ChatDatabaseService } from './chat-database-service.js';
 import type { ChatResult } from './adapter/types.js';
 import { strictBody } from './utils/strict-body.js';
 
-type ChatRouteService = Pick<
-  ChatDatabaseService,
-  | 'getMessages'
-  | 'getMessagePage'
-  | 'getSessions'
-  | 'updateSessionSettings'
-  | 'deleteSession'
-  | 'enforceMessageCap'
-  | 'getSessionMetadata'
-> & Partial<Pick<ChatDatabaseService, 'getSession'>>;
-
-type ChatSendHandler = (
-  actor: ActorContext,
-  params: { sessionKey?: string; message: string },
-) => Promise<ChatResult & { sessionKey: string }>;
-
+type ChatRouteService = Pick<ChatDatabaseService, 'getMessages' | 'getMessagePage' | 'getSessions' | 'updateSessionSettings' | 'deleteSession' | 'enforceMessageCap' | 'getSessionMetadata'> & Partial<Pick<ChatDatabaseService, 'getSession'>>;
+type ChatSendHandler = (actor: ActorContext, params: { sessionKey?: string; message: string }) => Promise<ChatResult & { sessionKey: string }>;
 type ChatModelDefaults = { model?: string; modelProvider?: string };
 
 export interface ChatRouteDependencies {
-  verifyToken: preHandlerHookHandler;
-  service: ChatRouteService;
-  handleChatSend: ChatSendHandler;
-  authorizeChat?: typeof chatAuthorization.require;
-  getGreeting?: () => string;
-  getModelDefaults?: () => Promise<ChatModelDefaults>;
+  verifyToken: preHandlerHookHandler; service: ChatRouteService; handleChatSend: ChatSendHandler;
+  authorizeChat?: typeof chatAuthorization.require; getGreeting?: () => string; getModelDefaults?: () => Promise<ChatModelDefaults>;
 }
 
-function authenticatedActor(request: { user?: ActorContext }): ActorContext {
-  if (!request.user) throw new Error('Authenticated actor is unavailable');
-  return request.user;
+const MAX_HISTORY_LIMIT = 500, MAX_SESSION_MESSAGES = 10_000, MAX_ACTIVE_MINUTES = 365 * 24 * 60;
+const GUARDED_URLS = new Set(['/api/chat/send', '/api/chat/history', '/api/chat/greeting', '/api/sessions', '/api/sessions/:key', '/api/sessions/:key/cap']);
+
+function authenticatedActor(req: { user?: ActorContext }): ActorContext {
+  if (!req.user) throw new Error('Authenticated actor is unavailable');
+  return req.user;
 }
 
-function isNotFound(error: unknown): error is ChatSessionNotFoundError {
-  return error instanceof ChatSessionNotFoundError;
-}
-
-const MAX_HISTORY_LIMIT = 500;
-const MAX_SESSION_MESSAGES = 10_000;
-const MAX_ACTIVE_MINUTES = 365 * 24 * 60;
-
-function parseBoundedPositiveInteger(value: unknown, maximum: number): number | null {
+function parseBoundedPositiveInteger(value: unknown, max: number): number | null {
   if (typeof value !== 'string' && typeof value !== 'number') return null;
   const text = String(value).trim();
   if (!/^[1-9]\d*$/.test(text)) return null;
   const parsed = Number(text);
-  return Number.isSafeInteger(parsed) && parsed <= maximum ? parsed : null;
+  return Number.isSafeInteger(parsed) && parsed <= max ? parsed : null;
 }
 
-export async function registerChatRoutes(
-  fastify: FastifyInstance,
-  deps: ChatRouteDependencies,
-): Promise<void> {
-  const requireChat = deps.authorizeChat ?? (async (actor: ActorContext) => {
-    assertChatCredential(actor, true);
-    return chatAuthorization.require(actor);
-  });
+function mapChatAuthError(error: unknown): { code: number; body: unknown } | null {
+  if (error instanceof ChatForbiddenError) return { code: 403, body: { error: '权限不足', code: 'CHAT_FORBIDDEN' } };
+  if (error instanceof ActorAuthenticationError) return { code: 401, body: { error: '无效的认证令牌' } };
+  if (error instanceof PlatformUnavailableError) return { code: 503, body: platformUnavailableResponse };
+  if (error instanceof ChatSessionNotFoundError) return { code: 404, body: { error: 'Session not found', code: 'CHAT_SESSION_NOT_FOUND' } };
+  return null;
+}
+
+function formatMessageContent(raw: string): { content: unknown } {
+  const m = /<think>([\s\S]*?)<\/think>/.exec(raw);
+  return !m ? { content: raw } : { content: [{ type: 'thinking', thinking: m[1].trim() }, { type: 'text', text: raw.replace(/<think>[\s\S]*?<\/think>\s*/g, '').trim() }] };
+}
+
+export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRouteDependencies): Promise<void> {
+  const requireChat = deps.authorizeChat ?? (async (actor: ActorContext) => { assertChatCredential(actor, true); return chatAuthorization.require(actor); });
   const reject = (error: unknown, reply: any): boolean => {
-    if (error instanceof ChatForbiddenError) reply.code(403).send({ error: '权限不足', code: 'CHAT_FORBIDDEN' });
-    else if (error instanceof ActorAuthenticationError) reply.code(401).send({ error: '无效的认证令牌' });
-    else if (error instanceof PlatformUnavailableError) reply.code(503).send(platformUnavailableResponse);
-    else if (isNotFound(error)) reply.code(404).send({ error: 'Session not found', code: 'CHAT_SESSION_NOT_FOUND' });
-    else return false;
+    const mapped = mapChatAuthError(error);
+    if (!mapped) return false;
+    reply.code(mapped.code).send(mapped.body);
     return true;
   };
-  const preHandler = [deps.verifyToken, async (request: any, reply: any) => {
-    try { await requireChat(authenticatedActor(request)); }
-    catch (error) { if (!reject(error, reply)) throw error; await reply; }
+  const preHandler = [deps.verifyToken, async (req: any, reply: any) => {
+    try { await requireChat(authenticatedActor(req)); }
+    catch (err) { if (!reject(err, reply)) throw err; await reply; }
   }];
-  // Fastify awaits preSerialization before it writes the response body. This
-  // includes slow history queries and HTTP sends crossing exp or revocation.
-  fastify.addHook('preSerialization', async (request, reply, payload) => {
-    if (!['/api/chat/send', '/api/chat/history', '/api/chat/greeting', '/api/sessions', '/api/sessions/:key', '/api/sessions/:key/cap'].includes(request.routeOptions.url ?? '') || reply.statusCode >= 400) return payload;
+
+  fastify.addHook('preSerialization', async (req, reply, payload) => {
+    if (!GUARDED_URLS.has(req.routeOptions.url ?? '') || reply.statusCode >= 400) return payload;
     try {
-      const actor = authenticatedActor(request as any);
+      const actor = authenticatedActor(req as any);
       await requireChat(actor);
-      const hasSessionCheck = typeof deps.service.getSession === 'function'
-        || typeof deps.service.getSessionMetadata === 'function';
-      const verifySessionReadable = (sessionId: string) => (
-        typeof deps.service.getSession === 'function'
-          ? deps.service.getSession(actor, sessionId)
-          : deps.service.getSessionMetadata(actor, sessionId)
-      );
-      const key = (request.query as any)?.sessionKey;
-      if (key && hasSessionCheck) await verifySessionReadable(key);
+      const hasCheck = typeof deps.service.getSession === 'function' || typeof deps.service.getSessionMetadata === 'function';
+      const verifyReadable = (sid: string) => (typeof deps.service.getSession === 'function' ? deps.service.getSession(actor, sid) : deps.service.getSessionMetadata(actor, sid));
+      const key = (req.query as any)?.sessionKey;
+      if (key && hasCheck) await verifyReadable(key);
       const sessions = (payload as { sessions?: Array<{ key: string }> })?.sessions;
-      if (sessions && hasSessionCheck) {
+      if (sessions && hasCheck) {
         const visible = [];
-        for (const session of sessions) {
-          try { await verifySessionReadable(session.key); visible.push(session); }
-          catch (error) { if (!isNotFound(error)) throw error; }
+        for (const s of sessions) {
+          try { await verifyReadable(s.key); visible.push(s); }
+          catch (err) { if (!(err instanceof ChatSessionNotFoundError)) throw err; }
         }
         return { ...(payload as object), sessions: visible };
       }
       return payload;
-    } catch (error) {
-      if (error instanceof ChatForbiddenError) { reply.code(403); return { error: '权限不足', code: 'CHAT_FORBIDDEN' }; }
-      if (error instanceof ActorAuthenticationError) { reply.code(401); return { error: '无效的认证令牌' }; }
-      if (error instanceof PlatformUnavailableError) { reply.code(503); return platformUnavailableResponse; }
-      if (isNotFound(error)) { reply.code(404); return { error: 'Session not found', code: 'CHAT_SESSION_NOT_FOUND' }; }
-      throw error;
+    } catch (err) {
+      const mapped = mapChatAuthError(err);
+      if (mapped) { reply.code(mapped.code); return mapped.body; }
+      throw err;
     }
   });
 
   if (deps.getGreeting) fastify.get('/api/chat/greeting', { preHandler }, async () => ({ greeting: deps.getGreeting!() }));
 
-  fastify.post('/api/chat/send', { preHandler }, async (request, reply) => {
+  fastify.post('/api/chat/send', { preHandler }, async (req, reply) => {
     try {
-      const check = strictBody(
-        request.body as Record<string, unknown>,
-        ['message', 'sessionKey'],
-        'POST /api/chat/send',
-      );
+      const check = strictBody(req.body as Record<string, unknown>, ['message', 'sessionKey'], 'POST /api/chat/send');
       if (check.error) return reply.code(400).send(check.error);
       const { message, sessionKey } = check.body;
       if (!message) return reply.code(400).send({ error: 'message is required' });
-      const result = await deps.handleChatSend(authenticatedActor(request as any), {
-        message: String(message),
-        sessionKey: typeof sessionKey === 'string' ? sessionKey : undefined,
-      });
-      return reply.send({
-        reply: result.finalContent,
-        usage: result.usage,
-        sessionKey: result.sessionKey,
-      });
-    } catch (error) {
-      if (reject(error, reply)) return reply;
-      return reply.code(500).send({ error: `Chat send failed: ${String((error as Error).message)}` });
+      const res = await deps.handleChatSend(authenticatedActor(req as any), { message: String(message), sessionKey: typeof sessionKey === 'string' ? sessionKey : undefined });
+      return reply.send({ reply: res.finalContent, usage: res.usage, sessionKey: res.sessionKey });
+    } catch (err) {
+      return reject(err, reply) ? reply : reply.code(500).send({ error: `Chat send failed: ${String((err as Error).message)}` });
     }
   });
 
-  fastify.get('/api/chat/history', { preHandler }, async (request, reply) => {
+  fastify.get('/api/chat/history', { preHandler }, async (req, reply) => {
     try {
-      const { sessionKey, limit: limitText, paged, before: beforeText } = request.query as { sessionKey?: string; limit?: string; paged?: string; before?: string };
+      const { sessionKey, limit: limitText, paged, before: beforeText } = req.query as { sessionKey?: string; limit?: string; paged?: string; before?: string };
       if (!sessionKey) return reply.code(400).send({ error: 'sessionKey parameter is required' });
       const limit = limitText === undefined ? 200 : parseBoundedPositiveInteger(limitText, MAX_HISTORY_LIMIT);
       if (limit === null) return reply.code(400).send({ error: `limit must be a positive integer up to ${MAX_HISTORY_LIMIT}` });
       const before = beforeText === undefined ? undefined : parseBoundedPositiveInteger(beforeText, Number.MAX_SAFE_INTEGER);
-      if (before === null || (beforeText !== undefined && paged !== 'true')) {
-        return reply.code(400).send({ error: 'before requires paged=true and a positive integer cursor' });
-      }
-      const actor = authenticatedActor(request as any);
-      const page = paged === 'true'
-        ? await deps.service.getMessagePage(actor, sessionKey, limit, before)
-        : null;
-      const messages = page?.messages ?? await deps.service.getMessages(
-        actor, sessionKey, limit,
-      );
-      const rawMetadata = typeof deps.service.getSessionMetadata === 'function'
-        ? await deps.service.getSessionMetadata(actor, sessionKey, 'read', request.log)
-        : null;
-      const metadata = parseSessionMetadata(rawMetadata, sessionKey, request.log);
-      const formatted = messages.map((message) => {
-        const msgMeta = message.metadata
-          ? (typeof message.metadata === 'string'
-            ? (() => { try { return JSON.parse(message.metadata) as Record<string, unknown>; } catch { return null; } })()
-            : (message.metadata as Record<string, unknown>))
-          : null;
+      if (before === null || (beforeText !== undefined && paged !== 'true')) return reply.code(400).send({ error: 'before requires paged=true and a positive integer cursor' });
+      const actor = authenticatedActor(req as any);
+      const page = paged === 'true' ? await deps.service.getMessagePage(actor, sessionKey, limit, before) : null;
+      const messages = page?.messages ?? (await deps.service.getMessages(actor, sessionKey, limit));
+      const rawMeta = typeof deps.service.getSessionMetadata === 'function' ? await deps.service.getSessionMetadata(actor, sessionKey, 'read', req.log) : null;
+      const metadata = parseSessionMetadata(rawMeta, sessionKey, req.log);
+      const formatted = messages.map(m => {
+        const msgMeta = typeof m.metadata === 'string' ? (() => { try { return JSON.parse(m.metadata) as Record<string, unknown>; } catch { return null; } })() : (m.metadata as Record<string, unknown> | null);
         return {
-          id: message.message_id,
-          sequence: message.sequence,
-          role: message.role,
-          ...formatMessageContent(message.content || ''),
-          ...(message.messageParts ? { messageParts: message.messageParts } : {}),
+          id: m.message_id, sequence: m.sequence, role: m.role, ...formatMessageContent(m.content || ''),
+          ...(m.messageParts ? { messageParts: m.messageParts } : {}),
           ...(typeof msgMeta?.durationMs === 'number' && Number.isFinite(msgMeta.durationMs) ? { durationMs: msgMeta.durationMs } : {}),
           ...(typeof msgMeta?.stopReason === 'string' ? { stopReason: msgMeta.stopReason } : {}),
-          timestamp: message.created_at ? new Date(message.created_at).getTime() : Date.now(),
+          timestamp: m.created_at ? new Date(m.created_at).getTime() : Date.now(),
         };
       });
       return reply.send({
-        messages: formatted,
-        ...(page ? { nextBefore: page.nextBefore } : {}),
+        messages: formatted, ...(page ? { nextBefore: page.nextBefore } : {}),
         model: typeof metadata?.model === 'string' ? metadata.model : null,
         thinkingLevel: typeof metadata?.thinkingLevel === 'string' ? metadata.thinkingLevel : null,
       });
-    } catch (error) {
-      if (reject(error, reply)) return reply;
-      return reply.code(500).send({ error: `获取聊天历史失败：${String((error as Error).message)}` });
+    } catch (err) {
+      return reject(err, reply) ? reply : reply.code(500).send({ error: `获取聊天历史失败：${String((err as Error).message)}` });
     }
   });
 
-  fastify.get('/api/sessions', { preHandler }, async (request, reply) => {
+  fastify.get('/api/sessions', { preHandler }, async (req, reply) => {
     try {
-      const { activeMinutes: activeMinutesText } = request.query as { activeMinutes?: string };
-      const activeMinutes = activeMinutesText === undefined
-        ? undefined
-        : parseBoundedPositiveInteger(activeMinutesText, MAX_ACTIVE_MINUTES);
-      if (activeMinutes === null) {
-        return reply.code(400).send({ error: `activeMinutes must be a positive integer up to ${MAX_ACTIVE_MINUTES}` });
-      }
-      const sessions = await deps.service.getSessions(authenticatedActor(request as any));
+      const { activeMinutes: amText } = req.query as { activeMinutes?: string };
+      const activeMinutes = amText === undefined ? undefined : parseBoundedPositiveInteger(amText, MAX_ACTIVE_MINUTES);
+      if (activeMinutes === null) return reply.code(400).send({ error: `activeMinutes must be a positive integer up to ${MAX_ACTIVE_MINUTES}` });
+      const sessions = await deps.service.getSessions(authenticatedActor(req as any));
       const now = Date.now();
-      const filtered = activeMinutes !== undefined
-        ? sessions.filter((session) => {
-            const lastMessage = session.last_message_at
-              ? new Date(session.last_message_at).getTime()
-              : 0;
-            return now - lastMessage < activeMinutes * 60 * 1000;
-          })
-        : sessions;
+      const filtered = activeMinutes !== undefined ? sessions.filter(s => now - (s.last_message_at ? new Date(s.last_message_at).getTime() : 0) < activeMinutes * 60_000) : sessions;
       let defaults: ChatModelDefaults = {};
-      try {
-        defaults = await deps.getModelDefaults?.() ?? {};
-      } catch {
-        request.log.warn({ code: 'CHAT_MODEL_DEFAULTS_UNAVAILABLE' }, 'Chat model defaults unavailable');
-      }
+      try { defaults = (await deps.getModelDefaults?.()) ?? {}; } catch { req.log.warn({ code: 'CHAT_MODEL_DEFAULTS_UNAVAILABLE' }, 'Chat model defaults unavailable'); }
       return reply.send({
-        ok: true,
-        sessions: filtered.map((session) => {
-          const metadata = parseSessionMetadata(session.metadata, session.session_id, request.log);
+        ok: true, defaults,
+        sessions: filtered.map(s => {
+          const m = parseSessionMetadata(s.metadata, s.session_id, req.log);
           return {
-            key: session.session_id,
-            kind: 'direct',
-            label: session.title || session.session_id,
-            updatedAt: session.last_message_at
-              ? new Date(session.last_message_at).getTime()
-              : null,
-            message_count: session.message_count ?? 0,
-            status: metadata?.status || 'active',
-            instance_id: session.instance_id ?? null,
-            model: typeof metadata?.model === 'string' ? metadata.model : null,
-            thinkingLevel: typeof metadata?.thinkingLevel === 'string' ? metadata.thinkingLevel : null,
-            thinkingDefault: typeof metadata?.thinkingDefault === 'string' ? metadata.thinkingDefault : null,
-            thinkingLevels: Array.isArray(metadata?.thinkingLevels) ? metadata.thinkingLevels : undefined,
+            key: s.session_id, kind: 'direct', label: s.title || s.session_id,
+            updatedAt: s.last_message_at ? new Date(s.last_message_at).getTime() : null,
+            message_count: s.message_count ?? 0, status: m?.status || 'active', instance_id: s.instance_id ?? null,
+            model: typeof m?.model === 'string' ? m.model : null,
+            thinkingLevel: typeof m?.thinkingLevel === 'string' ? m.thinkingLevel : null,
+            thinkingDefault: typeof m?.thinkingDefault === 'string' ? m.thinkingDefault : null,
+            thinkingLevels: Array.isArray(m?.thinkingLevels) ? m.thinkingLevels : undefined,
           };
         }),
-        defaults,
       });
-    } catch (error) {
-      if (reject(error, reply)) return reply;
-      return reply.code(500).send({ error: `获取会话列表失败：${String((error as Error).message)}` });
+    } catch (err) {
+      return reject(err, reply) ? reply : reply.code(500).send({ error: `获取会话列表失败：${String((err as Error).message)}` });
     }
   });
 
-  fastify.patch('/api/sessions/:key', { preHandler }, async (request, reply) => {
+  fastify.patch('/api/sessions/:key', { preHandler }, async (req, reply) => {
     try {
-      const { key } = request.params as { key: string };
-      const body = request.body as { model?: string | null; thinkingLevel?: string | null };
-      await deps.service.updateSessionSettings(authenticatedActor(request as any), key, {
-        model: body.model,
-        thinkingLevel: body.thinkingLevel,
-      });
+      const body = req.body as { model?: string | null; thinkingLevel?: string | null };
+      await deps.service.updateSessionSettings(authenticatedActor(req as any), (req.params as { key: string }).key, { model: body.model, thinkingLevel: body.thinkingLevel });
       return reply.send({ ok: true });
-    } catch (error) {
-      if (reject(error, reply)) return reply;
-      return reply.code(500).send({ error: `更新会话设置失败：${String((error as Error).message)}` });
-    }
+    } catch (err) { return reject(err, reply) ? reply : reply.code(500).send({ error: `更新会话设置失败：${String((err as Error).message)}` }); }
   });
 
-  fastify.delete('/api/sessions/:key', { preHandler }, async (request, reply) => {
+  fastify.delete('/api/sessions/:key', { preHandler }, async (req, reply) => {
+    try { return reply.send({ ok: await deps.service.deleteSession(authenticatedActor(req as any), (req.params as { key: string }).key) }); }
+    catch (err) { return reject(err, reply) ? reply : reply.code(500).send({ error: `删除会话失败：${String((err as Error).message)}` }); }
+  });
+
+  fastify.post('/api/sessions/:key/cap', { preHandler }, async (req, reply) => {
     try {
-      const { key } = request.params as { key: string };
-      const deleted = await deps.service.deleteSession(authenticatedActor(request as any), key);
-      return reply.send({ ok: deleted });
-    } catch (error) {
-      if (reject(error, reply)) return reply;
-      return reply.code(500).send({ error: `删除会话失败：${String((error as Error).message)}` });
-    }
+      const max = parseBoundedPositiveInteger((req.body as { maxMessages?: unknown }).maxMessages, MAX_SESSION_MESSAGES);
+      if (max === null) return reply.code(400).send({ ok: false, error: `maxMessages must be a positive integer up to ${MAX_SESSION_MESSAGES}` });
+      return reply.send({ ok: true, deleted: await deps.service.enforceMessageCap(authenticatedActor(req as any), (req.params as { key: string }).key, max) });
+    } catch (err) { return reject(err, reply) ? reply : reply.code(500).send({ error: `限制消息数量失败：${String((err as Error).message)}` }); }
   });
-
-  fastify.post('/api/sessions/:key/cap', { preHandler }, async (request, reply) => {
-    try {
-      const { key } = request.params as { key: string };
-      const { maxMessages } = request.body as { maxMessages?: unknown };
-      const parsedMaxMessages = parseBoundedPositiveInteger(maxMessages, MAX_SESSION_MESSAGES);
-      if (parsedMaxMessages === null) {
-        return reply.code(400).send({ ok: false, error: `maxMessages must be a positive integer up to ${MAX_SESSION_MESSAGES}` });
-      }
-      const deleted = await deps.service.enforceMessageCap(
-        authenticatedActor(request as any),
-        key,
-        parsedMaxMessages,
-      );
-      return reply.send({ ok: true, deleted });
-    } catch (error) {
-      if (reject(error, reply)) return reply;
-      return reply.code(500).send({ error: `限制消息数量失败：${String((error as Error).message)}` });
-    }
-  });
-}
-
-function formatMessageContent(rawContent: string): { content: unknown } {
-  const match = /<think>([\s\S]*?)<\/think>/.exec(rawContent);
-  if (!match) return { content: rawContent };
-  const thinking = match[1].trim();
-  const text = rawContent.replace(/<think>[\s\S]*?<\/think>\s*/g, '').trim();
-  return { content: [{ type: 'thinking', thinking }, { type: 'text', text }] };
 }
