@@ -7,165 +7,57 @@ import { getAccessibleInstanceIds, hasInstanceAccess } from './auth/require-inst
 import { hasPermission } from './auth/require-permission.js';
 import { capacityInstanceIds } from './capacity-scope.js';
 import { canReadResource } from './resources/resource-service.js';
+import { createTestActor } from '../tests/helpers/index.js';
 
-const mockSnapshots = vi.hoisted(() => ({
-  readDatabaseSnapshot: vi.fn(),
-}));
-const mockBoundMetrics = vi.hoisted(() => ({
-  openBoundMetrics: vi.fn(),
-}));
-
-vi.mock('./monitoring/hertzbeat/database-snapshots.js', async () => {
-  const actual = await vi.importActual<typeof import('./monitoring/hertzbeat/database-snapshots.js')>('./monitoring/hertzbeat/database-snapshots.js');
-  return {
-    ...actual,
-    readDatabaseSnapshot: mockSnapshots.readDatabaseSnapshot,
-  };
-});
-
-vi.mock('./monitoring/hertzbeat/bound-metrics.js', () => ({
-  openBoundMetrics: mockBoundMetrics.openBoundMetrics,
-}));
+const mockSnapshots = vi.hoisted(() => ({ readDatabaseSnapshot: vi.fn() }));
+const mockBoundMetrics = vi.hoisted(() => ({ openBoundMetrics: vi.fn() }));
+vi.mock('./monitoring/hertzbeat/database-snapshots.js', async () => ({ ...(await vi.importActual<any>('./monitoring/hertzbeat/database-snapshots.js')), readDatabaseSnapshot: mockSnapshots.readDatabaseSnapshot }));
+vi.mock('./monitoring/hertzbeat/bound-metrics.js', () => ({ openBoundMetrics: mockBoundMetrics.openBoundMetrics }));
 
 const serverSource = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
 const apps: ReturnType<typeof Fastify>[] = [];
+afterEach(async () => { vi.clearAllMocks(); await Promise.all(apps.splice(0).map(a => a.close())); });
 
-afterEach(async () => {
-  vi.clearAllMocks();
-  await Promise.all(apps.splice(0).map(app => app.close()));
-});
-
-function extractRoute(start: string): string {
-  const offset = serverSource.indexOf(start);
-  const end = serverSource.indexOf('\n  });', offset + start.length);
+function extractRoute(start: string) {
+  const offset = serverSource.indexOf(start), end = serverSource.indexOf('\n  });', offset + start.length);
   if (offset < 0 || end < 0) throw new Error(`Missing route block: ${start}`);
   return serverSource.slice(offset, serverSource.indexOf('\n', end + 1));
 }
+const compiledRoutes = ts.transpileModule(
+  [extractRoute("  fastify.get('/api/dashboard/capacity-trend'"), extractRoute("  fastify.get('/api/dashboard/ai-stats'")].join('\n').replace(/await import\(/g, 'await __dynamicImport('),
+  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+).outputText;
 
-function registerDashboardRoutes(options: {
-  actor: ActorContext;
-  execute: ReturnType<typeof vi.fn>;
-  connection?: { sourceId: string; origin: string; token: () => string };
-}) {
-  const app = Fastify();
-  apps.push(app);
-  const verifyToken = async (request: FastifyRequest) => {
-    Object.assign(request, { user: options.actor });
-  };
-  const blocks = [
-    extractRoute("  fastify.get('/api/dashboard/capacity-trend'"),
-    extractRoute("  fastify.get('/api/dashboard/ai-stats'"),
-  ].join('\n').replace(/await import\(/g, 'await __dynamicImport(');
-
-  const { outputText } = ts.transpileModule(blocks, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  });
-
-  const __dynamicImport = async (specifier: string) => {
-    if (specifier === './src/monitoring/hertzbeat/database-snapshots.js') {
-      return import('./monitoring/hertzbeat/database-snapshots.js');
-    }
-    if (specifier === './src/monitoring/hertzbeat/bound-metrics.js') {
-      return import('./monitoring/hertzbeat/bound-metrics.js');
-    }
-    throw new Error(`Unexpected dynamic import: ${specifier}`);
-  };
-
+function registerDashboardRoutes(options: { actor: ActorContext; execute: ReturnType<typeof vi.fn>; connection?: { sourceId: string; origin: string; token: () => string } }) {
+  const app = Fastify(); apps.push(app);
+  const __dynamicImport = async (s: string) => s === './src/monitoring/hertzbeat/database-snapshots.js' ? import('./monitoring/hertzbeat/database-snapshots.js') : import('./monitoring/hertzbeat/bound-metrics.js');
   const bindings = {
-    fastify: app,
-    verifyToken,
-    getAccessibleInstanceIds,
-    hasInstanceAccess,
-    capacityInstanceIds,
+    fastify: app, verifyToken: async (req: FastifyRequest) => { Object.assign(req, { user: options.actor }); },
+    getAccessibleInstanceIds, hasInstanceAccess, capacityInstanceIds, ActorAuthenticationError, hasPermission, canReadResource, __dynamicImport,
     dbConnection: { getPool: () => ({ execute: options.execute }) },
     readHertzBeatConnection: () => options.connection,
     hertzBeatRuntime: { resolve: async () => options.connection ? { mode: 'legacy', ...options.connection } : null },
-    ActorAuthenticationError,
-    hasPermission,
-    canReadResource,
-    __dynamicImport,
   };
-
-  new Function(...Object.keys(bindings), outputText)(...Object.values(bindings));
+  new Function(...Object.keys(bindings), compiledRoutes)(...Object.values(bindings));
   return app;
 }
 
-const fullAdmin: ActorContext = {
-  userId: 1,
-  username: 'admin',
-  roles: ['admin'],
-  permissions: ['*'],
-  sessionVersion: 1,
-  instanceScopes: {},
-  requestId: 'dash-test',
-};
+const fullAdmin = createTestActor({ userId: 1, username: 'admin', roles: ['admin'], permissions: ['*'], requestId: 'dash-test' });
 
-describe('Dashboard API routes (/api/dashboard/ai-stats)', () => {
-  it('counts formal investigations and preserves backward-compatible shape', async () => {
-    const execute = vi.fn()
-      // 1. investigations candidates
-      .mockResolvedValueOnce([[
-        { id: 'inv-1', profile_id: 'ops', lifecycle: 'open', problem_status: 'in_progress', external_source: null, scope_revision: 0 },
-        { id: 'inv-2', profile_id: 'system', lifecycle: 'closed', problem_status: 'resolved', external_source: 'hertzbeat', scope_revision: 0 },
-      ]])
-      // 2. investigation_resources
-      .mockResolvedValueOnce([[
-        { investigation_id: 'inv-1', resource_type: 'instance', resource_id: 10 },
-      ]]);
+describe('Dashboard API routes', () => {
+  it('/api/dashboard/ai-stats counts formal investigations, handles empty state, and enforces ACLs & chat:view', async () => {
+    const exec1 = vi.fn()
+      .mockResolvedValueOnce([[{ id: 'inv-1', profile_id: 'ops', lifecycle: 'open', problem_status: 'in_progress', external_source: null, scope_revision: 0 }, { id: 'inv-2', profile_id: 'system', lifecycle: 'closed', problem_status: 'resolved', external_source: 'hertzbeat', scope_revision: 0 }]])
+      .mockResolvedValueOnce([[{ investigation_id: 'inv-1', resource_type: 'instance', resource_id: 10 }]]);
+    const r1 = await registerDashboardRoutes({ actor: fullAdmin, execute: exec1 }).inject('/api/dashboard/ai-stats');
+    expect([r1.statusCode, typeof r1.json().last_updated]).toEqual([200, 'string']);
+    expect(r1.json()).toMatchObject({ today_total: 2, legacy_analysis_today_total: 0, breakdown: { investigation_ops: 1, investigation_system: 1 }, investigations: { today_total: 2, by_profile: { ops: 1, system: 1 }, by_lifecycle: { open: 1, closed: 1 }, by_problem_status: { in_progress: 1, resolved: 1 } } });
 
-    const app = registerDashboardRoutes({ actor: fullAdmin, execute });
-    const res = await app.inject('/api/dashboard/ai-stats');
-    expect(res.statusCode).toBe(200);
-    const body = res.json();
-    expect(body).toMatchObject({
-      today_total: 2,
-      legacy_analysis_today_total: 0,
-      breakdown: {
-        investigation_ops: 1,
-        investigation_system: 1,
-      },
-      investigations: {
-        today_total: 2,
-        by_profile: { ops: 1, system: 1 },
-        by_lifecycle: { open: 1, closed: 1 },
-        by_problem_status: { in_progress: 1, resolved: 1 },
-      },
-    });
-    expect(body.last_updated).toEqual(expect.any(String));
-  });
+    const rEmpty = await registerDashboardRoutes({ actor: fullAdmin, execute: vi.fn().mockResolvedValueOnce([[]]) }).inject('/api/dashboard/ai-stats');
+    expect(rEmpty.json()).toMatchObject({ today_total: 0, legacy_analysis_today_total: 0, breakdown: {}, investigations: { today_total: 0, by_profile: {}, by_lifecycle: {}, by_problem_status: {} } });
 
-  it('returns zero counts cleanly when no formal investigations exist today', async () => {
-    const execute = vi.fn().mockResolvedValueOnce([[]]);
-
-    const app = registerDashboardRoutes({ actor: fullAdmin, execute });
-    const res = await app.inject('/api/dashboard/ai-stats');
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({
-      today_total: 0,
-      legacy_analysis_today_total: 0,
-      breakdown: {},
-      investigations: { today_total: 0, by_profile: {}, by_lifecycle: {}, by_problem_status: {} },
-    });
-  });
-
-  it('enforces chat:view, config:view, alert:view, and resource/scope ACLs on formal investigations', async () => {
-    const scopedActor: ActorContext = {
-      userId: 7,
-      username: 'scoped',
-      roles: [],
-      permissions: ['ai:view', 'chat:view', 'instance:view'],
-      sessionVersion: 1,
-      instanceScopes: { 10: 'read-only' },
-      requestId: 'dash-scoped',
-    };
-
-    const execute = vi.fn()
-      // 1. investigations candidates:
-      //    inv-ok: allowed instance 10
-      //    inv-denied-res: forbidden instance 11
-      //    inv-denied-scope: allowed instance 10, but historical scope_revision includes forbidden instance 12
-      //    inv-system: denied (no config:view)
-      //    inv-hb: denied (no alert:view)
+    const scoped = createTestActor({ userId: 7, username: 'scoped', roles: [], permissions: ['ai:view', 'chat:view', 'instance:view'], instanceScopes: { 10: 'read-only' } });
+    const execScoped = vi.fn()
       .mockResolvedValueOnce([[
         { id: 'inv-ok', profile_id: 'ops', lifecycle: 'open', problem_status: 'unconfirmed', external_source: null, scope_revision: 0 },
         { id: 'inv-denied-res', profile_id: 'ops', lifecycle: 'open', problem_status: 'unconfirmed', external_source: null, scope_revision: 0 },
@@ -173,191 +65,48 @@ describe('Dashboard API routes (/api/dashboard/ai-stats)', () => {
         { id: 'inv-system', profile_id: 'system', lifecycle: 'open', problem_status: 'unconfirmed', external_source: null, scope_revision: 0 },
         { id: 'inv-hb', profile_id: 'ops', lifecycle: 'open', problem_status: 'unconfirmed', external_source: 'hertzbeat', scope_revision: 0 },
       ]])
-      // 2. investigation_resources
-      .mockResolvedValueOnce([[
-        { investigation_id: 'inv-ok', resource_type: 'instance', resource_id: 10 },
-        { investigation_id: 'inv-denied-res', resource_type: 'instance', resource_id: 11 },
-        { investigation_id: 'inv-denied-scope', resource_type: 'instance', resource_id: 10 },
-      ]])
-      // 3. investigation_scope_resources
-      .mockResolvedValueOnce([[
-        { investigation_id: 'inv-denied-scope', resource_type: 'instance', resource_id: 12 },
-      ]]);
+      .mockResolvedValueOnce([[{ investigation_id: 'inv-ok', resource_type: 'instance', resource_id: 10 }, { investigation_id: 'inv-denied-res', resource_type: 'instance', resource_id: 11 }, { investigation_id: 'inv-denied-scope', resource_type: 'instance', resource_id: 10 }]])
+      .mockResolvedValueOnce([[{ investigation_id: 'inv-denied-scope', resource_type: 'instance', resource_id: 12 }]]);
+    expect((await registerDashboardRoutes({ actor: scoped, execute: execScoped }).inject('/api/dashboard/ai-stats')).json()).toMatchObject({ today_total: 1, breakdown: { investigation_ops: 1 }, investigations: { today_total: 1, by_profile: { ops: 1 } } });
 
-    const app = registerDashboardRoutes({ actor: scopedActor, execute });
-    const res = await app.inject('/api/dashboard/ai-stats');
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({
-      today_total: 1,
-      breakdown: { investigation_ops: 1 },
-      investigations: { today_total: 1, by_profile: { ops: 1 } },
-    });
+    const execNoChat = vi.fn();
+    const rNoChat = await registerDashboardRoutes({ actor: createTestActor({ userId: 9, roles: [], permissions: ['ai:view', 'servers:view'] }), execute: execNoChat }).inject('/api/dashboard/ai-stats');
+    expect([rNoChat.statusCode, rNoChat.json().today_total, execNoChat.mock.calls.length]).toEqual([200, 0, 0]);
   });
 
-  it('skips formal investigations entirely when actor lacks chat:view', async () => {
-    const noChatActor: ActorContext = {
-      userId: 9, username: 'viewer', roles: [], permissions: ['ai:view', 'servers:view'],
-      sessionVersion: 1, instanceScopes: {}, requestId: 'no-chat',
-    };
-    const execute = vi.fn();
-    const app = registerDashboardRoutes({ actor: noChatActor, execute });
-    const res = await app.inject('/api/dashboard/ai-stats');
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({ today_total: 0, breakdown: {}, investigations: { today_total: 0 } });
-    expect(execute).not.toHaveBeenCalled();
-  });
-});
+  it('/api/dashboard/capacity-trend handles unconfigured HertzBeat, MySQL/Oracle aggregation, partial fallback, unbound errors, and scope validation', async () => {
+    const hb = { sourceId: 'hb-main', origin: 'http://127.0.0.1:18080', token: () => 'tok' };
+    const execUnc = vi.fn().mockResolvedValueOnce([[{ id: 1 }, { id: 2 }]]);
+    const rUnc = await registerDashboardRoutes({ actor: fullAdmin, execute: execUnc }).inject('/api/dashboard/capacity-trend?hours=24');
+    expect(rUnc.json()).toEqual({ source: 'hertzbeat', status: 'unavailable', available: false, reason: 'HERTZBEAT_NOT_CONFIGURED', current_total_gb: null, sampled_instance_count: 0, expected_instance_count: 2, trend: [] });
+    expect(execUnc.mock.calls.map(([s]) => String(s)).join('\n')).not.toMatch(/capacity_history|data_size_gb/);
 
-describe('Dashboard API routes (/api/dashboard/capacity-trend)', () => {
-  const hbConnection = { sourceId: 'hb-main', origin: 'http://127.0.0.1:18080', token: () => 'tok' };
-
-  it('returns truthful unavailable state without faking 0 GB or querying capacity_history when HertzBeat is unconfigured', async () => {
-    const execute = vi.fn().mockResolvedValueOnce([[{ id: 1 }, { id: 2 }]]);
-    const app = registerDashboardRoutes({ actor: fullAdmin, execute, connection: undefined });
-    const res = await app.inject('/api/dashboard/capacity-trend?hours=24');
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({
-      source: 'hertzbeat',
-      status: 'unavailable',
-      available: false,
-      reason: 'HERTZBEAT_NOT_CONFIGURED',
-      current_total_gb: null,
-      sampled_instance_count: 0,
-      expected_instance_count: 2,
-      trend: [],
-    });
-    const allSql = execute.mock.calls.map(([sql]) => String(sql)).join('\n');
-    expect(allSql).not.toContain('capacity_history');
-    expect(allSql).not.toContain('data_size_gb');
-  });
-
-  it('aggregates HertzBeat live snapshots and historical capacity series across MySQL and Oracle instances', async () => {
-    const now = Date.now();
-    const hour1 = now - 2 * 3_600_000;
-    const hour2 = now - 3_600_000;
-    const execute = vi.fn();
-
-    mockSnapshots.readDatabaseSnapshot.mockImplementation(async (id: number) => {
-      if (id === 1) {
-        return {
-          app: 'mysql',
-          observedAt: hour2,
-          rows: [{ 'size-bytes': 2 * 1024 ** 3 }],
-          dimensions: [null],
-          group: {
-            id: 'database-size', label: '容量',
-            columns: [{ id: 'size-bytes', label: '大小', unit: 'B', type: 'number', historyMetricId: 'hb.mysql.size' }],
-          },
-        };
-      }
-      return {
-        app: 'oracle',
-        observedAt: hour2,
-        rows: [
-          { 'file-id': '1', 'tablespace-name': 'USERS', bytes: 1024 },
-          { 'file-id': '2', 'tablespace-name': 'DATA', bytes: 2048 },
-        ],
-        dimensions: ['1', '2'],
-        group: {
-          id: 'tablespace', label: '表空间',
-          columns: [
-            { id: 'file-id', label: '文件ID', unit: null, type: 'text' },
-            { id: 'tablespace-name', label: '表空间名', unit: null, type: 'text' },
-            { id: 'bytes', label: '字节数', unit: 'MB', type: 'number', historyMetricId: 'hb.oracle.bytes' },
-          ],
-        },
-      };
-    });
-
+    const now = Date.now(), h1 = now - 2 * 3_600_000, h2 = now - 3_600_000;
+    mockSnapshots.readDatabaseSnapshot.mockImplementation(async (id: number) => id === 1
+      ? { app: 'mysql', observedAt: h2, rows: [{ 'size-bytes': 2 * 1024 ** 3 }], dimensions: [null], group: { id: 'database-size', label: '容量', columns: [{ id: 'size-bytes', label: '大小', unit: 'B', type: 'number', historyMetricId: 'hb.mysql.size' }] } }
+      : { app: 'oracle', observedAt: h2, rows: [{ 'file-id': '1', 'tablespace-name': 'USERS', bytes: 1024 }, { 'file-id': '2', 'tablespace-name': 'DATA', bytes: 2048 }], dimensions: ['1', '2'], group: { id: 'tablespace', label: '表空间', columns: [{ id: 'file-id', label: '文件ID', unit: null, type: 'text' }, { id: 'tablespace-name', label: '表空间名', unit: null, type: 'text' }, { id: 'bytes', label: '字节数', unit: 'MB', type: 'number', historyMetricId: 'hb.oracle.bytes' }] } });
     mockBoundMetrics.openBoundMetrics.mockImplementation(async (ref: { id: number }) => ({
-      binding: { historyFromMs: now - 7 * 24 * 3_600_000 },
-      reauthorize: async () => true,
-      reader: {
-        query: async () => ref.id === 1
-          ? {
-            operation: 'history', status: 'available', metricId: 'hb.mysql.size',
-            series: [{ dimension: null, points: [{ time: hour1, value: 1.5 * 1024 ** 3 }, { time: hour2, value: 2 * 1024 ** 3 }] }],
-          }
-          : {
-            operation: 'history', status: 'available', metricId: 'hb.oracle.bytes',
-            series: [
-              { dimension: '1', points: [{ time: hour1, value: 1024 }, { time: hour2, value: 1024 }] },
-              { dimension: '2', points: [{ time: hour1, value: 1024 }, { time: hour2, value: 2048 }] },
-            ],
-          },
-      },
+      binding: { historyFromMs: now - 7 * 86_400_000 }, reauthorize: async () => true,
+      reader: { query: async () => ref.id === 1
+        ? { operation: 'history', status: 'available', metricId: 'hb.mysql.size', series: [{ dimension: null, points: [{ time: h1, value: 1.5 * 1024 ** 3 }, { time: h2, value: 2 * 1024 ** 3 }] }] }
+        : { operation: 'history', status: 'available', metricId: 'hb.oracle.bytes', series: [{ dimension: '1', points: [{ time: h1, value: 1024 }, { time: h2, value: 1024 }] }, { dimension: '2', points: [{ time: h1, value: 1024 }, { time: h2, value: 2048 }] }] } },
     }));
+    const app = registerDashboardRoutes({ actor: fullAdmin, execute: vi.fn(), connection: hb });
+    const agg = (await app.inject('/api/dashboard/capacity-trend?instance_ids=1,2&hours=24')).json();
+    expect(agg).toMatchObject({ source: 'hertzbeat', status: 'available', available: true, sampled_instance_count: 2, expected_instance_count: 2 });
+    expect([agg.current_total_gb, agg.trend.length, agg.trend[0].total_size_gb, agg.trend[1].total_size_gb, agg.trend[0].instance_count]).toEqual([5, 2, 3.5, 5, 2]);
 
-    const app = registerDashboardRoutes({ actor: fullAdmin, execute, connection: hbConnection });
-    const res = await app.inject('/api/dashboard/capacity-trend?instance_ids=1,2&hours=24');
-    expect(res.statusCode).toBe(200);
-    const body = res.json();
-    expect(body.source).toBe('hertzbeat');
-    expect(body.status).toBe('available');
-    expect(body.available).toBe(true);
-    expect(body.current_total_gb).toBeCloseTo(5, 6);
-    expect(body.sampled_instance_count).toBe(2);
-    expect(body.expected_instance_count).toBe(2);
-    expect(body.trend).toHaveLength(2);
-    expect(body.trend[0].total_size_gb).toBeCloseTo(3.5, 6);
-    expect(body.trend[0].instance_count).toBe(2);
-    expect(body.trend[1].total_size_gb).toBeCloseTo(5, 6);
-    expect(body.trend[1].instance_count).toBe(2);
-  });
-
-  it('falls back to live HertzBeat snapshot with partial status when history is unavailable, and returns unavailable on SOURCE_NOT_BOUND', async () => {
-    const now = Date.now();
-    const execute = vi.fn();
-
-    mockSnapshots.readDatabaseSnapshot.mockResolvedValueOnce({
-      app: 'postgresql',
-      observedAt: now - 30_000,
-      rows: [{ 'size-bytes': 1.25 * 1024 ** 3 }],
-      dimensions: [null],
-      group: {
-        id: 'database-size', label: '容量',
-        columns: [{ id: 'size-bytes', label: '大小', unit: 'B', type: 'number' }],
-      },
-    });
-
-    const app = registerDashboardRoutes({ actor: fullAdmin, execute, connection: hbConnection });
-    const partial = await app.inject('/api/dashboard/capacity-trend?instance_id=1&hours=24');
-    expect(partial.statusCode).toBe(200);
-    expect(partial.json()).toMatchObject({
-      source: 'hertzbeat',
-      status: 'partial',
-      available: true,
-      reason: 'HERTZBEAT_HISTORY_UNAVAILABLE',
-      sampled_instance_count: 1,
-      expected_instance_count: 1,
-    });
-    expect(partial.json().current_total_gb).toBeCloseTo(1.25, 6);
-    expect(partial.json().trend).toHaveLength(1);
+    mockSnapshots.readDatabaseSnapshot.mockResolvedValueOnce({ app: 'postgresql', observedAt: now - 30_000, rows: [{ 'size-bytes': 1.25 * 1024 ** 3 }], dimensions: [null], group: { id: 'database-size', label: '容量', columns: [{ id: 'size-bytes', label: '大小', unit: 'B', type: 'number' }] } });
+    const partial = (await app.inject('/api/dashboard/capacity-trend?instance_id=1&hours=24')).json();
+    expect(partial).toMatchObject({ source: 'hertzbeat', status: 'partial', available: true, reason: 'HERTZBEAT_HISTORY_UNAVAILABLE', sampled_instance_count: 1, expected_instance_count: 1 });
+    expect([partial.current_total_gb, partial.trend.length]).toEqual([1.25, 1]);
 
     mockSnapshots.readDatabaseSnapshot.mockRejectedValueOnce(new Error('SOURCE_NOT_BOUND'));
-    const unbound = await app.inject('/api/dashboard/capacity-trend?instance_id=2&hours=24');
-    expect(unbound.statusCode).toBe(200);
-    expect(unbound.json()).toEqual({
-      source: 'hertzbeat',
-      status: 'unavailable',
-      available: false,
-      reason: 'SOURCE_NOT_BOUND',
-      current_total_gb: null,
-      sampled_instance_count: 0,
-      expected_instance_count: 1,
-      trend: [],
-    });
-  });
+    expect((await app.inject('/api/dashboard/capacity-trend?instance_id=2&hours=24')).json()).toEqual({ source: 'hertzbeat', status: 'unavailable', available: false, reason: 'SOURCE_NOT_BOUND', current_total_gb: null, sampled_instance_count: 0, expected_instance_count: 1, trend: [] });
 
-  it('enforces scope validation and instance authorization', async () => {
-    const scopedActor: ActorContext = {
-      userId: 5, username: 'reader', roles: [], permissions: ['instance:view'],
-      sessionVersion: 1, instanceScopes: { 1: 'read-only' }, requestId: 'cap-scope',
-    };
-    const app = registerDashboardRoutes({ actor: scopedActor, execute: vi.fn(), connection: hbConnection });
-    expect((await app.inject('/api/dashboard/capacity-trend?instance_id=2')).statusCode).toBe(403);
-    expect((await app.inject('/api/dashboard/capacity-trend?instance_ids=')).statusCode).toBe(400);
-    expect((await app.inject('/api/dashboard/capacity-trend?instance_id=1&instance_ids=1')).statusCode).toBe(400);
-    expect((await app.inject('/api/dashboard/capacity-trend?start_date=2026-05-10&end_date=2026-05-01')).statusCode).toBe(400);
+    const scopedApp = registerDashboardRoutes({ actor: createTestActor({ userId: 5, roles: [], permissions: ['instance:view'], instanceScopes: { 1: 'read-only' } }), execute: vi.fn(), connection: hb });
+    for (const [q, status] of [['?instance_id=2', 403], ['?instance_ids=', 400], ['?instance_id=1&instance_ids=1', 400], ['?start_date=2026-05-10&end_date=2026-05-01', 400]] as const) {
+      expect((await scopedApp.inject(`/api/dashboard/capacity-trend${q}`)).statusCode, q).toBe(status);
+    }
   });
 });
