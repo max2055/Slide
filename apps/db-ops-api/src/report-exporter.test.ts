@@ -7,57 +7,45 @@ const report: Report = {
   content: '<!DOCTYPE html><html><body>load 10</body></html>',
   data: { load: 10, detail: 'a,"b"\nc' }, generated_by: 1, status: 'completed', created_at: '2026-10-21',
 };
+
 describe('report export bytes agree with MIME and extension', () => {
-  it('preserves historical HTML', async () => {
+  it('exports HTML, PDF, JSON, Markdown, and formula-safe CSV while rejecting unknown formats', async () => {
     expect(await reportExporter.export(report, 'html')).toBe(report.content);
     expect(reportExporter.getFormatMimeType('html')).toBe('text/html');
     expect(reportExporter.getExtension('html')).toBe('html');
-  });
-  it('produces a real PDF document', async () => {
-    const result = await reportExporter.export(report, 'pdf');
-    expect(Buffer.isBuffer(result)).toBe(true);
-    if (!Buffer.isBuffer(result)) throw new Error('Expected PDF bytes');
-    expect(result.subarray(0, 5).toString()).toBe('%PDF-');
-    expect(result.toString()).toContain('%%EOF');
-  });
-  it('exports JSON and Markdown', async () => {
+
+    const pdf = await reportExporter.export(report, 'pdf');
+    expect(Buffer.isBuffer(pdf)).toBe(true);
+    expect((pdf as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+    expect((pdf as Buffer).toString()).toContain('%%EOF');
+
     expect(JSON.parse(String(await reportExporter.export(report, 'json'))).data).toEqual(report.data);
     expect(await reportExporter.export(report, 'md')).toContain('# Historical health');
-  });
-  it('exports CSV rather than labeling HTML as CSV, escaping cells', async () => {
-    const result = String(await reportExporter.export(report, 'csv'));
-    expect(result).not.toContain('<!DOCTYPE html>');
-    expect(result).toContain('id,name,type,status,created_at,data\r\n');
-    expect(result).toContain('"{""load"":10,');
-  });
-  it('rejects unknown formats rather than labeling fallback HTML', async () => {
+
+    const csv = String(await reportExporter.export(report, 'csv'));
+    expect(csv).not.toContain('<!DOCTYPE html>');
+    expect(csv).toContain('id,name,type,status,created_at,data\r\n');
+    expect(csv).toContain('"{""load"":10,');
+
+    const safeCsv = String(await reportExporter.export({ ...report, name: '=1+1', data: null }, 'csv'));
+    expect(safeCsv).toContain('"\'=1+1"');
+    expect(safeCsv).toContain('"null"\r\n');
+
     await expect(reportExporter.export(report, 'unsupported' as any)).rejects.toThrow(/format|格式/i);
   });
-  it('protects CSV names from spreadsheet formulas and handles empty data', async () => {
-    const result = String(await reportExporter.export({ ...report, name: '=1+1', data: null }, 'csv'));
-    expect(result).toContain('"\'=1+1"');
-    expect(result).toContain('"null"\r\n');
-  });
-});
 
-// #547: verify the real PDF writer embeds the bundled font, including concurrent exports.
-describe('Chinese PDF reports (#547)', () => {
-  it('embeds an extractable CJK font for Chinese and mixed ASCII reports', async () => {
+  it('embeds an extractable CJK font for Chinese and mixed ASCII reports (#547)', async () => {
     const sample = { ...report, name: '中文报表测试 health-01', content: '中文健康报告：正常，容量 80%；CPU 12.5%。\n第二段：数据库 MySQL 8.4，延迟 < 10ms。' };
-    const results = await Promise.all([reportExporter.export(sample, 'pdf'), reportExporter.export({ ...sample, content: null }, 'pdf')]);
-    for (const result of results) {
-      expect(Buffer.isBuffer(result)).toBe(true);
-      const pdf = result.toString('binary');
-      expect(pdf).toContain('/FontFile3');
-      expect(pdf).toContain('/ToUnicode');
-      expect(pdf).toContain('NotoSansCJKsc-Regular');
-      expect(pdf).not.toMatch(/\/BaseFont \/Helvetica/);
+    for (const res of await Promise.all([reportExporter.export(sample, 'pdf'), reportExporter.export({ ...sample, content: null }, 'pdf')])) {
+      expect(Buffer.isBuffer(res)).toBe(true);
+      const pdf = (res as Buffer).toString('binary');
+      expect(pdf).toContain('/FontFile3'); expect(pdf).toContain('/ToUnicode');
+      expect(pdf).toContain('NotoSansCJKsc-Regular'); expect(pdf).not.toMatch(/\/BaseFont \/Helvetica/);
     }
   });
 });
 
-// #548: assert Markdown source preserves one HTML decode and remains inert HTML.
-describe('Markdown text semantics (#548)', () => {
+describe('Markdown text, metadata, and URL fidelity (#548 / MAX-619)', () => {
   it.each([
     ['<p>literal: &amp;lt;tag&amp;gt;</p>', 'literal: &amp;lt;tag&amp;gt;'],
     ['<p>literal: &lt;tag&gt;</p>', 'literal: &lt;tag&gt;'],
@@ -69,14 +57,11 @@ describe('Markdown text semantics (#548)', () => {
     ['<p>*literal* [link](javascript:evil) `code`</p>', '\\*literal\\* \\[link\\]\\(javascript:evil\\) \\`code\\`'],
     ['普通中文与 SQL: a < 5 && b > 3', '普通中文与 SQL: a &lt; 5 &amp;&amp; b &gt; 3'],
   ])('preserves text from %s', async (content, expected) => {
-    const markdown = String(await reportExporter.export({ ...report, data: null, content }, 'md'));
-    expect(markdown.split('## 详细内容\n\n')[1]).toBe(expected);
-    expect(markdown).not.toMatch(/<\/?(?:script|img|p|div|b)\b/i);
+    const md = String(await reportExporter.export({ ...report, data: null, content }, 'md'));
+    expect(md.split('## 详细内容\n\n')[1]).toBe(expected);
+    expect(md).not.toMatch(/<\/?(?:script|img|p|div|b)\b/i);
   });
-});
 
-// Independent review R1: persisted report names are text, not inline HTML/Markdown.
-describe('literal Markdown metadata (MAX-619 R1)', () => {
   it.each([
     '<svg onload="window.__pwn=1"></svg>',
     '<img src="https://example.invalid/title" onerror="window.__attack=619">',
@@ -90,21 +75,15 @@ describe('literal Markdown metadata (MAX-619 R1)', () => {
     if (name.includes('&lt;')) expect(md).toContain('&amp;lt;svg&amp;gt;');
     if (name.includes('\n')) expect(md).toContain('&#10;');
   });
-  it('accepts a database driver Date value in report metadata', async () => {
-    const md = await reportExporter.exportToMarkdown({ ...report, created_at: new Date('2026-11-16T00:00:00Z') as any });
-    expect(md).toContain('**生成时间**:');
-    expect(md).toContain('2026');
-  });
-  it('applies the same boundary to the other literal metadata', async () => {
-    const md = await reportExporter.exportToMarkdown({ ...report, type: '<svg onload=1>' as any, created_at: '<img src=x>', data: null });
-    expect(md).toContain('**类型**: &lt;svg onload=1&gt;');
-    expect(md).toContain('**生成时间**: &lt;img src=x&gt;');
-  });
-});
 
-// Independent review R2: explicit link destinations keep Markdown escape syntax
-// out of automatic link detection, while the displayed label remains literal.
-describe('Markdown URL fidelity (MAX-619 R2)', () => {
+  it('escapes other literal metadata and accepts Date values', async () => {
+    const mdDate = await reportExporter.exportToMarkdown({ ...report, created_at: new Date('2026-11-16T00:00:00Z') as any });
+    expect(mdDate).toContain('**生成时间**:'); expect(mdDate).toContain('2026');
+    const mdEsc = await reportExporter.exportToMarkdown({ ...report, type: '<svg onload=1>' as any, created_at: '<img src=x>', data: null });
+    expect(mdEsc).toContain('**类型**: &lt;svg onload=1&gt;');
+    expect(mdEsc).toContain('**生成时间**: &lt;img src=x&gt;');
+  });
+
   it.each([
     ['https://example.invalid/x', '[https://example\\.invalid/x](<https://example.invalid/x>)'],
     ['https://example.invalid/a_b?q=one&v=2#anchor', '[https://example\\.invalid/a\\_b?q=one&amp;v=2\\#anchor](<https://example.invalid/a_b?q=one&amp;v=2#anchor>)'],

@@ -8,89 +8,53 @@ function setup(heartbeat: WorkflowStore['heartbeat']) {
   return { store, worker: new WorkerRuntime(store, 'a', 3) };
 }
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
-it.each(['false', 'error', 'timeout'])('propagates %s renewal cancellation through registry before another effect', async (mode) => {
-  vi.useFakeTimers();
-  vi.spyOn(console, 'error').mockImplementation(() => {});
+
+it.each(['false', 'error', 'timeout'])('propagates %s renewal cancellation through registry before another effect', async mode => {
+  vi.useFakeTimers(); vi.spyOn(console, 'error').mockImplementation(() => {});
   const { store, worker } = setup(async () => {
     if (mode === 'error') throw new Error('offline');
     if (mode === 'timeout') return new Promise<boolean>(() => {});
     return false;
   });
-  const registry = new JobRegistry();
-  let signal: AbortSignal | undefined;
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const effect = vi.fn();
-  registry.register(job.type, async (_payload, _job, context) => {
-    signal = context?.signal;
-    await gate;
-    context?.signal.throwIfAborted();
-    effect();
-  });
-  const run = worker.runOnce((claimed, context) => registry.execute(claimed, context));
-  await vi.advanceTimersByTimeAsync(1500);
-  release();
-  await run;
-  expect(signal?.aborted).toBe(true);
-  expect(effect).not.toHaveBeenCalled();
-  expect(store.complete).not.toHaveBeenCalled();
-  expect(store.fail).not.toHaveBeenCalled();
+  const registry = new JobRegistry(), effect = vi.fn();
+  let signal: AbortSignal | undefined, release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  registry.register(job.type, async (_p, _j, ctx) => { signal = ctx?.signal; await gate; ctx?.signal.throwIfAborted(); effect(); });
+  const run = worker.runOnce((c, ctx) => registry.execute(c, ctx));
+  await vi.advanceTimersByTimeAsync(1500); release(); await run;
+  expect(signal?.aborted).toBe(true); expect(effect).not.toHaveBeenCalled();
+  expect(store.complete).not.toHaveBeenCalled(); expect(store.fail).not.toHaveBeenCalled();
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it('quarantines an uncooperative handler, drains shutdown boundedly, and ignores late renewal', async () => {
-  vi.useFakeTimers();
-  let renew!: (value: boolean) => void;
-  const { worker, store } = setup(() => new Promise(resolve => { renew = resolve; }));
-  let finish!: () => void;
-  let signal!: AbortSignal;
-  const run = worker.runOnce(async (_job, context) => {
-    signal = context.signal;
-    await new Promise<void>(resolve => { finish = resolve; });
-  });
+it('quarantines uncooperative handlers, guards shutdown vs pending claim, and bounds heartbeat timeouts', async () => {
+  vi.useFakeTimers(); vi.spyOn(console, 'error').mockImplementation(() => {});
+  let renew!: (v: boolean) => void, finish!: () => void, signal!: AbortSignal;
+  const { worker, store } = setup(() => new Promise(r => { renew = r; }));
+  const run = worker.runOnce(async (_j, ctx) => { signal = ctx.signal; await new Promise<void>(r => { finish = r; }); });
   await vi.advanceTimersByTimeAsync(1000);
-  const closing = worker.shutdown(25);
-  expect(signal.aborted).toBe(true);
-  await vi.advanceTimersByTimeAsync(25);
-  expect(await closing).toBe(false);
+  const closing = worker.shutdown(25); expect(signal.aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(25); expect(await closing).toBe(false);
   expect(await worker.runOnce(async () => {})).toBe('cancelled');
-  renew(true);
-  finish();
-  expect(await run).toBe('cancelled');
-  expect(await worker.shutdown()).toBe(true);
-  expect(store.complete).not.toHaveBeenCalled();
-  expect(store.fail).not.toHaveBeenCalled();
-  expect(vi.getTimerCount()).toBe(0);
-});
+  renew(true); finish();
+  expect(await run).toBe('cancelled'); expect(await worker.shutdown()).toBe(true);
+  expect(store.complete).not.toHaveBeenCalled(); expect(store.fail).not.toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
 
-it('does not invoke a handler if shutdown wins a pending claim', async () => {
-  const { worker, store } = setup(async () => true);
-  let claim!: (value: typeof job) => void;
-  store.claim.mockImplementation(() => new Promise(resolve => { claim = resolve; }));
-  const handler = vi.fn();
-  const run = worker.runOnce(handler);
-  const closing = worker.shutdown();
+  let claim!: (v: typeof job) => void;
+  const { worker: w2, store: s2 } = setup(async () => true);
+  s2.claim.mockImplementation(() => new Promise(r => { claim = r; }));
+  const handler = vi.fn(), r2 = w2.runOnce(handler), c2 = w2.shutdown();
   claim(job);
-  expect(await run).toBe('cancelled');
-  expect(await closing).toBe(true);
-  expect(handler).not.toHaveBeenCalled();
-});
+  expect(await r2).toBe('cancelled'); expect(await c2).toBe(true); expect(handler).not.toHaveBeenCalled();
 
-it('does not accumulate uncancellable renewal requests after a heartbeat timeout', async () => {
-  vi.useFakeTimers();
-  vi.spyOn(console, 'error').mockImplementation(() => {});
-  let renew!: (value: boolean) => void;
-  const { worker, store } = setup(() => new Promise(resolve => { renew = resolve; }));
-  const run = worker.runOnce(async (_job, { signal }) => {
-    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
-  });
+  let renew3!: (v: boolean) => void;
+  const { worker: w3, store: s3 } = setup(() => new Promise(r => { renew3 = r; }));
+  const r3 = w3.runOnce(async (_j, { signal: sig }) => { await new Promise<void>(r => sig.addEventListener('abort', () => r(), { once: true })); });
   await vi.advanceTimersByTimeAsync(1500);
-  expect(await run).toBe('retry');
-  for (let i = 0; i < 10; i++) expect(await worker.runOnce(async () => {})).toBe('running');
-  expect(store.claim).toHaveBeenCalledTimes(1);
-  expect(vi.getTimerCount()).toBe(0);
-  renew(true);
-  await vi.advanceTimersByTimeAsync(0);
-  store.claim.mockResolvedValue(null as any);
-  expect(await worker.runOnce(async () => {})).toBe('idle');
+  expect(await r3).toBe('retry');
+  for (let i = 0; i < 10; i++) expect(await w3.runOnce(async () => {})).toBe('running');
+  expect(s3.claim).toHaveBeenCalledTimes(1); expect(vi.getTimerCount()).toBe(0);
+  renew3(true); await vi.advanceTimersByTimeAsync(0);
+  s3.claim.mockResolvedValue(null as any);
+  expect(await w3.runOnce(async () => {})).toBe('idle');
 });

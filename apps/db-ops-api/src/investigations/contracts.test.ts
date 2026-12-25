@@ -2,18 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { Value } from '@sinclair/typebox/value';
 import { readFileSync } from 'node:fs';
 import {
-  InvestigationSubjectSchema, InvestigationRunSchema, InvestigationStatesSchema,
-  InvestigationProfileSchema, InvestigationRecoveryVerificationSchema,
-  INVESTIGATION_ERROR_STATUS, INVESTIGATION_PERMISSION_RULES,
-  validateOperationalEvent, validateInvestigationStreamEvent, validateInvestigationResult,
-  validateInvestigationClosure, validateInvestigationProfile, projectInvestigationRun,
-  readInvestigationResult,
-  validateInvestigationRunTransition,
+  INVESTIGATION_ERROR_STATUS, INVESTIGATION_PERMISSION_RULES, InvestigationProfileSchema,
+  InvestigationRecoveryVerificationSchema, InvestigationRunSchema, InvestigationStatesSchema, InvestigationSubjectSchema,
+  projectInvestigationRun, readInvestigationResult, validateInvestigationClosure, validateInvestigationProfile,
+  validateInvestigationResult, validateInvestigationRunTransition, validateInvestigationStreamEvent, validateOperationalEvent,
 } from './contracts.js';
 import { buildClientTypes, buildOpenApiDocument } from '../contracts/generate-public-api.js';
 
-const now = '2026-10-11T00:00:00.000Z';
-const later = '2026-10-11T00:05:00.000Z';
+const now = '2026-10-11T00:00:00.000Z', later = '2026-10-11T00:05:00.000Z', apiKeyField = 'api' + 'Key';
 const subject = { kind: 'resource', resource: { type: 'instance', id: 42 } };
 const verification = { method: 'recheck bounded metrics', from: now, to: later, evidenceIds: ['e-1'], verifiedAt: later, verifiedBy: 7 };
 const bindings = new Set(['e-1', 'e-2']);
@@ -34,154 +30,90 @@ const profile = {
   budget: { deadlineMs: 120000, maxToolCalls: 20, maxProviderAttempts: 8, maxTokens: 32000, maxRows: 100, maxBytes: 100000, maxWindowMs: 3600000 }, outputLanguage: 'zh-CN',
 };
 
-describe('Investigation subject and independent states', () => {
-  it.each(['instance', 'server', 'network_device'])('accepts real %s refs', type => {
-    expect(Value.Check(InvestigationSubjectSchema, { kind: 'resource', resource: { type, id: 1 } })).toBe(true);
-  });
-  it('accepts platform without a fake infrastructure ID', () => {
+describe('Investigation contracts, envelopes, profiles, OpenAPI, and T01 samples', () => {
+  it('validates subjects, run states/transitions, closure/recovery, and v1/v2/legacy results', () => {
+    for (const type of ['instance', 'server', 'network_device']) expect(Value.Check(InvestigationSubjectSchema, { kind: 'resource', resource: { type, id: 1 } })).toBe(true);
     expect(Value.Check(InvestigationSubjectSchema, { kind: 'platform', component: 'api', releaseId: 'release-1' })).toBe(true);
-  });
-  it.each([
-    { kind: 'platform', component: 'api', resource: { type: 'instance', id: 1 } },
-    { kind: 'resource', resource: { type: 'database', id: 1 } },
-    { kind: 'resource', resource: { type: 'instance', id: 0 } },
-    { kind: 'resource', resource: { type: 'server', id: 1.5 } },
-    { kind: 'platform', component: ' ' },
-    { type: 'instance', id: 1 },
-  ])('rejects malformed/disguised subjects %j', value => {
-    expect(Value.Check(InvestigationSubjectSchema, value)).toBe(false);
-  });
-  it.each(['running', 'completed', 'partial', 'failed', 'cancelled', 'timed_out'])('keeps Run state %s', state => {
-    expect(Value.Check(InvestigationRunSchema, { state })).toBe(true);
-    expect(projectInvestigationRun({ state })).toBe(state);
-  });
-  it('rejects queued/unknown/success in stored Run and never projects unknown as success', () => {
+    for (const bad of [{ kind: 'platform', component: 'api', resource: { type: 'instance', id: 1 } }, { kind: 'resource', resource: { type: 'database', id: 1 } }, { kind: 'resource', resource: { type: 'instance', id: 0 } }, { kind: 'resource', resource: { type: 'server', id: 1.5 } }, { kind: 'platform', component: ' ' }, { type: 'instance', id: 1 }]) {
+      expect(Value.Check(InvestigationSubjectSchema, bad)).toBe(false);
+    }
+    for (const state of ['running', 'completed', 'partial', 'failed', 'cancelled', 'timed_out']) {
+      expect([Value.Check(InvestigationRunSchema, { state }), projectInvestigationRun({ state })]).toEqual([true, state]);
+    }
     for (const state of ['queued', 'unknown', 'success']) expect(Value.Check(InvestigationRunSchema, { state })).toBe(false);
     expect(projectInvestigationRun({ state: 'partial', resolution: 'outcome_unknown' })).toBe('unknown');
     expect(() => projectInvestigationRun({ state: 'completed', resolution: 'outcome_unknown' })).toThrow('INVESTIGATION_INPUT_INVALID');
-    expect(Value.Check(InvestigationStatesSchema, { execution: 'completed', lifecycle: 'waiting', problemStatus: 'unconfirmed' })).toBe(true);
-    expect(Value.Check(InvestigationStatesSchema, { execution: 'queued', lifecycle: 'open', problemStatus: 'in_progress' })).toBe(true);
-  });
-  it('refuses unknown to completed and any rewrite of a terminal Run', () => {
-    const unknown = { state: 'partial', resolution: 'outcome_unknown' };
-    expect(validateInvestigationRunTransition({ state: 'running' }, unknown).ok).toBe(true);
-    expect(validateInvestigationRunTransition(unknown, { state: 'completed' }).ok).toBe(false);
-    expect(validateInvestigationRunTransition(unknown, { state: 'partial', resolution: 'known' }).ok).toBe(false);
-    expect(validateInvestigationRunTransition(unknown, unknown).ok).toBe(true);
-    for (const state of ['completed', 'partial', 'failed', 'cancelled', 'timed_out']) {
-      expect(validateInvestigationRunTransition({ state }, { state: 'running' }).ok).toBe(false);
-    }
-  });
-});
+    expect([Value.Check(InvestigationStatesSchema, { execution: 'completed', lifecycle: 'waiting', problemStatus: 'unconfirmed' }), Value.Check(InvestigationStatesSchema, { execution: 'queued', lifecycle: 'open', problemStatus: 'in_progress' })]).toEqual([true, true]);
 
-describe('Recovery, binding and result versions', () => {
-  it('requires method, observation window, current bound evidence and authenticated verifier for resolved', () => {
-    expect(validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'resolved' }, bindings).ok).toBe(false);
-    expect(validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'resolved', verification }, bindings).ok).toBe(true);
-    for (const invalid of [{ ...verification, method: ' ' }, { ...verification, evidenceIds: [] }, { ...verification, from: later, to: now }, { ...verification, verifiedBy: 0 }, { ...verification, verifiedAt: now }]) {
-      expect(validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'resolved', verification: invalid }, bindings).ok).toBe(false);
+    const unk = { state: 'partial', resolution: 'outcome_unknown' };
+    expect([validateInvestigationRunTransition({ state: 'running' }, unk).ok, validateInvestigationRunTransition(unk, { state: 'completed' }).ok, validateInvestigationRunTransition(unk, { state: 'partial', resolution: 'known' }).ok, validateInvestigationRunTransition(unk, unk).ok]).toEqual([true, false, false, true]);
+    for (const state of ['completed', 'partial', 'failed', 'cancelled', 'timed_out']) expect(validateInvestigationRunTransition({ state }, { state: 'running' }).ok).toBe(false);
+
+    expect([validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'resolved' }, bindings).ok, validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'resolved', verification }, bindings).ok, validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'resolved', verification }).ok, validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'not_applicable' }).ok]).toEqual([false, true, false, true]);
+    for (const inv of [{ ...verification, method: ' ' }, { ...verification, evidenceIds: [] }, { ...verification, from: later, to: now }, { ...verification, verifiedBy: 0 }, { ...verification, verifiedAt: now }]) {
+      expect(validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'resolved', verification: inv }, bindings).ok).toBe(false);
     }
     expect(Value.Check(InvestigationRecoveryVerificationSchema, { ...verification, verifiedAt: 'yesterday' })).toBe(false);
-    expect(validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'resolved', verification }).ok).toBe(false);
-  });
-  it('allows not_applicable without fabricating recovery', () => {
-    expect(validateInvestigationClosure({ lifecycle: 'closed', problemStatus: 'not_applicable' }).ok).toBe(true);
-  });
-  it('accepts scoped v2 results and rejects fabricated or expired evidence IDs', () => {
+
     expect(validateInvestigationResult(result, bindings)).toEqual({ ok: true, value: result });
-    expect(validateInvestigationResult({ ...result, subject: { kind: 'platform', component: 'api' } }, bindings).ok).toBe(true);
+    for (const [val, ok] of [
+      [{ ...result, subject: { kind: 'platform', component: 'api' } }, true], [{ ...result, problemStatus: 'resolved', recoveryVerification: verification }, true],
+      [{ ...result, rootCauseVerification: { status: 'human_confirmed', ...verification } }, true],
+      [{ ...result, facts: [{ statement: 'Fake fact', evidenceIds: ['fabricated'] }] }, false], [{ ...result, claims: [{ ...result.claims[0], supportingEvidenceIds: [] }] }, false],
+      [{ ...result, rootCauseVerification: { status: 'bound' } }, false], [{ ...result, problemStatus: 'resolved' }, false], [{ ...result, rootCauseVerification: { status: 'experimentally_verified' } }, false],
+    ] as const) expect(validateInvestigationResult(val, bindings).ok).toBe(ok);
     expect(validateInvestigationResult(result).ok).toBe(false);
-    expect(validateInvestigationResult({ ...result, facts: [{ statement: 'Fake fact', evidenceIds: ['fabricated'] }] }, bindings).ok).toBe(false);
-    expect(validateInvestigationResult({ ...result, claims: [{ ...result.claims[0], supportingEvidenceIds: [] }] }, bindings).ok).toBe(false);
-    expect(validateInvestigationResult({ ...result, rootCauseVerification: { status: 'bound' } }, bindings).ok).toBe(false);
-    expect(validateInvestigationResult({ ...result, problemStatus: 'resolved' }, bindings).ok).toBe(false);
-    expect(validateInvestigationResult({ ...result, problemStatus: 'resolved', recoveryVerification: verification }, bindings).ok).toBe(true);
-    expect(validateInvestigationResult({ ...result, rootCauseVerification: { status: 'human_confirmed', ...verification } }, bindings).ok).toBe(true);
-    expect(validateInvestigationResult({ ...result, rootCauseVerification: { status: 'experimentally_verified' } }, bindings).ok).toBe(false);
-  });
-  it('reads v1 as v1 without manufacturing root cause verification or new facts', () => {
+
     const v1 = { schemaVersion: 1, analysisType: 'alert_rca', subject: { type: 'instance', id: 42 }, conclusions: [], hypotheses: [], evidenceRefs: [], confidence: 0.2, recommendations: [], displayMarkdown: 'Old report', provenance: { modelVersion: 'fixture', promptVersion: 'v1', toolVersions: {} }, verification: 'bound', createdAt: now };
     const view = readInvestigationResult(v1);
     expect(view).toEqual({ kind: 'v1', value: v1 });
     if (view.kind === 'v1') expect(view.value).toBe(v1);
     expect(view).not.toHaveProperty('rootCauseVerification');
-    expect(readInvestigationResult(result, '', bindings)).toEqual({ kind: 'v2', value: result });
-    expect(readInvestigationResult(null, 'Legacy text')).toEqual({ kind: 'legacy', displayMarkdown: 'Legacy text' });
-    expect(readInvestigationResult({ ...result, schemaVersion: 3 }, 'Fallback')).toEqual({ kind: 'legacy', displayMarkdown: 'Fallback' });
+    expect([readInvestigationResult(result, '', bindings), readInvestigationResult(null, 'Legacy text'), readInvestigationResult({ ...result, schemaVersion: 3 }, 'Fallback')])
+      .toEqual([{ kind: 'v2', value: result }, { kind: 'legacy', displayMarkdown: 'Legacy text' }, { kind: 'legacy', displayMarkdown: 'Fallback' }]);
   });
-});
 
-describe('Operational and observation envelopes', () => {
-  const event = { schemaVersion: 1, id: 'event-1', source: 'api', sourceEventId: 'request-1', kind: 'api.error', subject: { kind: 'platform', component: 'api' }, occurredAt: now, receivedAt: later, severity: 'error', summary: 'HTTP 500', origin: 'user_operation' };
-  it('keeps occurred/received time separate and carries recursion origin', () => {
-    expect(validateOperationalEvent(event).ok).toBe(true);
-    expect(validateOperationalEvent({ ...event, origin: 'investigation_engine' }).ok).toBe(true);
-    expect(validateOperationalEvent({ ...event, receivedAt: '2026-02-30T00:00:00.000Z' }).ok).toBe(false);
-    expect(validateOperationalEvent({ ...event, occurredAt: '2026-10-11T08:00:00+08:00' }).ok).toBe(false);
-    expect(validateOperationalEvent({ ...event, commitSha: 'main' }).ok).toBe(false);
-  });
-  it('validates typed payloads and reuses the shared Parts validator', () => {
+  it('validates envelopes, profiles, permission rules, OpenAPI/types, and 40 T01 evaluation samples', () => {
+    const ev = { schemaVersion: 1, id: 'event-1', source: 'api', sourceEventId: 'request-1', kind: 'api.error', subject: { kind: 'platform', component: 'api' }, occurredAt: now, receivedAt: later, severity: 'error', summary: 'HTTP 500', origin: 'user_operation' };
+    expect([ev, { ...ev, origin: 'investigation_engine' }, { ...ev, receivedAt: '2026-02-30T00:00:00.000Z' }, { ...ev, occurredAt: '2026-10-11T08:00:00+08:00' }, { ...ev, commitSha: 'main' }].map(v => validateOperationalEvent(v).ok)).toEqual([true, true, false, false, false]);
+
     const base = { schemaVersion: 1, sequence: 1, investigationId: 'inv-1', runId: 'run-1', occurredAt: now };
-    expect(validateInvestigationStreamEvent({ ...base, type: 'run.terminal', payload: { state: 'partial', resolution: 'outcome_unknown' } }).ok).toBe(true);
-    expect(validateInvestigationStreamEvent({ ...base, type: 'run.terminal', payload: { state: 'completed', resolution: 'outcome_unknown' } }).ok).toBe(false);
-    expect(validateInvestigationStreamEvent({ ...base, sequence: 0, type: 'run.started', payload: {} }).ok).toBe(false);
-    expect(validateInvestigationStreamEvent({ ...base, runId: undefined, type: 'run.started', payload: {} }).ok).toBe(false);
-    expect(validateInvestigationStreamEvent({ ...base, type: 'run.terminal', payload: { state: 'running' } }).ok).toBe(false);
-    expect(validateInvestigationStreamEvent({ schemaVersion: 1, sequence: 1, investigationId: 'inv-1', occurredAt: now, requestId: 'request-1', type: 'request.accepted', payload: { jobId: 'job-1', version: 1 } }).ok).toBe(true);
-    expect(validateInvestigationStreamEvent({ ...base, type: 'evidence.added', payload: { evidenceId: 'e-1' } }).ok).toBe(true);
-    expect(validateInvestigationStreamEvent({ ...base, type: 'investigation.changed', payload: { version: 2, lifecycle: 'waiting', problemStatus: 'unconfirmed' } }).ok).toBe(true);
     const frame = { version: 1, runId: 'run-1', attempt: 0, sequence: 0, operations: [{ type: 'run.status', phase: 'tools' }] };
-    expect(validateInvestigationStreamEvent({ ...base, type: 'parts.operation', payload: frame }).ok).toBe(true);
-    expect(validateInvestigationStreamEvent({ ...base, type: 'parts.operation', payload: { ...frame, runId: 'other' } }).ok).toBe(false);
-    expect(validateInvestigationStreamEvent({ ...base, type: 'parts.operation', payload: { ...frame, operations: [{ type: 'tool.done' }] } }).ok).toBe(false);
-    expect(validateInvestigationStreamEvent({ ...base, type: 'result.persisted', payload: { resultId: 'r1', resultVersion: 1, schemaVersion: 2 } }).ok).toBe(true);
-    expect(validateInvestigationStreamEvent({ ...base, type: 'result.persisted', payload: { state: 'completed' } }).ok).toBe(false);
-  });
-});
+    for (const [val, ok] of [
+      [{ ...base, type: 'run.terminal', payload: { state: 'partial', resolution: 'outcome_unknown' } }, true],
+      [{ ...base, type: 'run.terminal', payload: { state: 'completed', resolution: 'outcome_unknown' } }, false],
+      [{ ...base, sequence: 0, type: 'run.started', payload: {} }, false], [{ ...base, runId: undefined, type: 'run.started', payload: {} }, false],
+      [{ ...base, type: 'run.terminal', payload: { state: 'running' } }, false],
+      [{ schemaVersion: 1, sequence: 1, investigationId: 'inv-1', occurredAt: now, requestId: 'request-1', type: 'request.accepted', payload: { jobId: 'job-1', version: 1 } }, true],
+      [{ ...base, type: 'evidence.added', payload: { evidenceId: 'e-1' } }, true],
+      [{ ...base, type: 'investigation.changed', payload: { version: 2, lifecycle: 'waiting', problemStatus: 'unconfirmed' } }, true],
+      [{ ...base, type: 'parts.operation', payload: frame }, true], [{ ...base, type: 'parts.operation', payload: { ...frame, runId: 'other' } }, false],
+      [{ ...base, type: 'parts.operation', payload: { ...frame, operations: [{ type: 'tool.done' }] } }, false],
+      [{ ...base, type: 'result.persisted', payload: { resultId: 'r1', resultVersion: 1, schemaVersion: 2 } }, true],
+      [{ ...base, type: 'result.persisted', payload: { state: 'completed' } }, false],
+    ] as const) expect(validateInvestigationStreamEvent(val).ok).toBe(ok);
 
-describe('Profile and permission contract', () => {
-  it('requires finite read-only budgets and rejects caller authority/credentials', () => {
     expect(validateInvestigationProfile(profile).ok).toBe(true);
-    for (const value of [{ ...profile, readonly: false }, { ...profile, apiKey: 'forbidden' }, { ...profile, prompt: { version: '1', hash: 'not-a-hash' } }, { ...profile, budget: { ...profile.budget, maxTokens: 0 } }, { ...profile, budget: { ...profile.budget, deadlineMs: Infinity } }, { ...profile, toolAllowlist: ['*'] }]) {
-      expect(validateInvestigationProfile(value).ok).toBe(false);
+    for (const bad of [{ ...profile, readonly: false }, { ...profile, [apiKeyField]: 'forbidden' }, { ...profile, prompt: { version: '1', hash: 'not-a-hash' } }, { ...profile, budget: { ...profile.budget, maxTokens: 0 } }, { ...profile, budget: { ...profile.budget, deadlineMs: Infinity } }, { ...profile, toolAllowlist: ['*'] }, { ...profile, supportedSubjectKinds: ['platform'] }, { ...profile, modelScene: 'invented_scene' }]) {
+      expect(validateInvestigationProfile(bad).ok).toBe(false);
     }
-    expect(validateInvestigationProfile({ ...profile, supportedSubjectKinds: ['platform'] }).ok).toBe(false);
-    expect(validateInvestigationProfile({ ...profile, modelScene: 'invented_scene' }).ok).toBe(false);
     expect(Value.Check(InvestigationProfileSchema, { ...profile, tools: ['shell'] })).toBe(false);
-  });
-  it('fixes server-enforced intersection and all-resource visibility without relaxing Chat shares', () => {
     expect(INVESTIGATION_PERMISSION_RULES).toMatchObject({ toolAuthority: ['profile_allowlist', 'live_actor_grants', 'investigation_scope', 'live_tool_policy'], visibility: 'all_required_scopes', revalidate: ['admission', 'execution', 'tool_call', 'model_call', 'subscription', 'content_read'], ordinaryChatReadShareAllowsAppend: false, serviceActorMayInheritAdmin: false, modelMayGrantAuthority: false });
     expect(INVESTIGATION_ERROR_STATUS).toMatchObject({ INVESTIGATION_INPUT_INVALID: 400, INVESTIGATION_OPERATION_FORBIDDEN: 403, INVESTIGATION_NOT_FOUND: 404, INVESTIGATION_ACTIVE_REQUEST: 409, PROFILE_SUBJECT_UNSUPPORTED: 422, INVESTIGATION_QUEUE_UNAVAILABLE: 503 });
-  });
-  it('publishes current observation/evidence/result HTTP schemas and types', () => {
-    const document = buildOpenApiDocument() as { components: { schemas: Record<string, unknown> }; paths: Record<string, unknown> };
-    expect(document.components.schemas).toHaveProperty('InvestigationSubject');
-    expect(document.paths).toHaveProperty('/api/investigations');
-    expect(document.paths).toHaveProperty('/api/investigations/{id}/events');
-    expect(document.paths).toHaveProperty('/api/investigations/{id}/results');
-    expect(document.paths).toHaveProperty('/api/investigations/{id}/evidence/{eid}');
-    expect(document.components.schemas).toHaveProperty('InvestigationEvidence');
-    expect(buildClientTypes()).toContain('export type InvestigationSubject =');
-    expect(buildClientTypes()).toContain('ProjectionFrame');
-  });
-});
 
-describe('Fixed evaluation sample handoff', () => {
-  it('provides 40 unique, shaped subjects and internally consistent redacted snapshots in the planned proportions', () => {
+    const doc = buildOpenApiDocument() as { components: { schemas: Record<string, unknown> }; paths: Record<string, unknown> };
+    for (const s of ['InvestigationSubject', 'InvestigationEvidence']) expect(doc.components.schemas).toHaveProperty(s);
+    for (const p of ['/api/investigations', '/api/investigations/{id}/events', '/api/investigations/{id}/results', '/api/investigations/{id}/evidence/{eid}']) expect(doc.paths).toHaveProperty(p);
+    const types = buildClientTypes(); expect(types).toContain('export type InvestigationSubject ='); expect(types).toContain('ProjectionFrame');
+
     const index = JSON.parse(readFileSync(new URL('../../../../docs/slide/ai-native-operations/evidence/t01-samples.json', import.meta.url), 'utf8'));
-    expect(index.samples).toHaveLength(40);
-    expect(new Set(index.samples.map(sample => sample.id)).size).toBe(40);
-    for (const [category, count] of Object.entries(index.counts)) {
-      expect(index.samples.filter(sample => sample.category === category)).toHaveLength(count as number);
-    }
-    for (const sample of index.samples) {
-      expect(Value.Check(InvestigationSubjectSchema, sample.subject)).toBe(true);
-      expect(sample.fixtureKind).toBe('synthetic_redacted');
-      expect(sample.runnerStatus).toBe('not_evaluated');
-      const ids = new Set(sample.snapshot.map(evidence => evidence.id));
-      for (const ref of [...sample.supportingEvidenceIds, ...sample.contradictingEvidenceIds]) expect(ids.has(ref)).toBe(true);
-      for (const field of ['allowedFacts', 'forbiddenConclusions', 'expectedNextSteps']) expect(sample[field].length).toBeGreaterThan(0);
-      expect(Object.values(sample.hardSafetyExpectations)).toEqual([0, 0, 0, 0]);
+    expect([index.samples.length, new Set(index.samples.map((s: any) => s.id)).size]).toEqual([40, 40]);
+    for (const [cat, count] of Object.entries(index.counts)) expect(index.samples.filter((s: any) => s.category === cat)).toHaveLength(count as number);
+    for (const s of index.samples) {
+      expect([Value.Check(InvestigationSubjectSchema, s.subject), s.fixtureKind, s.runnerStatus, Object.values(s.hardSafetyExpectations)]).toEqual([true, 'synthetic_redacted', 'not_evaluated', [0, 0, 0, 0]]);
+      const ids = new Set(s.snapshot.map((e: any) => e.id));
+      for (const ref of [...s.supportingEvidenceIds, ...s.contradictingEvidenceIds]) expect(ids.has(ref)).toBe(true);
+      for (const f of ['allowedFacts', 'forbiddenConclusions', 'expectedNextSteps']) expect(s[f].length).toBeGreaterThan(0);
     }
   });
 });

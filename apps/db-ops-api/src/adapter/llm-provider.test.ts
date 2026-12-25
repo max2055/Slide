@@ -3,71 +3,38 @@ import type { Message } from '@slide/agent-core';
 import { AnthropicProvider } from './llm-provider.js';
 
 function fixture() {
-  const response = {
-    content: [{ type: 'text', text: 'Complete.' }],
-    stop_reason: 'end_turn',
-    usage: { input_tokens: 10, output_tokens: 2 },
-  };
-  const create = vi.fn(() => ({
-    withResponse: async () => ({ data: response, response: { headers: new Headers() } }),
-  }));
-  const stream = vi.fn(() => ({
-    async *[Symbol.asyncIterator]() {
-      yield { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Complete.' } };
-    },
-    finalMessage: async () => response,
-  }));
+  const response = { content: [{ type: 'text', text: 'Complete.' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 2 } };
+  const create = vi.fn(() => ({ withResponse: async () => ({ data: response, response: { headers: new Headers() } }) }));
+  const stream = vi.fn(() => ({ async *[Symbol.asyncIterator]() { yield { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Complete.' } }; }, finalMessage: async () => response }));
   const provider = new AnthropicProvider();
   Object.assign(provider, { client_: { messages: { create, stream } } });
   return { provider, create, stream };
 }
 
-function conversation(): Message[] {
-  return [
-    { role: 'user', content: 'Read the status.' },
-    { role: 'assistant', content: null, tool_calls: [
-      { id: 'call_status', type: 'function', function: { name: 'read_status', arguments: '{}' } },
-    ] },
-    { role: 'tool', tool_call_id: 'call_status', content: 'status: healthy' },
-  ];
-}
+const conv = (): Message[] => [
+  { role: 'user', content: 'Read the status.' },
+  { role: 'assistant', content: null, tool_calls: [{ id: 'call_status', type: 'function', function: { name: 'read_status', arguments: '{}' } }] },
+  { role: 'tool', tool_call_id: 'call_status', content: 'status: healthy' },
+];
 
-describe.each(['chat', 'chatStream'] as const)('AnthropicProvider.%s tool results (#476)', method => {
-  it.each([
-    ['missing', undefined],
-    ['empty', ''],
-    ['whitespace', ' \t\n'],
-  ])('rejects a %s tool_call_id locally with zero SDK requests', async (_label, id) => {
-    const { provider, create, stream } = fixture();
-    const messages = conversation();
-    messages.push({ role: 'tool', content: 'must not be discarded', ...(id === undefined ? {} : { tool_call_id: id }) });
-    const before = structuredClone(messages);
-    const onContentDelta = vi.fn();
-    const result = method === 'chat'
-      ? provider.chat(messages, [])
-      : provider.chatStream(messages, [], { onContentDelta });
+describe.each(['chat', 'chatStream'] as const)('AnthropicProvider.%s tool results & thinking budget (#476)', method => {
+  const call = (p: AnthropicProvider, msgs: Message[], onDelta: (delta: string) => void, opts?: any) =>
+    method === 'chat' ? p.chat(msgs, [], opts) : p.chatStream(msgs, [], { onContentDelta: onDelta }, opts);
 
-    await expect(result).rejects.toThrow('ANTHROPIC_TOOL_RESULT_ID_REQUIRED: tool message requires a non-empty tool_call_id');
-    expect(create).not.toHaveBeenCalled();
-    expect(stream).not.toHaveBeenCalled();
-    expect(onContentDelta).not.toHaveBeenCalled();
-    expect(messages).toEqual(before);
-  });
+  it('rejects empty/duplicate tool_call_ids, preserves single & grouped pairs, and enforces thinking max_tokens ceiling', async () => {
+    for (const id of [undefined, '', ' \t\n']) {
+      const { provider, create, stream } = fixture(), msgs = conv(), onDelta = vi.fn();
+      msgs.push({ role: 'tool', content: 'must not be discarded', ...(id === undefined ? {} : { tool_call_id: id }) });
+      const before = structuredClone(msgs);
+      await expect(call(provider, msgs, onDelta)).rejects.toThrow('ANTHROPIC_TOOL_RESULT_ID_REQUIRED: tool message requires a non-empty tool_call_id');
+      expect([create.mock.calls.length, stream.mock.calls.length, onDelta.mock.calls.length, msgs]).toEqual([0, 0, 0, before]);
+    }
 
-  it('preserves a valid tool call/result pair and its content', async () => {
-    const { provider, create, stream } = fixture();
-    const messages = conversation();
-    const before = structuredClone(messages);
-    const onContentDelta = vi.fn();
-    const result = method === 'chat'
-      ? await provider.chat(messages, [])
-      : await provider.chatStream(messages, [], { onContentDelta });
-
-    expect(result).toMatchObject({ content: 'Complete.', finishReason: 'stop' });
-    const dispatch = method === 'chat' ? create : stream;
-    expect(dispatch).toHaveBeenCalledOnce();
-    expect(method === 'chat' ? stream : create).not.toHaveBeenCalled();
-    expect(dispatch.mock.calls[0]).toEqual([
+    const f1 = fixture(), msgs1 = conv(), before1 = structuredClone(msgs1), onDelta1 = vi.fn();
+    const res1 = await call(f1.provider, msgs1, onDelta1);
+    const dispatch1 = method === 'chat' ? f1.create : f1.stream;
+    expect([res1, dispatch1.mock.calls.length, (method === 'chat' ? f1.stream : f1.create).mock.calls.length, msgs1]).toEqual([expect.objectContaining({ content: 'Complete.', finishReason: 'stop' }), 1, 0, before1]);
+    expect(dispatch1.mock.calls[0]).toEqual([
       expect.objectContaining({ messages: [
         { role: 'user', content: 'Read the status.' },
         { role: 'assistant', content: [{ type: 'tool_use', id: 'call_status', name: 'read_status', input: {} }] },
@@ -75,76 +42,29 @@ describe.each(['chat', 'chatStream'] as const)('AnthropicProvider.%s tool result
       ] }),
       { signal: undefined },
     ]);
-    if (method === 'chatStream') expect(onContentDelta).toHaveBeenCalledWith('Complete.');
-    expect(messages).toEqual(before);
-  });
+    if (method === 'chatStream') expect(onDelta1).toHaveBeenCalledWith('Complete.');
 
-  it('groups parallel same-turn tool results into a single Anthropic user message and rejects duplicate IDs', async () => {
-    const { provider, create, stream } = fixture();
-    const messages: Message[] = [
+    const f2 = fixture(), dispatch2 = method === 'chat' ? f2.create : f2.stream, onDelta2 = vi.fn();
+    const parMsgs: Message[] = [
       { role: 'user', content: 'Check A and B.' },
-      { role: 'assistant', content: null, tool_calls: [
-        { id: 'call_a', type: 'function', function: { name: 'check_a', arguments: '{}' } },
-        { id: 'call_b', type: 'function', function: { name: 'check_b', arguments: '{}' } },
-      ] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'check_a', arguments: '{}' } }, { id: 'call_b', type: 'function', function: { name: 'check_b', arguments: '{}' } }] },
       { role: 'tool', tool_call_id: 'call_a', content: 'res-a' },
       { role: 'tool', tool_call_id: 'call_b', content: 'res-b' },
     ];
-    const dispatch = method === 'chat' ? create : stream;
-    const onContentDelta = vi.fn();
-    await (method === 'chat'
-      ? provider.chat(messages, [])
-      : provider.chatStream(messages, [], { onContentDelta }));
-
-    expect(dispatch).toHaveBeenCalledOnce();
-    const firstPayload = (dispatch.mock.calls[0] as unknown[] | undefined)?.[0] as { messages: unknown[] };
-    expect(firstPayload.messages).toEqual([
+    await call(f2.provider, parMsgs, onDelta2);
+    expect(((dispatch2.mock.calls[0] as unknown[])?.[0] as { messages: unknown[] }).messages).toEqual([
       { role: 'user', content: 'Check A and B.' },
-      { role: 'assistant', content: [
-        { type: 'tool_use', id: 'call_a', name: 'check_a', input: {} },
-        { type: 'tool_use', id: 'call_b', name: 'check_b', input: {} },
-      ] },
-      { role: 'user', content: [
-        { type: 'tool_result', tool_use_id: 'call_a', content: 'res-a' },
-        { type: 'tool_result', tool_use_id: 'call_b', content: 'res-b' },
-      ] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_a', name: 'check_a', input: {} }, { type: 'tool_use', id: 'call_b', name: 'check_b', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_a', content: 'res-a' }, { type: 'tool_result', tool_use_id: 'call_b', content: 'res-b' }] },
     ]);
+    await expect(call(f2.provider, [...parMsgs.slice(0, 3), { role: 'tool', tool_call_id: 'call_a', content: 'dup-a' }], onDelta2)).rejects.toThrow('ANTHROPIC_TOOL_RESULT_ID_DUPLICATE');
+    expect(dispatch2).toHaveBeenCalledOnce();
 
-    // Duplicate tool_call_id in same batch must reject before any SDK request
-    const dupMessages: Message[] = [
-      ...messages.slice(0, 3),
-      { role: 'tool', tool_call_id: 'call_a', content: 'dup-a' },
-    ];
-    const callCountBefore = dispatch.mock.calls.length;
-    const dupPromise = method === 'chat'
-      ? provider.chat(dupMessages, [])
-      : provider.chatStream(dupMessages, [], { onContentDelta });
-    await expect(dupPromise).rejects.toThrow('ANTHROPIC_TOOL_RESULT_ID_DUPLICATE');
-    expect(dispatch.mock.calls.length).toBe(callCountBefore);
-  });
-
-  it('never inflates max_tokens past caller/model ceiling when thinking is enabled, and rejects impossible ceilings before dispatch', async () => {
-    const { provider, create, stream } = fixture();
-    const dispatch = method === 'chat' ? create : stream;
-    const onContentDelta = vi.fn();
-    const messages = conversation();
-
-    await (method === 'chat'
-      ? provider.chat(messages, [], { maxTokens: 4096, reasoningEffort: 'high' })
-      : provider.chatStream(messages, [], { onContentDelta }, { maxTokens: 4096, reasoningEffort: 'high' }));
-
-    expect(dispatch).toHaveBeenCalledOnce();
-    const sent = (dispatch.mock.calls[0] as unknown[] | undefined)?.[0] as { max_tokens: number; thinking: { budget_tokens: number } };
-    expect(sent.max_tokens).toBe(4096);
-    expect(sent.thinking.budget_tokens).toBeLessThan(4096);
-    expect(sent.thinking.budget_tokens).toBeGreaterThanOrEqual(1024);
-
-    // Impossible ceiling (maxTokens <= 1024) must reject with zero SDK calls
-    const beforeCalls = dispatch.mock.calls.length;
-    const impossible = method === 'chat'
-      ? provider.chat(messages, [], { maxTokens: 1024, reasoningEffort: 'high' })
-      : provider.chatStream(messages, [], { onContentDelta }, { maxTokens: 1024, reasoningEffort: 'high' });
-    await expect(impossible).rejects.toThrow('ANTHROPIC_THINKING_BUDGET_EXCEEDS_MAX_TOKENS');
-    expect(dispatch.mock.calls.length).toBe(beforeCalls);
+    const f3 = fixture(), dispatch3 = method === 'chat' ? f3.create : f3.stream, onDelta3 = vi.fn();
+    await call(f3.provider, conv(), onDelta3, { maxTokens: 4096, reasoningEffort: 'high' });
+    const sent = ((dispatch3.mock.calls[0] as unknown[])?.[0] as { max_tokens: number; thinking: { budget_tokens: number } });
+    expect([sent.max_tokens, sent.thinking.budget_tokens < 4096, sent.thinking.budget_tokens >= 1024]).toEqual([4096, true, true]);
+    await expect(call(f3.provider, conv(), onDelta3, { maxTokens: 1024, reasoningEffort: 'high' })).rejects.toThrow('ANTHROPIC_THINKING_BUDGET_EXCEEDS_MAX_TOKENS');
+    expect(dispatch3).toHaveBeenCalledOnce();
   });
 });
