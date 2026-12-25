@@ -18,6 +18,7 @@ export interface MysqlTestSchemaOptions {
   password?: string;
   passwordEnv?: string | readonly string[];
   prefix: string;
+  database?: string;
   connectionLimit?: number;
   timezone?: string;
   charset?: string;
@@ -56,7 +57,7 @@ export async function createMysqlTestSchema(opts: MysqlTestSchemaOptions): Promi
     execFileSync('docker', ['run', '--detach', '--rm', '--name', container, '--env', 'MYSQL_ALLOW_EMPTY_PASSWORD=yes', '--publish', '127.0.0.1::3306', 'mysql:8.4'], { stdio: 'pipe' });
     port = Number(execFileSync('docker', ['port', container, '3306/tcp'], { encoding: 'utf8' }).trim().split(':').at(-1));
   }
-  const database = `${opts.prefix}_${process.pid}_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+  const database = opts.database ?? `${opts.prefix}_${process.pid}_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
   if (!SAFE_DB_RE.test(database)) throw new Error(`UNSAFE_TEST_SCHEMA:${database}`);
   const envPwd = typeof opts.passwordEnv === 'string'
     ? process.env[opts.passwordEnv]

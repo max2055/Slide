@@ -33,7 +33,7 @@ describe.skipIf(!port)('report recovery in isolated MySQL', () => {
 
   beforeAll(async () => {
     vi.stubEnv(ENC_ENV, '0123456789abcdef'.repeat(2));
-    schema = await createMysqlTestSchema({ port, passwordEnv: 'REPORT_TEST_MYSQL_PASSWORD', prefix: 'report_recovery', schemaMode: 'none' });
+    schema = await createMysqlTestSchema({ port, passwordEnv: 'REPORT_TEST_MYSQL_PASSWORD', prefix: 'report_recovery', database: `report_recovery_${Date.now()}`, schemaMode: 'none' });
     pool = schema.pool;
     secondPool = mysql.createPool(schema.options);
     for (const ddl of [
