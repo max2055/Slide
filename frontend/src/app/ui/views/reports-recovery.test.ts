@@ -2,192 +2,121 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ReportsPage } from './reports.js';
 import { authFetch } from '../../../api/index.js';
 import { showToast } from '../components/app-toast-container.js';
+import { deferred, jsonResponse } from '../../../testing/test-harness.ts';
+
 vi.mock('../../../api/index.js', () => ({ authFetch: vi.fn() }));
 vi.mock('../components/app-toast-container.js', () => ({ showToast: vi.fn() }));
 afterEach(() => { document.body.replaceChildren(); vi.resetAllMocks(); });
+
 async function page() {
-  const element = new ReportsPage();
-  vi.spyOn(element, 'firstUpdated').mockImplementation(() => {});
-  document.body.append(element); await element.updateComplete;
-  return element as any;
+  const el = new ReportsPage();
+  vi.spyOn(el, 'firstUpdated').mockImplementation(() => {});
+  document.body.append(el); await el.updateComplete;
+  return el as any;
 }
-it('re-reads loaded history without resetting an open config draft or the current range', async () => {
-  const element = await page(); element.historyBatch = 2; element.configForm = { name: 'unsaved' };
-  vi.mocked(authFetch).mockImplementation(async url => Response.json(String(url).endsWith('/stats') ? { total: 2 } : [{ id: String(url).includes('page=1') ? 1 : 2 }]));
-  await element.refreshReadData();
-  expect(element.historyBatch).toBe(2); expect(element.reports.map((report: any) => report.id)).toEqual([1, 2]);
-  expect(element.configForm.name).toBe('unsaved');
-});
-it('cannot replace a newer history range loaded while recovery reads were in flight', async () => {
-  const element = await page(); element.historyBatch = 1;
-  let finish!: (response: Response) => void;
-  vi.mocked(authFetch).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockResolvedValue(Response.json({ total: 2 }));
-  const pending = element.refreshReadData();
-  element.historyBatch = 2; element.reports = [{ id: 99 }];
-  finish(Response.json([{ id: 1 }]));
-  // A newer range must win, so recovery must not proceed to a stats request.
-  await pending;
-  expect(element.historyBatch).toBe(2); expect(element.reports).toEqual([{ id: 99 }]);
+
+it('preserves draft & range on refreshReadData, rejects stale recovery reads, distinguishes empty vs failure, and handles DELETE', async () => {
+  const e1 = await page(); e1.historyBatch = 2; e1.configForm = { name: 'unsaved' };
+  vi.mocked(authFetch).mockImplementation(async u => jsonResponse(String(u).endsWith('/stats') ? { total: 2 } : [{ id: String(u).includes('page=1') ? 1 : 2 }]));
+  await e1.refreshReadData();
+  expect([e1.historyBatch, e1.reports.map((r: any) => r.id), e1.configForm.name]).toEqual([2, [1, 2], 'unsaved']);
+  e1.remove();
+
+  const e2 = await page(); e2.historyBatch = 1;
+  const dStale = deferred<Response>();
+  vi.mocked(authFetch).mockImplementationOnce(() => dStale.promise).mockResolvedValue(jsonResponse({ total: 2 }));
+  const pend = e2.refreshReadData(); e2.historyBatch = 2; e2.reports = [{ id: 99 }];
+  dStale.resolve(jsonResponse([{ id: 1 }])); await pend;
+  expect([e2.historyBatch, e2.reports]).toEqual([2, [{ id: 99 }]]);
+  e2.remove();
+
+  // Healthy empty list vs DELETE failure/success
+  const e3 = await page();
+  vi.mocked(authFetch).mockResolvedValueOnce(jsonResponse([]));
+  await e3.loadConfigs(); await e3.updateComplete;
+  expect([e3.shadowRoot.querySelector('app-empty-state[title="暂无定时报表"]') !== null, e3.shadowRoot.querySelector('[role="alert"]')]).toEqual([true, null]);
+  expect(([...e3.shadowRoot.querySelectorAll('button')].find((b: any) => b.textContent.includes('新建计划')) as HTMLButtonElement).disabled).toBe(false);
+
+  vi.mocked(authFetch).mockReset();
+  const cfg = { id: 42, name: 'test schedule' }; e3.configs = [cfg]; e3._confirmDelete(cfg);
+  vi.mocked(authFetch).mockResolvedValueOnce(jsonResponse({ error: 'denied' }, 403));
+  await e3._deleteConfig();
+  expect(authFetch).toHaveBeenCalledExactlyOnceWith('/api/reports/configs/42', { method: 'DELETE' });
+  expect([e3.showDeleteConfirm, e3.configs]).toEqual([true, [cfg]]);
+  expect(showToast).toHaveBeenCalledWith(expect.any(String), 'error');
+  vi.mocked(authFetch).mockResolvedValueOnce(jsonResponse({ message: '删除成功' })).mockResolvedValueOnce(jsonResponse([]));
+  await e3._deleteConfig();
+  expect([e3.showDeleteConfirm, e3.configs]).toEqual([false, []]);
+  expect(authFetch).toHaveBeenLastCalledWith('/api/reports/configs');
 });
 
 // MAX-615 R1 / #361: failed reconciliation must never look like confirmed absence.
 it.each([
-  () => Promise.resolve(Response.json({ error: 'REPORT_CONFIG_LIST_UNAVAILABLE' }, { status: 503 })),
+  () => Promise.resolve(jsonResponse({ error: 'REPORT_CONFIG_LIST_UNAVAILABLE' }, 503)),
   () => Promise.reject(new Error('network unavailable')),
-  () => Promise.resolve(Response.json({ invalid: true })),
+  () => Promise.resolve(jsonResponse({ invalid: true })),
 ])('shows unknown list state on read failure and recovers without replaying creation', async fail => {
-  const element = await page();
-  vi.mocked(authFetch).mockImplementationOnce(fail);
-  await element.loadConfigs(); await element.updateComplete;
-  expect(element.shadowRoot.querySelector('[role="alert"]').textContent).toBeTruthy();
-  expect(element.shadowRoot.querySelector('app-empty-state[title="定时报表读取失败"]')).not.toBeNull();
-  expect(element.shadowRoot.querySelector('app-empty-state[title="暂无定时报表"]')).toBeNull();
-  const create = [...element.shadowRoot.querySelectorAll('button')].find((button: any) => button.textContent.includes('新建计划')) as HTMLButtonElement;
+  const el = await page(); vi.mocked(authFetch).mockImplementationOnce(fail);
+  await el.loadConfigs(); await el.updateComplete;
+  expect([Boolean(el.shadowRoot.querySelector('[role="alert"]').textContent), el.shadowRoot.querySelector('app-empty-state[title="定时报表读取失败"]') !== null, el.shadowRoot.querySelector('app-empty-state[title="暂无定时报表"]')]).toEqual([true, true, null]);
+  const create = [...el.shadowRoot.querySelectorAll('button')].find((b: any) => b.textContent.includes('新建计划')) as HTMLButtonElement;
   expect(create.disabled).toBe(true);
-  vi.mocked(authFetch).mockResolvedValueOnce(Response.json([{ id: 42, name: 'already committed', cron: '@daily', type: 'health', enabled: false }]));
-  await element.loadConfigs(); await element.updateComplete;
-  expect(element.shadowRoot.querySelector('[role="alert"]')).toBeNull();
-  expect(element.shadowRoot.textContent).toContain('already committed');
-  expect(create.disabled).toBe(false);
-  expect(vi.mocked(authFetch).mock.calls.every(([, options]) => !options?.method || options.method === 'GET')).toBe(true);
-});
-
-it('keeps a healthy empty list distinct from failure', async () => {
-  const element = await page();
-  vi.mocked(authFetch).mockResolvedValueOnce(Response.json([]));
-  await element.loadConfigs(); await element.updateComplete;
-  expect(element.shadowRoot.querySelector('app-empty-state[title="暂无定时报表"]')).not.toBeNull();
-  expect(element.shadowRoot.querySelector('[role="alert"]')).toBeNull();
-  const create = [...element.shadowRoot.querySelectorAll('button')].find((button: any) => button.textContent.includes('新建计划')) as HTMLButtonElement;
-  expect(create.disabled).toBe(false);
-});
-
-it('keeps the confirmation open on DELETE rejection and reads back an accepted deletion', async () => {
-  const element = await page();
-  const config = { id: 42, name: 'test schedule' };
-  element.configs = [config];
-  element._confirmDelete(config);
-  vi.mocked(authFetch).mockResolvedValueOnce(Response.json({ error: 'denied' }, { status: 403 }));
-  await element._deleteConfig();
-  expect(authFetch).toHaveBeenCalledExactlyOnceWith('/api/reports/configs/42', { method: 'DELETE' });
-  expect(element.showDeleteConfirm).toBe(true);
-  expect(element.configs).toEqual([config]);
-  expect(showToast).toHaveBeenCalledWith(expect.any(String), 'error');
-  vi.mocked(authFetch).mockResolvedValueOnce(Response.json({ message: '删除成功' })).mockResolvedValueOnce(Response.json([]));
-  await element._deleteConfig();
-  expect(element.showDeleteConfirm).toBe(false);
-  expect(element.configs).toEqual([]);
-  expect(authFetch).toHaveBeenLastCalledWith('/api/reports/configs');
+  vi.mocked(authFetch).mockResolvedValueOnce(jsonResponse([{ id: 42, name: 'already committed', cron: '@daily', type: 'health', enabled: false }]));
+  await el.loadConfigs(); await el.updateComplete;
+  expect([el.shadowRoot.querySelector('[role="alert"]'), el.shadowRoot.textContent.includes('already committed'), create.disabled]).toEqual([null, true, false]);
+  expect(vi.mocked(authFetch).mock.calls.every(([, o]) => !o?.method || o.method === 'GET')).toBe(true);
 });
 
 it.each([
   ['health', '/api/reports/generate', { id: 12 }],
   ['server_health', '/api/servers/reports/generate', { reportId: 13 }],
 ] as const)('confirms %s generation only after an ID and reads history for an unknown receipt', async (type, path, receipt) => {
-  const element = await page();
-  const refresh = vi.spyOn(element, 'refreshReadData').mockResolvedValue(undefined);
+  const el = await page();
+  const refresh = vi.spyOn(el, 'refreshReadData').mockResolvedValue(undefined);
   vi.mocked(authFetch).mockResolvedValueOnce(new Response(null, { status: 200 }));
-  await element._generateReport(type);
-  expect(authFetch).toHaveBeenCalledTimes(1);
+  await el._generateReport(type);
   expect(authFetch).toHaveBeenCalledWith(path, expect.objectContaining({ method: 'POST' }));
   expect(showToast).toHaveBeenLastCalledWith(expect.stringContaining('无法确认'), 'error');
   expect(refresh).toHaveBeenCalledOnce();
-  vi.mocked(authFetch).mockResolvedValueOnce(Response.json(receipt));
-  await element._generateReport(type);
-  expect(authFetch).toHaveBeenCalledTimes(2);
-  expect(showToast).toHaveBeenLastCalledWith('报表已生成。', 'success');
+  vi.mocked(authFetch).mockResolvedValueOnce(jsonResponse(receipt));
+  await el._generateReport(type);
+  expect([vi.mocked(authFetch).mock.calls.length, vi.mocked(showToast).mock.lastCall]).toEqual([2, ['报表已生成。', 'success']]);
 });
 
-it('shows detached preview error banner and retry action when a 503 report is on page 2+ (not visible on current page)', async () => {
-  const element = await page();
-  element.selectedTargetType = 'server';
-  element.historyBatch = 1;
-  element.historyTotal = 30;
-  element.reports = Array.from({ length: 30 }, (_, idx) => ({
-    id: 200 - idx,
-    name: `Server Report ${200 - idx}`,
-    type: 'server_health',
-    status: 'completed',
-    created_at: '2026-12-01T00:00:00.000Z',
-  }));
-  await element.updateComplete;
+it('shows detached preview retry banner on page 2+ and settles mid-request page switches for 503 and 200', async () => {
+  const e1 = await page(); e1.selectedTargetType = 'server'; e1.historyBatch = 1; e1.historyTotal = 30;
+  e1.reports = Array.from({ length: 30 }, (_, i) => ({ id: 200 - i, name: `Server Report ${200 - i}`, type: 'server_health', status: 'completed', created_at: '2026-12-01T00:00:00.000Z' }));
+  await e1.updateComplete;
+  const page2Report = e1.reports[0];
+  vi.mocked(authFetch).mockResolvedValueOnce(jsonResponse({ error: 'unavailable' }, 503));
+  await e1._view(page2Report); await e1.updateComplete;
+  const alert1 = e1.shadowRoot.querySelector('[role="alert"]');
+  expect(alert1.textContent).toContain(`#${page2Report.id}`);
+  const retry1 = [...alert1.querySelectorAll('button')].find((b: HTMLButtonElement) => b.textContent?.includes('重试查看')) as HTMLButtonElement;
+  vi.mocked(authFetch).mockResolvedValueOnce(jsonResponse({ id: page2Report.id, content: '# Report 200 OK' }));
+  retry1.click(); await Promise.resolve(); await new Promise(r => setTimeout(r, 0)); await e1.updateComplete;
+  expect([vi.mocked(authFetch).mock.calls.length, e1.preview?.state]).toEqual([2, 'ready']);
+  e1.remove(); vi.mocked(authFetch).mockReset();
 
-  // ListBrowser sorts ascending by name (`Server Report 171`..`Server Report 200`),
-  // so Report #200 (`element.reports[0]`) is on page 2, not rendered on page 1 (25 rows/page).
-  const page2Report = element.reports[0];
-  vi.mocked(authFetch).mockResolvedValueOnce(new Response(JSON.stringify({ error: 'unavailable' }), { status: 503 }));
-  await element._view(page2Report);
-  await element.updateComplete;
+  const e2 = await page(); e2.selectedTargetType = 'server'; e2.historyBatch = 1; e2.historyTotal = 30;
+  e2.reports = Array.from({ length: 30 }, (_, i) => ({ id: 100 + i, name: `Report ${String(100 + i).padStart(3, '0')}`, type: 'server_health', status: 'completed', created_at: '2026-12-01T00:00:00.000Z' }));
+  await e2.updateComplete;
+  const p1Trigger = e2.shadowRoot.querySelector('tbody button') as HTMLButtonElement;
+  const d503 = deferred<Response>(); vi.mocked(authFetch).mockImplementationOnce(() => d503.promise);
+  const pend503 = e2._view(e2.reports[0], p1Trigger); await e2.updateComplete;
+  e2.historyBrowser.page = 2; e2.requestUpdate(); await e2.updateComplete;
+  expect(p1Trigger.isConnected).toBe(false);
+  d503.resolve(jsonResponse({ error: 'TEMPORARY_UNAVAILABLE' }, 503)); await pend503; await e2.updateComplete;
+  expect(e2.preview?.state).toBe('unavailable');
+  expect(e2.shadowRoot.querySelector('[role="alert"]').textContent).toContain('#100');
+  expect([...e2.shadowRoot.querySelector('[role="alert"]').querySelectorAll('button')].some((b: HTMLButtonElement) => b.textContent?.includes('重试查看'))).toBe(true);
 
-  const alert = element.shadowRoot.querySelector('[role="alert"]');
-  expect(alert).not.toBeNull();
-  expect(alert.textContent).toContain(`#${page2Report.id}`);
-  const retryBtn = [...alert.querySelectorAll('button')].find((btn: HTMLButtonElement) => btn.textContent?.includes('重试查看')) as HTMLButtonElement | undefined;
-  expect(retryBtn).toBeDefined();
-
-  vi.mocked(authFetch).mockResolvedValueOnce(Response.json({ id: page2Report.id, content: '# Report 200 OK' }));
-  retryBtn!.click();
-  await Promise.resolve();
-  await new Promise(resolve => setTimeout(resolve, 0));
-  await element.updateComplete;
-  expect(authFetch).toHaveBeenCalledTimes(2);
-  expect(element.preview?.state).toBe('ready');
-});
-
-it('settles in-flight report preview (both 503 retryable banner and 200 dialog) when user switches pages mid-request', async () => {
-  const element = await page();
-  element.selectedTargetType = 'server';
-  element.historyBatch = 1;
-  element.historyTotal = 30;
-  element.reports = Array.from({ length: 30 }, (_, idx) => ({
-    id: 100 + idx,
-    name: `Report ${String(100 + idx).padStart(3, '0')}`,
-    type: 'server_health',
-    status: 'completed',
-    created_at: '2026-12-01T00:00:00.000Z',
-  }));
-  await element.updateComplete;
-
-  // 1. Click "查看" on a page-1 row, then switch to page 2 while request is pending, then resolve 503.
-  const page1Trigger = element.shadowRoot.querySelector('tbody button') as HTMLButtonElement;
-  expect(page1Trigger).not.toBeNull();
-  let resolveFetch!: (res: Response) => void;
-  vi.mocked(authFetch).mockImplementationOnce(() => new Promise<Response>(resolve => { resolveFetch = resolve; }));
-  const pending503 = element._view(element.reports[0], page1Trigger);
-  await element.updateComplete;
-
-  // Navigate to page 2 so page1Trigger is disconnected from DOM.
-  element.historyBrowser.page = 2;
-  element.requestUpdate();
-  await element.updateComplete;
-  expect(page1Trigger.isConnected).toBe(false);
-
-  resolveFetch(new Response(JSON.stringify({ error: 'TEMPORARY_UNAVAILABLE' }), { status: 503 }));
-  await pending503;
-  await element.updateComplete;
-
-  expect(element.preview?.state).toBe('unavailable');
-  const alert = element.shadowRoot.querySelector('[role="alert"]');
-  expect(alert).not.toBeNull();
-  expect(alert.textContent).toContain('#100');
-  const retryBtn = [...alert.querySelectorAll('button')].find((btn: HTMLButtonElement) => btn.textContent?.includes('重试查看')) as HTMLButtonElement | undefined;
-  expect(retryBtn).toBeDefined();
-
-  // Navigate back to page 1: button is unlocked and clickable again.
-  element.historyBrowser.page = 1;
-  element.requestUpdate();
-  await element.updateComplete;
-  const restoredTrigger = element.shadowRoot.querySelector('tbody button') as HTMLButtonElement;
-  expect(restoredTrigger.disabled).toBe(false);
-
-  // 2. Same mid-request page switch resolving 200 opens preview dialog instead of sticking in loading.
-  vi.mocked(authFetch).mockImplementationOnce(() => new Promise<Response>(resolve => { resolveFetch = resolve; }));
-  const pending200 = element._view(element.reports[0], restoredTrigger);
-  element.historyBrowser.page = 2;
-  element.requestUpdate();
-  await element.updateComplete;
-  resolveFetch(Response.json({ id: 100, content: '<h1>Report 100</h1>' }));
-  await pending200;
-  await element.updateComplete;
-  expect(element.preview?.state).toBe('ready');
+  e2.historyBrowser.page = 1; e2.requestUpdate(); await e2.updateComplete;
+  const restored = e2.shadowRoot.querySelector('tbody button') as HTMLButtonElement;
+  expect(restored.disabled).toBe(false);
+  const d200 = deferred<Response>(); vi.mocked(authFetch).mockImplementationOnce(() => d200.promise);
+  const pend200 = e2._view(e2.reports[0], restored);
+  e2.historyBrowser.page = 2; e2.requestUpdate(); await e2.updateComplete;
+  d200.resolve(jsonResponse({ id: 100, content: '<h1>Report 100</h1>' })); await pend200; await e2.updateComplete;
+  expect(e2.preview?.state).toBe('ready');
 });

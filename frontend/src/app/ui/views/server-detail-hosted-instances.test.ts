@@ -1,117 +1,59 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { jsonResponse } from '../../../testing/test-harness.ts';
 
 const { authFetch, showToast } = vi.hoisted(() => ({ authFetch: vi.fn(), showToast: vi.fn() }));
-vi.mock('../../../api/index.js', async importOriginal => ({ ...await importOriginal<typeof import('../../../api/index.js')>(), authFetch }));
+vi.mock('../../../api/index.js', async orig => ({ ...await orig<typeof import('../../../api/index.js')>(), authFetch }));
 vi.mock('../components/app-toast-container.js', () => ({ showToast }));
-
 import './server-detail.js';
 
-const response = (body: unknown, ok = true, status = ok ? 200 : 500) => ({
-  ok,
-  status,
-  json: async () => body,
-});
-
-const server = (id: number) => ({
-  id,
-  host: `host-${id}.internal`,
-  port: 22,
-  label: `Host ${id}`,
-  os_type: 'RHEL 8',
-  credential_type: 'key',
-  status: 'online',
-  last_check_at: '2026-08-10T00:00:00.000Z',
-  collection_enabled: 1,
-  created_at: '2026-08-10T00:00:00.000Z',
-  updated_at: '2026-08-10T00:00:00.000Z',
-});
-
-const hosted = (instanceId: number) => ({
-  serverId: 9,
-  role: 'primary',
-  instanceId,
-  name: `instance-${instanceId}`,
-  dbType: 'mysql',
-  environment: 'production',
-  status: 'active',
-  healthStatus: 'healthy',
-  validFrom: '2026-08-10T00:00:00.000Z',
-});
-
-async function settle(element: HTMLElement & { updateComplete: Promise<unknown> }) {
-  await element.updateComplete;
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  await element.updateComplete;
-}
+const server = (id: number) => ({ id, host: `host-${id}.internal`, port: 22, label: `Host ${id}`, os_type: 'RHEL 8', credential_type: 'key', status: 'online', last_check_at: '2026-08-10T00:00:00.000Z', collection_enabled: 1, created_at: '2026-08-10T00:00:00.000Z', updated_at: '2026-08-10T00:00:00.000Z' });
+const hosted = (instanceId: number) => ({ serverId: 9, role: 'primary', instanceId, name: `instance-${instanceId}`, dbType: 'mysql', environment: 'production', status: 'active', healthStatus: 'healthy', validFrom: '2026-08-10T00:00:00.000Z' });
+const settle = async (el: any) => { await el.updateComplete; await new Promise(r => setTimeout(r, 0)); await el.updateComplete; };
+const mount = async (id = 9) => { const el = document.createElement('server-detail') as any; el.serverId = id; document.body.append(el); await settle(el); return el; };
 
 describe('server hosted database instances', () => {
-  beforeEach(() => {
-    authFetch.mockReset();
-    showToast.mockReset();
-  });
+  beforeEach(() => { authFetch.mockReset(); showToast.mockReset(); });
+  afterEach(() => { document.body.replaceChildren(); history.replaceState({}, '', '/'); });
 
-  afterEach(() => {
-    document.body.replaceChildren();
-  });
-
-  it('loads once per server id, renders hosted instances, and navigates to instance detail', async () => {
-    authFetch.mockImplementation(async (url: string) => {
-      const id = Number(url.match(/\/api\/servers\/(\d+)/)?.[1] ?? 0);
-      if (url.endsWith('/instances')) return response({ instances: [hosted(id + 100)] });
-      if (/\/api\/servers\/\d+$/.test(url)) return response(server(id));
-      throw new Error(`unexpected request: ${url}`);
+  it('loads hosted instances once per server, navigates to detail, keeps errors independent, normalizes tabs, and keeps 390px layout', async () => {
+    authFetch.mockImplementation(async (u: string) => {
+      const id = Number(u.match(/\/api\/servers\/(\d+)/)?.[1] ?? 0);
+      if (u.endsWith('/instances')) return jsonResponse({ instances: [hosted(id + 100)] });
+      if (/\/api\/servers\/\d+$/.test(u)) return jsonResponse(server(id));
+      throw new Error(`unexpected request: ${u}`);
     });
-    const element = document.createElement('server-detail') as any;
-    element.serverId = 9;
-    document.body.append(element);
-    await settle(element);
-    element._setTab('related');
-    await settle(element);
+    const e1 = await mount(9); e1._setTab('related'); await settle(e1);
+    expect([authFetch.mock.calls.filter(([u]) => u === '/api/servers/9/instances').length, e1.shadowRoot.textContent.includes('instance-109')]).toEqual([1, true]);
+    const nav = vi.fn(); window.addEventListener('slide-navigate', nav, { once: true });
+    e1.shadowRoot.querySelector('[data-instance-id="109"]')?.click();
+    expect((nav.mock.calls[0][0] as CustomEvent).detail).toEqual({ tab: 'instance-detail', id: 109 });
+    e1.serverId = 10; await settle(e1);
+    expect(authFetch.mock.calls.filter(([u]) => u === '/api/servers/10/instances')).toHaveLength(1);
+    e1.remove();
 
-    expect(authFetch.mock.calls.filter(([url]) => url === '/api/servers/9/instances')).toHaveLength(1);
-    expect(element.shadowRoot.textContent).toContain('instance-109');
+    // Independent 403 hosted-instance error & refresh
+    let reads = 0;
+    authFetch.mockImplementation(async (u: string) => u === '/api/servers/9' ? jsonResponse(server(9))
+      : u === '/api/servers/9/instances' ? (++reads === 1 ? jsonResponse({ error: 'RESOURCE_FORBIDDEN' }, 403) : jsonResponse({ instances: [] }))
+      : jsonResponse({ item: null }));
+    const e2 = await mount(9); e2._setTab('related'); await settle(e2);
+    expect([e2.error, Boolean(e2.server), e2.shadowRoot.textContent.includes('Host 9'), e2.shadowRoot.textContent.includes('权限')]).toEqual([null, true, true, true]);
+    await e2.refreshCurrentTab(); await e2.updateComplete;
+    expect([reads, Boolean(e2.shadowRoot.querySelector('app-empty-state'))]).toEqual([2, true]);
+    e2.remove();
 
-    const navigation = vi.fn();
-    window.addEventListener('slide-navigate', navigation, { once: true });
-    (element.shadowRoot as ShadowRoot).querySelector<HTMLButtonElement>('[data-instance-id="109"]')?.click();
-    expect((navigation.mock.calls[0][0] as CustomEvent).detail).toEqual({ tab: 'instance-detail', id: 109 });
-
-    element.serverId = 10;
-    await settle(element);
-    expect(authFetch.mock.calls.filter(([url]) => url === '/api/servers/10/instances')).toHaveLength(1);
-  });
-
-  it('keeps hosted-instance errors independent and refreshes the reverse relation', async () => {
-    let hostedReads = 0;
-    authFetch.mockImplementation(async (url: string) => {
-      if (url === '/api/servers/9') return response(server(9));
-      if (url === '/api/servers/9/instances') {
-        hostedReads += 1;
-        return hostedReads === 1
-          ? response({ error: 'RESOURCE_FORBIDDEN' }, false, 403)
-          : response({ instances: [] });
-      }
-      if (url.endsWith('/overview')) return response({ item: null });
-      throw new Error(`unexpected request: ${url}`);
-    });
-    const element = document.createElement('server-detail') as any;
-    element.serverId = 9;
-    document.body.append(element);
-    await settle(element);
-    element._setTab('related');
-    await settle(element);
-
-    expect(element.error).toBeNull();
-    expect(element.server).toBeTruthy();
-    expect(element.shadowRoot.textContent).toContain('Host 9');
-    expect(element.shadowRoot.textContent).toContain('权限');
-
-    await element.refreshCurrentTab();
-    await element.updateComplete;
-    expect(hostedReads).toBe(2);
-    expect(element.shadowRoot.querySelector('app-empty-state')).toBeTruthy();
+    // 3 top-level tabs + legacy diagnostic detailTab routing + 390px responsive CSS
+    history.replaceState({}, '', '/server-detail?id=9&detailTab=logs');
+    authFetch.mockImplementation(async (u: string) => u === '/api/servers/9' ? jsonResponse(server(9))
+      : u === '/api/servers/9/instances' ? jsonResponse({ instances: [] }) : jsonResponse({ items: [{ id: 9, source: 'none' }] }));
+    const e3 = await mount(9);
+    expect([[...e3.shadowRoot.querySelectorAll('[role="tab"]')].map((t: Element) => t.textContent?.trim()), e3.activeTab, e3.diagnosticSection]).toEqual([['监控数据', '诊断', '关联资源'], 'diagnostics', 'logs']);
+    const src = fs.readFileSync(path.resolve(__dirname, './server-detail.ts'), 'utf8');
+    expect(src).toContain('@media (max-width: 600px)'); expect(src).toContain('minmax(0, 1fr)');
+    expect(src).toMatch(/\.page\s*\{[^}]*overflow-x:\s*hidden/s);
+    expect(src).toMatch(/\.header[^}]*flex-wrap:\s*wrap/s);
   });
 
   it.each([
@@ -119,46 +61,10 @@ describe('server hosted database instances', () => {
     { summary: { id: 9, source: 'hertzbeat', task: 'up', sample: 'empty', sampleAt: null, alert: 'clear' }, badge: '待检查' },
     { summary: { id: 9, source: 'hertzbeat', task: 'up', sample: 'fresh', sampleAt: Date.now(), alert: 'firing' }, badge: '有告警' },
   ])('uses HertzBeat monitoring summary to display $badge independently of server offline field', async ({ summary, badge }) => {
-    authFetch.mockImplementation(async (url: string) => {
-      if (url === '/api/servers/9') return response({ ...server(9), status: 'offline', last_check_at: null });
-      if (url === '/api/servers/9/instances') return response({ instances: [] });
-      if (url.endsWith('/monitoring-summary')) return response({ items: [summary] });
-      throw new Error(`unexpected request: ${url}`);
-    });
-    const element = document.createElement('server-detail') as HTMLElement & { serverId: number; updateComplete: Promise<unknown> };
-    element.serverId = 9;
-    document.body.append(element);
-    await settle(element);
-
-    const badgeLabel = (selector: string) => Array.from(element.shadowRoot?.querySelector(selector)?.childNodes ?? [])
-      .filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join('').trim();
-    expect(badgeLabel('.rd-title-row app-badge')).toBe(badge);
-  });
-
-  it('uses 3 top-level tabs and routes legacy diagnostic tabs into the diagnostics segmented filter', async () => {
-    history.replaceState({}, '', '/server-detail?id=9&detailTab=logs');
-    authFetch.mockImplementation(async (url: string) => {
-      if (url === '/api/servers/9') return response(server(9));
-      if (url === '/api/servers/9/instances') return response({ instances: [] });
-      if (url.endsWith('/monitoring-summary')) return response({ items: [{ id: 9, source: 'none' }] });
-      throw new Error(`unexpected request: ${url}`);
-    });
-    const element = document.createElement('server-detail') as any;
-    element.serverId = 9;
-    document.body.append(element);
-    await settle(element);
-    const tabs = [...(element.shadowRoot as ShadowRoot).querySelectorAll<HTMLButtonElement>('[role="tab"]')].map(t => t.textContent?.trim());
-    expect(tabs).toEqual(['监控数据', '诊断', '关联资源']);
-    expect(element.activeTab).toBe('diagnostics');
-    expect(element.diagnosticSection).toBe('logs');
-    history.replaceState({}, '', '/');
-  });
-
-  it('defines a single-column 390px layout without page overflow', () => {
-    const source = fs.readFileSync(path.resolve(__dirname, './server-detail.ts'), 'utf8');
-    expect(source).toContain('@media (max-width: 600px)');
-    expect(source).toContain('minmax(0, 1fr)');
-    expect(source).toMatch(/\.page\s*\{[^}]*overflow-x:\s*hidden/s);
-    expect(source).toMatch(/\.header[^}]*flex-wrap:\s*wrap/s);
+    authFetch.mockImplementation(async (u: string) => u === '/api/servers/9' ? jsonResponse({ ...server(9), status: 'offline', last_check_at: null })
+      : u === '/api/servers/9/instances' ? jsonResponse({ instances: [] }) : jsonResponse({ items: [summary] }));
+    const el = await mount(9);
+    const label = [...(el.shadowRoot?.querySelector('.rd-title-row app-badge')?.childNodes ?? [])].filter((n: Node) => n.nodeType === Node.TEXT_NODE).map((n: Node) => n.textContent).join('').trim();
+    expect(label).toBe(badge);
   });
 });

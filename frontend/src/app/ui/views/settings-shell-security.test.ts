@@ -3,206 +3,120 @@ import './settings-shell.js';
 import { SettingsShell } from './settings-shell.js';
 import { apiClient } from '../../../api/index.ts';
 import { canAccessSettingsItem, permissionMatches, settingsItemById, visibleSettingsViews } from '../settings-navigation.ts';
+import { deferred, jsonResponse } from '../../../testing/test-harness.ts';
+
+const flush = async (el: { updateComplete: Promise<unknown> }) => { await new Promise(r => setTimeout(r, 0)); await el.updateComplete; };
 
 describe('settings navigation and routing', () => {
-  afterEach(() => {
-    document.body.replaceChildren();
-    vi.restoreAllMocks();
-    localStorage.clear();
-    window.history.replaceState({}, '', '/');
-  });
+  afterEach(() => { document.body.replaceChildren(); vi.restoreAllMocks(); localStorage.clear(); history.replaceState({}, '', '/'); });
 
   async function renderAt(path: string, permissions: string[]) {
-    window.history.replaceState({}, '', path);
+    history.replaceState({}, '', path);
     localStorage.setItem('permissions', JSON.stringify(permissions));
-    const element = new SettingsShell();
+    const el = new SettingsShell();
     apiClient.setToken('test-token');
-    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockImplementation(async path => path === '/api/auth/permissions'
-      ? Response.json(permissions) : new Response(null, { status: 503 }));
-    document.body.append(element);
-    await new Promise(resolve => setTimeout(resolve, 0));
-    await element.updateComplete;
-    return element;
+    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockImplementation(async p => p === '/api/auth/permissions' ? jsonResponse(permissions) : new Response(null, { status: 503 }));
+    document.body.append(el); await flush(el); return el;
   }
 
-  it('denies unknown permissions but preserves public and wildcard access', () => {
-    expect(permissionMatches(null, 'admin:*')).toBe(false);
-    expect(permissionMatches(null)).toBe(true);
-    expect(permissionMatches(new Set(['*']), 'admin:*')).toBe(true);
-    expect(permissionMatches(new Set(['ai:*']), 'ai:view')).toBe(true);
-  });
-
-  // #423: scalar requirements, merged subviews and arrays all fail closed.
-  it.each([
-    [null, false, false, false],
-    [[], false, false, false],
-    [['ai:view'], false, true, false],
-    [['admin:*'], true, false, true],
-    [['*'], true, true, true],
-  ] as const)('checks navigation permission matrix %j', (grants, users, policy, budget) => {
-    const permissions = grants === null ? null : new Set<string>(grants);
-    expect(canAccessSettingsItem(settingsItemById('users')!, permissions)).toBe(users);
-    expect(visibleSettingsViews(settingsItemById('security')!, permissions).some(view => view.id === 'policy')).toBe(policy);
-    expect(canAccessSettingsItem(settingsItemById('budget')!, permissions)).toBe(budget);
-    expect(permissionMatches(permissions, 'admin:*')).toBe(users);
+  it('evaluates permission matching and fail-closed navigation matrices (#423)', () => {
+    expect([permissionMatches(null, 'admin:*'), permissionMatches(null), permissionMatches(new Set(['*']), 'admin:*'), permissionMatches(new Set(['ai:*']), 'ai:view')]).toEqual([false, true, true, true]);
+    for (const [grants, users, policy, budget] of [
+      [null, false, false, false], [[], false, false, false], [['ai:view'], false, true, false],
+      [['admin:*'], true, false, true], [['*'], true, true, true],
+    ] as const) {
+      const perms = grants === null ? null : new Set<string>(grants);
+      expect([canAccessSettingsItem(settingsItemById('users')!, perms), visibleSettingsViews(settingsItemById('security')!, perms).some(v => v.id === 'policy'), canAccessSettingsItem(settingsItemById('budget')!, perms), permissionMatches(perms, 'admin:*')]).toEqual([users, policy, budget, users]);
+    }
   });
 
   it.each([null, '{', '{}', '[1]', '["*"]'])('does not mount restricted views from cache %s before a real response', async cache => {
-    window.history.replaceState({}, '', '/settings/access/users?view=accounts');
+    history.replaceState({}, '', '/settings/access/users?view=accounts');
     if (cache !== null) localStorage.setItem('permissions', cache);
     vi.spyOn(apiClient, 'getToken').mockReturnValue('test-token');
-    let resolve!: (response: Response) => void;
-    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockReturnValue(new Promise(done => { resolve = done; }));
-    const element = document.createElement('settings-shell') as HTMLElement & { updateComplete: Promise<unknown> };
-    document.body.append(element);
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('users-management')).toBeNull();
-    expect(element.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')).toBe('权限加载中');
-    resolve(new Response(JSON.stringify(['admin:*'])));
-    await new Promise(done => setTimeout(done, 0));
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('users-management')).not.toBeNull();
+    const d = deferred<Response>(); vi.spyOn(apiClient, 'fetchResponseWithAuth').mockReturnValue(d.promise);
+    const el = document.createElement('settings-shell') as HTMLElement & { updateComplete: Promise<unknown> };
+    document.body.append(el); await el.updateComplete;
+    expect([el.shadowRoot!.querySelector('users-management'), el.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')]).toEqual([null, '权限加载中']);
+    d.resolve(jsonResponse(['admin:*'])); await flush(el);
+    expect(el.shadowRoot!.querySelector('users-management')).not.toBeNull();
     window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: [] } }));
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('users-management')).toBeNull();
-    expect(element.shadowRoot!.querySelector('rbac-admin-page')).toBeNull();
-  });
-
-  it('keeps failed permission loads closed despite a cached admin grant', async () => {
-    window.history.replaceState({}, '', '/settings/access/users');
-    localStorage.setItem('permissions', '["*"]');
-    vi.spyOn(apiClient, 'getToken').mockReturnValue('test-token');
-    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockRejectedValue(new Error('offline'));
-    const element = document.createElement('settings-shell') as HTMLElement & { updateComplete: Promise<unknown> };
-    document.body.append(element);
-    await new Promise(done => setTimeout(done, 0));
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('users-management')).toBeNull();
-    expect(element.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')).toBe('权限不可用');
-  });
-
-  it('removes revoked tabs and clears pages on malformed updates and session expiry', async () => {
-    const element = await renderAt('/settings/ai/security?view=sandbox', ['audit:view', 'ai:view']);
-    expect(element.shadowRoot!.querySelector('agent-sandbox-status-page')).not.toBeNull();
-    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['ai:view'] } }));
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('agent-sandbox-status-page')).toBeNull();
-    expect(element.shadowRoot!.querySelector('agent-security-policy-page')).not.toBeNull();
-    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['*', 1] } }));
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('agent-security-policy-page')).toBeNull();
-    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['ai:view'] } }));
-    await element.updateComplete;
-    window.dispatchEvent(new Event('slide-session-expired'));
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('agent-security-policy-page')).toBeNull();
+    await el.updateComplete;
+    expect(el.shadowRoot!.querySelector('users-management, rbac-admin-page')).toBeNull();
   });
 
   it.each(['revoke', 'disconnect', 'session'])('discards late permission responses after %s', async change => {
-    window.history.replaceState({}, '', '/settings/access/users');
+    history.replaceState({}, '', '/settings/access/users');
     vi.spyOn(apiClient, 'getToken').mockReturnValue('test-token');
-    let resolve!: (response: Response) => void;
-    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockReturnValue(new Promise(done => { resolve = done; }));
-    const element = document.createElement('settings-shell') as HTMLElement & { updateComplete: Promise<unknown> };
-    document.body.append(element);
-    await element.updateComplete;
+    const d = deferred<Response>(); vi.spyOn(apiClient, 'fetchResponseWithAuth').mockReturnValue(d.promise);
+    const el = document.createElement('settings-shell') as HTMLElement & { updateComplete: Promise<unknown> };
+    document.body.append(el); await el.updateComplete;
     if (change === 'revoke') window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: [] } }));
-    if (change === 'disconnect') element.remove();
+    if (change === 'disconnect') el.remove();
     if (change === 'session') window.dispatchEvent(new Event('slide-session-expired'));
-    resolve(new Response(JSON.stringify(['admin:*'])));
-    await new Promise(done => setTimeout(done, 0));
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('users-management')).toBeNull();
+    d.resolve(jsonResponse(['admin:*'])); await flush(el);
+    expect(el.shadowRoot!.querySelector('users-management')).toBeNull();
   });
 
-  it('allows retry after a failed permission load', async () => {
-    window.history.replaceState({}, '', '/settings/access/users');
+  it('keeps failed permission loads closed with retry, and clears views on revocation/malformed updates/expiry', async () => {
+    history.replaceState({}, '', '/settings/access/users'); localStorage.setItem('permissions', '["*"]');
     vi.spyOn(apiClient, 'getToken').mockReturnValue('test-token');
-    vi.spyOn(apiClient, 'fetchResponseWithAuth')
-      .mockImplementation(async () => new Response(null, { status: 503 }))
-      .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce(new Response(JSON.stringify(['admin:*'])));
-    const element = document.createElement('settings-shell') as HTMLElement & { updateComplete: Promise<unknown> };
-    document.body.append(element);
-    await new Promise(done => setTimeout(done, 0));
-    await element.updateComplete;
-    element.shadowRoot!.querySelector<HTMLButtonElement>('main button')!.click();
-    await new Promise(done => setTimeout(done, 0));
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('users-management')).not.toBeNull();
+    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockImplementation(async () => new Response(null, { status: 503 }))
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(jsonResponse(['admin:*']));
+    const e1 = document.createElement('settings-shell') as HTMLElement & { updateComplete: Promise<unknown> };
+    document.body.append(e1); await flush(e1);
+    expect([e1.shadowRoot!.querySelector('users-management'), e1.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')]).toEqual([null, '权限不可用']);
+    e1.shadowRoot!.querySelector<HTMLButtonElement>('main button')!.click(); await flush(e1);
+    expect(e1.shadowRoot!.querySelector('users-management')).not.toBeNull();
+    e1.remove(); vi.restoreAllMocks();
+
+    const e2 = await renderAt('/settings/ai/security?view=sandbox', ['audit:view', 'ai:view']);
+    expect(e2.shadowRoot!.querySelector('agent-sandbox-status-page')).not.toBeNull();
+    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['ai:view'] } })); await e2.updateComplete;
+    expect([e2.shadowRoot!.querySelector('agent-sandbox-status-page'), e2.shadowRoot!.querySelector('agent-security-policy-page') !== null]).toEqual([null, true]);
+    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['*', 1] } })); await e2.updateComplete;
+    expect(e2.shadowRoot!.querySelector('agent-security-policy-page')).toBeNull();
+    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['ai:view'] } })); await e2.updateComplete;
+    window.dispatchEvent(new Event('slide-session-expired')); await e2.updateComplete;
+    expect(e2.shadowRoot!.querySelector('agent-security-policy-page')).toBeNull();
   });
 
-  it('shows four non-clickable groups and redirects the settings root to the first accessible page', async () => {
-    const element = await renderAt('/settings?source=menu', ['*']);
-    const root = element.shadowRoot!;
+  it('renders 4 non-clickable groups, redirects root & legacy routes, filters tabs/groups, gates profiles, and syncs popstate', async () => {
+    const e1 = await renderAt('/settings?source=menu', ['*']);
+    expect([...e1.shadowRoot!.querySelectorAll('.settings-group__label')].map(n => n.textContent)).toEqual(['平台设置', '监控与分析', 'AI 与 Agent', '用户与权限']);
+    expect([e1.shadowRoot!.querySelectorAll('.settings-group__label button').length, location.pathname, new URL(location.href).searchParams.get('source')]).toEqual([0, '/settings/platform/branding', 'menu']);
+    e1.remove();
 
-    expect([...root.querySelectorAll('.settings-group__label')].map((node) => node.textContent)).toEqual([
-      '平台设置', '监控与分析', 'AI 与 Agent', '用户与权限',
-    ]);
-    expect(root.querySelectorAll('.settings-group__label button')).toHaveLength(0);
-    expect(window.location.pathname).toBe('/settings/platform/branding');
-    expect(new URL(window.location.href).searchParams.get('source')).toBe('menu');
-  });
+    const e2 = await renderAt('/settings/monitoring/analysis', ['metric:view', 'scoring:view']);
+    expect(e2.shadowRoot!.querySelector('nav')!.textContent).toContain('评分权重');
+    expect(e2.shadowRoot!.querySelector('nav')!.textContent).not.toContain('监控模板');
+    expect(e2.shadowRoot!.querySelector('metric-settings, template-library')).toBeNull();
+    e2.remove();
 
-  it('omits the retired monitoring template settings item and never mounts legacy editors', async () => {
-    const element = await renderAt('/settings/monitoring/analysis', ['metric:view', 'scoring:view']);
-    const nav = element.shadowRoot!.querySelector('nav')!;
-    expect(nav.textContent).not.toContain('监控模板');
-    expect(nav.textContent).toContain('评分权重');
-    expect(element.shadowRoot!.querySelector('metric-settings')).toBeNull();
-    expect(element.shadowRoot!.querySelector('template-library')).toBeNull();
-  });
+    const e3 = await renderAt('/scoring-settings?instance=42', ['scoring:view']);
+    expect([location.pathname, new URL(location.href).searchParams.get('instance'), new URL(location.href).searchParams.get('view')]).toEqual(['/settings/monitoring/analysis', '42', null]);
+    e3.remove();
 
-  it('preserves query parameters while redirecting a legacy settings page', async () => {
-    await renderAt('/scoring-settings?instance=42', ['scoring:view']);
+    const e4 = await renderAt('/agent-sessions?source=legacy', ['ai:view']);
+    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['ai:view'] } })); await e4.updateComplete;
+    expect([location.pathname, new URL(location.href).searchParams.get('source'), e4.shadowRoot!.querySelector('agent-sessions-page') !== null]).toEqual(['/settings/ai/sessions', 'legacy', true]);
+    expect([...e4.shadowRoot!.querySelectorAll('.settings-item')].some(n => n.textContent?.includes('Agent 会话'))).toBe(true);
+    e4.remove();
 
-    expect(window.location.pathname).toBe('/settings/monitoring/analysis');
-    expect(new URL(window.location.href).searchParams.get('instance')).toBe('42');
-    expect(new URL(window.location.href).searchParams.get('view')).toBeNull();
-  });
+    const e5 = await renderAt('/settings/ai/security?view=policy', ['ai:view']);
+    expect([new URL(location.href).searchParams.get('view'), e5.shadowRoot!.querySelector('agent-security-policy-page') !== null]).toEqual(['policy', true]);
+    expect(e5.shadowRoot!.textContent).not.toMatch(/沙箱配置|用户与权限|登录安全|Agent 审计/);
+    e5.remove();
 
-  it('restores Agent sessions in AI settings and redirects the legacy route', async () => {
-    const element = await renderAt('/agent-sessions?source=legacy', ['ai:view']);
-    window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: ['ai:view'] } }));
-    await element.updateComplete;
-    const root = element.shadowRoot!;
+    const e6 = await renderAt('/settings/ai/profiles', ['chat:view']);
+    expect([e6.shadowRoot!.querySelector('investigation-profiles-page'), e6.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')]).toEqual([null, '无权访问']);
+    e6.remove();
 
-    expect(window.location.pathname).toBe('/settings/ai/sessions');
-    expect(new URL(window.location.href).searchParams.get('source')).toBe('legacy');
-    expect([...root.querySelectorAll('.settings-item')].some((node) => node.textContent?.includes('Agent 会话'))).toBe(true);
-    expect(root.querySelector('agent-sessions-page')).not.toBeNull();
-  });
-
-  it('filters whole groups and merged-page tabs without expanding permissions', async () => {
-    const element = await renderAt('/settings/ai/security?view=policy', ['ai:view']);
-    const text = element.shadowRoot?.textContent ?? '';
-
-    expect(new URL(window.location.href).searchParams.get('view')).toBe('policy');
-    expect(element.shadowRoot?.querySelector('agent-security-policy-page')).not.toBeNull();
-    expect(text).not.toContain('沙箱配置');
-    expect(text).not.toContain('用户与权限');
-    expect(text).not.toContain('登录安全');
-    expect(text).not.toContain('Agent 审计');
-  });
-
-  it('Profiles deep links require ai:view and leave legacy settings routes intact', async () => {
-    const element = await renderAt('/settings/ai/profiles', ['chat:view']);
-    expect(element.shadowRoot!.querySelector('investigation-profiles-page')).toBeNull();
-    expect(element.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')).toBe('无权访问');
-  });
-
-  it('restores the selected merged-page view from browser history', async () => {
-    const element = await renderAt('/settings/ai/capabilities?view=skills', ['ai:view']);
-    const tools = [...element.shadowRoot!.querySelectorAll<HTMLButtonElement>('.content-tab')]
-      .find((button) => button.textContent?.trim() === '工具')!;
-
-    tools.click();
-    await element.updateComplete;
-    expect(new URL(window.location.href).searchParams.get('view')).toBe('tools');
-
-    window.history.replaceState({}, '', '/settings/ai/capabilities?view=skills');
-    window.dispatchEvent(new PopStateEvent('popstate'));
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector('.content-tab.active')?.textContent?.trim()).toBe('技能');
+    const e7 = await renderAt('/settings/ai/capabilities?view=skills', ['ai:view']);
+    [...e7.shadowRoot!.querySelectorAll<HTMLButtonElement>('.content-tab')].find(b => b.textContent?.trim() === '工具')!.click(); await e7.updateComplete;
+    expect(new URL(location.href).searchParams.get('view')).toBe('tools');
+    history.replaceState({}, '', '/settings/ai/capabilities?view=skills');
+    window.dispatchEvent(new PopStateEvent('popstate')); await e7.updateComplete;
+    expect(e7.shadowRoot!.querySelector('.content-tab.active')?.textContent?.trim()).toBe('技能');
   });
 });

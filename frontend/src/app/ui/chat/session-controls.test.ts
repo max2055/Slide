@@ -1,144 +1,36 @@
-/**
- * Nyquist validation: Phase 98 — session-controls.ts
- *
- * Tests renderChatAgentSelect behavior:
- * - Single agent -> returns "" (empty string, no selector shown)
- * - Multiple agents -> returns TemplateResult (selector rendered)
- * - i18n key "chat.selectors.agentFilter" used for aria-label
- * - onSwitchSession callback called with correct session key
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Mock lit so we can detect TemplateResult returns
 const mockTemplateResult = { _templateType: 'TemplateResult' as const };
-vi.mock('lit', () => ({
-  html: Object.assign(
-    (_strings: TemplateStringsArray, ..._values: unknown[]) => mockTemplateResult,
-    { _templateType: 'TemplateResult' as const },
-  ),
-}));
-
-vi.mock('lit/directives/repeat.js', () => ({
-  repeat: () => '',
-}));
-
-// Track t() calls
+vi.mock('lit', () => ({ html: Object.assign((_s: TemplateStringsArray, ..._v: unknown[]) => mockTemplateResult, { _templateType: 'TemplateResult' as const }) }));
+vi.mock('lit/directives/repeat.js', () => ({ repeat: () => '' }));
 const tMock = vi.fn((key: string) => key);
-vi.mock('../../i18n/index.ts', () => ({
-  t: (...args: Parameters<typeof tMock>) => tMock(...args),
-}));
-
-// Mock modules with unresolved upstream aliases to prevent cascade
-vi.mock('../app-chat.ts', () => ({
-  CHAT_SESSIONS_ACTIVE_MINUTES: 120,
-  CHAT_SESSIONS_REFRESH_LIMIT: 100,
-  refreshChat: vi.fn(),
-  refreshChatAvatar: vi.fn(),
-}));
-
-vi.mock('../chat-model-ref.ts', () => ({
-  createChatModelOverride: vi.fn((model: string) => ({ model })),
-}));
-
-vi.mock('../chat-model-select-state.ts', () => ({
-  resolveChatModelOverrideValue: vi.fn(() => ''),
-  resolveChatModelSelectState: vi.fn(() => ({
-    currentOverride: '',
-    defaultLabel: 'Default',
-    provider: null,
-    model: null,
-    options: [],
-  })),
-}));
-
-vi.mock('../controllers/agents.ts', () => ({
-  refreshVisibleToolsEffectiveForCurrentSession: vi.fn(),
-}));
-
-vi.mock('../controllers/sessions.ts', () => ({
-  loadSessions: vi.fn(),
-}));
+vi.mock('../../i18n/index.ts', () => ({ t: (...args: Parameters<typeof tMock>) => tMock(...args) }));
+vi.mock('../app-chat.ts', () => ({ CHAT_SESSIONS_ACTIVE_MINUTES: 120, CHAT_SESSIONS_REFRESH_LIMIT: 100, refreshChat: vi.fn(), refreshChatAvatar: vi.fn() }));
+vi.mock('../chat-model-ref.ts', () => ({ createChatModelOverride: vi.fn((model: string) => ({ model })) }));
+vi.mock('../chat-model-select-state.ts', () => ({ resolveChatModelOverrideValue: vi.fn(() => ''), resolveChatModelSelectState: vi.fn(() => ({ currentOverride: '', defaultLabel: 'Default', provider: null, model: null, options: [] })) }));
+vi.mock('../controllers/agents.ts', () => ({ refreshVisibleToolsEffectiveForCurrentSession: vi.fn() }));
+vi.mock('../controllers/sessions.ts', () => ({ loadSessions: vi.fn() }));
 
 import { renderChatAgentSelect } from './session-controls.ts';
 import type { AppViewState } from '../app-view-state.ts';
 
-describe('98-T2-REQ-B: renderChatAgentSelect — single agent behavior', () => {
-  beforeEach(() => {
-    tMock.mockClear();
-  });
+describe('98-T2/T3: renderChatAgentSelect', () => {
+  beforeEach(() => tMock.mockClear());
 
-  it('returns empty string when options array is empty', () => {
-    const state = { connected: true } as AppViewState;
-    const result = renderChatAgentSelect(state, vi.fn(), []);
-    expect(result).toBe('');
-  });
-
-  it('returns empty string when options array has exactly 1 element', () => {
-    const state = { connected: true } as AppViewState;
-    const result = renderChatAgentSelect(
-      state,
-      vi.fn(),
-      [{ id: 'main', label: 'Main Agent' }],
-    );
-    expect(result).toBe('');
-  });
-
-  it('does not call t() when there is a single agent', () => {
-    const state = { connected: true } as AppViewState;
-    renderChatAgentSelect(state, vi.fn(), [{ id: 'main', label: 'Main Agent' }]);
-    expect(tMock).not.toHaveBeenCalled();
-  });
-
-  it('does not call onSwitchSession when there is a single agent', () => {
+  it('hides selector for 0 or 1 agent, renders selector with i18n aria-label for multiple agents, and preserves export identity', () => {
+    expect([typeof renderChatAgentSelect, renderChatAgentSelect.name]).toEqual(['function', 'renderChatAgentSelect']);
+    const single = { connected: true } as AppViewState;
     const onSwitch = vi.fn();
-    const state = { connected: true } as AppViewState;
-    renderChatAgentSelect(state, onSwitch, [{ id: 'main', label: 'Main Agent' }]);
-    expect(onSwitch).not.toHaveBeenCalled();
-  });
-});
+    expect(renderChatAgentSelect(single, onSwitch, [])).toBe('');
+    expect(renderChatAgentSelect(single, onSwitch, [{ id: 'main', label: 'Main Agent' }])).toBe('');
+    expect([tMock.mock.calls.length, onSwitch.mock.calls.length]).toEqual([0, 0]);
 
-describe('98-T2-REQ-B: renderChatAgentSelect — multiple agents behavior', () => {
-  const multiAgentState = {
-    connected: true,
-    sessionKey: 'main',
-    agentsList: {
-      defaultId: 'main',
-      agents: [
-        { id: 'main', name: 'Main' },
-        { id: 'analysis', name: 'Analysis Agent' },
-      ],
-    },
-  } as unknown as AppViewState;
-
-  beforeEach(() => {
-    tMock.mockClear();
-  });
-
-  it('returns a TemplateResult when multiple agents exist', () => {
-    const options = [
-      { id: 'main', label: 'Main Agent' },
-      { id: 'analysis', label: 'Analysis Agent' },
-    ];
-    const result = renderChatAgentSelect(multiAgentState, vi.fn(), options);
-    expect(result).not.toBe('');
-  });
-
-  it('calls t() with "chat.selectors.agentFilter" for aria-label', () => {
-    const options = [
-      { id: 'main', label: 'Main Agent' },
-      { id: 'analysis', label: 'Analysis Agent' },
-    ];
-    renderChatAgentSelect(multiAgentState, vi.fn(), options);
+    const multi = {
+      connected: true, sessionKey: 'main',
+      agentsList: { defaultId: 'main', agents: [{ id: 'main', name: 'Main' }, { id: 'analysis', name: 'Analysis Agent' }] },
+    } as unknown as AppViewState;
+    const options = [{ id: 'main', label: 'Main Agent' }, { id: 'analysis', label: 'Analysis Agent' }];
+    expect(renderChatAgentSelect(multi, vi.fn(), options)).not.toBe('');
     expect(tMock).toHaveBeenCalledWith('chat.selectors.agentFilter');
-  });
-});
-
-describe('98-T3-REQ: Agent selector wiring in app-render.helpers.ts', () => {
-  it('renderChatAgentSelect is exported and is a function', () => {
-    expect(renderChatAgentSelect).toBeTypeOf('function');
-  });
-
-  it('renderChatAgentSelect has name "renderChatAgentSelect"', () => {
-    expect(renderChatAgentSelect.name).toBe('renderChatAgentSelect');
   });
 });

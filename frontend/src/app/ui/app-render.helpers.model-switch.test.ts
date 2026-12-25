@@ -5,261 +5,131 @@ import type { AppViewState } from "./app-view-state.ts";
 import { createChatModelOverride } from "./chat-model-ref.ts";
 import { resolveChatModelSelectState } from "./chat-model-select-state.ts";
 import { loadSessions } from "./controllers/sessions.ts";
+import { renderTpl } from "../../testing/test-harness.ts";
 
 vi.mock("./controllers/sessions.ts", () => ({ loadSessions: vi.fn() }));
-
-afterEach(() => {
-  vi.clearAllMocks();
-  document.body.replaceChildren();
-});
+afterEach(() => { vi.clearAllMocks(); document.body.replaceChildren(); });
 
 describe("configured chat default", () => {
-  it.each(["shared", "family/shared"])("preserves the configured provider for %s", (model) => {
+  it.each(["shared", "family/shared"])("preserves the configured provider for %s", model => {
     const state = {
-      connected: true,
-      chatModelOverrides: {},
+      connected: true, chatModelOverrides: {}, sessionKey: "agent:main:main",
       chatModelCatalog: [
         { id: "other-default", name: "Scene provider catalog default", provider: "scene-team" },
         { id: model, name: "Other Provider Alias", provider: "catalog-company" },
       ],
-      sessionKey: "agent:main:main",
-      sessionsResult: {
-        defaults: { model, modelProvider: "scene-team" },
-        sessions: [],
-      },
+      sessionsResult: { defaults: { model, modelProvider: "scene-team" }, sessions: [] },
     } as unknown as AppViewState;
-    const container = document.createElement("div");
-    render(renderChatComposerSelectors(state), container);
-    const select = container.querySelector<HTMLSelectElement>("[data-chat-model-select]")!;
-    expect(select.options[0].text).toBe(`默认模型（${model} · scene-team）`);
-    expect(select.value).toBe("");
-    expect(Array.from(select.options, (option) => option.value)).toContain(`scene-team/${model}`);
+    const select = renderTpl(renderChatComposerSelectors(state)).querySelector<HTMLSelectElement>("[data-chat-model-select]")!;
+    expect([select.options[0].text, select.value]).toEqual([`默认模型（${model} · scene-team）`, ""]);
+    expect([...select.options].map(o => o.value)).toContain(`scene-team/${model}`);
   });
 
   it("still infers the provider for legacy default and historical session values", () => {
     const state = {
-      chatModelOverrides: {},
+      chatModelOverrides: {}, sessionKey: "agent:main:main",
       chatModelCatalog: [{ id: "legacy", name: "Legacy alias", provider: "listed-provider" }],
-      sessionKey: "agent:main:main",
-      sessionsResult: {
-        defaults: { model: "legacy" },
-        sessions: [{ key: "agent:main:main", model: "legacy", modelProvider: "old-provider" }],
-      },
+      sessionsResult: { defaults: { model: "legacy" }, sessions: [{ key: "agent:main:main", model: "legacy", modelProvider: "old-provider" }] },
     } as unknown as AppViewState;
     expect(resolveChatModelSelectState(state)).toMatchObject({
-      currentOverride: "listed-provider/legacy",
-      defaultModel: "listed-provider/legacy",
-      defaultLabel: "默认模型（Legacy alias）",
+      currentOverride: "listed-provider/legacy", defaultModel: "listed-provider/legacy", defaultLabel: "默认模型（Legacy alias）",
     });
   });
 });
 
 // #641 / OCR-1629: use the real Lit selector/change handler with controlled RPC replies.
 describe.each([
-  { field: "model", first: "alpha", second: "beta", original: "original" },
-  { field: "thinking", first: "low", second: "high", original: "off" },
-] as const)("chat $field switching", ({ field, first, second, original }) => {
+  { field: "model", first: "alpha", second: "beta", original: "original", key: "model" },
+  { field: "thinking", first: "low", second: "high", original: "off", key: "thinkingLevel" },
+] as const)("chat $field switching", ({ field, first, second, original, key }) => {
   function setup() {
+    vi.clearAllMocks();
     const pending: { params: Record<string, unknown>; resolve(): void; reject(): void }[] = [];
     const state = {
-      connected: true,
-      sessionKey: "agent:main:main",
-      chatLoading: false,
-      chatSending: false,
-      chatStream: null,
-      chatThinkingLevel: original,
-      chatModelOverrides: {},
-      chatModelCatalog: ["original", "alpha", "beta"].map((id) => ({ id, name: id })),
-      sessionsResult: {
-        sessions: [
-          { key: "agent:main:main", model: "original", thinkingLevel: "off" },
-          { key: "agent:main:other", model: "original", thinkingLevel: "off" },
-        ],
-        defaults: {},
-      },
-      client: {
-        request: vi.fn((method: string, params: Record<string, unknown>) => {
-          expect(method).toBe("sessions.patch");
-          return new Promise<void>((resolve, reject) => {
-            pending.push({ params, resolve, reject: () => reject(new Error("patch failed")) });
-          });
-        }),
-      },
+      connected: true, sessionKey: "agent:main:main", chatLoading: false, chatSending: false, chatStream: null,
+      chatThinkingLevel: original, chatModelOverrides: {},
+      chatModelCatalog: ["original", "alpha", "beta"].map(id => ({ id, name: id })),
+      sessionsResult: { sessions: [{ key: "agent:main:main", model: "original", thinkingLevel: "off" }, { key: "agent:main:other", model: "original", thinkingLevel: "off" }], defaults: {} },
+      client: { request: vi.fn((method: string, params: Record<string, unknown>) => { expect(method).toBe("sessions.patch"); return new Promise<void>((resolve, reject) => pending.push({ params, resolve, reject: () => reject(new Error("patch failed")) })); }) },
     } as unknown as AppViewState;
     vi.mocked(loadSessions).mockResolvedValue(undefined);
-    const container = document.createElement("div");
-    document.body.append(container);
-    function picker() {
-      render(renderChatComposerSelectors(state), container);
-      return container.querySelector<HTMLSelectElement>(`[data-chat-${field}-select]`)!;
-    }
-    function choose(value: string) {
-      const select = picker();
-      expect(select.disabled).toBe(false);
-      expect(select.getAttribute("aria-label")).toBeTruthy();
-      select.focus();
-      if (select.value !== value) select.value = value;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-      expect(document.activeElement).toBe(select);
-      picker(); // Reflect the optimistic state as the reactive application host does.
-    }
-    async function succeed(index: number) {
-      pending[index].resolve();
-      await vi.waitFor(() => expect(loadSessions).toHaveBeenCalled());
-    }
-    async function fail(index: number) {
-      pending[index].reject();
-      await vi.waitFor(() => expect(state.lastError).toContain("patch failed"));
-    }
-    return { state, pending, picker, choose, succeed, fail };
+    const container = document.createElement("div"); document.body.append(container);
+    const picker = () => { render(renderChatComposerSelectors(state), container); return container.querySelector<HTMLSelectElement>(`[data-chat-${field}-select]`)!; };
+    const choose = (value: string) => {
+      const sel = picker();
+      expect([sel.disabled, Boolean(sel.getAttribute("aria-label"))]).toEqual([false, true]);
+      sel.focus(); if (sel.value !== value) sel.value = value;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      expect(document.activeElement).toBe(sel);
+      picker();
+    };
+    const succeed = async (i: number) => { pending[i].resolve(); await vi.waitFor(() => expect(loadSessions).toHaveBeenCalled()); };
+    const fail = async (i: number) => { pending[i].reject(); await vi.waitFor(() => expect(state.lastError).toContain("patch failed")); };
+    return { state, pending, picker, choose, succeed, fail, cleanup: () => container.remove() };
   }
 
-  it("keeps a later successful choice when the earlier patch fails", async () => {
-    const h = setup();
-    h.choose(first);
-    h.choose(second);
-    await h.succeed(1);
-    await h.fail(0);
-    expect(h.picker().value).toBe(second);
-    if (field === "thinking") expect(h.state.chatThinkingLevel).toBe(second);
-    expect(h.pending.map(({ params }) => params)).toEqual([
-      { key: h.state.sessionKey, [field === "model" ? "model" : "thinkingLevel"]: first },
-      { key: h.state.sessionKey, [field === "model" ? "model" : "thinkingLevel"]: second },
-    ]);
-  });
+  it("handles rollback, refresh, optimistic ordering, ABA, unchanged no-op, and default resets", async () => {
+    // Later success beats earlier failure
+    const h1 = setup(); h1.choose(first); h1.choose(second); await h1.succeed(1); await h1.fail(0);
+    expect(h1.picker().value).toBe(second);
+    if (field === "thinking") expect(h1.state.chatThinkingLevel).toBe(second);
+    expect(h1.pending.map(p => p.params)).toEqual([{ key: h1.state.sessionKey, [key]: first }, { key: h1.state.sessionKey, [key]: second }]);
+    h1.cleanup();
 
-  it("restores the previous choice after a single failure", async () => {
-    const h = setup();
-    h.choose(first);
-    expect(h.picker().value).toBe(first);
-    await h.fail(0);
-    expect(h.picker().value).toBe(original);
-    if (field === "thinking") expect(h.state.chatThinkingLevel).toBe(original);
-  });
+    // Single failure restores previous choice & unchanged selection sends no request
+    const h2 = setup(); h2.choose(original); expect(h2.pending).toHaveLength(0);
+    h2.choose(first); h2.choose(first); expect([h2.pending.length, h2.picker().value]).toEqual([1, first]);
+    await h2.fail(0); expect(h2.picker().value).toBe(original);
+    if (field === "thinking") expect(h2.state.chatThinkingLevel).toBe(original);
+    h2.cleanup();
 
-  it("refreshes session data after a successful change", async () => {
-    const h = setup();
+    // Success refreshes sessions
+    const h3 = setup();
     vi.mocked(loadSessions).mockImplementation(async () => {
-      h.state.sessionsResult = {
-        ...h.state.sessionsResult!,
-        sessions: h.state.sessionsResult!.sessions.map((row) => ({
-          ...row,
-          [field === "model" ? "model" : "thinkingLevel"]: first,
-        })),
-      };
+      h3.state.sessionsResult = { ...h3.state.sessionsResult!, sessions: h3.state.sessionsResult!.sessions.map(r => ({ ...r, [key]: first })) };
     });
-    h.choose(first);
-    await h.succeed(0);
-    expect(h.picker().value).toBe(first);
-    expect(h.state.lastError).toBeNull();
-    expect(loadSessions).toHaveBeenCalledWith(h.state, {
-      activeMinutes: 0, limit: 0, includeGlobal: true, includeUnknown: true,
-    });
+    h3.choose(first); await h3.succeed(0);
+    expect([h3.picker().value, h3.state.lastError]).toEqual([first, null]);
+    expect(loadSessions).toHaveBeenCalledWith(h3.state, { activeMinutes: 0, limit: 0, includeGlobal: true, includeUnknown: true });
+    h3.cleanup();
+
+    // Pending newer optimistic choice survives older failure + ABA
+    const h4 = setup(); h4.choose(first); h4.choose(second); await h4.fail(0); expect(h4.picker().value).toBe(second);
+    await h4.succeed(1); expect(h4.picker().value).toBe(second); h4.cleanup();
+
+    const h5 = setup(); h5.choose(first); h5.choose(second); h5.choose(first);
+    await h5.succeed(2); await h5.succeed(1); await h5.fail(0); expect(h5.picker().value).toBe(first); h5.cleanup();
+
+    // Default resets (rollback vs later success) & inherited default rollback
+    const h6 = setup(); h6.choose(""); expect(h6.pending[0].params[key]).toBeNull(); await h6.fail(0); expect(h6.picker().value).toBe(original); h6.cleanup();
+    const h7 = setup(); h7.choose(first); h7.choose(""); await h7.succeed(1); await h7.fail(0); expect(h7.picker().value).toBe(""); h7.cleanup();
+
+    const h8 = setup();
+    if (field === "model") h8.state.chatModelOverrides[h8.state.sessionKey] = null;
+    else { h8.state.sessionsResult!.sessions[0].thinkingLevel = undefined; h8.state.chatThinkingLevel = null; }
+    h8.choose(first); await h8.fail(0); expect(h8.picker().value).toBe("");
+    expect(field === "model" ? h8.state.chatModelOverrides[h8.state.sessionKey] : h8.state.chatThinkingLevel).toBeNull();
+    h8.cleanup();
   });
 
-  it("keeps the newer optimistic choice while its request is pending", async () => {
-    const h = setup();
-    h.choose(first);
-    h.choose(second);
-    await h.fail(0);
-    expect(h.picker().value).toBe(second);
-    await h.succeed(1);
-    expect(h.picker().value).toBe(second);
-  });
+  it("isolates request ownership across fields, external overrides, and session switches", async () => {
+    const h1 = setup(); h1.choose(first);
+    const otherField = field === "model" ? "thinking" : "model", otherVal = field === "model" ? "high" : "beta";
+    const other = h1.picker().parentElement!.parentElement!.querySelector<HTMLSelectElement>(`[data-chat-${otherField}-select]`)!;
+    other.value = otherVal; other.dispatchEvent(new Event("change", { bubbles: true }));
+    await h1.succeed(1); await h1.fail(0);
+    expect(h1.picker().value).toBe(original);
+    expect(h1.picker().parentElement!.parentElement!.querySelector<HTMLSelectElement>(`[data-chat-${otherField}-select]`)!.value).toBe(otherVal);
+    h1.cleanup();
 
-  it("restores an inherited default after a single failure", async () => {
-    const h = setup();
-    if (field === "model") h.state.chatModelOverrides[h.state.sessionKey] = null;
-    else {
-      h.state.sessionsResult!.sessions[0].thinkingLevel = undefined;
-      h.state.chatThinkingLevel = null;
-    }
-    h.choose(first);
-    await h.fail(0);
-    expect(h.picker().value).toBe("");
-    if (field === "model") expect(h.state.chatModelOverrides[h.state.sessionKey]).toBeNull();
-    else expect(h.state.chatThinkingLevel).toBeNull();
-  });
+    const h2 = setup(); h2.choose(first);
+    if (field === "model") h2.state.chatModelOverrides[h2.state.sessionKey] = createChatModelOverride(second);
+    else { h2.state.sessionsResult!.sessions[0].thinkingLevel = second; h2.state.chatThinkingLevel = second; }
+    await h2.fail(0); expect(h2.picker().value).toBe(second); h2.cleanup();
 
-  it("keeps request ownership separate for model and thinking changes", async () => {
-    const h = setup();
-    h.choose(first);
-    const otherField = field === "model" ? "thinking" : "model";
-    const otherValue = field === "model" ? "high" : "beta";
-    const other = h.picker().parentElement!.parentElement!
-      .querySelector<HTMLSelectElement>(`[data-chat-${otherField}-select]`)!;
-    other.value = otherValue;
-    other.dispatchEvent(new Event("change", { bubbles: true }));
-    await h.succeed(1);
-    await h.fail(0);
-    expect(h.picker().value).toBe(original);
-    const otherAfter = h.picker().parentElement!.parentElement!
-      .querySelector<HTMLSelectElement>(`[data-chat-${otherField}-select]`)!;
-    expect(otherAfter.value).toBe(otherValue);
-  });
-
-  it("distinguishes a newer request that returns to the same value (ABA)", async () => {
-    const h = setup();
-    h.choose(first);
-    h.choose(second);
-    h.choose(first);
-    await h.succeed(2);
-    await h.succeed(1);
-    await h.fail(0);
-    expect(h.picker().value).toBe(first);
-  });
-
-  it("does not create a new request for an unchanged selection", async () => {
-    const h = setup();
-    h.choose(original);
-    expect(h.pending).toHaveLength(0);
-    h.choose(first);
-    h.choose(first);
-    expect(h.pending).toHaveLength(1);
-    await h.fail(0);
-    expect(h.picker().value).toBe(original);
-  });
-
-  it("rolls back a single reset to the default", async () => {
-    const h = setup();
-    h.choose("");
-    expect(h.pending[0].params[field === "model" ? "model" : "thinkingLevel"]).toBeNull();
-    await h.fail(0);
-    expect(h.picker().value).toBe(original);
-  });
-
-  it("keeps a later successful reset to the default", async () => {
-    const h = setup();
-    h.choose(first);
-    h.choose("");
-    await h.succeed(1);
-    await h.fail(0);
-    expect(h.picker().value).toBe("");
-  });
-
-  it("does not overwrite values replaced outside this request", async () => {
-    const h = setup();
-    h.choose(first);
-    if (field === "model") {
-      h.state.chatModelOverrides[h.state.sessionKey] = createChatModelOverride(second);
-    } else {
-      h.state.sessionsResult!.sessions[0].thinkingLevel = second;
-      h.state.chatThinkingLevel = second;
-    }
-    await h.fail(0);
-    expect(h.picker().value).toBe(second);
-  });
-
-  it("scopes rollback to the original session", async () => {
-    const h = setup();
-    h.choose(first);
-    h.state.sessionKey = "agent:main:other";
-    h.choose(second);
-    await h.succeed(1);
-    await h.fail(0);
-    expect(h.picker().value).toBe(second);
-    if (field === "thinking") expect(h.state.chatThinkingLevel).toBe(second);
-    h.state.sessionKey = "agent:main:main";
-    expect(h.picker().value).toBe(original);
+    const h3 = setup(); h3.choose(first); h3.state.sessionKey = "agent:main:other"; h3.choose(second);
+    await h3.succeed(1); await h3.fail(0); expect(h3.picker().value).toBe(second);
+    if (field === "thinking") expect(h3.state.chatThinkingLevel).toBe(second);
+    h3.state.sessionKey = "agent:main:main"; expect(h3.picker().value).toBe(original); h3.cleanup();
   });
 });

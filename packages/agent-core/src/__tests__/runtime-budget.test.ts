@@ -3,52 +3,68 @@ import { AgentRunner, NoopHook } from '../runner.js';
 import { ToolRegistry } from '../tool-registry.js';
 import type { AgentRunSpec, LLMProvider, LLMResponse } from '../types.js';
 import { RecoveryPolicy } from '../runtime/recovery-policy.js';
+import { ContextManager } from '../runtime/context-manager.js';
+import { reserveChildBudget } from '../runtime/budget.js';
+import { deferred, makeProvider, makeReply, makeRunSpec, makeTool, makeToolReply, StreamingHook } from './test-helpers.js';
 
-const ok: LLMResponse = { content: 'Complete.', finishReason: 'stop', toolCalls: [], usage: { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 80 }, hasToolCalls: false, shouldExecuteTools: false };
-const call = (n = 0): LLMResponse => ({ ...ok, content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true, toolCalls: [{ id: `t${n}`, name: 'read', arguments: { n } }] });
+const ok = makeReply('Complete.', { usage: { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 80 } });
+const call = (n = 0): LLMResponse => makeToolReply([{ id: `t${n}`, name: 'read', arguments: { n } }], { usage: ok.usage });
 function spec(extra: Partial<AgentRunSpec> = {}): AgentRunSpec {
   const tools = new ToolRegistry();
-  tools.register({ name: 'read', description: 'read', parameters: { type: 'object', properties: {} }, readOnly: true, concurrencySafe: true, exclusive: false, execute: async args => args.n });
-  return { initialMessages: [{ role: 'user', content: 'Inspect resources.' }], tools, model: 'test', maxIterations: 200, maxToolResultChars: 1000, hook: new NoopHook(),
+  tools.register(makeTool('read', async args => args.n));
+  return makeRunSpec({
+    initialMessages: [{ role: 'user', content: 'Inspect resources.' }], tools, maxIterations: 200,
     contextWindowTokens: 200_000, maxTokens: 4096,
-    budgetLimits: { maxToolCalls: 500, maxProviderAttempts: 600, maxTotalTokens: 1_000_000, maxNoProgressSteps: 12 }, ...extra };
+    budgetLimits: { maxToolCalls: 500, maxProviderAttempts: 600, maxTotalTokens: 1_000_000, maxNoProgressSteps: 12 }, ...extra,
+  });
 }
-function provider(chat: LLMProvider['chat']): LLMProvider { return { getDefaultModel: () => 'test', chat, chatStream: (m, t, _c, o) => chat(m, t, o) }; }
+const prov = (chat: LLMProvider['chat']) => makeProvider({ chat });
+
 afterEach(() => { vi.useRealTimers(); });
 
-it('MAX-470: BigInt, circular and undefined tool results survive the full loop with budgets', async () => {
+it('handles BigInt/circular/undefined results (#MAX-470), long timed runs, deadlines, and tool/model caps', async () => {
   const cycle: Record<string, unknown> = { value: 2 }; cycle.self = cycle;
-  const values = [1n, cycle, undefined];
-  const config = spec();
-  config.tools.register({ ...config.tools.get('read')!, execute: async args => values[Number(args.n)] });
-  let count = 0;
-  const result = await new AgentRunner(provider(async () => count < values.length ? call(count++) : ok)).run(config);
-  expect(result.stopReason).toBe('completed');
-  expect(result.runtimeState).toMatchObject({ toolCalls: 3, noProgressSteps: 1 });
-  expect(result.runtimeState!.progressEvidence).toHaveLength(3);
-  expect(result.messages.filter(m => m.role === 'tool')).toHaveLength(3);
-  expect(() => JSON.stringify(result)).not.toThrow();
+  const vals = [1n, cycle, undefined], c1 = spec();
+  c1.tools.register(makeTool('read', async a => vals[Number(a.n)]));
+  let i1 = 0;
+  const r1 = await new AgentRunner(prov(async () => i1 < vals.length ? call(i1++) : ok)).run(c1);
+  expect([r1.stopReason, r1.runtimeState!.progressEvidence?.length, r1.messages.filter(m => m.role === 'tool').length]).toEqual(['completed', 3, 3]);
+  expect(r1.runtimeState).toMatchObject({ toolCalls: 3, noProgressSteps: 1 });
+  expect(() => JSON.stringify(r1)).not.toThrow();
+
+  // 45 steps across 130s without run deadline + explicit deadline persisted across resume
+  vi.useFakeTimers();
+  let i2 = 0;
+  const chat2 = vi.fn(async () => { await new Promise(r => setTimeout(r, 130_000 / 45)); return ++i2 < 45 ? call(i2) : ok; });
+  const run2 = new AgentRunner(prov(chat2)).run(spec());
+  await vi.advanceTimersByTimeAsync(130_100);
+  const r2 = await run2;
+  expect([r2.stopReason, r2.usage, vi.getTimerCount()]).toEqual(['completed', { prompt_tokens: 4500, completion_tokens: 450, cached_tokens: 3600 }, 0]);
+  expect(r2.runtimeState).toMatchObject({ modelSteps: 45, toolCalls: 44, providerAttempts: 45, unknownRequests: 0, reservedTokens: 0 });
+
+  let aborted = false; const cps: any[] = [];
+  const chat3 = vi.fn(async (_m, _t, o) => new Promise<LLMResponse>((_, rej) => o?.signal?.addEventListener('abort', () => { aborted = true; rej(o.signal!.reason); })));
+  const run3 = new AgentRunner(prov(chat3)).run(spec({ runTimeoutMs: 5000, checkpointCallback: async c => { cps.push(c); } }));
+  await vi.advanceTimersByTimeAsync(5001);
+  expect([(await run3).resolution, aborted]).toEqual([expect.objectContaining({ kind: 'timed_out', reasonCode: 'RUN_DEADLINE' }), true]);
+  expect([(await new AgentRunner(prov(chat3)).run(spec({ runTimeoutMs: 5000, resumeCheckpoint: cps.at(-1) }))).resolution?.reasonCode, chat3.mock.calls.length]).toEqual(['RUN_DEADLINE', 1]);
+  vi.useRealTimers();
+
+  // Over-budget batch rejected atomically; answer-only after last tool; model-step fuse
+  const cBatch = spec(); cBatch.budgetLimits!.maxToolCalls = 1;
+  const exBatch = vi.spyOn(cBatch.tools, 'execute');
+  expect((await new AgentRunner(prov(async () => makeToolReply([...call(1).toolCalls, ...call(2).toolCalls], { usage: ok.usage }))).run(cBatch)).resolution?.reasonCode).toBe('MAX_TOOL_CALLS');
+  expect(exBatch).not.toHaveBeenCalled();
+
+  const cLast = spec(); cLast.budgetLimits!.maxToolCalls = 1; const reqs: any[] = [];
+  const rLast = await new AgentRunner(prov(async (m, t) => { reqs.push({ m, t }); return reqs.length === 1 ? call() : ok; })).run(cLast);
+  expect([rLast.stopReason, reqs[0].t.length, reqs[1].t, rLast.runtimeState?.toolCalls]).toEqual(['completed', 1, [], 1]);
+  expect(reqs[1].m.some((m: any) => m.source === 'runtime' && String(m.content).includes('remainingToolCalls=0'))).toBe(true);
+
+  let nStep = 0; const rStep = await new AgentRunner(prov(async () => call(nStep++))).run(spec({ maxIterations: 3 }));
+  expect([rStep.resolution?.reasonCode, rStep.runtimeState?.modelSteps, (rStep.finalContent ?? '').includes('Emergency model-step fuse')]).toEqual(['MAX_MODEL_STEPS', 3, true]);
 });
 
-it('completes 45 model steps across 130 seconds with progress and no run deadline', async () => {
-  vi.useFakeTimers(); let count = 0;
-  const chat = vi.fn(async () => { await new Promise(r => setTimeout(r, 130_000 / 45)); return ++count < 45 ? call(count) : ok; });
-  const run = new AgentRunner(provider(chat)).run(spec());
-  await vi.advanceTimersByTimeAsync(130_100);
-  const result = await run;
-  expect(result.stopReason).toBe('completed'); expect(result.runtimeState).toMatchObject({ modelSteps: 45, toolCalls: 44, providerAttempts: 45, unknownRequests: 0, reservedTokens: 0 });
-  expect(result.usage).toEqual({ prompt_tokens: 4500, completion_tokens: 450, cached_tokens: 3600 });
-  expect(vi.getTimerCount()).toBe(0);
-});
-it('explicit deadline aborts a live provider and is persisted across resume', async () => {
-  vi.useFakeTimers(); let aborted = false; const checkpoints: any[] = [];
-  const chat = vi.fn(async (_m, _t, options) => new Promise<LLMResponse>((_resolve, reject) => options?.signal?.addEventListener('abort', () => { aborted = true; reject(options.signal!.reason); })));
-  const run = new AgentRunner(provider(chat)).run(spec({ runTimeoutMs: 5000, checkpointCallback: async c => { checkpoints.push(c); } }));
-  await vi.advanceTimersByTimeAsync(5001);
-  expect((await run).resolution).toMatchObject({ kind: 'timed_out', reasonCode: 'RUN_DEADLINE' }); expect(aborted).toBe(true);
-  const resumed = await new AgentRunner(provider(chat)).run(spec({ runTimeoutMs: 5000, resumeCheckpoint: checkpoints.at(-1) }));
-  expect(resumed.resolution?.reasonCode).toBe('RUN_DEADLINE'); expect(chat).toHaveBeenCalledTimes(1);
-});
 it.each([
   ['MAX_PROVIDER_ATTEMPTS', { maxProviderAttempts: 2 }, 2],
   ['MAX_TOOL_CALLS', { maxToolCalls: 2 }, 3],
@@ -56,253 +72,155 @@ it.each([
 ] as const)('enforces %s while model text and tool heartbeat keep arriving', async (reason, limits, requests) => {
   const chat = vi.fn(async () => ({ ...call(), content: 'Working on it.' }));
   const config = spec({ loopGuardThreshold: 100 }); config.budgetLimits = { ...config.budgetLimits!, ...limits };
-  const result = await new AgentRunner(provider(chat)).run(config);
-  expect(result.resolution?.reasonCode).toBe(reason); expect(chat).toHaveBeenCalledTimes(requests);
+  expect([(await new AgentRunner(prov(chat)).run(config)).resolution?.reasonCode, chat.mock.calls.length]).toEqual([reason, requests]);
 });
-it('does not execute any part of a batch exceeding tool allowance', async () => {
-  const config = spec(); config.budgetLimits!.maxToolCalls = 1;
-  const execute = vi.spyOn(config.tools, 'execute');
-  const result = await new AgentRunner(provider(async () => ({ ...call(), toolCalls: [...call(1).toolCalls, ...call(2).toolCalls] }))).run(config);
-  expect(result.resolution?.reasonCode).toBe('MAX_TOOL_CALLS'); expect(execute).not.toHaveBeenCalled();
+
+it('tracks token reservations, cached subset, real usage cap, semantic progress, injections, and recovery limits', async () => {
+  // Unknown reservations preserved across restart
+  const chatUnk = vi.fn(async () => ({ ...call(), usage: {} }));
+  const r1 = await new AgentRunner(prov(chatUnk)).run(spec({ maxIterations: 2 }));
+  expect(r1.runtimeState).toMatchObject({ reservedTokens: 400000, unknownRequests: 2 });
+  const c2 = spec({ resumeCheckpoint: { runtime_state_v1: r1.runtimeState } }); c2.budgetLimits!.maxTotalTokens = 500_000;
+  expect([(await new AgentRunner(prov(chatUnk)).run(c2)).resolution?.reasonCode, chatUnk.mock.calls.length]).toEqual(['TOKEN_BUDGET', 2]);
+
+  // Cached tokens subset & real usage overflow check
+  const c3 = spec(); c3.budgetLimits!.maxTotalTokens = 200000;
+  expect((await new AgentRunner(prov(async () => ({ ...ok, usage: { prompt_tokens: 199904, completion_tokens: 96, cached_tokens: 199904 } }))).run(c3)).stopReason).toBe('completed');
+  const rOver = await new AgentRunner(prov(async () => ({ ...ok, usage: { prompt_tokens: 1_000_001, completion_tokens: 1 } }))).run(spec());
+  expect(rOver.resolution?.reasonCode).toBe('TOKEN_BUDGET');
+  expect(rOver.messages).not.toContainEqual(expect.objectContaining({ content: ok.content, role: 'assistant' }));
+
+  // Timestamp/request-id churn is not progress; distinct continuations & user injections ARE progress; restart unverified evidence isn't
+  let idChurn = 0; const cChurn = spec({ loopGuardThreshold: 100 }); cChurn.budgetLimits!.maxNoProgressSteps = 2;
+  cChurn.tools.register(makeTool('read', async () => ({ status: 'unchanged', timestamp: `2026-09-29T00:00:0${idChurn}Z`, 'request-id': `request-${idChurn++}` })));
+  const chatChurn = vi.fn(async () => call());
+  expect([(await new AgentRunner(prov(chatChurn)).run(cChurn)).resolution?.reasonCode, chatChurn.mock.calls.length]).toEqual(['NO_PROGRESS', 3]);
+
+  const cont = [{ ...ok, content: 'First substantive section.', finishReason: 'length' as const }, { ...ok, content: 'Second distinct section.', finishReason: 'length' as const }, { ...ok, content: 'Final conclusion.' }];
+  const cCont = spec(); cCont.budgetLimits!.maxNoProgressSteps = 2;
+  const rCont = await new AgentRunner(prov(async () => cont.shift()!)).run(cCont);
+  expect([rCont.stopReason, (rCont.finalContent ?? '').includes('Final conclusion.'), JSON.stringify(rCont.runtimeState).includes('First substantive section')]).toEqual(['completed', true, false]);
+  expect(rCont.runtimeState?.progressKeyId).toMatch(/^[a-f0-9-]{36}$/);
+
+  let inj = 0; const cInj = spec({ injectionCallback: async () => inj++ === 0 ? [{ role: 'user', content: 'Also include the rollback state.' }] : [] });
+  cInj.budgetLimits!.maxNoProgressSteps = 1; const chatInj = vi.fn(async () => ok);
+  const rInj = await new AgentRunner(prov(chatInj)).run(cInj);
+  expect([rInj.stopReason, rInj.hadInjections, chatInj.mock.calls.length]).toEqual(['completed', true, 2]);
+
+  const recUnv = new RecoveryPolicy(); Object.assign(recUnv.state, { modelSteps: 1, providerAttempts: 1, noProgressSteps: 1, progressKeyId: '00000000-0000-0000-0000-000000000000', progressEvidence: ['a'.repeat(64)] });
+  const cUnv = spec({ resumeCheckpoint: { runtime_state_v1: recUnv.snapshot() } }); cUnv.budgetLimits!.maxNoProgressSteps = 2;
+  const chatUnv = vi.fn(async () => call());
+  const rUnv = await new AgentRunner(prov(chatUnv)).run(cUnv);
+  expect([rUnv.resolution?.reasonCode, chatUnv.mock.calls.length, rUnv.runtimeState?.noProgressSteps]).toEqual(['NO_PROGRESS', 1, 2]);
+
+  // Mixed restored recovery categories stay finite
+  const recLim = new RecoveryPolicy(); recLim.state.modelSteps = 1; recLim.state.providerAttempts = 1;
+  for (const k of ['empty', 'empty', 'continuation', 'continuation', 'continuation', 'stream', 'stream', 'repetition'] as const) recLim.consume(k);
+  expect((await new AgentRunner(prov(async () => ({ ...ok, content: '' }))).run(spec({ resumeCheckpoint: { runtime_state_v1: recLim.snapshot() } }))).resolution?.reasonCode).toBe('RECOVERY_LIMIT');
 });
-it('offers an answer-only request after the last allowed tool and keeps the exact remaining budget visible', async () => {
-  const config = spec(); config.budgetLimits!.maxToolCalls = 1;
-  const requests: any[] = [];
-  const result = await new AgentRunner(provider(async (messages, tools) => {
-    requests.push({ messages, tools });
-    return requests.length === 1 ? call() : ok;
-  })).run(config);
-  expect(result.stopReason).toBe('completed');
-  expect(requests[0].tools).toHaveLength(1);
-  expect(requests[1].tools).toEqual([]);
-  expect(requests[1].messages.some((m: any) => m.source === 'runtime' && String(m.content).includes('remainingToolCalls=0'))).toBe(true);
-  expect(result.runtimeState?.toolCalls).toBe(1);
-});
-it('preserves unknown reservations across restart and fails closed before dispatch', async () => {
-  const chat = vi.fn(async () => ({ ...call(), usage: {} }));
-  const first = await new AgentRunner(provider(chat)).run(spec({ maxIterations: 2 }));
-  expect(first.runtimeState).toMatchObject({ reservedTokens: 400000, unknownRequests: 2 });
-  const config = spec({ resumeCheckpoint: { runtime_state_v1: first.runtimeState } }); config.budgetLimits!.maxTotalTokens = 500_000;
-  const second = await new AgentRunner(provider(chat)).run(config);
-  expect(second.resolution?.reasonCode).toBe('TOKEN_BUDGET'); expect(chat).toHaveBeenCalledTimes(2);
-});
-it('counts cached tokens as input subset and allows exactly covered reservations', async () => {
-  const config = spec(); config.budgetLimits!.maxTotalTokens = 200000;
-  const result = await new AgentRunner(provider(async () => ({ ...ok, usage: { prompt_tokens: 199904, completion_tokens: 96, cached_tokens: 199904 } }))).run(config);
-  expect(result.stopReason).toBe('completed');
-});
-it('checks real usage before accepting a final result', async () => {
-  const result = await new AgentRunner(provider(async () => ({ ...ok, usage: { prompt_tokens: 1_000_001, completion_tokens: 1 } }))).run(spec());
-  expect(result.resolution?.reasonCode).toBe('TOKEN_BUDGET'); expect(result.messages).not.toContainEqual(expect.objectContaining({ content: ok.content, role: 'assistant' }));
-});
-it('keeps model-step cap effective even with progress', async () => {
-  let n = 0; const result = await new AgentRunner(provider(async () => call(n++))).run(spec({ maxIterations: 3 }));
-  expect(result.resolution?.reasonCode).toBe('MAX_MODEL_STEPS'); expect(result.runtimeState?.modelSteps).toBe(3);
-  expect(result.finalContent).toContain('Emergency model-step fuse');
-});
-it('does not treat timestamp and request-id churn as semantic tool progress', async () => {
-  let resultId = 0;
-  const config = spec({ loopGuardThreshold: 100 });
-  config.budgetLimits!.maxNoProgressSteps = 2;
-  config.tools.register({ ...config.tools.get('read')!, execute: async () => ({
-    status: 'unchanged',
-    timestamp: `2026-09-29T00:00:0${resultId}Z`,
-    'request-id': `request-${resultId++}`,
-  }) });
-  const chat = vi.fn(async () => call());
-  const result = await new AgentRunner(provider(chat)).run(config);
-  expect(result.resolution?.reasonCode).toBe('NO_PROGRESS');
-  expect(chat).toHaveBeenCalledTimes(3);
-});
-it('credits materially different continuation candidates as progress', async () => {
-  const responses = [
-    { ...ok, content: 'First substantive section.', finishReason: 'length' },
-    { ...ok, content: 'Second distinct section.', finishReason: 'length' },
-    { ...ok, content: 'Final conclusion.' },
-  ];
-  const config = spec();
-  config.budgetLimits!.maxNoProgressSteps = 2;
-  const result = await new AgentRunner(provider(async () => responses.shift()!)).run(config);
-  expect(result.stopReason).toBe('completed');
-  expect(result.finalContent).toContain('Final conclusion.');
-  expect(result.runtimeState?.progressKeyId).toMatch(/^[a-f0-9-]{36}$/);
-  expect(JSON.stringify(result.runtimeState)).not.toContain('First substantive section');
-});
-it('credits a new user injection before the next model step', async () => {
-  let injections = 0;
-  const config = spec({ injectionCallback: async () => injections++ === 0 ? [{ role: 'user', content: 'Also include the rollback state.' }] : [] });
-  config.budgetLimits!.maxNoProgressSteps = 1;
-  const chat = vi.fn(async () => ok);
-  const result = await new AgentRunner(provider(chat)).run(config);
-  expect(result.stopReason).toBe('completed');
-  expect(result.hadInjections).toBe(true);
-  expect(chat).toHaveBeenCalledTimes(2);
-});
-it('keeps recovery total finite across restored mixed categories', async () => {
-  const recovery = new RecoveryPolicy(); recovery.state.modelSteps = 1; recovery.state.providerAttempts = 1;
-  recovery.consume('empty'); recovery.consume('empty'); recovery.consume('continuation'); recovery.consume('continuation'); recovery.consume('continuation'); recovery.consume('stream'); recovery.consume('stream'); recovery.consume('repetition');
-  const result = await new AgentRunner(provider(async () => ({ ...ok, content: '' }))).run(spec({ resumeCheckpoint: { runtime_state_v1: recovery.snapshot() } }));
-  expect(result.resolution?.reasonCode).toBe('RECOVERY_LIMIT');
-});
-it('semantic output cannot evade wall-clock and empty heartbeats do not reset idle', async () => {
+
+it('enforces stream/idle timeouts, tool timeouts, child delegation reservations, and bounded request envelopes', async () => {
+  // Stream idle vs wall-clock
   vi.useFakeTimers();
-  for (const activity of ['silent', 'heartbeat', 'content'] as const) {
+  for (const act of ['silent', 'heartbeat', 'content'] as const) {
     let ticker: ReturnType<typeof setInterval> | undefined;
-    const mock: LLMProvider = { getDefaultModel: () => 'test', chat: async () => ok, chatStream: async (_m, _t, callbacks, options) => new Promise((_r, reject) => {
-      if (activity === 'heartbeat') ticker = setInterval(() => callbacks.onActivity?.(), 20);
-      if (activity === 'content') ticker = setInterval(() => { void callbacks.onContentDelta('real output'); }, 20);
-      options?.signal?.addEventListener('abort', () => { clearInterval(ticker); reject(options.signal!.reason); });
-    }) };
-    const hook = new NoopHook(); hook.wantsStreaming = () => true;
-    const run = new AgentRunner(mock).run(spec({ hook, llmTimeoutS: 0.1, streamIdleTimeoutS: 0.05 }));
+    const mock = makeProvider({ chat: async () => ok, chatStream: async (_m, _t, cb, o) => new Promise((_, rej) => {
+      if (act === 'heartbeat') ticker = setInterval(() => cb.onActivity?.(), 20);
+      if (act === 'content') ticker = setInterval(() => { void cb.onContentDelta('real output'); }, 20);
+      o?.signal?.addEventListener('abort', () => { clearInterval(ticker); rej(o.signal!.reason); });
+    }) });
+    const run = new AgentRunner(mock).run(spec({ hook: new StreamingHook(), llmTimeoutS: 0.1, streamIdleTimeoutS: 0.05 }));
     await vi.advanceTimersByTimeAsync(110);
-    expect((await run).resolution?.reasonCode).toBe(activity === 'content' ? 'MODEL_REQUEST_TIMEOUT' : 'MODEL_IDLE_TIMEOUT');
+    expect((await run).resolution?.reasonCode).toBe(act === 'content' ? 'MODEL_REQUEST_TIMEOUT' : 'MODEL_IDLE_TIMEOUT');
   }
-});
-it('tool timeout retains actual settlement, blocks later tools, and ignores late success', async () => {
-  vi.useFakeTimers(); let finish!: (value: unknown) => void; let aborted = false; let settled = false;
-  const config = spec({ toolTimeoutMs: 50, onToolExecution: p => { p.then(() => { settled = true; }, () => { settled = true; }); } });
-  const original = config.tools.get('read')!;
-  config.tools.register({ ...original, execute: async (_args, ctx) => { ctx?.signal?.addEventListener('abort', () => { aborted = true; }); return new Promise(r => { finish = r; }); } });
-  const execute = vi.spyOn(config.tools, 'execute');
-  const run = new AgentRunner(provider(async () => ({ ...call(), toolCalls: [...call(1).toolCalls, ...call(2).toolCalls] }))).run(config);
-  await vi.advanceTimersByTimeAsync(51); const result = await run;
-  expect(result.resolution).toMatchObject({ kind: 'timed_out', reasonCode: 'TOOL_TIMEOUT' });
-  expect(aborted).toBe(true); expect(settled).toBe(false); expect(execute).toHaveBeenCalledTimes(1);
-  finish('late success'); await vi.advanceTimersByTimeAsync(0); expect(settled).toBe(true);
-  expect(JSON.stringify(result.messages)).not.toContain('late success'); expect(vi.getTimerCount()).toBe(0);
-});
 
-it('reserves concurrent child allowances durably without double-spending or counting them as measured usage', async () => {
-  const { reserveChildBudget } = await import('../runtime/budget.js');
-  const checkpoints: any[] = []; const allocations: any[] = [];
-  const config = spec({ checkpointCallback: async c => { checkpoints.push(structuredClone(c)); } });
-  config.tools.register({ ...config.tools.get('read')!, execute: async () => {
-    const allocate = async () => { const allocation = await reserveChildBudget({ maxIterations: 25, budgetLimits: config.budgetLimits }); allocations.push(allocation); return 'child reserved'; };
-    await Promise.all([allocate(), allocate()]);
-    expect(checkpoints.at(-1).runtime_state_v1.delegated.tokens).toBeGreaterThan(0);
-    return 'allocated';
-  } });
-  let calls = 0; const result = await new AgentRunner(provider(async () => ++calls === 1 ? call() : ok)).run(config);
-  expect(result.stopReason).toBe('completed');
-  expect(allocations[0].budgetLimits.maxTotalTokens + allocations[1].budgetLimits.maxTotalTokens).toBeLessThan(1_000_000 - 110);
-  expect(result.runtimeState?.delegated?.tokens).toBe(allocations.reduce((sum, a) => sum + a.budgetLimits.maxTotalTokens, 0));
-  expect(result.usage.prompt_tokens).toBe(200);
-  const restored = new RecoveryPolicy(result.runtimeState).snapshot(); expect(restored.delegated).toEqual(result.runtimeState?.delegated);
-});
+  // Tool timeout retains settlement, blocks later tools, ignores late success + stricter tool timeout wins + abort guard
+  const dTool = deferred<unknown>(); let aborted = false, settled = false;
+  const cT1 = spec({ toolTimeoutMs: 50, onToolExecution: p => { p.then(() => { settled = true; }, () => { settled = true; }); } });
+  cT1.tools.register(makeTool('read', async (_a, ctx) => { ctx?.signal?.addEventListener('abort', () => { aborted = true; }); return dTool.promise; }));
+  const ex1 = vi.spyOn(cT1.tools, 'execute');
+  const runT1 = new AgentRunner(prov(async () => makeToolReply([...call(1).toolCalls, ...call(2).toolCalls]))).run(cT1);
+  await vi.advanceTimersByTimeAsync(51); const rT1 = await runT1;
+  expect([rT1.resolution?.kind, rT1.resolution?.reasonCode, aborted, settled, ex1.mock.calls.length]).toEqual(['timed_out', 'TOOL_TIMEOUT', true, false, 1]);
+  dTool.resolve('late success'); await vi.advanceTimersByTimeAsync(0);
+  expect([settled, JSON.stringify(rT1.messages).includes('late success'), vi.getTimerCount()]).toEqual([true, false, 0]);
 
-it('a stricter server-declared tool timeout wins and abort cannot start a second business operation', async () => {
-  vi.useFakeTimers(); const controller = new AbortController();
-  const config = spec({ signal: controller.signal, toolTimeoutMs: 100, onToolExecution: () => {} });
-  const execute = vi.fn(async (_args, ctx) => new Promise((_resolve, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason))));
-  config.tools.register({ ...config.tools.get('read')!, timeoutMs: 10, execute });
-  const run = new AgentRunner(provider(async () => ({ ...call(), toolCalls: [...call(1).toolCalls, ...call(2).toolCalls] }))).run(config);
+  const ctrl2 = new AbortController(), cT2 = spec({ signal: ctrl2.signal, toolTimeoutMs: 100, onToolExecution: () => {} });
+  const ex2 = vi.fn(async (_a, ctx) => new Promise((_, rej) => ctx.signal.addEventListener('abort', () => rej(ctx.signal.reason))));
+  cT2.tools.register(makeTool('read', ex2, { timeoutMs: 10 }));
+  const runT2 = new AgentRunner(prov(async () => makeToolReply([...call(1).toolCalls, ...call(2).toolCalls]))).run(cT2);
   await vi.advanceTimersByTimeAsync(11);
-  expect((await run).resolution?.reasonCode).toBe('TOOL_TIMEOUT'); expect(execute).toHaveBeenCalledTimes(1);
-  controller.abort();
-  expect((await new AgentRunner(provider(async () => call())).run(config)).stopReason).toBe('cancelled'); expect(execute).toHaveBeenCalledTimes(1);
-});
+  expect([(await runT2).resolution?.reasonCode, ex2.mock.calls.length]).toEqual(['TOOL_TIMEOUT', 1]);
+  ctrl2.abort();
+  expect([(await new AgentRunner(prov(async () => call())).run(cT2)).stopReason, ex2.mock.calls.length]).toEqual(['cancelled', 1]);
 
-it('restart does not credit unverifiable first tool evidence as fresh progress', async () => {
-  const recovery = new RecoveryPolicy();
-  Object.assign(recovery.state, { modelSteps: 1, providerAttempts: 1, noProgressSteps: 1, progressKeyId: '00000000-0000-0000-0000-000000000000', progressEvidence: ['a'.repeat(64)] });
-  const config = spec({ resumeCheckpoint: { runtime_state_v1: recovery.snapshot() } }); config.budgetLimits!.maxNoProgressSteps = 2;
-  const chat = vi.fn(async () => call());
-  const result = await new AgentRunner(provider(chat)).run(config);
-  expect(result.resolution?.reasonCode).toBe('NO_PROGRESS'); expect(chat).toHaveBeenCalledTimes(1);
-  expect(result.runtimeState?.noProgressSteps).toBe(2);
-});
+  // Tool timeout during child admission blocks spawning after persistence returns
+  const dChild = deferred(); let saved = false, children = 0, sChild = false;
+  const cChild = spec({ toolTimeoutMs: 20, onToolExecution: p => { p.then(() => { sChild = true; }, () => { sChild = true; }); }, checkpointCallback: async p => { if ((p.runtime_state_v1 as any).delegated && !saved) { saved = true; await dChild.promise; } } });
+  cChild.tools.register(makeTool('read', async () => { await reserveChildBudget({ maxIterations: 25, budgetLimits: cChild.budgetLimits }); children++; return 'spawned'; }));
+  const runChild = new AgentRunner(prov(async () => call())).run(cChild);
+  await vi.advanceTimersByTimeAsync(21); expect([(await runChild).resolution?.reasonCode, sChild]).toEqual(['TOOL_TIMEOUT', false]);
+  dChild.resolve(); await vi.advanceTimersByTimeAsync(0); expect([sChild, children]).toEqual([true, 0]);
+  vi.useRealTimers();
 
-it('tool timeout during child admission cannot start a child after persistence returns', async () => {
-  vi.useFakeTimers(); const { reserveChildBudget } = await import('../runtime/budget.js');
-  let release!: () => void; let saved = false; let children = 0; let settled = false;
-  const config = spec({ toolTimeoutMs: 20, onToolExecution: p => { p.then(() => { settled = true; }, () => { settled = true; }); },
-    checkpointCallback: async p => {
-      if ((p.runtime_state_v1 as any).delegated && !saved) { saved = true; await new Promise<void>(r => { release = r; }); }
-    } });
-  config.tools.register({ ...config.tools.get('read')!, execute: async () => { await reserveChildBudget({ maxIterations: 25, budgetLimits: config.budgetLimits }); children++; return 'spawned'; } });
-  const run = new AgentRunner(provider(async () => call())).run(config);
-  await vi.advanceTimersByTimeAsync(21); expect((await run).resolution?.reasonCode).toBe('TOOL_TIMEOUT');
-  expect(settled).toBe(false); release(); await vi.advanceTimersByTimeAsync(0);
-  expect(settled).toBe(true); expect(children).toBe(0);
-});
+  // Concurrent child reservations durable & distinct from measured usage
+  const cps: any[] = [], allocs: any[] = [];
+  const cDel = spec({ checkpointCallback: async c => { cps.push(structuredClone(c)); } });
+  cDel.tools.register(makeTool('read', async () => {
+    const one = async () => { const a = await reserveChildBudget({ maxIterations: 25, budgetLimits: cDel.budgetLimits }); allocs.push(a); return 'ok'; };
+    await Promise.all([one(), one()]);
+    expect(cps.at(-1).runtime_state_v1.delegated.tokens).toBeGreaterThan(0);
+    return 'allocated';
+  }));
+  let cCalls = 0; const rDel = await new AgentRunner(prov(async () => ++cCalls === 1 ? call() : ok)).run(cDel);
+  expect([rDel.stopReason, allocs[0].budgetLimits.maxTotalTokens + allocs[1].budgetLimits.maxTotalTokens < 1_000_000 - 110, rDel.runtimeState?.delegated?.tokens, rDel.usage.prompt_tokens])
+    .toEqual(['completed', true, allocs.reduce((s, a) => s + a.budgetLimits.maxTotalTokens, 0), 200]);
+  expect(new RecoveryPolicy(rDel.runtimeState).snapshot().delegated).toEqual(rDel.runtimeState?.delegated);
 
-it('finishes within the remaining investigation allowance by bounding the next output', async () => {
-  const recovery = new RecoveryPolicy();
-  Object.assign(recovery.state, { modelSteps: 3, providerAttempts: 6, toolCalls: 6,
-    usage: { prompt_tokens: 15335, completion_tokens: 2674, cached_tokens: 4736 } });
-  let admitted: any;
-  const config = spec({ initialMessages: [{ role: 'user', content: 'x'.repeat(10000) }], tools: new ToolRegistry(),
-    contextWindowTokens: 16000, maxIterations: 8, resumeCheckpoint: { runtime_state_v1: recovery.snapshot() },
-    checkpointCallback: async c => { admitted = c.runtime_state_v1; } });
-  config.budgetLimits!.maxTotalTokens = 32000;
-  const chat = vi.fn(async (messages, _tools, options) => {
-    const { ContextManager } = await import('../runtime/context-manager.js');
-    const input = new ContextManager(config).tokens(messages);
-    expect(options!.maxTokens).toBeGreaterThan(0);
-    expect(options!.maxTokens).toBeLessThan(4096);
-    expect(input + options!.maxTokens!).toBeLessThanOrEqual(32000 - 18009);
-    expect(admitted).toMatchObject({ reservedTokens: 32000 - 18009, unknownRequests: 1, providerAttempts: 7 });
+  // Remaining-allowance bounded output + unknown reservation retention + bounded request reservation
+  const recB = new RecoveryPolicy(); Object.assign(recB.state, { modelSteps: 3, providerAttempts: 6, toolCalls: 6, usage: { prompt_tokens: 15335, completion_tokens: 2674, cached_tokens: 4736 } });
+  let adm: any;
+  const cB = spec({ initialMessages: [{ role: 'user', content: 'x'.repeat(10000) }], tools: new ToolRegistry(), contextWindowTokens: 16000, maxIterations: 8, resumeCheckpoint: { runtime_state_v1: recB.snapshot() }, checkpointCallback: async c => { adm = c.runtime_state_v1; } });
+  cB.budgetLimits!.maxTotalTokens = 32000;
+  const chatB = vi.fn(async (m, _t, o) => {
+    const inp = new ContextManager(cB).tokens(m);
+    expect([o!.maxTokens! > 0, o!.maxTokens! < 4096, inp + o!.maxTokens! <= 32000 - 18009]).toEqual([true, true, true]);
+    expect(adm).toMatchObject({ reservedTokens: 32000 - 18009, unknownRequests: 1, providerAttempts: 7 });
     return ok;
   });
-  const result = await new AgentRunner(provider(chat)).run(config);
-  expect(chat).toHaveBeenCalledTimes(1);
-  expect(result.stopReason).toBe('completed');
-  expect(result.runtimeState).toMatchObject({ reservedTokens: 0, unknownRequests: 0 });
-  expect(config.maxTokens).toBe(4096);
-  expect(config.budgetLimits!.maxTotalTokens).toBe(32000);
-});
+  const rB = await new AgentRunner(prov(chatB)).run(cB);
+  expect([chatB.mock.calls.length, rB.stopReason, cB.maxTokens, cB.budgetLimits!.maxTotalTokens]).toEqual([1, 'completed', 4096, 32000]);
+  expect(rB.runtimeState).toMatchObject({ reservedTokens: 0, unknownRequests: 0 });
 
-it.each(['no-input-room', 'unsettled-usage', 'hook-growth'] as const)(
-  'remaining-budget admission fails closed for %s', async mode => {
-    const recovery = new RecoveryPolicy();
-    recovery.state.usage = { prompt_tokens: mode === 'no-input-room' ? 23000 : 18009, completion_tokens: 0 };
-    if (mode === 'unsettled-usage') { recovery.state.unknownRequests = 1; recovery.state.reservedTokens = 1; recovery.state.providerAttempts = 1; }
-    const hook = new NoopHook();
-    if (mode === 'hook-growth') hook.beforeIteration = async context => { context.messages.push({ role: 'user', content: 'extra '.repeat(20) }); };
-    const config = spec({ initialMessages: [{ role: 'user', content: 'x'.repeat(10000) }], tools: new ToolRegistry(), hook,
-      contextWindowTokens: 16000, resumeCheckpoint: { runtime_state_v1: recovery.snapshot() } });
-    config.budgetLimits!.maxTotalTokens = 32000;
-    const chat = vi.fn(async () => ok);
-    const result = await new AgentRunner(provider(chat)).run(config);
-    expect(chat).not.toHaveBeenCalled();
-    expect(result.resolution?.reasonCode).toBe(mode === 'hook-growth' ? 'CONTEXT_UNRECOVERABLE' : 'TOKEN_BUDGET');
-  },
-);
+  const recU = new RecoveryPolicy(); recU.state.usage = { prompt_tokens: 18009, completion_tokens: 0 };
+  const cU = spec({ initialMessages: [{ role: 'user', content: 'x'.repeat(10000) }], tools: new ToolRegistry(), contextWindowTokens: 16000, resumeCheckpoint: { runtime_state_v1: recU.snapshot() } });
+  cU.budgetLimits!.maxTotalTokens = 32000; const chatU = vi.fn(async () => ({ ...ok, usage: {} }));
+  const u1 = await new AgentRunner(prov(chatU)).run(cU);
+  expect(u1.runtimeState).toMatchObject({ reservedTokens: 13991, unknownRequests: 1 });
+  const u2 = await new AgentRunner(prov(chatU)).run({ ...cU, resumeCheckpoint: { runtime_state_v1: u1.runtimeState } });
+  expect([u2.resolution?.reasonCode, chatU.mock.calls.length]).toEqual(['TOKEN_BUDGET', 1]);
+  expect(u2.runtimeState).toMatchObject({ reservedTokens: 13991, unknownRequests: 1 });
 
-it('retains the smaller request reservation when usage is unknown and cannot spend it again', async () => {
-  const recovery = new RecoveryPolicy();
-  recovery.state.usage = { prompt_tokens: 18009, completion_tokens: 0 };
-  const config = spec({ initialMessages: [{ role: 'user', content: 'x'.repeat(10000) }], tools: new ToolRegistry(),
-    contextWindowTokens: 16000, resumeCheckpoint: { runtime_state_v1: recovery.snapshot() } });
-  config.budgetLimits!.maxTotalTokens = 32000;
-  const chat = vi.fn(async () => ({ ...ok, usage: {} }));
-  const first = await new AgentRunner(provider(chat)).run(config);
-  expect(chat).toHaveBeenCalledTimes(1);
-  expect(first.runtimeState).toMatchObject({ reservedTokens: 13991, unknownRequests: 1 });
-  const second = await new AgentRunner(provider(chat)).run({ ...config, resumeCheckpoint: { runtime_state_v1: first.runtimeState } });
-  expect(second.resolution?.reasonCode).toBe('TOKEN_BUDGET');
-  expect(second.runtimeState).toMatchObject({ reservedTokens: 13991, unknownRequests: 1 });
-  expect(chat).toHaveBeenCalledTimes(1);
-});
-
-
-it('reserves a bounded request rather than the large authorized context window', async () => {
-  let admitted: any;
-  const config = spec({ initialMessages: [{ role: 'user', content: 'x'.repeat(1000) }], tools: new ToolRegistry(),
-    contextWindowTokens: 105120, contextBlockLimit: 100000,
-    checkpointCallback: async c => { admitted = c.runtime_state_v1; } });
-  config.budgetLimits!.maxTotalTokens = 1000000;
-  const chat = vi.fn(async (messages, _tools, options) => {
-    const { ContextManager } = await import('../runtime/context-manager.js');
-    const input = new ContextManager(config).tokens(messages);
-    expect(options!.maxTokens).toBe(4096);
-    expect(admitted.reservedTokens).toBe(input + 4096);
-    expect(admitted.reservedTokens).toBeLessThan(105120);
+  let admL: any;
+  const cL = spec({ initialMessages: [{ role: 'user', content: 'x'.repeat(1000) }], tools: new ToolRegistry(), contextWindowTokens: 105120, contextBlockLimit: 100000, checkpointCallback: async c => { admL = c.runtime_state_v1; } });
+  cL.budgetLimits!.maxTotalTokens = 1000000;
+  const chatL = vi.fn(async (m, _t, o) => {
+    const inp = new ContextManager(cL).tokens(m);
+    expect([o!.maxTokens, admL.reservedTokens, admL.reservedTokens < 105120]).toEqual([4096, inp + 4096, true]);
     return ok;
   });
-  const result = await new AgentRunner(provider(chat)).run(config);
-  expect(result.stopReason).toBe('completed');
-  expect(chat).toHaveBeenCalledTimes(1);
-  expect(result.runtimeState).toMatchObject({ reservedTokens: 0, unknownRequests: 0 });
+  const rL = await new AgentRunner(prov(chatL)).run(cL);
+  expect([rL.stopReason, chatL.mock.calls.length, rL.runtimeState?.reservedTokens, rL.runtimeState?.unknownRequests]).toEqual(['completed', 1, 0, 0]);
+});
+
+it.each(['no-input-room', 'unsettled-usage', 'hook-growth'] as const)('remaining-budget admission fails closed for %s', async mode => {
+  const rec = new RecoveryPolicy();
+  rec.state.usage = { prompt_tokens: mode === 'no-input-room' ? 23000 : 18009, completion_tokens: 0 };
+  if (mode === 'unsettled-usage') { rec.state.unknownRequests = 1; rec.state.reservedTokens = 1; rec.state.providerAttempts = 1; }
+  const hook = new NoopHook();
+  if (mode === 'hook-growth') hook.beforeIteration = async ctx => { ctx.messages.push({ role: 'user', content: 'extra '.repeat(20) }); };
+  const c = spec({ initialMessages: [{ role: 'user', content: 'x'.repeat(10000) }], tools: new ToolRegistry(), hook, contextWindowTokens: 16000, resumeCheckpoint: { runtime_state_v1: rec.snapshot() } });
+  c.budgetLimits!.maxTotalTokens = 32000; const chat = vi.fn(async () => ok);
+  const res = await new AgentRunner(prov(chat)).run(c);
+  expect([chat.mock.calls.length, res.resolution?.reasonCode]).toEqual([0, mode === 'hook-growth' ? 'CONTEXT_UNRECOVERABLE' : 'TOKEN_BUDGET']);
 });

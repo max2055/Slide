@@ -1,159 +1,72 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { jsonResponse } from '../../../testing/test-harness.ts';
 
-const { authFetch, showToast } = vi.hoisted(() => ({
-  authFetch: vi.fn(),
-  showToast: vi.fn(),
-}));
-
+const { authFetch, showToast } = vi.hoisted(() => ({ authFetch: vi.fn(), showToast: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
 vi.mock('../components/app-toast-container.js', () => ({ showToast }));
-
 import './reports.js';
 
-const json = (body: unknown, ok = true, status = ok ? 200 : 400) => ({
-  ok,
-  status,
-  json: async () => body,
-});
-
-async function settle(el: any) {
-  await el.updateComplete;
-  await new Promise((r) => setTimeout(r, 0));
-  await el.updateComplete;
+const settle = async (el: any) => { await el.updateComplete; await new Promise(r => setTimeout(r, 0)); await el.updateComplete; };
+async function mountWithTargets(instances: Array<{ id: number; name: string }>, servers: Array<{ id: number; host: string }>) {
+  authFetch.mockImplementation(async (u: string, o?: RequestInit) => {
+    if (u === '/api/database/instances') return jsonResponse(instances);
+    if (u === '/api/servers') return jsonResponse(servers);
+    if (u === '/api/reports/configs' && o?.method === 'POST') return jsonResponse({ id: 99 });
+    if (u.startsWith('/api/reports/stats')) return jsonResponse({ total: 0 });
+    if (u.startsWith('/api/reports') && !u.includes('/configs')) return jsonResponse({ items: [], total: 0 });
+    return jsonResponse([]);
+  });
+  const el = document.createElement('reports-page') as any;
+  document.body.append(el); await settle(el); el._openCreateDialog(); await settle(el);
+  return el;
 }
 
 describe('reports-page scheduled report form target consistency & validation', () => {
-  beforeEach(() => {
-    authFetch.mockReset();
-    showToast.mockReset();
-  });
+  beforeEach(() => { authFetch.mockReset(); showToast.mockReset(); });
+  afterEach(() => { document.body.replaceChildren(); vi.restoreAllMocks(); });
 
-  afterEach(() => {
-    document.body.replaceChildren();
-    vi.restoreAllMocks();
-  });
-
-  async function mountWithTargets(
-    instances: Array<{ id: number; name: string }>,
-    servers: Array<{ id: number; host: string }>,
-  ) {
-    authFetch.mockImplementation(async (url: string, options?: RequestInit) => {
-      if (url === '/api/database/instances') return json(instances);
-      if (url === '/api/servers') return json(servers);
-      if (url === '/api/reports/configs' && options?.method === 'POST') return json({ id: 99 });
-      if (url === '/api/reports/configs') return json([]);
-      if (url.startsWith('/api/notification/channels')) return json([]);
-      if (url.startsWith('/api/reports/stats')) return json({ total: 0 });
-      if (url.startsWith('/api/reports')) return json({ items: [], total: 0 });
-      return json([]);
-    });
-    const el = document.createElement('reports-page') as any;
-    document.body.append(el);
-    await settle(el);
-    return el;
-  }
-
-  it('0 targets: displays empty placeholder, refuses submission with Chinese field-specific message naming 数据库实例/服务器', async () => {
-    const el = await mountWithTargets([], []);
-    el._openCreateDialog();
-    await settle(el);
-
-    const instanceSelect = el.shadowRoot.querySelector('select[aria-label="定时报表数据库实例"]') as HTMLSelectElement;
-    expect(instanceSelect.value).toBe('');
-
-    el.configForm = { ...el.configForm, name: '周报', cron: '0 0 9 * * 1' };
-    await el._saveConfig();
-
+  it('validates 0-target and omitted required fields with Chinese messages, and submits 1-target and 2-target selections accurately', async () => {
+    // 0 targets: database & server validation
+    const e0 = await mountWithTargets([], []);
+    const sel = (el: any, label: string) => el.shadowRoot.querySelector(`select[aria-label="${label}"]`) as HTMLSelectElement;
+    expect(sel(e0, '定时报表数据库实例').value).toBe('');
+    e0.configForm = { ...e0.configForm, name: '周报', cron: '0 0 9 * * 1' };
+    await e0._saveConfig();
     expect(showToast).toHaveBeenCalledWith('请完善必填项：数据库实例', 'warning');
-    expect(authFetch.mock.calls.some(([, opt]) => opt?.method === 'POST')).toBe(false);
+    expect(authFetch.mock.calls.some(([, o]) => o?.method === 'POST')).toBe(false);
 
-    // Switch to server target with 0 servers
-    const targetSelect = el.shadowRoot.querySelector('select[aria-label="定时报表目标类型"]') as HTMLSelectElement;
-    targetSelect.value = 'server';
-    targetSelect.dispatchEvent(new Event('change'));
-    await settle(el);
-
-    const serverSelect = el.shadowRoot.querySelector('select[aria-label="定时报表服务器"]') as HTMLSelectElement;
-    expect(serverSelect.value).toBe('');
-
-    showToast.mockReset();
-    await el._saveConfig();
+    sel(e0, '定时报表目标类型').value = 'server'; sel(e0, '定时报表目标类型').dispatchEvent(new Event('change')); await settle(e0);
+    expect(sel(e0, '定时报表服务器').value).toBe('');
+    showToast.mockReset(); await e0._saveConfig();
     expect(showToast).toHaveBeenCalledWith('请完善必填项：服务器', 'warning');
-    expect(authFetch.mock.calls.some(([, opt]) => opt?.method === 'POST')).toBe(false);
-  });
+    expect(authFetch.mock.calls.some(([, o]) => o?.method === 'POST')).toBe(false);
+    e0.remove();
 
-  it('1 target: initializes selected instance matching DOM value and submits without re-selecting', async () => {
-    const el = await mountWithTargets(
-      [{ id: 1, name: '审计资产 · 只读样本' }],
-      [{ id: 10, host: '10.0.0.10' }],
-    );
-    el._openCreateDialog();
-    await settle(el);
-
-    const instanceSelect = el.shadowRoot.querySelector('select[aria-label="定时报表数据库实例"]') as HTMLSelectElement;
-    expect(instanceSelect.value).toBe('1');
-
-    el.configForm = { ...el.configForm, name: '每日健康', cron: '0 0 9 * * *' };
-    await el._saveConfig();
-
-    const postCall = authFetch.mock.calls.find(([url, opt]) => url === '/api/reports/configs' && opt?.method === 'POST');
-    expect(postCall).toBeDefined();
-    expect(JSON.parse(postCall![1].body)).toMatchObject({
-      name: '每日健康',
-      cron: '0 0 9 * * *',
-      type: 'health',
-      instance_id: 1,
-      server_id: null,
-    });
-  });
-
-  it('2 targets: switching target type and choosing second option submits the exact displayed selection', async () => {
-    const el = await mountWithTargets(
-      [{ id: 1, name: '主库' }, { id: 2, name: '备库' }],
-      [{ id: 10, host: 'srv-a' }, { id: 20, host: 'srv-b' }],
-    );
-    el._openCreateDialog();
-    await settle(el);
-
-    const instanceSelect = el.shadowRoot.querySelector('select[aria-label="定时报表数据库实例"]') as HTMLSelectElement;
-    expect(instanceSelect.value).toBe('1');
-    instanceSelect.value = '2';
-    instanceSelect.dispatchEvent(new Event('change'));
-    await settle(el);
-    expect(el.configForm.instance_id).toBe(2);
-
-    // Switch to server -> defaults to first server (10), then pick second server (20)
-    const targetSelect = el.shadowRoot.querySelector('select[aria-label="定时报表目标类型"]') as HTMLSelectElement;
-    targetSelect.value = 'server';
-    targetSelect.dispatchEvent(new Event('change'));
-    await settle(el);
-
-    const serverSelect = el.shadowRoot.querySelector('select[aria-label="定时报表服务器"]') as HTMLSelectElement;
-    expect(serverSelect.value).toBe('10');
-    serverSelect.value = '20';
-    serverSelect.dispatchEvent(new Event('change'));
-    await settle(el);
-
-    el.configForm = { ...el.configForm, name: '服务器巡检', cron: '0 30 8 * * *' };
-    await el._saveConfig();
-
-    const postCall = authFetch.mock.calls.find(([url, opt]) => url === '/api/reports/configs' && opt?.method === 'POST');
-    expect(postCall).toBeDefined();
-    expect(JSON.parse(postCall![1].body)).toMatchObject({
-      name: '服务器巡检',
-      cron: '0 30 8 * * *',
-      type: 'server_health',
-      instance_id: null,
-      server_id: 20,
-    });
-  });
-
-  it('names missing 名称 and Cron 表达式 in Chinese when omitted', async () => {
-    const el = await mountWithTargets([{ id: 1, name: '主库' }], []);
-    el._openCreateDialog();
-    await settle(el);
-
-    await el._saveConfig();
+    // Missing name & cron + 1 target auto-initialized
+    authFetch.mockReset(); showToast.mockReset();
+    const e1 = await mountWithTargets([{ id: 1, name: '审计资产 · 只读样本' }], [{ id: 10, host: '10.0.0.10' }]);
+    await e1._saveConfig();
     expect(showToast).toHaveBeenCalledWith('请完善必填项：名称、Cron 表达式', 'warning');
+    expect(sel(e1, '定时报表数据库实例').value).toBe('1');
+    e1.configForm = { ...e1.configForm, name: '每日健康', cron: '0 0 9 * * *' };
+    await e1._saveConfig();
+    expect(JSON.parse(authFetch.mock.calls.find(([u, o]) => u === '/api/reports/configs' && o?.method === 'POST')![1].body))
+      .toMatchObject({ name: '每日健康', cron: '0 0 9 * * *', type: 'health', instance_id: 1, server_id: null });
+    e1.remove();
+
+    // 2 targets: switching instance & server submits exact displayed selection
+    authFetch.mockReset();
+    const e2 = await mountWithTargets([{ id: 1, name: '主库' }, { id: 2, name: '备库' }], [{ id: 10, host: 'srv-a' }, { id: 20, host: 'srv-b' }]);
+    const instSel = sel(e2, '定时报表数据库实例');
+    expect(instSel.value).toBe('1'); instSel.value = '2'; instSel.dispatchEvent(new Event('change')); await settle(e2);
+    expect(e2.configForm.instance_id).toBe(2);
+    const tgtSel = sel(e2, '定时报表目标类型');
+    tgtSel.value = 'server'; tgtSel.dispatchEvent(new Event('change')); await settle(e2);
+    const srvSel = sel(e2, '定时报表服务器');
+    expect(srvSel.value).toBe('10'); srvSel.value = '20'; srvSel.dispatchEvent(new Event('change')); await settle(e2);
+    e2.configForm = { ...e2.configForm, name: '服务器巡检', cron: '0 30 8 * * *' };
+    await e2._saveConfig();
+    expect(JSON.parse(authFetch.mock.calls.find(([u, o]) => u === '/api/reports/configs' && o?.method === 'POST')![1].body))
+      .toMatchObject({ name: '服务器巡检', cron: '0 30 8 * * *', type: 'server_health', instance_id: null, server_id: 20 });
   });
 });

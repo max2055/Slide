@@ -1,79 +1,46 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentRunner, NoopHook } from '../runner.js';
-import { ToolRegistry } from '../tool-registry.js';
-import type { LLMProvider, LLMCallOptions, AgentRunSpec } from '../types.js';
-const response = { content: 'done', finishReason: 'stop', toolCalls: [], usage: {}, shouldExecuteTools: false, hasToolCalls: false } as const;
-const spec = (): AgentRunSpec => ({ initialMessages: [], tools: new ToolRegistry(), model: 'test', maxIterations: 1, maxToolResultChars: 100, hook: new NoopHook(), llmTimeoutS: 1 });
-afterEach(() => vi.useRealTimers());
-describe('runner request resources', () => {
-  it('observes the actual finalization retry promise after timeout, without hiding settlement', async () => {
-    vi.useFakeTimers();
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    let calls = 0;
-    const chat = async () => {
-      if (++calls < 3) return { ...response, toolCalls: [], content: '' };
-      await gate;
-      return { ...response, toolCalls: [] };
-    };
-    const requests: Promise<unknown>[] = [];
-    const run = new AgentRunner({ chat, chatStream: chat, getDefaultModel: () => 'test' }).run({
-      ...spec(), maxIterations: 4, onProviderRequest: promise => { requests.push(promise); },
-    });
-    await vi.advanceTimersByTimeAsync(1001);
-    expect((await run).stopReason).toBe('timed_out');
-    expect(requests).toHaveLength(3);
-    let settled = false;
-    void requests[2].then(() => { settled = true; });
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    release();
-    await requests[2];
-    expect(settled).toBe(true);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-  it.each(['success', 'failure'])('cleans timers after %s', async mode => {
-    vi.useFakeTimers();
-    const chat = vi.fn(async () => { if (mode === 'failure') throw new Error('request failed'); return { ...response }; });
-    const provider = { chat, chatStream: chat, getDefaultModel: () => 'test' } as unknown as LLMProvider;
-    await new AgentRunner(provider).run(spec()); expect(vi.getTimerCount()).toBe(0);
-  });
-  it('aborts the provider at deadline and removes its timer', async () => {
-    vi.useFakeTimers(); let signal: AbortSignal;
-    const chat = vi.fn((_m, _t, opts: LLMCallOptions) => { signal = opts.signal!; return new Promise(() => {}); });
-    const provider = { chat, chatStream: chat, getDefaultModel: () => 'test' } as unknown as LLMProvider;
-    const pending = new AgentRunner(provider).run(spec()); await vi.advanceTimersByTimeAsync(1001);
-    expect((await pending).stopReason).toBe('timed_out'); expect(signal!.aborted).toBe(true); expect(vi.getTimerCount()).toBe(0);
-  });
-  it.each([false, true])('cancels a non-cooperative provider (streaming=%s)', async streaming => {
-    vi.useFakeTimers(); const controller = new AbortController(); let signal: AbortSignal;
-    const provider = { getDefaultModel: () => 'test', chat: (_m, _t, o) => { signal = o!.signal!; return new Promise(() => {}); }, chatStream: (_m, _t, _c, o) => { signal = o!.signal!; return new Promise(() => {}); } } as LLMProvider;
-    const hook = new NoopHook(); hook.wantsStreaming = () => streaming;
-    const pending = new AgentRunner(provider).run({ ...spec(), signal: controller.signal, hook });
-    await vi.advanceTimersByTimeAsync(0); controller.abort();
-    expect((await pending).stopReason).toBe('cancelled'); expect(signal!.aborted).toBe(true); expect(vi.getTimerCount()).toBe(0);
-  });
-});
+import { AgentRunner } from '../runner.js';
+import type { LLMCallOptions } from '../types.js';
+import { deferred, makeProvider, makeReply, makeRunSpec, StreamingHook } from './test-helpers.js';
 
-it.each([false, true])('reports actual provider settlement after run cancellation (streaming=%s)', async streaming => {
-  vi.useFakeTimers();
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const chat = vi.fn(async () => { await gate; return { ...response }; });
-  const provider = { chat, chatStream: chat, getDefaultModel: () => 'test' } as unknown as LLMProvider;
-  const controller = new AbortController();
-  const hook = new NoopHook();
-  hook.wantsStreaming = () => streaming;
-  let settled = false;
-  const observed = vi.fn((request: Promise<unknown>) => { void request.then(() => { settled = true; }); });
-  const pending = new AgentRunner(provider).run({ ...spec(), hook, signal: controller.signal, onProviderRequest: observed });
-  await vi.advanceTimersByTimeAsync(0);
-  controller.abort();
-  expect((await pending).stopReason).toBe('cancelled');
-  expect(observed).toHaveBeenCalledTimes(1);
-  expect(settled).toBe(false);
-  release();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(settled).toBe(true);
-  expect(vi.getTimerCount()).toBe(0);
+const response = makeReply('done');
+const spec = () => makeRunSpec({ initialMessages: [], maxIterations: 1, maxToolResultChars: 100, llmTimeoutS: 1 });
+afterEach(() => { vi.useRealTimers(); });
+
+describe('runner request resources', () => {
+  it('observes finalization retry settlement, cleans timers on success/failure/timeout, and handles streaming/non-streaming cancellation', async () => {
+    vi.useFakeTimers();
+    const g1 = deferred(); let calls = 0, settled1 = false; const reqs: Promise<unknown>[] = [];
+    const r1 = new AgentRunner(makeProvider({ chat: async () => ++calls < 3 ? makeReply('') : (await g1.promise, response) })).run({ ...spec(), maxIterations: 4, onProviderRequest: p => { reqs.push(p); } });
+    await vi.advanceTimersByTimeAsync(1001);
+    expect([(await r1).stopReason, reqs.length]).toEqual(['timed_out', 3]);
+    void reqs[2].then(() => { settled1 = true; }); await Promise.resolve(); expect(settled1).toBe(false);
+    g1.resolve(); await reqs[2]; expect([settled1, vi.getTimerCount()]).toEqual([true, 0]);
+
+    for (const mode of ['success', 'failure'] as const) {
+      await new AgentRunner(makeProvider({ chat: vi.fn(async () => { if (mode === 'failure') throw new Error('request failed'); return response; }) })).run(spec());
+      expect(vi.getTimerCount()).toBe(0);
+    }
+
+    let sigTo: AbortSignal | undefined;
+    const pTo = new AgentRunner(makeProvider({ chat: vi.fn((_m, _t, o?: LLMCallOptions) => { sigTo = o?.signal; return new Promise<any>(() => {}); }) })).run(spec());
+    await vi.advanceTimersByTimeAsync(1001);
+    expect([(await pTo).stopReason, sigTo?.aborted, vi.getTimerCount()]).toEqual(['timed_out', true, 0]);
+
+    for (const streaming of [false, true]) {
+      const c1 = new AbortController(); let sigC: AbortSignal | undefined;
+      const hang = (_m: any, _t: any, o?: LLMCallOptions) => { sigC = o?.signal; return new Promise<any>(() => {}); };
+      const pC = new AgentRunner(makeProvider({ chat: hang, chatStream: (m, t, _cb, o) => hang(m, t, o) })).run({ ...spec(), signal: c1.signal, hook: new StreamingHook(streaming) });
+      await vi.advanceTimersByTimeAsync(0); c1.abort();
+      expect([(await pC).stopReason, sigC?.aborted, vi.getTimerCount()]).toEqual(['cancelled', true, 0]);
+
+      const g2 = deferred(), c2 = new AbortController(); let settled2 = false;
+      const obs = vi.fn((req: Promise<unknown>) => { void req.then(() => { settled2 = true; }); });
+      const pS = new AgentRunner(makeProvider({ chat: async () => { await g2.promise; return response; } })).run({ ...spec(), hook: new StreamingHook(streaming), signal: c2.signal, onProviderRequest: obs });
+      await vi.advanceTimersByTimeAsync(0); c2.abort();
+      expect([(await pS).stopReason, obs.mock.calls.length, settled2]).toEqual(['cancelled', 1, false]);
+      g2.resolve(); await vi.advanceTimersByTimeAsync(0);
+      expect([settled2, vi.getTimerCount()]).toEqual([true, 0]);
+    }
+  });
 });
