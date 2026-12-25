@@ -1,7 +1,4 @@
-/**
- * Tier 1 Database CRUD & On-Demand Probe Agent Tools
- */
-
+/** Tier 1 Database CRUD & On-Demand Probe Agent Tools */
 import { hasInstanceAccess, hasUnrestrictedInstanceAccess } from '../../../auth/require-instance-access.js';
 import { CredentialRotationRequiredError } from '../../../credential-rotation.js';
 import { instanceDatabaseService } from '../../../instance-database-service.js';
@@ -12,28 +9,17 @@ import { probeInstanceOnDemand } from '../../../on-demand-db.js';
 import { toolCatalog } from '../../catalog.js';
 import type { AnyAgentTool, ToolResult } from '../../types.js';
 import {
-  MONITOR_OVERRIDE_SCHEMA_PROPS,
-  STANDARD_ENVIRONMENTS,
-  createDeleteResourceTool,
-  guardCrudActor,
-  invalidArg,
-  isIntInRange,
-  isPositiveInt,
-  mapCredentialRefOutcome,
-  optionalNonEmptyString,
-  toolError,
-  validateMonitorOverrideArgs,
+  MONITOR_OVERRIDE_SCHEMA_PROPS, STANDARD_ENVIRONMENTS, createDeleteResourceTool, guardCrudActor,
+  invalidArg, isIntInRange, isPositiveInt, mapCredentialRefOutcome, optionalNonEmptyString, toolError, validateMonitorOverrideArgs,
 } from './crud-tool-helpers.js';
 
 const CREATABLE_DB_TYPES = new Set(['mysql', 'postgresql', 'oracle', 'dameng']);
 const SAFE_CREATE_DB_ERROR_CODES = new Set([
-  DATABASE_PASSWORD_TOO_LONG, 'MANAGED_MONITOR_TARGET_CONFLICT', 'MONITOR_HOST_DENIED',
-  'MONITOR_HOST_INVALID', 'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID',
-  'MONITOR_INSTANCE_TOO_LONG', 'DATABASE_TYPE_UNSUPPORTED', 'EMPTY_PASSWORD',
+  DATABASE_PASSWORD_TOO_LONG, 'MANAGED_MONITOR_TARGET_CONFLICT', 'MONITOR_HOST_DENIED', 'MONITOR_HOST_INVALID',
+  'MONITOR_PORT_INVALID', 'MONITOR_INTERVAL_INVALID', 'MONITOR_INSTANCE_TOO_LONG', 'DATABASE_TYPE_UNSUPPORTED', 'EMPTY_PASSWORD',
 ]);
-
-const isSafeErrorCode = (value: string | undefined): value is string =>
-  Boolean(value && (SAFE_CREATE_DB_ERROR_CODES.has(value) || /^(?:DB_TARGET_|DATABASE_TARGET_|MONITOR_|MANAGED_MONITOR_)[A-Z0-9_]+$/.test(value)));
+const isSafeErrorCode = (v: string | undefined): v is string =>
+  Boolean(v && (SAFE_CREATE_DB_ERROR_CODES.has(v) || /^(?:DB_TARGET_|DATABASE_TARGET_|MONITOR_|MANAGED_MONITOR_)[A-Z0-9_]+$/.test(v)));
 
 export const addDatabaseTool: AnyAgentTool = {
   name: 'slide_add_database',
@@ -56,258 +42,134 @@ export const addDatabaseTool: AnyAgentTool = {
     },
     required: ['name', 'db_type', 'host', 'port'],
   },
-  group: 'db_ops',
-  requiresApproval: true,
-  dangerLevel: 3,
-  requiredPermissions: ['instance:create'],
+  group: 'db_ops', requiresApproval: true, dangerLevel: 3, requiredPermissions: ['instance:create'],
   handler: async (args, context): Promise<ToolResult> => {
-    const guarded = guardCrudActor(args, context, {
-      allowCredentialRef: true,
-      serviceDeniedMessage: '服务主体禁止直接纳管数据库实例',
-      boundaryDeniedMessage: '受限委派会话禁止新建数据库实例',
-    });
+    const guarded = guardCrudActor(args, context, { allowCredentialRef: true, serviceDeniedMessage: '服务主体禁止直接纳管数据库实例', boundaryDeniedMessage: '受限委派会话禁止新建数据库实例' });
     if ('error' in guarded) return guarded.error;
     const { actor } = guarded;
-
-    const name = typeof args.name === 'string' ? args.name.trim() : '';
-    const dbType = typeof args.db_type === 'string' ? args.db_type.trim() : '';
-    const host = typeof args.host === 'string' ? args.host.trim() : '';
-    const port = args.port;
-    const environment = args.environment === undefined ? 'development' : args.environment;
-
+    const name = typeof args.name === 'string' ? args.name.trim() : '', dbType = typeof args.db_type === 'string' ? args.db_type.trim() : '';
+    const host = typeof args.host === 'string' ? args.host.trim() : '', port = args.port, environment = args.environment === undefined ? 'development' : args.environment;
     if (!name) return invalidArg('name 不能为空');
     if (!CREATABLE_DB_TYPES.has(dbType)) return invalidArg('db_type 必须为 mysql、postgresql、oracle 或 dameng');
     if (!host) return invalidArg('host 不能为空');
     if (!isIntInRange(port, 1, 65535)) return invalidArg('port 必须为 1-65535 的整数');
-    if (typeof environment !== 'string' || !STANDARD_ENVIRONMENTS.has(environment)) {
-      return invalidArg('environment 必须为 development、testing、staging 或 production');
-    }
-    for (const k of ['username', 'database_name', 'description'] as const) {
-      if (args[k] !== undefined && typeof args[k] !== 'string') return invalidArg(`${k} 必须为字符串`);
-    }
-    if (args.credential_ref !== undefined && (typeof args.credential_ref !== 'string' || !args.credential_ref.trim())) {
-      return invalidArg('credential_ref 不能为空');
-    }
-    if (args.max_connections !== undefined && !isIntInRange(args.max_connections, 1, 10000)) {
-      return invalidArg('max_connections 必须为 1-10000 的整数');
-    }
-    if (args.connection_timeout_ms !== undefined && !isIntInRange(args.connection_timeout_ms, 1000, 300000)) {
-      return invalidArg('connection_timeout_ms 必须为 1000-300000 的整数');
-    }
+    if (typeof environment !== 'string' || !STANDARD_ENVIRONMENTS.has(environment)) return invalidArg('environment 必须为 development、testing、staging 或 production');
+    for (const k of ['username', 'database_name', 'description'] as const) if (args[k] !== undefined && typeof args[k] !== 'string') return invalidArg(`${k} 必须为字符串`);
+    if (args.credential_ref !== undefined && (typeof args.credential_ref !== 'string' || !args.credential_ref.trim())) return invalidArg('credential_ref 不能为空');
+    if (args.max_connections !== undefined && !isIntInRange(args.max_connections, 1, 10000)) return invalidArg('max_connections 必须为 1-10000 的整数');
+    if (args.connection_timeout_ms !== undefined && !isIntInRange(args.connection_timeout_ms, 1000, 300000)) return invalidArg('connection_timeout_ms 必须为 1000-300000 的整数');
     const overrideErr = validateMonitorOverrideArgs(args);
     if (overrideErr) return invalidArg(overrideErr);
-
-    const credentialRefValue = optionalNonEmptyString(args.credential_ref);
-    const username = typeof args.username === 'string' ? args.username.trim() : '';
+    const credentialRefValue = optionalNonEmptyString(args.credential_ref), username = typeof args.username === 'string' ? args.username.trim() : '';
     if (credentialRefValue && !username) return invalidArg('通过 credential_ref 写入密码时必须提供非空 username');
 
     const body: Record<string, unknown> = {
       name, db_type: dbType, host, port, environment, username,
       ...(typeof args.database_name === 'string' ? { database_name: args.database_name.trim() } : {}),
-      ...(args.description !== undefined ? { description: args.description } : {}),
-      ...(args.max_connections !== undefined ? { max_connections: args.max_connections } : {}),
-      ...(args.connection_timeout_ms !== undefined ? { connection_timeout_ms: args.connection_timeout_ms } : {}),
-      ...(args.hertzbeat_collection_interval !== undefined ? { hertzbeat_collection_interval: args.hertzbeat_collection_interval } : {}),
-      ...(args.hertzbeat_monitor_host !== undefined ? { hertzbeat_monitor_host: args.hertzbeat_monitor_host } : {}),
-      ...(args.hertzbeat_monitor_port !== undefined ? { hertzbeat_monitor_port: args.hertzbeat_monitor_port } : {}),
+      ...Object.fromEntries((['description', 'max_connections', 'connection_timeout_ms', 'hertzbeat_collection_interval', 'hertzbeat_monitor_host', 'hertzbeat_monitor_port'] as const)
+        .filter((k) => args[k] !== undefined).map((k) => [k, args[k]])),
     };
-
     try {
       const mutation = await inventoryMutations.createDatabaseInstance({
-        body,
+        body, autoGrantAdminUserId: hasUnrestrictedInstanceAccess(actor) ? undefined : actor.userId, createdBy: actor.userId,
         credentialRef: credentialRefValue ? { ref: credentialRefValue, ownerId: actor.userId, toolName: addDatabaseTool.name } : undefined,
-        autoGrantAdminUserId: hasUnrestrictedInstanceAccess(actor) ? undefined : actor.userId,
-        createdBy: actor.userId,
       });
-
       if (!mutation.success || !mutation.instanceId) {
         const credErr = mapCredentialRefOutcome(mutation.credentialOutcome, {
-          unknownCode: 'CREATE_OUTCOME_UNKNOWN',
-          unknownError: '创建提交结果未知，必须先对账，不要重放写请求',
+          unknownCode: 'CREATE_OUTCOME_UNKNOWN', unknownError: '创建提交结果未知，必须先对账，不要重放写请求',
           invalidNextAction: '不要复用该引用；先核对目标实例列表后重新签发 credential_ref',
           unknownNextAction: '先调用 list_database_instances 核对是否已创建成功；未确认前不要重试或申请新引用',
         });
         if (credErr) return credErr;
-
-        const existingId = mutation.existingInstanceId;
-        const canSeeExisting = existingId !== undefined && hasInstanceAccess(actor, existingId, 'read-only');
-        const rolledBack = mutation.credentialOutcome === 'rolled_back';
+        const existingId = mutation.existingInstanceId, rolledBack = mutation.credentialOutcome === 'rolled_back';
         if (existingId !== undefined) {
+          const canSee = hasInstanceAccess(actor, existingId, 'read-only');
           return {
-            success: false,
-            status: 'warning',
-            error: canSeeExisting ? `该数据库地址已被已有实例 (ID: ${existingId}) 纳管` : '该数据库地址或名称已被占用，无法重复纳管',
-            errorCode: 'DATABASE_INSTANCE_EXISTS',
-            data: { ...(canSeeExisting ? { instanceId: existingId } : {}), credentialStatus: 'existing' },
-            ...(canSeeExisting ? { artifacts: { instanceId: existingId } } : {}),
-            details: { ...(canSeeExisting ? { instanceId: existingId } : {}), retryable: false, ...(rolledBack ? { credentialConsumed: false } : {}) },
-            next_actions: [canSeeExisting ? `复用已有实例 ID ${existingId}，不要重复纳管` : '核对目标地址、端口、库名与实例名称，避免重复纳管'],
+            success: false, status: 'warning', errorCode: 'DATABASE_INSTANCE_EXISTS',
+            error: canSee ? `该数据库地址已被已有实例 (ID: ${existingId}) 纳管` : '该数据库地址或名称已被占用，无法重复纳管',
+            data: { ...(canSee ? { instanceId: existingId } : {}), credentialStatus: 'existing' }, ...(canSee ? { artifacts: { instanceId: existingId } } : {}),
+            details: { ...(canSee ? { instanceId: existingId } : {}), retryable: false, ...(rolledBack ? { credentialConsumed: false } : {}) },
+            next_actions: [canSee ? `复用已有实例 ID ${existingId}，不要重复纳管` : '核对目标地址、端口、库名与实例名称，避免重复纳管'],
           };
         }
-
         const safeCode = isSafeErrorCode(mutation.error) ? mutation.error : undefined;
         const isConflict = Boolean(mutation.error?.includes('已存在') || mutation.error?.includes('已被') || mutation.error?.includes('正在删除'));
-        const errorCode = safeCode ?? (isConflict ? 'DATABASE_INSTANCE_CONFLICT' : 'CREATE_DATABASE_FAILED');
-        const safeMessage = safeCode === DATABASE_PASSWORD_TOO_LONG
-          ? '数据库密码超过 90 字节上限，事务已回滚，凭据引用未消费'
-          : safeCode === 'MANAGED_MONITOR_TARGET_CONFLICT'
-            ? '目标 MySQL 端点已由纳管监控占用，无法重复创建'
-            : safeCode
-              ? `新增数据库实例失败：${safeCode}`
-              : isConflict
-                ? '数据库实例名称或目标地址存在冲突，无法创建'
-                : rolledBack
-                  ? '新增数据库实例未提交，事务已回滚，凭据引用未消费'
-                  : '新增数据库实例失败';
-        const isTargetPolicyDenied = Boolean(safeCode && /^(?:DB_TARGET_|DATABASE_TARGET_|MONITOR_HOST_DENIED)/.test(safeCode));
-        return toolError(safeMessage, errorCode, {
-          details: {
-            retryable: rolledBack && !isConflict && safeCode !== DATABASE_PASSWORD_TOO_LONG && !isTargetPolicyDenied,
-            ...(rolledBack ? { credentialConsumed: false } : {}),
-          },
-          next_actions: rolledBack
-            ? ['修复失败原因后可使用原 credential_ref 重试（若密码超长需重新签发更短密码的引用）']
-            : ['检查实例参数、网络目标策略和数据库存储状态后重试'],
+        const safeMessage = safeCode === DATABASE_PASSWORD_TOO_LONG ? '数据库密码超过 90 字节上限，事务已回滚，凭据引用未消费'
+          : safeCode === 'MANAGED_MONITOR_TARGET_CONFLICT' ? '目标 MySQL 端点已由纳管监控占用，无法重复创建'
+            : safeCode ? `新增数据库实例失败：${safeCode}`
+              : isConflict ? '数据库实例名称或目标地址存在冲突，无法创建'
+                : rolledBack ? '新增数据库实例未提交，事务已回滚，凭据引用未消费' : '新增数据库实例失败';
+        return toolError(safeMessage, safeCode ?? (isConflict ? 'DATABASE_INSTANCE_CONFLICT' : 'CREATE_DATABASE_FAILED'), {
+          details: { retryable: rolledBack && !isConflict && safeCode !== DATABASE_PASSWORD_TOO_LONG && !Boolean(safeCode && /^(?:DB_TARGET_|DATABASE_TARGET_|MONITOR_HOST_DENIED)/.test(safeCode)), ...(rolledBack ? { credentialConsumed: false } : {}) },
+          next_actions: [rolledBack ? '修复失败原因后可使用原 credential_ref 重试（若密码超长需重新签发更短密码的引用）' : '检查实例参数、网络目标策略和数据库存储状态后重试'],
         });
       }
-
-      const credentialStatus = credentialRefValue ? 'configured' : 'pending_credentials';
-      const hertzbeat = mutation.hertzbeat ?? { synced: false, syncStatus: 'none' as const };
-      const nextActions: string[] = [];
-      if (credentialStatus === 'pending_credentials') {
-        nextActions.push('如需启用监控采集或直连诊断，请通过 slide_update_db_config（携带 credential_ref）或在数据库管理页面补充密码');
-      } else if (hertzbeat.warning) {
-        nextActions.push(`本地实例已创建，但监控同步提示 ${hertzbeat.warning}；可在核对配置后触发监控同步`);
-      }
-
+      const credentialStatus = credentialRefValue ? 'configured' : 'pending_credentials', hertzbeat = mutation.hertzbeat ?? { synced: false, syncStatus: 'none' as const };
       return {
-        success: true,
-        status: 'success',
-        data: { instanceId: mutation.instanceId, name, db_type: dbType, host, port, environment, credentialStatus, hertzbeat },
-        artifacts: { instanceId: mutation.instanceId },
+        success: true, status: 'success', data: { instanceId: mutation.instanceId, name, db_type: dbType, host, port, environment, credentialStatus, hertzbeat },
+        artifacts: { instanceId: mutation.instanceId }, details: { instanceId: mutation.instanceId, credentialStatus, hertzbeat },
         summary: credentialStatus === 'configured'
           ? `✅ 已纳管 ${dbType} 数据库实例 "${name}" (ID: ${mutation.instanceId})，HertzBeat 同步状态：${hertzbeat.syncStatus}`
           : `✅ 已登记 ${dbType} 数据库实例 "${name}" (ID: ${mutation.instanceId})，等待配置凭据`,
-        details: { instanceId: mutation.instanceId, credentialStatus, hertzbeat },
-        next_actions: nextActions,
+        next_actions: credentialStatus === 'pending_credentials' ? ['如需启用监控采集或直连诊断，请通过 slide_update_db_config（携带 credential_ref）或在数据库管理页面补充密码']
+          : hertzbeat.warning ? [`本地实例已创建，但监控同步提示 ${hertzbeat.warning}；可在核对配置后触发监控同步`] : [],
       };
-    } catch {
-      return toolError('新增数据库实例失败', 'CREATE_DATABASE_FAILED', {
-        details: { retryable: false },
-        next_actions: ['请先调用 list_database_instances 核对实例状态，确认无重复后再操作'],
-      });
-    }
+    } catch { return toolError('新增数据库实例失败', 'CREATE_DATABASE_FAILED', { details: { retryable: false }, next_actions: ['请先调用 list_database_instances 核对实例状态，确认无重复后再操作'] }); }
   },
 };
 
 export const deleteDatabaseTool: AnyAgentTool = createDeleteResourceTool({
   name: 'slide_delete_database',
   description: '不可逆删除已纳管的数据库实例（强制人工单次审批且需该实例 admin 级别权限），复用受控删除与 HertzBeat 远端清理流程',
-  permission: 'instance:delete',
-  idArg: 'instance_id',
-  idArgDescription: '待删除的数据库实例 ID（必须精确指定）',
-  idResultKey: 'instanceId',
-  resourceLabel: '数据库实例',
-  boundaryKey: 'instanceIds',
-  checkContextInstanceId: true,
-  defaultErrorCode: 'INSTANCE_REMOVAL_FAILED',
-  catchError: '删除数据库实例结果未知或平台暂不可用，请先核对实例状态',
-  catchNextAction: '调用 list_database_instances 核对实例状态，确认结果前不要盲目重放',
-  deleteResource: (id, opts) => managedInventoryService.deleteInstance(id, opts, (targetId) => instanceDatabaseService.deleteInstance(targetId)),
-  formatSuccessExtra: (outcome) => ({
-    data: { lifecycleState: outcome.state ?? 'deleted' },
-    details: { lifecycleState: outcome.state ?? 'deleted' },
+  permission: 'instance:delete', idArg: 'instance_id', idArgDescription: '待删除的数据库实例 ID（必须精确指定）', idResultKey: 'instanceId',
+  resourceLabel: '数据库实例', boundaryKey: 'instanceIds', checkContextInstanceId: true, defaultErrorCode: 'INSTANCE_REMOVAL_FAILED',
+  catchError: '删除数据库实例结果未知或平台暂不可用，请先核对实例状态', catchNextAction: '调用 list_database_instances 核对实例状态，确认结果前不要盲目重放',
+  deleteResource: (id, opts) => managedInventoryService.deleteInstance(id, opts, (tId) => instanceDatabaseService.deleteInstance(tId)),
+  formatSuccessExtra: (o) => ({ data: { lifecycleState: o.state ?? 'deleted' }, details: { lifecycleState: o.state ?? 'deleted' } }),
+  mapFailure: (instanceId, outcome) => toolError(`删除数据库实例失败：${outcome.error ?? 'INSTANCE_REMOVAL_FAILED'}`, outcome.error ?? 'INSTANCE_REMOVAL_FAILED', {
+    data: { instanceId, lifecycleState: outcome.state ?? 'available', reasons: outcome.reasons ?? [], ...(outcome.forceLocalAllowed ? { forceLocalAllowed: true } : {}) },
+    details: { instanceId, statusCode: outcome.statusCode, lifecycleState: outcome.state, reasons: outcome.reasons, forceLocalAllowed: Boolean(outcome.forceLocalAllowed) },
+    next_actions: [outcome.forceLocalAllowed
+      ? 'HertzBeat 远端监控删除失败；若确认远端不可达且可接受后续手工清理远端任务，可由人工重新审批后以 force_local=true 强制仅删本地记录'
+      : outcome.error === 'HERTZBEAT_ALERT_RULE_BOUND' ? '该监控任务仍绑定了告警规则，请先解绑对应告警规则后再删除' : '核对实例当前状态与依赖关系后再决定后续操作'],
   }),
-  mapFailure: (instanceId, outcome) => {
-    const nextActions = outcome.forceLocalAllowed
-      ? ['HertzBeat 远端监控删除失败；若确认远端不可达且可接受后续手工清理远端任务，可由人工重新审批后以 force_local=true 强制仅删本地记录']
-      : outcome.error === 'HERTZBEAT_ALERT_RULE_BOUND'
-        ? ['该监控任务仍绑定了告警规则，请先解绑对应告警规则后再删除']
-        : ['核对实例当前状态与依赖关系后再决定后续操作'];
-    return toolError(`删除数据库实例失败：${outcome.error ?? 'INSTANCE_REMOVAL_FAILED'}`, outcome.error ?? 'INSTANCE_REMOVAL_FAILED', {
-      data: {
-        instanceId,
-        lifecycleState: outcome.state ?? 'available',
-        reasons: outcome.reasons ?? [],
-        ...(outcome.forceLocalAllowed ? { forceLocalAllowed: true } : {}),
-      },
-      details: {
-        instanceId, statusCode: outcome.statusCode, lifecycleState: outcome.state,
-        reasons: outcome.reasons, forceLocalAllowed: Boolean(outcome.forceLocalAllowed),
-      },
-      next_actions: nextActions,
-    });
-  },
 });
 
 export const probeDatabaseTool: AnyAgentTool = {
   name: 'slide_probe_database',
   description: '对已纳管数据库实例按需发起一次短连接连通性与版本探测（仅接受已纳管 instance_id，执行完毕立即释放连接，不接受任意地址或明文凭据）',
-  parameters: {
-    type: 'object',
-    properties: { instance_id: { type: 'number', description: '已纳管的数据库实例 ID' } },
-    required: ['instance_id'],
-  },
-  group: 'db_ops',
-  requiresApproval: false,
-  dangerLevel: 2,
-  requiredPermissions: ['instance:manage'],
+  parameters: { type: 'object', properties: { instance_id: { type: 'number', description: '已纳管的数据库实例 ID' } }, required: ['instance_id'] },
+  group: 'db_ops', requiresApproval: false, dangerLevel: 2, requiredPermissions: ['instance:manage'],
   handler: async (args, context): Promise<ToolResult> => {
-    const guarded = guardCrudActor(args, context, {
-      allowCredentialRef: false,
-      serviceDeniedMessage: '服务主体禁止直接发起数据库探活',
-    });
+    const guarded = guardCrudActor(args, context, { allowCredentialRef: false, serviceDeniedMessage: '服务主体禁止直接发起数据库探活' });
     if ('error' in guarded) return guarded.error;
     if (!isPositiveInt(args.instance_id)) return invalidArg('instance_id 必须为正整数');
-
     const instanceId = args.instance_id;
     if (context?.instanceId !== undefined && context.instanceId !== instanceId) return toolError('实例上下文不一致', 'RESOURCE_MISMATCH');
-    if (guarded.actor.resourceBoundary && !guarded.actor.resourceBoundary.instanceIds.includes(instanceId)) {
-      return toolError('目标实例超出当前会话资源边界', 'RESOURCE_FORBIDDEN');
-    }
-
+    if (guarded.actor.resourceBoundary && !guarded.actor.resourceBoundary.instanceIds.includes(instanceId)) return toolError('目标实例超出当前会话资源边界', 'RESOURCE_FORBIDDEN');
     try {
       const instance = await instanceDatabaseService.getInstanceById(instanceId);
-      if (!instance) {
-        return toolError(`未找到数据库实例 ID ${instanceId}`, 'INSTANCE_NOT_FOUND', { next_actions: ['调用 list_database_instances 确认实例 ID'] });
-      }
-      if (instance.lifecycle_state && instance.lifecycle_state !== 'available') {
-        return toolError('实例正在删除或已删除，无法探活', 'INSTANCE_REMOVED');
-      }
-      const probe = await probeInstanceOnDemand(instanceId);
-      const dbType = probe.dbType ?? instance.db_type;
+      if (!instance) return toolError(`未找到数据库实例 ID ${instanceId}`, 'INSTANCE_NOT_FOUND', { next_actions: ['调用 list_database_instances 确认实例 ID'] });
+      if (instance.lifecycle_state && instance.lifecycle_state !== 'available') return toolError('实例正在删除或已删除，无法探活', 'INSTANCE_REMOVED');
+      const probe = await probeInstanceOnDemand(instanceId), dbType = probe.dbType ?? instance.db_type;
       if (!probe.connected) {
         return toolError(`数据库实例 "${instance.name}" (ID: ${instanceId}) 按需探测连接失败`, 'DATABASE_PROBE_FAILED', {
-          data: { instanceId, name: instance.name, dbType, connected: false, version: null },
-          next_actions: ['检查数据库服务状态、网络可达性以及实例凭据配置'],
+          data: { instanceId, name: instance.name, dbType, connected: false, version: null }, next_actions: ['检查数据库服务状态、网络可达性以及实例凭据配置'],
         });
       }
       return {
-        success: true,
-        status: 'success',
-        data: { instanceId, name: instance.name, dbType, connected: true, version: probe.version },
+        success: true, status: 'success', data: { instanceId, name: instance.name, dbType, connected: true, version: probe.version },
         summary: `✅ 数据库实例 "${instance.name}" (ID: ${instanceId}) 连通正常${probe.version ? `，版本：${probe.version}` : ''}`,
-        details: { instanceId, dbType, version: probe.version },
-        next_actions: [],
+        details: { instanceId, dbType, version: probe.version }, next_actions: [],
       };
     } catch (error) {
-      const code = error instanceof Error ? error.message : '';
-      const errorTag = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
-      if (code === 'INSTANCE_PASSWORD_MISSING') {
-        return toolError('该数据库实例尚未配置密码，无法探活', 'INSTANCE_PASSWORD_MISSING', {
-          next_actions: ['先通过 slide_update_db_config（携带 credential_ref）或数据库页面补充密码后再探活'],
-        });
-      }
+      const code = error instanceof Error ? error.message : '', tag = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+      if (code === 'INSTANCE_PASSWORD_MISSING') return toolError('该数据库实例尚未配置密码，无法探活', 'INSTANCE_PASSWORD_MISSING', { next_actions: ['先通过 slide_update_db_config（携带 credential_ref）或数据库页面补充密码后再探活'] });
       if (code === 'INSTANCE_REMOVED') return toolError('实例正在删除或已删除，无法探活', 'INSTANCE_REMOVED');
-      if (error instanceof CredentialRotationRequiredError || errorTag === 'CREDENTIAL_ROTATION_REQUIRED' || code.startsWith('CREDENTIAL_ROTATION_REQUIRED')) {
-        return toolError('该实例保存的凭据需要重新轮换后才可使用', 'CREDENTIAL_ROTATION_REQUIRED', {
-          next_actions: ['使用 slide_update_db_config（携带新 credential_ref）重新写入密码'],
-        });
+      if (error instanceof CredentialRotationRequiredError || tag === 'CREDENTIAL_ROTATION_REQUIRED' || code.startsWith('CREDENTIAL_ROTATION_REQUIRED')) {
+        return toolError('该实例保存的凭据需要重新轮换后才可使用', 'CREDENTIAL_ROTATION_REQUIRED', { next_actions: ['使用 slide_update_db_config（携带新 credential_ref）重新写入密码'] });
       }
-      return toolError('数据库按需探测失败（连接不可达、认证失败或目标策略拦截）', 'DATABASE_PROBE_FAILED', {
-        details: { instanceId },
-        next_actions: ['检查目标数据库连通性、账号权限及配置后重试'],
-      });
+      return toolError('数据库按需探测失败（连接不可达、认证失败或目标策略拦截）', 'DATABASE_PROBE_FAILED', { details: { instanceId }, next_actions: ['检查目标数据库连通性、账号权限及配置后重试'] });
     }
   },
 };
