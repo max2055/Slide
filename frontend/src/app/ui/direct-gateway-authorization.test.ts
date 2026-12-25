@@ -7,7 +7,7 @@ import { handleSendChat } from './app-chat.ts';
 import { loadChatHistory, sendChatMessage } from './controllers/chat.ts';
 import { MockWebSocket, makeChatHost } from '../../testing/test-harness.ts';
 
-function host() {
+function host(): any {
   return makeChatHost({
     sessionKey: 'one',
     chatMessages: [{ role: 'assistant', content: 'private history' }],
@@ -23,7 +23,7 @@ function host() {
   });
 }
 
-function appHost(overrides: Record<string, unknown> = {}) {
+function appHost(overrides: Record<string, unknown> = {}): any {
   return makeChatHost({
     connected: false, sessionKey: 'one', chatDraftRevision: 1, chatAccessDenied: false,
     updateComplete: Promise.resolve(true), querySelector: () => null,

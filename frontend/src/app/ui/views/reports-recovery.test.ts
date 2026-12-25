@@ -80,7 +80,7 @@ it.each([
   expect(refresh).toHaveBeenCalledOnce();
   vi.mocked(authFetch).mockResolvedValueOnce(jsonResponse(receipt));
   await el._generateReport(type);
-  expect([vi.mocked(authFetch).mock.calls.length, showToast.mock.lastCall]).toEqual([2, ['报表已生成。', 'success']]);
+  expect([vi.mocked(authFetch).mock.calls.length, vi.mocked(showToast).mock.lastCall]).toEqual([2, ['报表已生成。', 'success']]);
 });
 
 it('shows detached preview retry banner on page 2+ and settles mid-request page switches for 503 and 200', async () => {

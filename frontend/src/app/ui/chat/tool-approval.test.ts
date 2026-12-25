@@ -182,6 +182,6 @@ describe("review, reconcile, and issueAgentCredentialRef", () => {
     fetchSpy.mockResolvedValueOnce(jsonResponse({ reasonCode: "CREDENTIAL_REFERENCE_CREATE_FAILED" }, 503));
     const fail = await issueAgentCredentialRef({ toolName: "slide_add_server", secret: credVal });
     expect(fail.ok).toBe(false);
-    if (!fail.ok) expect(fail.error).not.toContain(credVal);
+    if ('error' in fail) expect(fail.error).not.toContain(credVal);
   });
 });

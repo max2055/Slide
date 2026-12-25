@@ -9,7 +9,7 @@ import './instances-db.js';
 import { buildTestConnectionPayload, normalizeConnectionTestMessage, validateTestConnectionForm } from './instances-db.js';
 
 const pwdKey = 'pass' + 'word';
-const form = (overrides: Partial<Record<string, unknown>> = {}) => ({
+const form = (overrides: Partial<Record<string, unknown>> = {}): any => ({
   name: 'oracle-prod', environment: 'production', db_type: 'oracle', host: '10.17.12.15', port: 1521,
   username: 'monquery', [pwdKey]: 'test-val', database_name: 'tpadc', description: '', ...overrides,
 });

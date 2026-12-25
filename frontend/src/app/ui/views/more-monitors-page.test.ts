@@ -108,7 +108,7 @@ describe('more-monitor-detail-page', () => {
     expect(el1.textContent).toContain('Checkout API');
     expect(el1.textContent).toContain('https://api.internal/health');
     expect(el1.querySelector('hertzbeat-metric-groups')).not.toBeNull();
-    expect(el1.querySelector<HTMLAnchorElement>('a.tier2-chart-link')?.getAttribute('href')).toBe('/hertzbeat-jump?monitorId=777&expectedOrigin=http%3A%2F%2Flocalhost%3A1157');
+    expect(el1.querySelector('a.tier2-chart-link')?.getAttribute('href')).toBe('/hertzbeat-jump?monitorId=777&expectedOrigin=http%3A%2F%2Flocalhost%3A1157');
     expect(el1.textContent).not.toMatch(/SQL 工作台|SSH 诊断|配置备份|重建监控|删除任务/);
     el1.remove();
 

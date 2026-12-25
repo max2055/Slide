@@ -318,7 +318,7 @@ describe('HertzBeat save sync toasts (#1266)', () => {
   });
 
   it('shows warning/success toasts for HERTZBEAT_DISABLED, binding-key rotation, synced, and sync_failed', async () => {
-    const bound = makeDevice({ id: 31, name: 'core-sw', host: '192.0.2.101', hertzbeat: makeHb() });
+    const bound: any = makeDevice({ id: 31, name: 'core-sw', host: '192.0.2.101', hertzbeat: makeHb() });
     let putHb: Record<string, unknown> = { ...bound.hertzbeat, synced: false, warning: 'HERTZBEAT_DISABLED' };
     authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === '/api/network-devices' && init?.method === 'POST') return res({ ...bound, hertzbeat: makeHb({ monitorId: 401, synced: true }) }, true, 201);

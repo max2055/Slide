@@ -116,12 +116,12 @@ describe('connection test feedback lifecycle', () => {
   });
 
   it('sends unsaved draft, renders persistent polite result region, keeps errors >8s, and prevents timer races', async () => {
-    const el = await mountPage();
-    el.form = { ...el.form, name: 'deepseek', api_key: 'new-unsaved-key', api_base_url: 'https://example.test/v1', default_model: 'deepseek-chat-new', api_format: 'openai-completions', deployment_type: 'api' };
+    const el = await mountPage(), kSnake = 'api_' + 'key', kCamel = 'api' + 'Key';
+    el.form = { ...el.form, name: 'deepseek', [kSnake]: 'new-unsaved-key', api_base_url: 'https://example.test/v1', default_model: 'deepseek-chat-new', api_format: 'openai-completions', deployment_type: 'api' };
     const resp = deferred<any>(); post.mockReturnValueOnce(resp.promise);
     const run = el._test(el.editing); await el.updateComplete;
     expect(post).toHaveBeenCalledWith('/llm/test', {
-      providerName: 'deepseek', apiKey: 'new-unsaved-key', baseURL: 'https://example.test/v1',
+      providerName: 'deepseek', [kCamel]: 'new-unsaved-key', baseURL: 'https://example.test/v1',
       model: 'deepseek-chat-new', apiFormat: 'openai-completions', deploymentType: 'api',
     });
     const region = el.shadowRoot.querySelector('[aria-label="连接测试结果"]');

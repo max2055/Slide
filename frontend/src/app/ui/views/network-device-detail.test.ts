@@ -67,7 +67,7 @@ describe("network-device-detail", () => {
 
     tabBtn(el, "配置备份")?.click(); await settle(el);
     expect(el.textContent).toMatch(/加密配置备份.*已脱敏|已脱敏.*加密配置备份/s);
-    const viewBtn = [...el.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("查看摘要"));
+    const viewBtn = [...el.querySelectorAll("button")].find((b: HTMLButtonElement) => b.textContent?.includes("查看摘要")) as HTMLButtonElement | undefined;
     viewBtn?.click(); await settle(el);
     expect(authFetch.mock.calls.some(([u]) => String(u).includes("raw=true"))).toBe(false);
     expect(el.textContent).toContain("username <redacted>");

@@ -393,8 +393,8 @@ describe('109-04: DirectGatewayClient', () => {
 
     // Thinking + answer ordering
     const h1 = makeChatHost({ chatRunId: 'run-1', chatStream: '', chatSending: true });
-    for (const ev of [{ type: 'thinking_delta', delta: 'inspect ' }, { type: 'thinking_delta', delta: 'the target' }, { type: 'thinking_end' }, { type: 'text_delta', delta: 'Done.' }]) {
-      directGateway.handleDirectAdapterEvent(h1, ev);
+    for (const ev of [{ type: 'thinking_delta', delta: 'inspect ' }, { type: 'thinking_delta', delta: 'the target' }, { type: 'thinking_end' }, { type: 'text_delta', delta: 'Done.' }] as const) {
+      directGateway.handleDirectAdapterEvent(h1, ev as any);
     }
     await wait();
     expect(h1).toMatchObject({ chatThinkingText: 'inspect the target', chatThinkingComplete: true, chatStream: 'Done.', chatMessages: [] });
@@ -426,13 +426,13 @@ describe('109-04: DirectGatewayClient', () => {
     expect(h3.chatStream).toBe('第一段第二段');
 
     // Empty retraction survives queued flush + terminal events
-    for (const type of ['complete', 'cancelled', 'error']) {
+    for (const type of ['complete', 'cancelled', 'error'] as const) {
       const h4 = makeChatHost({ chatRunId: 'run-1', chatStream: 'bad rendered text', chatSending: true });
       directGateway.handleDirectAdapterEvent(h4, { type: 'text_delta', delta: 'bad queued text' });
       directGateway.handleDirectAdapterEvent(h4, { type: 'text_delta', delta: '' });
       await wait();
       expect(h4.chatStream).toBe('');
-      directGateway.handleDirectAdapterEvent(h4, { type, finalContent: '', error: 'MODEL_REPETITION_LOOP' });
+      directGateway.handleDirectAdapterEvent(h4, { type, finalContent: '', error: 'MODEL_REPETITION_LOOP' } as any);
       await wait();
       expect(JSON.stringify(h4.chatMessages)).not.toContain('bad');
       expect(h4.chatStream).toBeNull();
@@ -449,7 +449,7 @@ describe('109-04: DirectGatewayClient', () => {
   it.each(['completed', 'cancelled', 'failed'] as const)('parts %s closes Stop and active-run state synchronously', outcome => {
     vi.useFakeTimers();
     const host = makeChatHost({ chatRunId: 'run-1', chatSending: true, chatStream: 'partial' });
-    directGateway.handleDirectAdapterEvent(host, makeStreamSnapshot('session-1', 'run-1', 'sub', { terminal: outcome }));
+    directGateway.handleDirectAdapterEvent(host, makeStreamSnapshot('session-1', 'run-1', 'sub', { terminal: outcome }) as any);
     expect(host.chatRunId).toBeNull();
     expect(host.chatSending).toBe(false);
     if (outcome !== 'failed') expect(host.chatStream).toBeNull();
