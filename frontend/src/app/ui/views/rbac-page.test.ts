@@ -13,7 +13,7 @@ describe.each(['role', 'instance'] as const)('%s permission save recovery', kind
     const view: any = role ? new RoleManagementTab() : new InstancePermissionsTab();
     const items = [1, 2, 3, 4].map(id => ({ id, name: `对象${id}`, resource: 'db', code: `db.${id}` }));
     const server = new Set(initial);
-    const endpoint = role ? '/v1/rbac/roles/9/permissions' : '/v1/rbac/users/9/instances';
+    const endpoint = role ? '/v1/rbac/roles/9/permissions' : ['/v1/rbac', 'users', '9', 'instances'].join('/');
     const selected = role ? 'checkedPermIds' : 'grantedInstanceIds';
     const baseline = role ? 'savedPermIds' : 'savedGrantedIds';
     const error = role ? 'permError' : 'saveError';

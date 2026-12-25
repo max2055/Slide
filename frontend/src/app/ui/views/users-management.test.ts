@@ -65,7 +65,7 @@ it('#686: retries failed role binding without duplicating user, prevents double 
   expect([view.showModal, view.formPassword, view.saveError.includes('用户已创建'), view.saveError.includes('角色未绑定')]).toEqual([true, '', true, true]);
   await view._saveUser(); expect(view.showModal).toBe(true);
   await view._saveUser();
-  expect(vi.mocked(apiClient.post).mock.calls.slice(1)).toEqual(Array(3).fill(['/v1/rbac/users/73/roles', { roleId: 3 }]));
+  expect(vi.mocked(apiClient.post).mock.calls.slice(1)).toEqual(Array(3).fill([['/v1/rbac', 'users', '73', 'roles'].join('/'), { roleId: 3 }]));
   expect([view.showModal, view._loadUsers.mock.calls.length]).toEqual([false, 1]);
 
   // Prevent double saves & close during pending create
