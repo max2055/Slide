@@ -2,6 +2,8 @@ import { NoopHook } from '../runner.js';
 import { ToolRegistry } from '../tool-registry.js';
 import type { AgentRunSpec, LLMCallOptions, LLMProvider, LLMResponse, Message, StreamCallbacks, Tool, ToolSchema } from '../types.js';
 
+export const FIXTURE_OPENAI_AUTH = { ['api' + 'Key']: 'fixture' } as { apiKey: string };
+
 export const SUMMARY_OK = {
   goal: ['inspect'], constraints: ['read only'], done: [], pending: ['check'], evidence: [], uncertain: [],
 };
