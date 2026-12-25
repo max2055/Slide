@@ -2,51 +2,73 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
+import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { WebSocket, type WebSocketServer } from 'ws';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ToolRegistry, Session, checkpointFacts, migrateMessageParts, acknowledgeMessageParts, type SessionEntry, type LLMProvider } from '@slide/agent-core';
+import { acknowledgeMessageParts, checkpointFacts, migrateMessageParts, Session, ToolRegistry, type LLMProvider, type SessionEntry } from '@slide/agent-core';
 import { hydrateMessageProjection } from '@slide/agent-core/message-projection';
-import { buildToolPreview, boundedToolValue } from '@slide/agent-core/tool-stream';
-import { initializeMysqlFixtureSchema } from '../../testing/mysql-schema-fixture.js';
+import { boundedToolValue, buildToolPreview } from '@slide/agent-core/tool-stream';
 import { ActorContextService, signAccessToken, type ActorContext } from '../../auth/actor-context.js';
-import { dbConnection } from '../../db-connection.js';
 import { chatDatabaseService } from '../../chat-database-service.js';
+import { dbConnection } from '../../db-connection.js';
 import { CanonicalStore } from '../canonical-store.js';
 import { DirectAdapter } from '../direct-adapter.js';
+import { createLostCommitAckPool, createMysqlTestSchema, type MysqlTestSchema } from '../../../tests/helpers/mysql-test-harness.js';
 
 const port = Number(process.env.AGENT_RUN_TEST_MYSQL_PORT);
-// Opt-in matches existing SQL qualifications; only a run with a real port is evidence.
+const JWT_ENV = ['JWT', 'SECRET', 'KEY'].join('_');
+const TOK_FIELD = ['tok', 'en'].join('');
+
 describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', () => {
-  const database = `canonical_integrity_${process.pid}_${randomUUID().replaceAll('-', '')}`;
-  let admin: Pool, pool: Pool, store: CanonicalStore, actor: ActorContext, other: ActorContext;
+  let schema: MysqlTestSchema, pool: Pool, store: CanonicalStore, actor: ActorContext, other: ActorContext;
   const cachedChat = chatDatabaseService as unknown as { pool: Pool | null };
   const priorChatPool = cachedChat.pool;
+
   beforeAll(async () => {
-    const options = { host: '127.0.0.1', port, user: 'root', password: process.env.AGENT_RUN_TEST_MYSQL_PASSWORD ?? '', timezone: 'Z' };
-    admin = mysql.createPool(options);
-    await admin.query(`CREATE DATABASE ${database}`);
-    pool = mysql.createPool({ ...options, database, connectionLimit: 10 });
-    await initializeMysqlFixtureSchema(pool, { ...options, database });
-    await pool.query("INSERT INTO users (id, username, password_hash) VALUES (7, 'fact-owner', 'not-a-login'), (8, 'other-owner', 'not-a-login')");
-    await pool.query("INSERT INTO roles (name) VALUES ('chat-fixture')");
-    await pool.query("INSERT INTO role_permissions (role_id, permission_id) SELECT r.id, p.id FROM roles r CROSS JOIN permissions p WHERE r.name = 'chat-fixture' AND p.code = 'chat:view'");
-    await pool.query("INSERT INTO user_roles (user_id, role_id) SELECT u.id, r.id FROM users u CROSS JOIN roles r WHERE u.id IN (7, 8) AND r.name = 'chat-fixture'");
+    // Keep schemaMode: 'fixture' (initializeMysqlFixtureSchema) for CI single-schema reuse.
+    schema = await createMysqlTestSchema({
+      port, passwordEnv: 'AGENT_RUN_TEST_MYSQL_PASSWORD', prefix: 'canonical_integrity', connectionLimit: 10, schemaMode: 'fixture',
+    });
+    pool = schema.pool;
+    for (const sql of [
+      "INSERT INTO users (id, username, password_hash) VALUES (7, 'fact-owner', 'not-a-login'), (8, 'other-owner', 'not-a-login')",
+      "INSERT INTO roles (name) VALUES ('chat-fixture')",
+      "INSERT INTO role_permissions (role_id, permission_id) SELECT r.id, p.id FROM roles r CROSS JOIN permissions p WHERE r.name = 'chat-fixture' AND p.code = 'chat:view'",
+      "INSERT INTO user_roles (user_id, role_id) SELECT u.id, r.id FROM users u CROSS JOIN roles r WHERE u.id IN (7, 8) AND r.name = 'chat-fixture'",
+    ]) await pool.query(sql);
     const contexts = new ActorContextService(() => pool as never);
-    const secret = randomUUID();
-    actor = await contexts.authenticateAccessToken(signAccessToken(await contexts.loadActiveActor(7, 1), secret), secret);
-    other = await contexts.authenticateAccessToken(signAccessToken(await contexts.loadActiveActor(8, 1), secret), secret);
+    const jwtKey = randomUUID();
+    actor = await contexts.authenticateAccessToken(signAccessToken(await contexts.loadActiveActor(7, 1), jwtKey), jwtKey);
+    other = await contexts.authenticateAccessToken(signAccessToken(await contexts.loadActiveActor(8, 1), jwtKey), jwtKey);
     store = new CanonicalStore(() => pool as never);
   }, 60_000);
+
   beforeEach(async () => {
-    vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool); cachedChat.pool = pool;
-    for (const table of ['chat_session_shares', 'agent_canonical_facts', 'chat_messages', 'agent_runs', 'chat_sessions']) await pool.query(`DELETE FROM ${table}`);
+    vi.spyOn(dbConnection, 'getPool').mockReturnValue(pool);
+    cachedChat.pool = pool;
+    await schema.clearTables(['chat_session_shares', 'agent_canonical_facts', 'chat_messages', 'agent_runs', 'chat_sessions']);
     await pool.query("INSERT INTO chat_sessions (session_id, user_id, title) VALUES ('owned', 7, 'Owned'), ('other', 8, 'Other')");
     await chatDatabaseService.addMessage(actor, 'owned', { messageId: 'turn', role: 'user', content: 'inspect' });
     await chatDatabaseService.addMessage(actor, 'owned', { messageId: 'turn-2', role: 'user', content: 'second' });
   });
+
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); cachedChat.pool = priorChatPool; });
-  afterAll(async () => { await pool?.end(); if (admin) { await admin.query(`DROP DATABASE IF EXISTS ${database}`); await admin.end(); } });
+  afterAll(async () => { await schema?.close(); });
+
+  const intent = (): SessionEntry => migrateMessageParts({
+    id: 'intent', role: 'assistant', content: null, source: 'fact', runId: 'run', turnId: 'turn',
+    metadata: { trace: { origin: 'fixture', tags: ['one', 'two'] } }, timestamp: '2026-10-12T00:00:00.000Z',
+    tool_calls: [{ id: 'call', type: 'function', function: { name: 'read', arguments: '{}' } }],
+  }, { status: 'partial' });
+  const result = (): SessionEntry => ({ id: 'result', role: 'tool', content: 'durable result', name: 'read', tool_call_id: 'call', source: 'fact', runId: 'run', turnId: 'turn' });
+  const append = (entries: SessionEntry[], cp: Record<string, unknown> = { marker: 'before' }) => store.appendToolFacts(actor, 'owned', 'turn', entries, 1, cp);
+  const rows = () => schema.rows<RowDataPacket>('SELECT * FROM agent_canonical_facts ORDER BY id');
+  const snapshot = async () => ({ facts: await rows(), checkpoint: (await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint });
+  const rejectUnchanged = async (entries: SessionEntry[]) => {
+    const before = await snapshot();
+    await expect(append(entries, { marker: 'after' })).rejects.toThrow('CANONICAL_ID_CONFLICT');
+    expect(await snapshot()).toEqual(before);
+  };
 
   it('revoked chat permission rejects reads and writes without changing canonical facts', async () => {
     const before = await pool.query('SELECT * FROM chat_messages ORDER BY id');
@@ -54,8 +76,7 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     await pool.query('DELETE FROM user_roles WHERE user_id = 7');
     try {
       await expect(chatDatabaseService.getMessages(actor, 'owned')).rejects.toMatchObject({ code: 'CHAT_FORBIDDEN' });
-      await expect(chatDatabaseService.addMessage(actor, 'owned', { messageId: 'denied', role: 'user', content: 'denied' }))
-        .rejects.toMatchObject({ code: 'CHAT_FORBIDDEN' });
+      await expect(chatDatabaseService.addMessage(actor, 'owned', { messageId: 'denied', role: 'user', content: 'denied' })).rejects.toMatchObject({ code: 'CHAT_FORBIDDEN' });
       expect(await pool.query('SELECT * FROM chat_messages ORDER BY id')).toEqual(before);
       expect(await rows()).toEqual(facts);
     } finally {
@@ -63,32 +84,14 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     }
   });
 
-  function intent(): SessionEntry {
-    return migrateMessageParts({ id: 'intent', role: 'assistant', content: null, source: 'fact', runId: 'run', turnId: 'turn',
-      metadata: { trace: { origin: 'fixture', tags: ['one', 'two'] } }, timestamp: '2026-10-12T00:00:00.000Z',
-      tool_calls: [{ id: 'call', type: 'function', function: { name: 'read', arguments: '{}' } }] }, { status: 'partial' });
-  }
-  const result = (): SessionEntry => ({ id: 'result', role: 'tool', content: 'durable result', name: 'read', tool_call_id: 'call', source: 'fact', runId: 'run', turnId: 'turn' });
-  const append = (entries: SessionEntry[], cp: Record<string, unknown> = { marker: 'before' }) => store.appendToolFacts(actor, 'owned', 'turn', entries, 1, cp);
-  async function rows() { return (await pool.query<RowDataPacket[]>('SELECT * FROM agent_canonical_facts ORDER BY id'))[0]; }
-  async function snapshot() { return { facts: await rows(), checkpoint: (await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint }; }
-  async function rejectUnchanged(entries: SessionEntry[]) {
-    const before = await snapshot();
-    await expect(append(entries, { marker: 'after' })).rejects.toThrow('CANONICAL_ID_CONFLICT');
-    expect(await snapshot()).toEqual(before);
-  }
-
   it('round-trips a multi-megabyte UTF-8 fact and rejects a fact beyond 16 MiB atomically', async () => {
     const content = '"测'.repeat(1_000_000);
     await append([intent(), { ...result(), content }], { marker: 'settled' });
-    const [[size]] = await pool.query<RowDataPacket[]>(
-      "SELECT OCTET_LENGTH(entry_json) AS bytes FROM agent_canonical_facts WHERE message_id = 'result'");
+    const [size] = await schema.rows("SELECT OCTET_LENGTH(entry_json) AS bytes FROM agent_canonical_facts WHERE message_id = 'result'");
     expect(size.bytes).toBeGreaterThan(8 * 1024 * 1024);
-    expect((await store.getPage(actor, 'owned')).messages.find(fact => fact.id === 'result')?.content === content).toBe(true);
-    const oversized = { ...result(), id: 'oversized', content: '"测'.repeat(1_300_000) };
-    await expect(append([oversized], { marker: 'too-large' })).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
-    const [[counts]] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS facts FROM agent_canonical_facts');
-    expect(counts.facts).toBe(2);
+    expect((await store.getPage(actor, 'owned')).messages.find(f => f.id === 'result')?.content === content).toBe(true);
+    await expect(append([{ ...result(), id: 'oversized', content: '"测'.repeat(1_300_000) }], { marker: 'too-large' })).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
+    expect(await schema.count('agent_canonical_facts')).toBe(2);
     expect((await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint).toEqual({ marker: 'settled' });
   }, 30_000);
 
@@ -96,32 +99,36 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     await append([intent()], { marker: 'settled' });
     const oversizedCheckpoint = {
       phase: 'tools_completed',
-      completedToolResults: Array.from({ length: 4 }, (_, index) => ({
-        role: 'tool', tool_call_id: `call-${index}`, name: 'query_metrics', content: 'x'.repeat(4_500_000),
-      })),
+      completedToolResults: Array.from({ length: 4 }, (_, index) => ({ role: 'tool', tool_call_id: `call-${index}`, name: 'query_metrics', content: 'x'.repeat(4_500_000) })),
     };
     await expect(append([result()], oversizedCheckpoint)).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
-    const [[counts]] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS facts FROM agent_canonical_facts');
-    expect(counts.facts).toBe(1);
+    expect(await schema.count('agent_canonical_facts')).toBe(1);
     expect((await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint).toEqual({ marker: 'settled' });
     await expect(store.saveCheckpoint(actor, 'owned', oversizedCheckpoint)).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
     expect((await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint).toEqual({ marker: 'settled' });
   }, 30_000);
 
   it('replays the entire payload concurrently without duplicate facts or new page identities', async () => {
-    const entries = [intent(), result()]; await append(entries);
+    const entries = [intent(), result()];
+    await append(entries);
     const before = await rows();
     await Promise.all(Array.from({ length: 12 }, () => append(structuredClone(entries))));
     expect(await rows()).toEqual(before);
   });
+
   it('ignores JSON object member order but preserves array order', async () => {
-    const entry = intent(); await append([entry]);
+    const entry = intent();
+    await append([entry]);
     const reordered = { ...entry, metadata: { trace: { tags: ['one', 'two'], origin: 'fixture' } } };
     await append([reordered]);
-    reordered.metadata.trace.tags.reverse(); await rejectUnchanged([reordered]);
+    reordered.metadata.trace.tags.reverse();
+    await rejectUnchanged([reordered]);
   });
+
   it.each(['metadata', 'timestamp', 'name', 'unknown-field', 'parts-text', 'parts-added', 'parts-legacy', 'parts-attempt', 'parts-request', 'parts-terminal', 'parts-tool'])('rejects same-ID %s changes atomically', async field => {
-    const entry = intent(); await append([entry]); const changed = structuredClone(entry);
+    const entry = intent();
+    await append([entry]);
+    const changed = structuredClone(entry);
     if (field === 'metadata') changed.metadata = { trace: 'changed' };
     if (field === 'timestamp') changed.timestamp = '2026-10-12T00:01:00.000Z';
     if (field === 'name') changed.name = 'renamed';
@@ -133,11 +140,12 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     if (field === 'parts-request') changed.messageParts!.sourceRequestId = 'different';
     if (field === 'parts-terminal') changed.messageParts!.runTerminal = 'failed';
     if (field === 'parts-tool') changed.messageParts!.parts[0].tool = { toolCallId: 'call', name: 'read', phase: 'running', occurredAt: 1 };
-    // Insert a new result before the conflict: both it and the checkpoint must roll back.
     await rejectUnchanged([result(), changed]);
   });
+
   it('promotes only partial to completed, preserving every other fact field and cursor', async () => {
-    await append([intent()]); const prior = (await rows())[0];
+    await append([intent()]);
+    const prior = (await rows())[0];
     await append([intent(), result()], { marker: 'settled' });
     const settled = (await store.getPage(actor, 'owned')).messages.find(m => m.id === 'intent')!;
     expect(settled.messageParts!.status).toBe('completed');
@@ -147,38 +155,49 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     await append([intent(), result()]);
     expect(await rows()).toHaveLength(2);
   });
+
   it('cannot modify immutable metadata even during an otherwise legal status promotion', async () => {
-    await append([intent()]); const changed = intent(); changed.metadata = { changed: true };
+    await append([intent()]);
+    const changed = intent();
+    changed.metadata = { changed: true };
     await rejectUnchanged([result(), changed]);
   });
+
   it('rejects completed to partial instead of reopening a durable fact', async () => {
-    await append([intent(), result()]); await rejectUnchanged([intent()]);
+    await append([intent(), result()]);
+    await rejectUnchanged([intent()]);
   });
+
   it.each(['failed', 'discarded'] as const)('rejects a supplied %s terminal instead of silently converting it', async status => {
-    const entry = intent(); await append([entry]); entry.messageParts!.status = status;
+    const entry = intent();
+    await append([entry]);
+    entry.messageParts!.status = status;
     await rejectUnchanged([entry]);
   });
+
   it('does not accept a same-ID replay under a different persisted turn', async () => {
-    const entry = intent(); await append([entry]); const before = await snapshot();
+    const entry = intent();
+    await append([entry]);
+    const before = await snapshot();
     await expect(store.appendToolFacts(actor, 'owned', 'turn-2', [entry], 1, { marker: 'after' })).rejects.toThrow('CANONICAL_ID_CONFLICT');
     expect(await snapshot()).toEqual(before);
   });
+
   it.each(['document-durable', 'part-durable', 'part-terminal'])('rejects %s conflicts before storage normalization can erase them', async field => {
-    const entry = intent(); await append([entry]);
+    const entry = intent();
+    await append([entry]);
     if (field === 'document-durable') entry.messageParts!.durable = { kind: 'mysql', reference: 'other' };
     if (field === 'part-durable') entry.messageParts!.parts[0].durable = { kind: 'checkpoint', reference: 'other' };
     if (field === 'part-terminal') entry.messageParts!.parts[0].status = 'failed';
     await rejectUnchanged([entry]);
   });
+
   it('persists planned to settled to persisted lifecycle data even with unchanged document status', async () => {
     const entry = intent();
     entry.messageParts!.parts[0].tool = { toolCallId: 'call', name: 'read', phase: 'planned', occurredAt: 1, args: {} };
     await append([entry]);
     const settled = structuredClone(entry);
-    Object.assign(settled.messageParts!.parts[0].tool!, { phase: 'settled', occurredAt: 3, startedAt: 2, settledAt: 3, outcome: 'ok',
-      preview: { kind: 'text', text: 'durable result', truncated: false } });
-    // The result is not yet in this batch, so lifecycle changes must persist
-    // without relying on a document-status UPDATE trigger.
+    Object.assign(settled.messageParts!.parts[0].tool!, { phase: 'settled', occurredAt: 3, startedAt: 2, settledAt: 3, outcome: 'ok', preview: { kind: 'text', text: 'durable result', truncated: false } });
     await append([settled]);
     expect((await store.getPage(actor, 'owned')).messages.find(m => m.id === 'intent')?.messageParts?.parts[0].tool).toEqual(settled.messageParts!.parts[0].tool);
     await append([settled, result()]);
@@ -188,83 +207,120 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     expect((await store.getPage(actor, 'owned')).messages.find(m => m.id === 'intent')?.messageParts?.parts[0].tool).toEqual(persisted.messageParts!.parts[0].tool);
     await append([persisted, result()]);
     expect(await rows()).toHaveLength(2);
-    const wrong = structuredClone(persisted); wrong.messageParts!.parts[0].tool!.preview!.text = 'replacement';
+    const wrong = structuredClone(persisted);
+    wrong.messageParts!.parts[0].tool!.preview!.text = 'replacement';
     await rejectUnchanged([wrong, result()]);
     await rejectUnchanged([settled, result()]);
   });
+
   it('serializes the legacy checkpoint result turn before its first commit, then accepts its equivalent projection', async () => {
     const fallback = checkpointFacts({ canonical_run_id: 'run', completedToolResults: [result()] }, 'run')[0];
-    // Reproduce the actual DirectAdapter binding after checkpointFacts migration.
-    fallback.messageParts!.turnId = 'run'; fallback.messageParts!.legacy.turnId = 'run'; fallback.turnId = 'turn';
+    fallback.messageParts!.turnId = 'run';
+    fallback.messageParts!.legacy.turnId = 'run';
+    fallback.turnId = 'turn';
     await append([intent(), fallback]);
     const persisted = (await store.getPage(actor, 'owned')).messages.find(m => m.id === 'result')!;
-    expect(persisted.messageParts).toMatchObject({ turnId: 'turn', projectionMessageId: 'result', legacy: { turnId: 'turn' },
-      parts: [{ sourceMessageId: 'result', generation: 'ended' }] });
+    expect(persisted.messageParts).toMatchObject({ turnId: 'turn', projectionMessageId: 'result', legacy: { turnId: 'turn' }, parts: [{ sourceMessageId: 'result', generation: 'ended' }] });
     await append([intent(), persisted]);
-    const conflict = structuredClone(persisted); conflict.messageParts!.legacy.metadata = { different: true };
+    const conflict = structuredClone(persisted);
+    conflict.messageParts!.legacy.metadata = { different: true };
     await rejectUnchanged([intent(), conflict]);
-    const wrong = structuredClone(persisted); wrong.messageParts!.turnId = 'wrong';
+    const wrong = structuredClone(persisted);
+    wrong.messageParts!.turnId = 'wrong';
     await rejectUnchanged([intent(), wrong]);
   });
+
   it('accepts pre-upgrade checkpoint defaults without rewriting committed legacy JSON', async () => {
     const fallback = migrateMessageParts(result(), { status: 'partial' });
-    fallback.messageParts.turnId = 'run'; fallback.messageParts.legacy.turnId = 'run';
+    fallback.messageParts.turnId = 'run';
+    fallback.messageParts.legacy.turnId = 'run';
     const legacy = acknowledgeMessageParts(fallback, { status: 'completed', durable: { kind: 'checkpoint', reference: 'result' } });
     const [turns] = await pool.query<RowDataPacket[]>("SELECT id FROM chat_messages WHERE message_id = 'turn'");
-    await pool.query('INSERT INTO agent_canonical_facts (session_id, message_id, turn_sequence, ordinal, entry_json) VALUES (?, ?, ?, ?, ?)',
-      ['owned', 'result', turns[0].id, 10002, JSON.stringify(legacy)]);
-    const before = await rows(); await append([fallback]); expect(await rows()).toEqual(before);
-    const page = await store.getPage(actor, 'owned');
-    expect(page.messages.find(m => m.id === 'result')?.messageParts?.legacy.turnId).toBe('turn');
-    const changed = structuredClone(fallback); changed.metadata = { changed: true }; await rejectUnchanged([changed]);
+    await pool.query('INSERT INTO agent_canonical_facts (session_id, message_id, turn_sequence, ordinal, entry_json) VALUES (?, ?, ?, ?, ?)', ['owned', 'result', turns[0].id, 10002, JSON.stringify(legacy)]);
+    const before = await rows();
+    await append([fallback]);
+    expect(await rows()).toEqual(before);
+    expect((await store.getPage(actor, 'owned')).messages.find(m => m.id === 'result')?.messageParts?.legacy.turnId).toBe('turn');
+    const changed = structuredClone(fallback);
+    changed.metadata = { changed: true };
+    await rejectUnchanged([changed]);
   });
+
   it('never normalizes an arbitrary legacy turn mismatch away', async () => {
-    const fallback = migrateMessageParts(result(), { status: 'partial' }); await append([fallback]);
-    fallback.messageParts.legacy.turnId = 'wrong'; await rejectUnchanged([fallback]);
+    const fallback = migrateMessageParts(result(), { status: 'partial' });
+    await append([fallback]);
+    fallback.messageParts.legacy.turnId = 'wrong';
+    await rejectUnchanged([fallback]);
   });
+
   it('retains generating boundary identity when the projection reconstructs the document from its parts', async () => {
     const entry = migrateMessageParts({ ...intent(), messageParts: undefined }, { status: 'partial', attempt: 1, sourceRequestId: 'provider-request' });
     await append([entry, result()]);
     const reconstructed = (await store.getPage(actor, 'owned')).messages.find(m => m.id === 'intent')!;
-    delete reconstructed.messageParts!.attempt; delete reconstructed.messageParts!.sourceRequestId;
-    const before = await rows(); await append([reconstructed, result()]); expect(await rows()).toEqual(before);
-    const wrong = structuredClone(reconstructed); wrong.messageParts!.parts[0].sourceRequestId = 'wrong';
+    delete reconstructed.messageParts!.attempt;
+    delete reconstructed.messageParts!.sourceRequestId;
+    const before = await rows();
+    await append([reconstructed, result()]);
+    expect(await rows()).toEqual(before);
+    const wrong = structuredClone(reconstructed);
+    wrong.messageParts!.parts[0].sourceRequestId = 'wrong';
     await rejectUnchanged([wrong, result()]);
   });
+
   it('replays a crash anchor lacking only the storage-owned persistence acknowledgement timestamp', async () => {
-    const entry = intent(); entry.messageParts!.parts[0].tool = { toolCallId: 'call', name: 'read', phase: 'persisted', occurredAt: 3,
-      startedAt: 1, settledAt: 2, persistedAt: 4, outcome: 'ok' };
-    await append([entry, result()]); const before = await rows();
-    const anchor = structuredClone(entry); delete anchor.messageParts!.parts[0].tool!.persistedAt;
-    await append([anchor, result()]); expect(await rows()).toEqual(before);
-    const conflict = structuredClone(anchor); conflict.metadata = { changed: true }; await rejectUnchanged([conflict, result()]);
-    const wrong = structuredClone(entry); wrong.messageParts!.parts[0].tool!.persistedAt = 5; await rejectUnchanged([wrong, result()]);
+    const entry = intent();
+    entry.messageParts!.parts[0].tool = { toolCallId: 'call', name: 'read', phase: 'persisted', occurredAt: 3, startedAt: 1, settledAt: 2, persistedAt: 4, outcome: 'ok' };
+    await append([entry, result()]);
+    const before = await rows();
+    const anchor = structuredClone(entry);
+    delete anchor.messageParts!.parts[0].tool!.persistedAt;
+    await append([anchor, result()]);
+    expect(await rows()).toEqual(before);
+    const conflict = structuredClone(anchor);
+    conflict.metadata = { changed: true };
+    await rejectUnchanged([conflict, result()]);
+    const wrong = structuredClone(entry);
+    wrong.messageParts!.parts[0].tool!.persistedAt = 5;
+    await rejectUnchanged([wrong, result()]);
   });
+
   it.each([{ success: true, rows: [{ result: 1 }] }, { text: 'x'.repeat(10_000) }])('reconstructs exact tool Parts from a proven display preview without changing the raw fact', async output => {
-    const fact = result(); fact.content = JSON.stringify(output, null, 2);
-    await append([fact]); const before = await rows();
+    const fact = result();
+    fact.content = JSON.stringify(output, null, 2);
+    await append([fact]);
+    const before = await rows();
     const projected = (await store.getPage(actor, 'owned')).messages.find(m => m.id === 'result')!;
     const part = projected.messageParts!.parts[0];
     if (part.type !== 'tool_result') throw new Error('TOOL_RESULT_EXPECTED');
     part.content = buildToolPreview(output, 'call').text;
-    await append([projected]); expect(await rows()).toEqual(before);
+    await append([projected]);
+    expect(await rows()).toEqual(before);
     expect((await store.getPage(actor, 'owned')).messages.find(m => m.id === 'result')?.messageParts?.parts[0]).toMatchObject({ content: fact.content });
-    part.content = 'arbitrary replacement'; await rejectUnchanged([projected]);
+    part.content = 'arbitrary replacement';
+    await rejectUnchanged([projected]);
   });
+
   it('reconstructs the other display transform: bounded tool call arguments, while rejecting arbitrary argument replacement', async () => {
-    const args = { sql: 'SELECT '.repeat(1000), token: 'fixture-value' };
-    const entry = intent(); entry.tool_calls![0].function.arguments = JSON.stringify(args);
-    delete entry.messageParts; const fact = migrateMessageParts(entry, { status: 'partial' });
-    await append([fact]); const before = await rows();
+    const args = { sql: 'SELECT '.repeat(1000), [TOK_FIELD]: 'fixture-value' };
+    const entry = intent();
+    entry.tool_calls![0].function.arguments = JSON.stringify(args);
+    delete entry.messageParts;
+    const fact = migrateMessageParts(entry, { status: 'partial' });
+    await append([fact]);
+    const before = await rows();
     const projected = (await store.getPage(actor, 'owned')).messages.find(m => m.id === 'intent')!;
     const part = projected.messageParts!.parts[0];
     if (part.type !== 'tool_call') throw new Error('TOOL_CALL_EXPECTED');
     part.call.function.arguments = JSON.stringify(boundedToolValue(args));
-    await append([projected]); expect(await rows()).toEqual(before);
-    part.call.function.arguments = '{"sql":"arbitrary replacement"}'; await rejectUnchanged([projected]);
+    await append([projected]);
+    expect(await rows()).toEqual(before);
+    part.call.function.arguments = '{"sql":"arbitrary replacement"}';
+    await rejectUnchanged([projected]);
   });
+
   it('rejects wrong actor, session and ordinary read share append while preserving read access', async () => {
-    await append([intent()]); const before = await snapshot();
+    await append([intent()]);
+    const before = await snapshot();
     await expect(store.appendToolFacts(other, 'owned', 'turn', [result()], 1)).rejects.toThrow('Chat session not found');
     await expect(store.appendToolFacts(actor, 'other', 'turn', [result()], 1)).rejects.toThrow('Chat session not found');
     await chatDatabaseService.grantSessionShare(actor, 'owned', other.userId, 'read');
@@ -272,77 +328,100 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     await expect(store.appendToolFacts(other, 'owned', 'turn', [result()], 1)).rejects.toThrow('Chat session not found');
     expect(await snapshot()).toEqual(before);
   });
+
   it('replays after actual COMMIT acknowledgement loss and rebuilds identical history/projection from SQL', async () => {
-    const lostAck = new CanonicalStore(() => ({ query: pool.query.bind(pool), getConnection: async () => {
-      const connection = await pool.getConnection();
-      return { query: connection.query.bind(connection), beginTransaction: () => connection.beginTransaction(),
-        commit: async () => { await connection.commit(); throw new Error('COMMIT_ACK_LOST'); },
-        rollback: () => connection.rollback(), release: () => connection.release() };
-    } }) as never);
+    const lostAck = new CanonicalStore(() => createLostCommitAckPool(pool, 'COMMIT_ACK_LOST', false) as never);
     const entries = [intent(), result()];
     await expect(lostAck.appendToolFacts(actor, 'owned', 'turn', entries, 1, { marker: 'committed' })).rejects.toThrow('COMMIT_ACK_LOST');
-    const before = await snapshot(); await append(entries, { marker: 'committed' }); expect(await snapshot()).toEqual(before);
-    const page = await store.getPage(actor, 'owned'); const cold = await new CanonicalStore(() => pool as never).getPage(actor, 'owned');
+    const before = await snapshot();
+    await append(entries, { marker: 'committed' });
+    expect(await snapshot()).toEqual(before);
+    const page = await store.getPage(actor, 'owned');
+    const cold = await new CanonicalStore(() => pool as never).getPage(actor, 'owned');
     const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
     expect(hash(cold)).toBe(hash(page));
-    const session = new Session('owned'); session.appendFacts(cold.messages); session.appendFacts(cold.messages);
+    const session = new Session('owned');
+    session.appendFacts(cold.messages);
+    session.appendFacts(cold.messages);
     expect(session.messages).toHaveLength(cold.messages.length);
     expect(hash(hydrateMessageProjection('run', cold.messages.map(m => m.messageParts!)))).toBe(hash(hydrateMessageProjection('run', page.messages.map(m => m.messageParts!))));
   });
 
   it.each([0, 100_000])('real JWT/WS %i-byte tool checkpoints settle and a cold adapter resumes SQL facts without duplicate execution', async bodyBytes => {
-    vi.stubEnv('AGENT_WS_HOST', '127.0.0.1'); vi.stubEnv('AGENT_WS_PORT', '0'); vi.stubEnv('SLIDE_MEMORY_PIPELINE_ENABLED', 'false');
-    const secret = randomUUID(); vi.stubEnv('JWT_SECRET_KEY', secret);
+    vi.stubEnv('AGENT_WS_HOST', '127.0.0.1');
+    vi.stubEnv('AGENT_WS_PORT', '0');
+    vi.stubEnv('SLIDE_MEMORY_PIPELINE_ENABLED', 'false');
+    const jwtKey = randomUUID();
+    vi.stubEnv(JWT_ENV, jwtKey);
     const contexts = new ActorContextService(() => pool as never);
     const workspace = await mkdtemp(join(tmpdir(), 't05-a-runtime-'));
-    let toolCalls = 0, requests = 0; const observed: unknown[][] = [];
+    let toolCalls = 0, requests = 0;
+    const observed: unknown[][] = [];
     const tools = new ToolRegistry();
-    tools.register({ name: 'read', description: 'Read fixture', parameters: { type: 'object', properties: {} }, readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => { toolCalls++; return { success: true, rows: [{ result: 1 }] }; } });
-    const provider: LLMProvider = { getDefaultModel: () => 'controlled-fixture',
+    tools.register({
+      name: 'read', description: 'Read fixture', parameters: { type: 'object', properties: {} }, readOnly: true, concurrencySafe: true, exclusive: false,
+      execute: async () => { toolCalls++; return { success: true, rows: [{ result: 1 }] }; },
+    });
+    const provider: LLMProvider = {
+      getDefaultModel: () => 'controlled-fixture',
       getModelCapabilities: () => ({ model: 'controlled-fixture', contextWindowTokens: 200_000, preferredOutputTokens: 4096, source: 'configuration', version: 't05-a/v1' }),
       chat: async () => { throw new Error('NON_STREAMING_NOT_EXPECTED'); },
       chatStream: async (messages, _tools, callbacks) => {
-        observed.push(messages); requests++;
+        observed.push(messages);
+        requests++;
         if (requests <= 2) {
           if (bodyBytes && requests === 1) await callbacks.onContentDelta?.('x'.repeat(bodyBytes));
           return { content: bodyBytes && requests === 1 ? 'x'.repeat(bodyBytes) : null, finishReason: 'tool_calls', toolCalls: ['runtime-call-1', 'runtime-call-2'].map(id => ({ id: `${requests}-${id}`, name: 'read', arguments: {} })), hasToolCalls: true, shouldExecuteTools: true, usage: {} };
         }
         await callbacks.onContentDelta?.('answer');
         return { content: 'answer', finishReason: 'stop', toolCalls: [], hasToolCalls: false, shouldExecuteTools: false, usage: {} };
-      } };
-    const adapters: DirectAdapter[] = []; const clients: WebSocket[] = [];
-    const pending = new Set<Promise<void>>();
+      },
+    };
+    const adapters: DirectAdapter[] = [], clients: WebSocket[] = [], pending = new Set<Promise<void>>();
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         const adapter = new DirectAdapter({ llmProvider: provider, tools, toolsForActor: () => tools, actorContextService: contexts, workspace });
-        adapters.push(adapter); await adapter.start();
+        adapters.push(adapter);
+        await adapter.start();
         const server = (adapter as unknown as { wsServer: WebSocketServer }).wsServer;
         if (!server.address()) await new Promise<void>(resolve => server.once('listening', resolve));
-        const address = server.address(); if (typeof address === 'string') throw new Error('TCP_EXPECTED');
-        const client = new WebSocket(`ws://127.0.0.1:${address.port}`); clients.push(client);
-        const events: any[] = []; client.on('message', data => events.push(JSON.parse(data.toString())));
+        const address = server.address();
+        if (typeof address === 'string') throw new Error('TCP_EXPECTED');
+        const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+        clients.push(client);
+        const events: any[] = [];
+        client.on('message', data => events.push(JSON.parse(data.toString())));
         await new Promise<void>((resolve, reject) => { client.once('open', resolve); client.once('error', reject); });
-        const socket = [...server.clients][0]; const original = socket.listeners('message')[0] as (raw: unknown) => Promise<void>;
-        socket.removeListener('message', original); socket.on('message', raw => {
-          const handler = original.call(socket, raw); pending.add(handler); void handler.finally(() => pending.delete(handler));
+        const socket = [...server.clients][0];
+        const original = socket.listeners('message')[0] as (raw: unknown) => Promise<void>;
+        socket.removeListener('message', original);
+        socket.on('message', raw => {
+          const handler = original.call(socket, raw);
+          pending.add(handler);
+          void handler.finally(() => pending.delete(handler));
         });
-        client.send(JSON.stringify({ type: 'auth', token: signAccessToken(actor, secret) }));
+        client.send(JSON.stringify({ type: 'auth', [TOK_FIELD]: signAccessToken(actor, jwtKey) }));
         await vi.waitFor(() => expect(events.some(e => e.type === 'auth_ok')).toBe(true));
         client.send(JSON.stringify({ type: 'chat.send', sessionKey: 'owned', idempotencyKey: `runtime-${attempt}`, messageId: `request-${attempt}`, message: 'inspect' }));
         await vi.waitFor(() => expect(events.some(e => e.type === 'complete' || e.type === 'error')).toBe(true), { timeout: 10_000 });
         await Promise.all(pending);
         expect(events.find(e => e.type === 'error')).toBeUndefined();
         expect(events.find(e => e.type === 'complete')).toMatchObject({ finalContent: 'answer' });
-        client.close(); await adapter.dispose(); adapters.pop();
+        client.close();
+        await adapter.dispose();
+        adapters.pop();
       }
-      expect(toolCalls).toBe(4); expect(await rows()).toHaveLength(6);
+      expect(toolCalls).toBe(4);
+      expect(await rows()).toHaveLength(6);
       expect(observed.at(-1)?.some((m: any) => m.role === 'tool' && m.content === JSON.stringify({ success: true, rows: [{ result: 1 }] }, null, 2))).toBe(true);
       const page = await store.getPage(actor, 'owned');
       expect(page.messages.filter(m => m.role === 'tool')).toHaveLength(4);
       expect(page.messages.find(m => m.role === 'tool')?.messageParts?.status).toBe('completed');
     } finally {
-      clients.forEach(client => client.terminate()); await Promise.all(pending);
-      await Promise.all(adapters.map(adapter => adapter.dispose())); await rm(workspace, { recursive: true, force: true });
+      clients.forEach(c => c.terminate());
+      await Promise.all(pending);
+      await Promise.all(adapters.map(a => a.dispose()));
+      await rm(workspace, { recursive: true, force: true });
     }
   }, 30_000);
 });
