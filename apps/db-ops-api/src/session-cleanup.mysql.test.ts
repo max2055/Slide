@@ -1,94 +1,67 @@
 import { randomUUID } from 'node:crypto';
-import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
+import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatDatabaseService } from './chat-database-service.js';
 import { runCleanup } from './session-cleanup.js';
-import { MigrationRunner } from './migrations/runner.js';
+import { createMysqlTestSchema, type MysqlTestSchema } from '../tests/helpers/mysql-test-harness.js';
 
-// Explicit opt-in; CI and local acceptance inject credentials, never read private files.
-const port = process.env.INVESTIGATION_TEST_MYSQL_PORT ?? process.env.REPORT_TEST_MYSQL_PORT;
+const port = Number(process.env.INVESTIGATION_TEST_MYSQL_PORT ?? process.env.REPORT_TEST_MYSQL_PORT);
+
 describe.skipIf(!port)('MAX-623/#381/#592 maintenance with production MySQL schema', () => {
-  const database = `max623_${randomUUID().replaceAll('-', '')}`;
-  let admin: Pool;
-  let pool: Pool;
-  let service: ChatDatabaseService;
+  let schema: MysqlTestSchema, pool: Pool, service: ChatDatabaseService;
+
   beforeAll(async () => {
     const started = Date.now();
-    const options = {
-      host: process.env.REPORT_TEST_MYSQL_HOST ?? '127.0.0.1', port: Number(port),
+    schema = await createMysqlTestSchema({
+      host: process.env.REPORT_TEST_MYSQL_HOST ?? '127.0.0.1', port,
       user: process.env.REPORT_TEST_MYSQL_USER ?? 'root',
-      password: process.env.INVESTIGATION_TEST_MYSQL_PASSWORD ?? process.env.REPORT_TEST_MYSQL_PASSWORD ?? '',
-      connectionLimit: 2,
-    };
-    admin = mysql.createPool(options);
-    await admin.query('SELECT 1');
-    console.log(`[MAX-623] MySQL connected in ${Date.now() - started}ms`);
-    await admin.query(`CREATE DATABASE ${database}`);
-    pool = mysql.createPool({ ...options, database });
-    console.log(`[MAX-623] Isolated schema created in ${Date.now() - started}ms`);
-    await new MigrationRunner(pool).run();
+      passwordEnv: ['INVESTIGATION_TEST_MYSQL_PASSWORD', 'REPORT_TEST_MYSQL_PASSWORD'],
+      prefix: 'max623', connectionLimit: 2,
+    });
+    pool = schema.pool;
     console.log(`[MAX-623] Production migrations complete in ${Date.now() - started}ms`);
     service = new ChatDatabaseService(() => pool);
   }, 30_000);
-  afterAll(async () => {
-    try { await pool?.end(); }
-    finally {
-      if (admin) {
-        try { await admin.query(`DROP DATABASE IF EXISTS ${database}`); }
-        finally { await admin.end(); }
-      }
-    }
-  });
-  beforeEach(async () => {
-    await pool.query('DELETE FROM investigations');
-    await pool.query('DELETE FROM agent_runs');
-    await pool.query('DELETE FROM chat_messages');
-    await pool.query('DELETE FROM chat_sessions');
-  });
+
+  afterAll(async () => { await schema?.close(); });
+  beforeEach(async () => { await schema.clearTables(['investigations', 'agent_runs', 'chat_messages', 'chat_sessions']); });
+
   const seed = async (ids: string[], messageCount = 3) => {
-    await pool.query('INSERT INTO chat_sessions (session_id, user_id, title, last_message_at) VALUES ?',
-      [ids.map(id => [id, 1, id, new Date()])]);
+    await pool.query('INSERT INTO chat_sessions (session_id, user_id, title, last_message_at) VALUES ?', [ids.map(id => [id, 1, id, new Date()])]);
     await pool.query('INSERT INTO chat_messages (session_id, message_id, role, content) VALUES ?',
       [ids.flatMap(id => Array.from({ length: messageCount }, (_, i) => [id, `${id}-${i}`, 'user', 'fixture']))]);
   };
-  const count = async (id: string) => {
-    const [rows] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS cnt FROM chat_messages WHERE session_id = ?', [id]);
-    return Number(rows[0].cnt);
-  };
+  const count = async (id: string) => Number((await schema.rows('SELECT COUNT(*) AS cnt FROM chat_messages WHERE session_id = ?', [id]))[0].cnt);
   const metadata = async (id: string) => {
-    const [rows] = await pool.query<RowDataPacket[]>('SELECT metadata FROM chat_sessions WHERE session_id = ?', [id]);
-    return typeof rows[0].metadata === 'string' ? JSON.parse(rows[0].metadata) : rows[0].metadata;
+    const raw = (await schema.rows('SELECT metadata FROM chat_sessions WHERE session_id = ?', [id]))[0].metadata;
+    return typeof raw === 'string' ? JSON.parse(raw) : raw;
   };
-  const fact = async (id: string) => {
-    await pool.query(`INSERT INTO agent_canonical_facts (session_id, message_id, turn_sequence, ordinal, entry_json)
-      SELECT session_id, CONCAT(session_id, '-fact'), id, 0, JSON_OBJECT('fixture', true)
-      FROM chat_messages WHERE session_id = ? ORDER BY id LIMIT 1`, [id]);
-  };
+  const fact = (id: string) => pool.query(
+    `INSERT INTO agent_canonical_facts (session_id, message_id, turn_sequence, ordinal, entry_json)
+     SELECT session_id, CONCAT(session_id, '-fact'), id, 0, JSON_OBJECT('fixture', true) FROM chat_messages WHERE session_id = ? ORDER BY id LIMIT 1`,
+    [id],
+  );
+  const factSessions = async () => (await schema.rows<RowDataPacket>('SELECT session_id FROM agent_canonical_facts')).map(r => r.session_id);
 
   it('skips each protected session, reaches older sessions beyond 1000, and repeats safely', async () => {
     const ordinary = Array.from({ length: 1001 }, (_, i) => `ordinary-${i}`);
     await seed([...ordinary, 'investigation', 'audit', 'pending', 'running']);
-    await pool.query(`INSERT INTO agent_runs
-      (id, actor_id, session_id, message_id, idempotency_key, state, expires_at)
-      VALUES (?, 1, 'running', 'running-2', 'fixture', 'running', DATE_ADD(NOW(), INTERVAL 1 DAY))`, [randomUUID()]);
+    await pool.query("INSERT INTO agent_runs (id, actor_id, session_id, message_id, idempotency_key, state, expires_at) VALUES (?, 1, 'running', 'running-2', 'fixture', 'running', DATE_ADD(NOW(), INTERVAL 1 DAY))", [randomUUID()]);
     const pending = { canonicalRuntimeCheckpoint: { pendingToolCalls: [{ id: 'unsettled' }] } };
     const audit = { canonicalRetentionBoundaries: Array.from({ length: 1000 }, () => ({ beforeSequence: 1 })) };
     await pool.query('UPDATE chat_sessions SET metadata = ? WHERE session_id = ?', [JSON.stringify(pending), 'pending']);
     await pool.query('UPDATE chat_sessions SET metadata = ? WHERE session_id = ?', [JSON.stringify(audit), 'audit']);
-    await pool.query(`INSERT INTO investigations
-      (id, title, goal, profile_id, profile_version, session_id, owner_kind, owner_id, scope_version)
-      VALUES (?, 'Protected', 'Fixture', 'ops', 1, 'investigation', 'user', 1, ?)`, [randomUUID(), 'a'.repeat(64)]);
+    await pool.query("INSERT INTO investigations (id, title, goal, profile_id, profile_version, session_id, owner_kind, owner_id, scope_version) VALUES (?, 'Protected', 'Fixture', 'ops', 1, 'investigation', 'user', 1, ?)", [randomUUID(), 'a'.repeat(64)]);
     await fact('pending');
     await fact('ordinary-0');
     expect(await runCleanup(30, 2, { store: service })).toEqual({ processed: 1001, skipped: 4, failed: 0, deletedMessages: 1001 });
-    const [rows] = await pool.query<RowDataPacket[]>('SELECT session_id, COUNT(*) AS cnt FROM chat_messages GROUP BY session_id');
+    const rows = await schema.rows<RowDataPacket>('SELECT session_id, COUNT(*) AS cnt FROM chat_messages GROUP BY session_id');
     for (const row of rows) expect(Number(row.cnt)).toBe(ordinary.includes(row.session_id) ? 2 : 3);
     expect(rows).toHaveLength(1005);
     expect(await metadata('pending')).toEqual(pending);
     expect(await metadata('audit')).toEqual(audit);
     expect((await metadata('ordinary-0')).canonicalRetentionBoundaries).toHaveLength(1);
-    const [facts] = await pool.query<RowDataPacket[]>('SELECT session_id FROM agent_canonical_facts');
-    expect(facts.map(row => row.session_id)).toEqual(['pending']);
+    expect(await factSessions()).toEqual(['pending']);
     expect(await runCleanup(30, 2, { store: service })).toEqual({ processed: 1001, skipped: 4, failed: 0, deletedMessages: 0 });
     expect((await metadata('ordinary-0')).canonicalRetentionBoundaries).toHaveLength(1);
   }, 30_000);
@@ -120,36 +93,28 @@ describe.skipIf(!port)('MAX-623/#381/#592 maintenance with production MySQL sche
       const contended = new ChatDatabaseService(() => ({
         query: pool.query.bind(pool),
         getConnection: async () => {
-          const connection = await pool.getConnection();
-          const query = connection.query.bind(connection);
-          vi.spyOn(connection, 'query').mockImplementation((async (sql: string, values?: unknown[]) => {
+          const conn = await pool.getConnection();
+          const query = conn.query.bind(conn);
+          vi.spyOn(conn, 'query').mockImplementation((async (sql: string, values?: unknown[]) => {
             if (!competingLock && sql.includes('DELETE cm FROM chat_messages')) {
-              // The cap holds the session lock and has already updated audit metadata and deleted the fact.
-              // Modify more rows than the cap so InnoDB chooses the cap as the victim.
               await blocker.query('UPDATE chat_messages SET content = ? WHERE session_id = ?', ['competing', 'deadlocked']);
-              competingLock = blocker.query('SELECT id FROM chat_sessions WHERE session_id = ? FOR UPDATE', ['deadlocked'])
-                .finally(() => blocker.rollback());
+              competingLock = blocker.query('SELECT id FROM chat_sessions WHERE session_id = ? FOR UPDATE', ['deadlocked']).finally(() => blocker.rollback());
               void competingLock.catch(() => {});
             }
             return query(sql, values);
-          }) as typeof connection.query);
-          return connection;
+          }) as typeof conn.query);
+          return conn;
         },
       }));
-      expect(await runCleanup(30, 2, { store: contended, batchSize: 2 }))
-        .toEqual({ processed: 2, skipped: 0, failed: 1, deletedMessages: 2 });
+      expect(await runCleanup(30, 2, { store: contended, batchSize: 2 })).toEqual({ processed: 2, skipped: 0, failed: 1, deletedMessages: 2 });
       await competingLock;
-      expect(warn).toHaveBeenCalledExactlyOnceWith('[SessionCleanup] Message cap failed for session', {
-        sessionId: 'deadlocked', code: 'CHAT_MAINTENANCE_CAP_DEADLOCK',
-      });
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[SessionCleanup] Message cap failed for session', { sessionId: 'deadlocked', code: 'CHAT_MAINTENANCE_CAP_DEADLOCK' });
       expect(await count('deadlocked')).toBe(20);
       expect(await metadata('deadlocked')).toBeNull();
-      const [facts] = await pool.query<RowDataPacket[]>('SELECT session_id FROM agent_canonical_facts');
-      expect(facts.map(row => row.session_id)).toEqual(['deadlocked']);
+      expect(await factSessions()).toEqual(['deadlocked']);
       expect(await count('same-page')).toBe(2);
       expect(await count('next-page')).toBe(2);
-      expect(await runCleanup(30, 2, { store: service, batchSize: 2 }))
-        .toEqual({ processed: 3, skipped: 0, failed: 0, deletedMessages: 18 });
+      expect(await runCleanup(30, 2, { store: service, batchSize: 2 })).toEqual({ processed: 3, skipped: 0, failed: 0, deletedMessages: 18 });
     } finally {
       warn.mockRestore();
       await competingLock?.catch(() => {});
@@ -164,14 +129,13 @@ describe.skipIf(!port)('MAX-623/#381/#592 maintenance with production MySQL sche
     const failing = new ChatDatabaseService(() => ({
       query: pool.query.bind(pool),
       getConnection: async () => {
-        const connection = await pool.getConnection();
+        const conn = await pool.getConnection();
         return {
-          beginTransaction: connection.beginTransaction.bind(connection),
-          commit: connection.commit.bind(connection), rollback: connection.rollback.bind(connection),
-          release: connection.release.bind(connection), destroy: connection.destroy.bind(connection),
+          beginTransaction: conn.beginTransaction.bind(conn), commit: conn.commit.bind(conn), rollback: conn.rollback.bind(conn),
+          release: conn.release.bind(conn), destroy: conn.destroy.bind(conn),
           query: (async (sql: string, values?: unknown[]) => {
             if (sql.includes('DELETE cm FROM chat_messages')) throw failure;
-            return connection.query(sql, values);
+            return conn.query(sql, values);
           }) as typeof pool.query,
         };
       },
@@ -180,26 +144,21 @@ describe.skipIf(!port)('MAX-623/#381/#592 maintenance with production MySQL sche
     expect(await metadata('broken')).toBeNull();
     expect(await count('broken')).toBe(3);
     expect(await count('later')).toBe(3);
-    const [facts] = await pool.query<RowDataPacket[]>('SELECT session_id FROM agent_canonical_facts');
-    expect(facts.map(row => row.session_id)).toEqual(['broken']);
+    expect(await factSessions()).toEqual(['broken']);
     expect((await runCleanup(30, 2, { store: service })).deletedMessages).toBe(2);
   });
 
   it('reads a pending checkpoint committed by a concurrent session lock holder', async () => {
     await seed(['locked']);
-    const connection = await pool.getConnection();
+    const conn = await pool.getConnection();
     try {
-      await connection.beginTransaction();
-      await connection.query('SELECT id FROM chat_sessions WHERE session_id = ? FOR UPDATE', ['locked']);
+      await conn.beginTransaction();
+      await conn.query('SELECT id FROM chat_sessions WHERE session_id = ? FOR UPDATE', ['locked']);
       const cleanup = runCleanup(30, 2, { store: service });
-      await connection.query('UPDATE chat_sessions SET metadata = ? WHERE session_id = ?',
-        [JSON.stringify({ canonicalRuntimeCheckpoint: { pending_tool_calls: [{ id: 'intent' }] } }), 'locked']);
-      await connection.commit();
+      await conn.query('UPDATE chat_sessions SET metadata = ? WHERE session_id = ?', [JSON.stringify({ canonicalRuntimeCheckpoint: { pending_tool_calls: [{ id: 'intent' }] } }), 'locked']);
+      await conn.commit();
       expect(await cleanup).toEqual({ processed: 0, skipped: 1, failed: 0, deletedMessages: 0 });
       expect(await count('locked')).toBe(3);
-    } finally {
-      await connection.rollback();
-      connection.release();
-    }
+    } finally { await conn.rollback(); conn.release(); }
   });
 });
