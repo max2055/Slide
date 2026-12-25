@@ -1,13 +1,10 @@
 import { expect, test, type Page } from '@playwright/test';
+import { createDeferred, mountHarness, seedAuthSession } from './fixtures/app-fixture.ts';
 
 const policy = (agentId: string) => ({ agentId, toolAllowlist: null, skillAllowlist: null, allowedEffects: ['read'], resourceScope: { instanceIds: null, serverIds: null, networkDeviceIds: null }, version: 1 });
 
-// Real view components and HTTP clients; the server responses are controlled fault fixtures.
 async function fixture(page: Page) {
-  await page.addInitScript(() => {
-    localStorage.setItem('permissions', '["admin:*","audit:view"]');
-    localStorage.setItem('token', 'fixture');
-  });
+  await seedAuthSession(page, { token: 'fixture', permissions: ['admin:*', 'audit:view'], skipSessionToken: true });
   let failure: '403' | '500' | 'network' | 'empty' = '403';
   const calls: string[] = [];
   await page.route('**/api/**', async route => {
@@ -31,11 +28,10 @@ async function fixture(page: Page) {
       : { items: [], total: 0 };
     return route.fulfill({ json: body });
   });
-  await page.route('**/audit-policy-fixture*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><html lang="zh-CN"><body>
-    <audit-center-page></audit-center-page><agent-security-policy-page></agent-security-policy-page>
-    <script type="module">import '/src/app/styles.css'; import '/src/app/ui/components/app-empty-state.ts'; import '/src/app/ui/views/audit-center.ts'; import '/src/app/ui/views/agent-security-policy.ts';</script>
-    </body></html>` }));
-  await page.goto('/audit-policy-fixture');
+  await mountHarness(
+    page, '/audit-policy-fixture', '<audit-center-page></audit-center-page><agent-security-policy-page></agent-security-policy-page>',
+    ['components/app-empty-state', 'views/audit-center', 'views/agent-security-policy'],
+  );
   return { calls, fail: (value: typeof failure) => { failure = value; } };
 }
 
@@ -60,8 +56,7 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     expect(new URL(page.url()).searchParams.has('view')).toBe(false);
     await page.goForward();
     await expect(agent).toHaveAttribute('aria-selected', 'true');
-    const security = page.locator('agent-security-policy-page');
-    const history = security.getByRole('region', { name: '策略变更记录', exact: true });
+    const history = page.locator('agent-security-policy-page').getByRole('region', { name: '策略变更记录', exact: true });
     const retry = history.getByRole('button', { name: '重试加载变更记录' });
     for (const failure of ['403', '500', 'network'] as const) {
       h.fail(failure);
@@ -83,12 +78,8 @@ test('MAX-446 loading and Agent selection reject stale history responses', async
   const history = security.getByRole('region', { name: '策略变更记录', exact: true });
   const saveStatus = security.getByRole('group', { name: '策略保存', exact: true }).getByRole('status');
   await expect(history.getByRole('alert')).toBeVisible();
-  let finish!: () => void;
-  const waiting = new Promise<void>(resolve => { finish = resolve; });
-  await page.route('**/api/agent/security/policies/a/history', async route => {
-    await waiting;
-    await route.fulfill({ status: 500, json: { error: 'late error' } });
-  });
+  const waiting = createDeferred();
+  await page.route('**/api/agent/security/policies/a/history', async route => { await waiting.promise; await route.fulfill({ status: 500, json: { error: 'late error' } }); });
   await page.route('**/api/agent/security/policies/b/history', route => route.fulfill({ json: { records: [{ version: 7, changeNote: 'Agent B 当前变更', changedBy: 1, createdAt: '2026-11-13T00:00:00Z' }] } }));
   try {
     await history.getByRole('button', { name: '重试加载变更记录' }).click();
@@ -97,15 +88,13 @@ test('MAX-446 loading and Agent selection reject stale history responses', async
     await expect(history.getByText('暂无策略变更', { exact: true })).toHaveCount(0);
     await security.getByLabel('Agent', { exact: true }).selectOption('b');
     await expect(history.getByText('Agent B 当前变更', { exact: true })).toBeVisible();
-    const staleResponse = page.waitForResponse(response => response.url().endsWith('/a/history') && response.status() === 500);
-    finish();
+    const staleResponse = page.waitForResponse(r => r.url().endsWith('/a/history') && r.status() === 500);
+    waiting.resolve();
     await (await staleResponse).finished();
-    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+    await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => r())));
     await expect(history.getByRole('alert')).toHaveCount(0);
     await expect(history.getByText('Agent B 当前变更', { exact: true })).toBeVisible();
-  } finally {
-    finish(); await page.goto('about:blank'); await page.unrouteAll({ behavior: 'wait' });
-  }
+  } finally { waiting.resolve(); await page.goto('about:blank'); await page.unrouteAll({ behavior: 'wait' }); }
 });
 
 test('MAX-727 a completed policy save unlocks editing while history is pending', async ({ page }) => {
@@ -114,21 +103,14 @@ test('MAX-727 a completed policy save unlocks editing while history is pending',
   const saveArea = security.getByRole('group', { name: '策略保存', exact: true });
   const history = security.getByRole('region', { name: '策略变更记录', exact: true });
   const save = saveArea.getByRole('button', { name: '保存策略', exact: true });
-  const note = security.locator('textarea');
-  const agent = security.getByLabel('Agent', { exact: true });
-  const refresh = security.getByRole('button', { name: '刷新', exact: true });
+  const note = security.locator('textarea'), agent = security.getByLabel('Agent', { exact: true }), refresh = security.getByRole('button', { name: '刷新', exact: true });
   await expect(history.getByRole('alert')).toBeVisible();
 
-  const firstPut = Promise.withResolvers<void>();
-  const oldHistory = Promise.withResolvers<void>();
+  const firstPut = createDeferred(), oldHistory = createDeferred();
   const submitted: string[] = [];
   let historyReads = 0;
   const putUrl = '**/api/agent/security/policies/a';
-  const historyUrl = putUrl + '/history';
-  const historyRow = (version: number, changeNote: string) => ({
-    id: version, version, changeNote, changedBy: 1, createdAt: '2026-11-13T00:00:00Z',
-  });
-
+  const row = (version: number, changeNote: string) => ({ id: version, version, changeNote, changedBy: 1, createdAt: '2026-11-13T00:00:00Z' });
   await page.route(putUrl, async route => {
     expect(route.request().method()).toBe('PUT');
     submitted.push(route.request().postDataJSON().changeNote);
@@ -136,38 +118,25 @@ test('MAX-727 a completed policy save unlocks editing while history is pending',
     if (version === 2) await firstPut.promise;
     await route.fulfill({ json: { policy: { ...policy('a'), version } } });
   });
-  await page.route(historyUrl, async route => {
-    switch (++historyReads) {
-      case 1:
-        await oldHistory.promise;
-        await route.fulfill({ json: { records: [historyRow(2, '较早的变更')] } });
-        break;
-      case 2:
-        await route.fulfill({ status: 500, json: { error: 'test history failure' } });
-        break;
-      default:
-        await route.fulfill({ json: { records: [historyRow(3, '最新变更')] } });
-    }
+  await page.route(`${putUrl}/history`, async route => {
+    if (++historyReads === 1) { await oldHistory.promise; return route.fulfill({ json: { records: [row(2, '较早的变更')] } }); }
+    if (historyReads === 2) return route.fulfill({ status: 500, json: { error: 'test history failure' } });
+    return route.fulfill({ json: { records: [row(3, '最新变更')] } });
   });
 
   try {
     await note.fill('第一份变更说明');
-    await save.evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
+    await save.evaluate((btn: HTMLButtonElement) => { btn.click(); btn.click(); });
     await expect.poll(() => submitted).toEqual(['第一份变更说明']);
     await expect(saveArea.getByRole('status')).toHaveText('正在保存策略…');
-    await expect(save).toBeDisabled();
-    await expect(note).toBeDisabled();
-    await expect(agent).toBeDisabled();
-    await expect(refresh).toBeDisabled();
+    for (const ctrl of [save, note, agent, refresh]) await expect(ctrl).toBeDisabled();
 
     firstPut.resolve();
     await expect(history.getByRole('status')).toHaveText('正在加载策略变更记录…');
     await expect(history.getByText('暂无策略变更', { exact: true })).toHaveCount(0);
     await expect(saveArea.getByRole('status')).toHaveText('无未保存的修改');
-    await expect(note).toBeEnabled();
     await expect(note).toHaveValue('');
-    await expect(agent).toBeEnabled();
-    await expect(refresh).toBeEnabled();
+    for (const ctrl of [note, agent, refresh]) await expect(ctrl).toBeEnabled();
 
     await note.fill('第二份变更说明');
     await expect(save).toBeEnabled();
@@ -179,19 +148,15 @@ test('MAX-727 a completed policy save unlocks editing while history is pending',
     await history.getByRole('button', { name: '重试加载变更记录' }).click();
     await expect(history.getByText('最新变更', { exact: true })).toBeVisible();
 
-    const staleResponse = page.waitForResponse(response => response.url().endsWith('/history') && response.ok());
+    const staleResponse = page.waitForResponse(r => r.url().endsWith('/history') && r.ok());
     oldHistory.resolve();
     await (await staleResponse).finished();
-    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+    await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => r())));
     await expect(history.getByText('最新变更', { exact: true })).toBeVisible();
     await expect(history.getByText('较早的变更', { exact: true })).toHaveCount(0);
     await expect(history.getByRole('alert')).toHaveCount(0);
     await expect(note).toHaveValue('尚未提交的第三份草稿');
     await expect(saveArea.getByRole('status')).toHaveText('有未保存的修改');
     expect(submitted).toEqual(['第一份变更说明', '第二份变更说明']);
-  } finally {
-    firstPut.resolve();
-    oldHistory.resolve();
-    await page.unrouteAll({ behavior: 'wait' });
-  }
+  } finally { firstPut.resolve(); oldHistory.resolve(); await page.unrouteAll({ behavior: 'wait' }); }
 });
