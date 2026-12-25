@@ -16,6 +16,7 @@ export interface MysqlTestSchemaOptions {
   host?: string;
   user?: string;
   password?: string;
+  passwordEnv?: string;
   prefix: string;
   connectionLimit?: number;
   timezone?: string;
@@ -61,7 +62,7 @@ export async function createMysqlTestSchema(opts: MysqlTestSchemaOptions): Promi
     host: opts.host ?? '127.0.0.1',
     port,
     user: opts.user ?? 'root',
-    password: container ? '' : (opts.password ?? ''),
+    password: container ? '' : (opts.password ?? (opts.passwordEnv ? process.env[opts.passwordEnv] : undefined) ?? ''),
     timezone: opts.timezone ?? 'Z',
     ...(opts.charset ? { charset: opts.charset } : {}),
     ...(opts.supportBigNumbers ? { supportBigNumbers: true } : {}),
