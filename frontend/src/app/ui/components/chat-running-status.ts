@@ -12,11 +12,7 @@ const PHASE_LABELS: Record<string, string> = {
   saving: "保存诊断结果",
 };
 
-/**
- * Isolated live running status row (dsh RunningStatus pattern).
- * Owns its own 1s elapsed clock so timer ticks never re-render the parent
- * <slide-app> transcript tree. Uses Light DOM to consume shared chat tokens.
- */
+/** Isolated live running status row; owns its 1s elapsed clock in Light DOM so timer ticks don't re-render parent transcript. */
 @customElement("chat-running-status")
 export class ChatRunningStatus extends LitElement {
   @property({ type: Boolean }) active = false;
@@ -30,90 +26,43 @@ export class ChatRunningStatus extends LitElement {
   @state() private now = Date.now();
   private timer: number | null = null;
 
-  protected override createRenderRoot() {
-    return this;
-  }
-
-  override connectedCallback() {
-    super.connectedCallback();
-    this.syncTimer();
-  }
-
-  override disconnectedCallback() {
-    super.disconnectedCallback();
-    this.stopTimer();
-  }
-
-  override updated() {
-    this.syncTimer();
-  }
+  protected override createRenderRoot() { return this; }
+  override connectedCallback() { super.connectedCallback(); this.syncTimer(); }
+  override disconnectedCallback() { super.disconnectedCallback(); this.stopTimer(); }
+  override updated() { this.syncTimer(); }
 
   private syncTimer() {
-    const shouldTick =
-      this.active &&
-      !this.holding &&
-      this.connected &&
-      !this.cancelRequested &&
-      typeof this.startedAt === "number" &&
-      this.startedAt > 0;
-    if (!shouldTick) {
-      this.stopTimer();
-      return;
-    }
+    const shouldTick = this.active && !this.holding && this.connected && !this.cancelRequested && typeof this.startedAt === "number" && this.startedAt > 0;
+    if (!shouldTick) { this.stopTimer(); return; }
     if (this.timer === null) {
       this.now = Date.now();
-      this.timer = window.setInterval(() => {
-        this.now = Date.now();
-      }, 1000);
+      this.timer = window.setInterval(() => { this.now = Date.now(); }, 1000);
     }
   }
 
   private stopTimer() {
-    if (this.timer !== null) {
-      window.clearInterval(this.timer);
-      this.timer = null;
-    }
+    if (this.timer !== null) { window.clearInterval(this.timer); this.timer = null; }
   }
 
   override render() {
-    if (!this.active && !this.holding) {
-      return nothing;
-    }
+    if (!this.active && !this.holding) return nothing;
     const label = this.cancelRequested
       ? "取消请求已发送，等待服务端确认"
       : !this.connected
         ? "连接恢复中，服务端任务可能仍在运行"
         : (PHASE_LABELS[this.phase ?? "preparing"] ?? "准备诊断上下文");
-
-    const elapsedMs =
-      typeof this.startedAt === "number" && this.startedAt > 0 && this.connected && !this.cancelRequested
-        ? Math.max(0, this.now - this.startedAt)
-        : 0;
+    const elapsedMs = typeof this.startedAt === "number" && this.startedAt > 0 && this.connected && !this.cancelRequested
+      ? Math.max(0, this.now - this.startedAt) : 0;
     const durationText = elapsedMs >= 1000 ? formatTurnDuration(elapsedMs) : "";
     const shimmerActive = this.active && !this.holding && this.connected && this.phase !== "approval";
-
     return html`
-      <div
-        class="chat-runtime-status dsh-running"
-        role="status"
-        aria-live="polite"
-        ?data-holding=${this.holding}
-        ?data-has-output=${this.hasOutputAbove}
-        aria-hidden=${this.holding ? "true" : nothing}
-      >
+      <div class="chat-runtime-status dsh-running" role="status" aria-live="polite"
+        ?data-holding=${this.holding} ?data-has-output=${this.hasOutputAbove} aria-hidden=${this.holding ? "true" : nothing}>
         <span class="dsh-running__divider" aria-hidden="true"></span>
         <span class="dsh-running__content">
-          <span
-            class="dsh-running__indicator ${this.phase === "approval" ? "is-warn" : ""} ${!this.connected ? "is-paused" : ""}"
-            aria-hidden="true"
-          ></span>
-          <span class="dsh-shimmer ${shimmerActive ? "is-active" : ""}" data-text=${label}>
-            <span class="dsh-shimmer__base">${label}</span>
-          </span>
-          ${durationText
-            ? html`<span class="dsh-running__sep" aria-hidden="true">·</span>
-                <span class="dsh-running__duration">${durationText}</span>`
-            : nothing}
+          <span class="dsh-running__indicator ${this.phase === "approval" ? "is-warn" : ""} ${!this.connected ? "is-paused" : ""}" aria-hidden="true"></span>
+          <span class="dsh-shimmer ${shimmerActive ? "is-active" : ""}" data-text=${label}><span class="dsh-shimmer__base">${label}</span></span>
+          ${durationText ? html`<span class="dsh-running__sep" aria-hidden="true">·</span><span class="dsh-running__duration">${durationText}</span>` : nothing}
         </span>
       </div>
     `;
@@ -121,7 +70,5 @@ export class ChatRunningStatus extends LitElement {
 }
 
 declare global {
-  interface HTMLElementTagNameMap {
-    "chat-running-status": ChatRunningStatus;
-  }
+  interface HTMLElementTagNameMap { "chat-running-status": ChatRunningStatus; }
 }
