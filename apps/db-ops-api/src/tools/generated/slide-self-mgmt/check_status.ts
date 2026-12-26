@@ -197,11 +197,6 @@ async function checkDatabaseConnections(): Promise<ServiceStatus[]> {
     const active = (await instanceDatabaseService.getAllInstances()).filter((i) => i.status === 'active');
     if (typeof databaseService.isOnDemandMode === 'function' && databaseService.isOnDemandMode()) {
       statuses.push(...(await Promise.all(active.map(probeOnDemandInstance))));
-    } else if (typeof databaseService.isPersistentConnectionsDisabled === 'function' && databaseService.isPersistentConnectionsDisabled()) {
-      statuses.push(...active.map((i) => ({
-        name: `${i.name} (${i.db_type?.toUpperCase()})`, critical: isCriticalInstance(i),
-        status: 'unknown' as const, port: i.port, error: '已禁用持久化直连，请通过监控采集状态查看实例健康',
-      })));
     } else {
       const conns = databaseService.getAllConnections();
       statuses.push(...(await Promise.all(active.map(async (inst) => {

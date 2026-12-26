@@ -237,7 +237,6 @@ class ApprovalService {
     }
 
     const executeAfter = review.execute_after_approve !== false;
-    if (executeAfter && databaseService.isPersistentConnectionsDisabled()) return { success: false, error: 'DATABASE_INVESTIGATION_ONLY' };
 
     const [rows] = await pool.execute('SELECT * FROM approval_requests WHERE id = ? AND status = ?', [requestId, 'pending']) as any;
     const req = rows[0] as ApprovalRequest;
@@ -425,7 +424,6 @@ class ApprovalService {
     auditStatus?: 'failed'; auditError?: string;
     execution_result?: Omit<Awaited<ReturnType<typeof sqlExecutor.executeSql>>, 'auditError'> & { auditStatus?: 'failed'; auditError?: string; reconciliationRequired?: boolean };
   }> {
-    if (databaseService.isPersistentConnectionsDisabled()) return { success: false, error: 'DATABASE_INVESTIGATION_ONLY' };
     if (!isSqlWorkbenchWriteEnabled(data.db_type)) return { success: false, error: `SQL_WORKBENCH_WRITE_DISABLED:${data.db_type}` };
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };

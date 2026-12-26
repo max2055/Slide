@@ -353,8 +353,8 @@ test('rootless modes retain the disposable-host guard and reject unknown options
 }));
 
 // MAX-642: the four schemas still share MigrationRunner's instance-level lock.
-test('retention qualification serializes files while retaining every SQL suite', () => harness(run => {
-  const result = run('scripts/qualification/run-metric-retention.sh', []);
+test('core MySQL qualification serializes files while retaining every SQL suite', () => harness(run => {
+  const result = run('scripts/qualification/run-core-mysql-checks.sh', []);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.trace, /vitest run --no-file-parallelism/);
   for (const file of ['src/consistency-checker.mysql.test.ts', 'src/monitoring/hertzbeat/events.mysql.test.ts',
@@ -362,14 +362,14 @@ test('retention qualification serializes files while retaining every SQL suite',
     assert.ok(result.trace.includes(file), file);
   }
   assert.doesNotMatch(result.trace, /--retry|--testTimeout|--hookTimeout/);
-  assert.match(result.trace, /docker rm -f slide-metric-retention-/);
+  assert.match(result.trace, /docker rm -f slide-core-mysql-checks-/);
 }));
 
-test('retention qualification preserves test failures and fails closed on cleanup errors', () => harness(run => {
-  const failed = run('scripts/qualification/run-metric-retention.sh', [], { CI_STUB_EXIT: '23', CI_STUB_CLEANUP_EXIT: '24' });
+test('core MySQL qualification preserves test failures and fails closed on cleanup errors', () => harness(run => {
+  const failed = run('scripts/qualification/run-core-mysql-checks.sh', [], { CI_STUB_EXIT: '23', CI_STUB_CLEANUP_EXIT: '24' });
   assert.equal(failed.status, 23);
   assert.match(failed.stdout, /test_exit=23 cleanup_exit=24/);
-  const cleanupFailed = run('scripts/qualification/run-metric-retention.sh', [], { CI_STUB_CLEANUP_EXIT: '24' });
+  const cleanupFailed = run('scripts/qualification/run-core-mysql-checks.sh', [], { CI_STUB_CLEANUP_EXIT: '24' });
   assert.equal(cleanupFailed.status, 24);
   assert.match(cleanupFailed.stdout, /test_exit=0 cleanup_exit=24/);
 }));

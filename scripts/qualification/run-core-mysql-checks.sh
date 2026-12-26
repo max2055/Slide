@@ -2,7 +2,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
-container="slide-metric-retention-$$-$RANDOM"
+container="slide-core-mysql-checks-$$-$RANDOM"
 container_started=0
 test_exit=not-run
 cleanup() {
@@ -11,7 +11,7 @@ cleanup() {
   if [[ "$container_started" == 1 ]]; then
     docker rm -f "$container" >/dev/null || cleanup_exit=$?
   fi
-  echo "metric-retention: command_exit=$command_exit test_exit=$test_exit cleanup_exit=$cleanup_exit"
+  echo "core-mysql-checks: command_exit=$command_exit test_exit=$test_exit cleanup_exit=$cleanup_exit"
   if [[ "$command_exit" != 0 ]]; then exit "$command_exit"; fi
   exit "$cleanup_exit"
 }
@@ -33,7 +33,7 @@ for _ in $(seq 1 60); do
   else stable=0; fi
   sleep 1
 done
-if [[ "$stable" -lt 3 ]]; then echo 'isolated metric retention MySQL unavailable' >&2; exit 1; fi
+if [[ "$stable" -lt 3 ]]; then echo 'isolated core-mysql-checks MySQL unavailable' >&2; exit 1; fi
 # The schemas are independent, but MigrationRunner uses one instance-level
 # GET_LOCK with a 30s budget. Serialize files instead of queuing full migration
 # chains behind that lock (MAX-642); keep concurrency within each suite intact.

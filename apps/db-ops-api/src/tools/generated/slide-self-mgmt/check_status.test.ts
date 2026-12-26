@@ -7,7 +7,6 @@ const db = vi.hoisted(() => {
     getAllConnections: vi.fn(() => [] as Array<{ id: number }>),
     checkConnectionAlive: vi.fn(async (_id?: number) => true),
     isOnDemandMode: vi.fn(() => false),
-    isPersistentConnectionsDisabled: vi.fn(() => false),
     withConnection: vi.fn(async (_id: number, fn: (conn: { connected: boolean }) => Promise<unknown>, _options?: unknown) => fn({ connected: true })),
     platformConnected: true,
     platformPing: vi.fn(async () => {}),
@@ -32,7 +31,7 @@ vi.mock('../../../db-connection.js', () => ({
 vi.mock('../../../database-service.js', () => ({
   databaseService: {
     getAllConnections: () => db.getAllConnections(), checkConnectionAlive: (id: number) => db.checkConnectionAlive(id),
-    isOnDemandMode: () => db.isOnDemandMode(), isPersistentConnectionsDisabled: () => db.isPersistentConnectionsDisabled(),
+    isOnDemandMode: () => db.isOnDemandMode(),
     withConnection: (id: number, fn: (conn: { connected: boolean }) => Promise<unknown>, options?: unknown) => db.withConnection(id, fn, options),
   },
 }));
@@ -67,7 +66,6 @@ function resetEnv(opts: { nodeEnv?: string; withDb?: boolean; onDemand?: boolean
     db.getAllConnections.mockReset().mockReturnValue([]);
     db.checkConnectionAlive.mockReset().mockResolvedValue(true);
     db.isOnDemandMode.mockReset().mockReturnValue(Boolean(opts.onDemand));
-    db.isPersistentConnectionsDisabled.mockReset().mockReturnValue(false);
     db.withConnection.mockReset().mockImplementation(async (_id, fn) => fn({ connected: true }));
   }
 }

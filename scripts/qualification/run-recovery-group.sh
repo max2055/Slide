@@ -74,24 +74,24 @@ case "$1" in
   stability)
     start_lane stability
     if [[ "$full_api" == true && "$fast" == 1 ]]; then
-      echo '[recovery] full MySQL API candidate owns metric-retention'
+      echo '[recovery] full MySQL API candidate owns core-mysql-checks'
       start_lane backup-restore
     else
-      start_lane backup-restore metric-retention
+      start_lane backup-restore core-mysql-checks
     fi
     ;;
   scenarios)
     if [[ "$full_api" == true && "$fast" == 1 ]]; then
-      echo '[recovery] full MySQL API candidate owns auth-boundary and investigation-bridges'
+      echo '[recovery] full MySQL API candidate owns auth-boundary and investigation-resource-links'
       start_lane v23-source
     elif [[ "$full_api" == true ]]; then
       start_lane auth-boundary
-      start_lane investigation-bridges
+      start_lane investigation-resource-links
       start_lane v23-source
     else
       start_lane auth-boundary
-      start_lane investigation-bridges instance-removal
-      start_lane v23-source alert-event-transitions
+      start_lane investigation-resource-links instance-removal
+      start_lane v23-source hertzbeat-events
     fi
     ;;
   *) echo "Unknown recovery group: $1" >&2; exit 64 ;;

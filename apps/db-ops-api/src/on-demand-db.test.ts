@@ -18,8 +18,7 @@ const mkConn = (pool: any): DatabaseConnection => ({
 describe('Wave 2 (3A + 3B): shared on-demand DB lifecycle and SQL write policy', () => {
   afterEach(async () => {
     vi.restoreAllMocks();
-    databaseService.disablePersistentConnections();
-    (databaseService as any).persistentConnectionsDisabled = false;
+    databaseService.setInstanceConfigLoader(null);
     (databaseService as any).onDemandMode = false;
     await databaseService.closeAllConnections();
   });
