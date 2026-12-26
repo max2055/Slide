@@ -78,20 +78,19 @@ class DatabaseService {
   private readonly explainQueues = new Map<number, Promise<void>>();
   private instanceConfigLoader: ((id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) | null = null;
   private pendingRegisteredConnections = new Map<number, Promise<boolean>>();
-  private persistentConnectionsDisabled = false;
+  // Production always calls enableOnDemandConnections() during server startup.
+  // COMPAT(test-fixtures): onDemandMode defaults to false only so direct addConnection()
+  // unit/integration tests without a config loader keep their injected connection alive.
   private onDemandMode = false;
   private activeLeases = new Map<number, number>();
   private leaseDrains = new Map<number, Promise<void>>();
 
-  disablePersistentConnections() { this.persistentConnectionsDisabled = true; this.onDemandMode = false; this.instanceConfigLoader = null; }
-  enableOnDemandConnections(loader: (id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) { this.persistentConnectionsDisabled = false; this.onDemandMode = true; this.instanceConfigLoader = loader; }
+  enableOnDemandConnections(loader: (id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) { this.onDemandMode = true; this.instanceConfigLoader = loader; }
   isOnDemandMode() { return this.onDemandMode; }
-  isPersistentConnectionsDisabled() { return this.persistentConnectionsDisabled; }
   setInstanceConfigLoader(loader: ((id: number) => Promise<{ name: string; config: DatabaseConfig } | null>) | null) { this.instanceConfigLoader = loader; }
 
   async withConnection<T>(id: number, fn: (conn: DatabaseConnection) => Promise<T>, options?: { signal?: AbortSignal; destroyOnError?: boolean }): Promise<T | null> {
     if (options?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (this.persistentConnectionsDisabled) return null;
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return null; }
     if (!this.onDemandMode) {
       let conn = this.getConnection(id);
@@ -167,7 +166,6 @@ class DatabaseService {
   }
 
   private async openConnection(id: number, name: string, config: DatabaseConfig): Promise<boolean> {
-    if (this.persistentConnectionsDisabled) return false;
     const dbType = config.db_type || 'mysql';
     let candidate: Partial<DatabaseConnection> | undefined;
     try {
@@ -269,7 +267,7 @@ class DatabaseService {
   }
 
   getConnection(id: number): DatabaseConnection | null {
-    return this.persistentConnectionsDisabled || instanceAccessLifecycle.isRevoked(id) ? null : this.connections.get(id) || null;
+    return instanceAccessLifecycle.isRevoked(id) ? null : this.connections.get(id) || null;
   }
 
   async detectVersion(id: number): Promise<string | null> {
@@ -496,11 +494,10 @@ class DatabaseService {
   }
 
   getAllConnections(): DatabaseConnection[] {
-    return this.persistentConnectionsDisabled ? [] : [...this.connections.values()].filter(c => !instanceAccessLifecycle.isRevoked(c.id));
+    return [...this.connections.values()].filter(c => !instanceAccessLifecycle.isRevoked(c.id));
   }
 
   async ensureConnectionAlive(id: number): Promise<boolean> {
-    if (this.persistentConnectionsDisabled) return false;
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return false; }
     let conn = this.connections.get(id);
     if (!conn) { if (!(await this.ensureRegisteredConnection(id))) return false; conn = this.connections.get(id); if (!conn) return false; }
@@ -538,7 +535,6 @@ class DatabaseService {
   }
 
   async reconnect(id: number, fallbackName?: string, fallbackConfig?: DatabaseConfig): Promise<boolean> {
-    if (this.persistentConnectionsDisabled) return false;
     try { await instanceAccessLifecycle.assertAvailable(id); } catch { return false; }
     const cur = this.connections.get(id);
     const ownsDm = cur ? cur.db_type === 'dameng' : fallbackConfig?.db_type === 'dameng';

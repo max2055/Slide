@@ -51,18 +51,6 @@ describe('ApprovalService', () => {
     vi.restoreAllMocks();
   });
 
-  it('rejects execute_after_approve before claiming a pending request when persistent connections are disabled', async () => {
-    const disabled = vi.spyOn(databaseService, 'isPersistentConnectionsDisabled').mockReturnValue(true);
-    const onClaimed = vi.fn();
-    try {
-      expect(await approvalService.reviewRequest(1, { action: 'approve', reviewed_by: 9, execute_after_approve: true }, { onClaimed }))
-        .toEqual({ success: false, error: 'DATABASE_INVESTIGATION_ONLY' });
-      expect(mockPool.execute).not.toHaveBeenCalled();
-      expect(onClaimed).not.toHaveBeenCalled();
-      expect(sqlExecutor.executeSql).not.toHaveBeenCalled();
-    } finally { disabled.mockRestore(); }
-  });
-
   it('keeps uncertain mutations executing and does not announce lifecycle failure', async () => {
     mockPool.execute.mockResolvedValueOnce([[mkPending(1, { sql_text: 'DELETE FROM x', operation_id: 'op' })]]).mockResolvedValue([{}, null]);
     const outcome = { success: false, executionState: 'unknown', retryable: false, operationId: 'op', error: 'do not retry' };

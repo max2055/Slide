@@ -8,10 +8,10 @@ import { test } from 'node:test';
 const scenarios = {
   startup: ['startup-readiness', 'bootstrap-upgrade', 'pg-collection', 'failover', 'compose'],
   recovery: ['database-recovery', 'report-recovery'],
-  stability: ['backup-restore', 'stability', 'metric-retention'],
-  scenarios: ['auth-boundary', 'investigation-bridges', 'v23-source'],
+  stability: ['backup-restore', 'stability', 'core-mysql-checks'],
+  scenarios: ['auth-boundary', 'investigation-resource-links', 'v23-source'],
 };
-const fullApiOwns = ['instance-removal', 'alert-event-transitions'];
+const fullApiOwns = ['instance-removal', 'hertzbeat-events'];
 
 function fixture(work) {
   const directory = mkdtempSync(join(tmpdir(), 'slide-recovery-groups-'));
@@ -20,7 +20,7 @@ function fixture(work) {
     mkdirSync(qualification, { recursive: true });
     const script = join(qualification, 'run-recovery-group.sh');
     copyFileSync(new URL('../qualification/run-recovery-group.sh', import.meta.url), script);
-    for (const name of ['environment', 'pg-collection', 'report-recovery', 'metric-retention', ...scenarios.scenarios, ...fullApiOwns]) {
+    for (const name of ['environment', 'pg-collection', 'report-recovery', 'core-mysql-checks', ...scenarios.scenarios, ...fullApiOwns]) {
       writeFileSync(join(qualification, `run-${name}.sh`), '#!/bin/bash\n');
     }
     writeFileSync(join(directory, 'pnpm'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
