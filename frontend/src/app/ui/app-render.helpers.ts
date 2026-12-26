@@ -22,8 +22,8 @@ export { parseSessionKey, resolveSessionDisplayName, isCronSessionKey, resolveSe
 export type { SessionKeyInfo } from "./session-presentation.ts";
 
 type SessionDefaultsSnapshot = { mainSessionKey?: string; mainKey?: string };
-type SessionSwitchHost = AppViewState & { chatStreamStartedAt: number | null; chatSideResultTerminalRuns: Set<string>; resetToolStream(): void; resetChatScroll(): void; };
-type ChatRefreshHost = AppViewState & { chatManualRefreshInFlight: boolean; chatNewMessagesBelow: boolean; resetToolStream(): void; scrollToBottom(opts?: { smooth?: boolean }): void; updateComplete?: Promise<unknown>; };
+type SessionSwitchHost = AppViewState & { chatStreamStartedAt: number | null; chatSideResultTerminalRuns: Set<string>; resetChatScroll(): void; };
+type ChatRefreshHost = AppViewState & { chatManualRefreshInFlight: boolean; chatNewMessagesBelow: boolean; resetChatProjection(): void; scrollToBottom(opts?: { smooth?: boolean }): void; updateComplete?: Promise<unknown>; };
 
 const REFRESH_ICON = html`<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path></svg>`;
 const FOCUS_ICON = html`<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V4h3"></path><path d="M20 7V4h-3"></path><path d="M4 17v3h3"></path><path d="M20 17v3h-3"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
@@ -107,7 +107,7 @@ export function renderChatControls(state: AppViewState) {
     <button class="btn btn--sm btn--icon" .disabled=${state.chatLoading || !state.connected} @click=${async () => {
       const app = state as unknown as ChatRefreshHost;
       app.chatManualRefreshInFlight = true; app.chatNewMessagesBelow = false;
-      await app.updateComplete; app.resetToolStream();
+      await app.updateComplete; app.resetChatProjection();
       try {
         await refreshChat(state as unknown as Parameters<typeof refreshChat>[0], { scheduleScroll: false, clearNotices: true });
         app.scrollToBottom({ smooth: true });

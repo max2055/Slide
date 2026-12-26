@@ -1,11 +1,11 @@
 type Host = Record<string, unknown>;
 const defaults = () => ({
   sessionKey: '', chatMessage: '', chatAttachments: [], chatDraftRevision: 0, chatReceiptNotice: null, chatQueue: [],
-  chatMessages: [], chatToolMessages: [], chatStreamSegments: [], chatLoading: false, chatSending: false, chatRunId: null,
-  chatStream: null, chatStreamStartedAt: null, chatStreamPartId: undefined, chatCancelRequested: false, chatRuntimePhase: null,
+  chatMessages: [], chatLoading: false, chatSending: false, chatRunId: null,
+  chatStream: null, chatStreamStartedAt: null, chatCancelRequested: false, chatRuntimePhase: null,
   chatMessageProjection: null, chatStreamRecovery: undefined, chatThinkingText: '', chatThinkingComplete: false, chatThinkingLevel: null,
   chatSideResult: null, chatSideResultTerminalRuns: new Set(), chatRecoveryNotice: null, lastError: null, chatAvatarUrl: null,
-  toolStreamById: new Map(), toolStreamOrder: [], toolStreamSyncTimer: null, sidebarOpen: false, sidebarContent: null, sidebarError: null,
+  sidebarOpen: false, sidebarContent: null, sidebarError: null,
   chatAccessDenied: false, chatRunStatus: null, chatRunStatusClearTimer: null,
 });
 
@@ -15,9 +15,7 @@ const sessions = new WeakMap<object, Sessions>();
 const receivers = new WeakMap<object, { sessions: Sessions; scope: Scope }>();
 
 function clearScopeTimers(scope: Scope) {
-  for (const field of ['toolStreamSyncTimer', 'chatRunStatusClearTimer']) {
-    if (scope.host[field] != null) clearTimeout(scope.host[field] as ReturnType<typeof setTimeout>);
-  }
+  if (scope.host.chatRunStatusClearTimer != null) clearTimeout(scope.host.chatRunStatusClearTimer as ReturnType<typeof setTimeout>);
 }
 
 function createScope(store: Sessions, key: string, initial?: Host): Scope {

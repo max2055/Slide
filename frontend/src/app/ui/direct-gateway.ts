@@ -1,31 +1,19 @@
 import { applyChatRecoveryNotice, clearChatRecoveryNotice, markChatRecoveryInterruption } from "./chat/recovery-notice.ts";
 import { reportServiceUnavailable, subscribeServiceRecovery } from "../../api/service-recovery.js";
 import { PARTS_STREAM_CAPABILITY, readDisplayStreamEvent, inspectDisplayWatermark, type DisplayCursor, type DisplayStreamState, type DisplayStreamEvent } from "../../../../packages/agent-core/src/display-stream.ts";
-import { normalizeToolEvent, type ToolWireEvent } from "../../../../packages/agent-core/src/tool-stream.js";
-import type { ProjectionFrame } from "../../../../packages/agent-core/src/message-projection.ts";
-import { acceptChatProjection, acceptChatDisplayStream, clearChatDisplayStream, getChatProjection, renderChatProjection } from "./chat/message-projection.ts";
+import type { MessageProjection } from "../../../../packages/agent-core/src/message-projection.ts";
+import { acceptChatDisplayStream, clearChatDisplayStream, getChatProjection, renderChatProjection, resetChatProjection } from "./chat/message-projection.ts";
 import { loadPermissions, readCachedPermissions } from "./permissions.ts";
 import { generateUUID } from "./uuid.ts";
 import { chatSessionForEvent, isVisibleChatSession, clearChatSessions, chatSessionHosts, chatAccessDenial, isCurrentChatSession, denyChatSessions } from "./chat-session-state.ts";
 import { ACCESS_TOKEN_REFRESHED_EVENT, apiClient, isSessionExpiryInProgress, notifySessionExpired } from "../../api/index.ts";
 import { CHAT_SESSIONS_ACTIVE_MINUTES, clearPendingQueueItemsForRun, flushChatQueueForEvent } from "./app-chat.ts";
 import { refreshActiveTab, setLastActiveSessionKey } from "./app-settings.ts";
-import { handleToolStreamEvent, resetToolStream } from "./app-tool-stream.ts";
 import { shouldReloadHistoryForFinalEvent } from "./chat-event-reload.ts";
 import { loadAgents, type AgentsState } from "./controllers/agents.ts";
 import { loadChatHistory, clearDeniedChatAccess, confirmChatSend, handleChatEvent, type ChatEventPayload, type ChatState } from "./controllers/chat.ts";
 import { loadSessions, type SessionsState } from "./controllers/sessions.ts";
 
-export type AdapterTextDeltaEvent = { type: "text_delta"; delta: string; reset?: boolean; thinkingContent?: string; anchorId?: string; partId?: string; partText?: string };
-export type AdapterToolStartEvent = Extract<ToolWireEvent, { type: "tool_start" }>;
-export type AdapterToolResultEvent = Extract<ToolWireEvent, { type: "tool_result" }>;
-export type AdapterToolErrorEvent = Extract<ToolWireEvent, { type: "tool_error" }>;
-export type AdapterToolProgressEvent = Extract<ToolWireEvent, { type: "tool_progress" }>;
-export type AdapterToolStateEvent = Extract<ToolWireEvent, { type: "tool_state" }>;
-export type AdapterThinkingDeltaEvent = { type: "thinking_delta"; delta: string };
-export type AdapterThinkingEndEvent = { type: "thinking_end" };
-export type AdapterCompleteEvent = { type: "complete"; finalContent?: string; thinkingContent?: string; messageSequence?: number };
-export type AdapterCancelledEvent = { type: "cancelled"; runId?: string; sessionKey?: string; finalContent?: string };
 export type AdapterErrorEvent = { type: "error"; error: string; code?: string; messageId?: string };
 export type AdapterSessionCreatedEvent = { type: "session.created"; sessionKey: string; messageId?: string };
 export type AdapterRunStartedEvent = { type: "run.started"; runId: string; sessionKey: string; messageId?: string };
@@ -42,12 +30,8 @@ export type AdapterProtocolErrorEvent = { type: "protocol.error"; code: string }
 
 export type AdapterChatEvent = (
   | DisplayStreamEvent
-  | { type: "message_parts" }
-  | AdapterSessionCreatedEvent | AdapterRunStartedEvent | AdapterRunSnapshotEvent | AdapterProtocolErrorEvent
-  | AdapterTextDeltaEvent | AdapterToolStartEvent | AdapterToolResultEvent | AdapterToolErrorEvent
-  | AdapterToolStateEvent | AdapterToolProgressEvent | AdapterThinkingDeltaEvent | AdapterThinkingEndEvent
-  | AdapterCompleteEvent | AdapterCancelledEvent | AdapterErrorEvent
-) & { sequence?: number; attempt?: number; runId?: string; sessionKey?: string; projection?: ProjectionFrame; messageParts?: import("../../../../packages/agent-core/src/message-parts.ts").MessageParts };
+  | AdapterSessionCreatedEvent | AdapterRunStartedEvent | AdapterRunSnapshotEvent | AdapterProtocolErrorEvent | AdapterErrorEvent
+) & { runId?: string; sessionKey?: string };
 
 export type ConnectionState =
   | "connecting" | "connected" | "disconnected" | "network_interrupted" | "auth_failed"
@@ -88,9 +72,7 @@ const DISCONNECT_MESSAGES: Partial<Record<ConnectionState, string>> = {
   exhausted: RECONNECT_FAILED_MESSAGE,
 };
 const FORWARDED_EVENT_TYPES = new Set([
-  "session.created", "run.started", "run.snapshot", "protocol.error", "text_delta", "thinking_delta",
-  "message_parts", "thinking_end", "tool_state", "tool_start", "tool_result", "tool_error",
-  "tool_progress", "complete", "cancelled", "error",
+  "session.created", "run.started", "run.snapshot", "protocol.error", "error",
 ]);
 
 /** Acceptance is unknown, not execution failure. Retry only the original frame. */
@@ -122,7 +104,6 @@ export class DirectGatewayClient {
   private url: string;
   private onEvent: (event: AdapterChatEvent) => void;
   private onStateChange: ConnectionStateCallback;
-  private partsStream = false;
   private streamSubscriptions = new Map<string, string>();
   private authOkWatchedSessions = new Set<string>();
   private watchedSessions = new Set<string>();
@@ -542,7 +523,6 @@ export class DirectGatewayClient {
     if (opts?.skipIfAuthOkWatched && this.authOkWatchedSessions.has(sessionKey)) { this.authOkWatchedSessions.delete(sessionKey); return; }
     this.authOkWatchedSessions.delete(sessionKey);
     this.watchedSessions.add(sessionKey);
-    if (!this.partsStream) { this.ws.send(JSON.stringify({ type: "chat.watch", sessionKey })); return; }
     const subscriptionId = generateUUID();
     this.streamSubscriptions.set(sessionKey, subscriptionId);
     while (this.streamSubscriptions.size > 8) {
@@ -603,11 +583,10 @@ export class DirectGatewayClient {
     }
     if (type === "auth_ok") {
       if (this.authenticated) return;
-      this.partsStream = Array.isArray(msg.capabilities) && msg.capabilities.includes(PARTS_STREAM_CAPABILITY);
       this.authenticated = true; this.authenticatedAt = Date.now(); this.consecutiveAutoRefreshes = 0; this.lastCloseDetails = null;
       this.authOkWatchedSessions.clear();
-      for (const sessionKey of this.partsStream ? Array.from(this.streamSubscriptions.keys()) : this.watchedSessions) {
-        if (sessionKey && this.watchedSessions.has(sessionKey)) { this.watchSession(sessionKey, { force: true }); this.authOkWatchedSessions.add(sessionKey); }
+      for (const sessionKey of Array.from(this.watchedSessions)) {
+        if (sessionKey) { this.watchSession(sessionKey, { force: true }); this.authOkWatchedSessions.add(sessionKey); }
       }
       this.onStateChange("connected");
       this.resolveConnectWaiters(true);
@@ -639,7 +618,7 @@ export class DirectGatewayClient {
 
     if (type === "stream.snapshot" || type === "stream.delta") {
       const event = readDisplayStreamEvent(data);
-      if (!event || !this.partsStream || event.stream.subscriptionId !== this.streamSubscriptions.get(event.sessionKey)) return;
+      if (!event || event.stream.subscriptionId !== this.streamSubscriptions.get(event.sessionKey)) return;
       if (event.type === "stream.snapshot" && event.recovery?.cold && event.stream.runId === "cold") {
         this.recoveringSessions.delete(event.sessionKey); this.onEvent(event); return;
       }
@@ -688,7 +667,6 @@ export class DirectGatewayClient {
       } else this.rejectPendingChatAcknowledgements(new Error(message));
     }
 
-    if (this.partsStream && msg.projection) return;
     if (typeof type === "string" && FORWARDED_EVENT_TYPES.has(type)) this.onEvent(data as AdapterChatEvent);
   }
 
@@ -723,7 +701,7 @@ export class DirectGatewayClient {
     if (Date.now() >= pending.deadline) { this.expireChat(messageId); return; }
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.authenticated) return;
     try {
-      if (this.partsStream) pending.frame.subscriptionId = this.streamSubscriptions.get(String(pending.frame.sessionKey ?? "")) ?? pending.frame.subscriptionId;
+      pending.frame.subscriptionId = this.streamSubscriptions.get(String(pending.frame.sessionKey ?? "")) ?? pending.frame.subscriptionId;
       this.ws.send(JSON.stringify(pending.frame));
       pending.transmitted = true;
     } catch (error) {
@@ -782,42 +760,38 @@ export class DirectGatewayClient {
   }
 }
 
-function mapAdapterChatEventToPayload(event: AdapterChatEvent, runId: string | null, sessionKey: string): ChatEventPayload | null {
-  switch (event.type) {
-    case "text_delta":
-      return { runId: runId ?? "", sessionKey, state: "delta", message: { content: [{ type: "text", text: event.partText ?? event.delta }] } };
-    case "complete": {
-      const thinking = (event as any).thinkingContent as string | undefined;
-      return {
-        runId: runId ?? "", sessionKey, state: "final",
-        message: { role: "assistant", content: [...(thinking ? [{ type: "thinking", thinking }] : []), { type: "text", text: (event as any).finalContent || "" }] },
-      };
-    }
-    case "cancelled":
-      return {
-        runId: event.runId ?? runId ?? "", sessionKey: event.sessionKey ?? sessionKey, state: "aborted",
-        ...(event.finalContent !== undefined ? { message: { role: "assistant", content: [{ type: "text", text: event.finalContent }] } } : {}),
-      };
-    case "protocol.error": return { runId: runId ?? "", sessionKey, state: "error", errorMessage: event.code };
-    case "error": return { runId: runId ?? "", sessionKey, state: "error", errorMessage: event.error };
-    default: return null;
+function terminalProjectionPayload(state: MessageProjection, runId: string, sessionKey: string): ChatEventPayload {
+  const activeParts = state.parts.filter((p) => p.part.status !== "discarded");
+  const finalContent = activeParts.map((p) => (p.part.type === "text" ? p.part.text : "")).join("");
+  if (state.terminal === "completed") {
+    const thinking = activeParts.map((p) => (p.part.type === "reasoning" ? p.part.text ?? "" : "")).join("");
+    return {
+      runId, sessionKey, state: "final",
+      message: { role: "assistant", content: [...(thinking ? [{ type: "thinking", thinking }] : []), { type: "text", text: finalContent }] },
+    };
   }
+  if (state.terminal === "cancelled") {
+    return {
+      runId, sessionKey, state: "aborted",
+      message: { role: "assistant", content: [{ type: "text", text: finalContent }] },
+    };
+  }
+  return { runId, sessionKey, state: "error", errorMessage: state.error ?? state.terminal ?? "chat error" };
 }
 
 type PendingDirectStreamUpdate = {
-  projectionRunId?: string; thinkingText?: string; thinkingComplete?: boolean;
-  textPayload?: ChatEventPayload; timer: ReturnType<typeof setTimeout> | null; rafId: number | null;
+  projectionRunId?: string;
+  timer: ReturnType<typeof setTimeout> | null;
+  rafId: number | null;
 };
 
 const pendingDirectStreamUpdates = new WeakMap<object, PendingDirectStreamUpdate>();
-const directStreamOrder = new WeakMap<object, { runId: string; attempt: number; sequence: number; terminal: boolean }>();
 
-function clearPendingStreamUpdate(scope: object, dropOrder = true): void {
+function clearPendingStreamUpdate(scope: object): void {
   const pending = pendingDirectStreamUpdates.get(scope);
   if (pending?.timer != null) clearTimeout(pending.timer);
   if (pending?.rafId != null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pending.rafId);
   pendingDirectStreamUpdates.delete(scope);
-  if (dropOrder) directStreamOrder.delete(scope);
 }
 
 function pendingStreamUpdateFor(host: Record<string, unknown>): PendingDirectStreamUpdate {
@@ -826,20 +800,16 @@ function pendingStreamUpdateFor(host: Record<string, unknown>): PendingDirectStr
   return pending;
 }
 
-function flushDirectStreamUpdates(host: Record<string, unknown>): void {
+export function flushDirectStreamUpdates(host: Record<string, unknown>): void {
   const pending = pendingDirectStreamUpdates.get(host);
   if (!pending) return;
   if (pending.timer !== null) { clearTimeout(pending.timer); pending.timer = null; }
   if (pending.rafId !== null && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(pending.rafId); pending.rafId = null; }
   if (!isCurrentChatSession(host) || host.chatAccessDenied) { pendingDirectStreamUpdates.delete(host); return; }
-  if (pending.projectionRunId) renderChatProjection(host, pending.projectionRunId);
+  const runId = pending.projectionRunId;
   pending.projectionRunId = undefined;
-  if (pending.thinkingText !== undefined) host.chatThinkingText = pending.thinkingText;
-  if (pending.thinkingComplete !== undefined) host.chatThinkingComplete = pending.thinkingComplete;
-  const payload = pending.textPayload;
-  pending.thinkingText = undefined; pending.thinkingComplete = undefined; pending.textPayload = undefined;
-  if (payload) handleChatGatewayEvent(host, payload);
-  if (pending.timer === null && pending.rafId === null && !pending.thinkingText && !pending.thinkingComplete && !pending.textPayload) {
+  if (runId) renderChatProjection(host, runId);
+  if (pending.timer === null && pending.rafId === null && !pending.projectionRunId) {
     pendingDirectStreamUpdates.delete(host);
   }
 }
@@ -866,8 +836,8 @@ function handleChatGatewayEvent(host: Record<string, unknown>, payload: ChatEven
   let historyReloaded = false;
   if ((state === "final" || state === "error" || state === "aborted") && !differentRun) {
     host.chatSending = false;
-    const toolHost = host as unknown as Parameters<typeof resetToolStream>[0];
-    const hadToolEvents = (toolHost as any).toolStreamOrder?.length > 0;
+    const projection = host.chatMessageProjection as MessageProjection | null | undefined;
+    const hadToolEvents = Boolean(projection?.parts.some((p) => p.part.type === "tool_call" || p.part.type === "tool_input" || p.part.type === "tool_result"));
     const flushQueue = () => void flushChatQueueForEvent(host as unknown as Parameters<typeof flushChatQueueForEvent>[0]);
     clearPendingQueueItemsForRun(host as unknown as Parameters<typeof clearPendingQueueItemsForRun>[0], payload?.runId);
     const runId = payload?.runId;
@@ -879,12 +849,12 @@ function handleChatGatewayEvent(host: Record<string, unknown>, payload: ChatEven
       const completedRunId = runId ?? null;
       void loadChatHistory(host as unknown as ChatState).finally(() => {
         if (completedRunId && host.chatRunId && host.chatRunId !== completedRunId) return;
-        resetToolStream(toolHost);
+        resetChatProjection(host);
         flushQueue();
       });
       historyReloaded = true;
     } else {
-      resetToolStream(toolHost);
+      resetChatProjection(host);
       flushQueue();
     }
   }
@@ -942,55 +912,12 @@ export function handleDirectAdapterEvent(host: Record<string, unknown>, event: A
     else { pendingStreamUpdateFor(host).projectionRunId = id; scheduleDirectStreamFlush(host); }
     if (state.terminal) {
       host.chatCancelRequested = false;
-      const type = state.terminal === "completed" ? "complete" : state.terminal === "cancelled" ? "cancelled" : "error";
-      const finalContent = state.parts.map((p) => (p.part.type === "text" ? p.part.text : "")).join("");
-      const payload = mapAdapterChatEventToPayload({ type, runId: id, sessionKey, finalContent, error: state.error ?? state.terminal } as AdapterChatEvent, id, sessionKey);
-      if (payload) {
-        handleChatGatewayEvent(host, payload);
-        host.chatMessageProjection = state;
-        if (type === "error") { renderChatProjection(host, id); void loadChatHistory(host as unknown as ChatState); }
-        else if (type === "cancelled") void loadChatHistory(host as unknown as ChatState);
-      }
+      const payload = terminalProjectionPayload(state, id, sessionKey);
+      handleChatGatewayEvent(host, payload);
+      if (!host.chatRunId || host.chatRunId === id) host.chatMessageProjection = state;
+      if (state.terminal !== "completed") void loadChatHistory(host as unknown as ChatState);
     }
     return;
-  }
-
-  if (event.projection) {
-    if ((event.runId && event.runId !== event.projection.runId) || !acceptChatProjection(host, event.projection)) return;
-    const barrier = !["text_delta", "thinking_delta"].includes(event.type) || event.projection.operations.some((op) => op.type === "stream.reset" || op.type === "stream.snapshot");
-    if (barrier) { flushDirectStreamUpdates(host); renderChatProjection(host, event.projection.runId); }
-    else { pendingStreamUpdateFor(host).projectionRunId = event.projection.runId; scheduleDirectStreamFlush(host); }
-    if (["complete", "cancelled", "error"].includes(event.type)) {
-      host.chatCancelRequested = false;
-      directStreamOrder.set(host, { runId: event.projection.runId, attempt: event.projection.attempt, sequence: event.projection.sequence, terminal: true });
-      const payload = mapAdapterChatEventToPayload(event, runId, sessionKey);
-      if (payload) {
-        if (event.messageParts) payload.message = { id: event.messageParts.id, role: "assistant", runId: event.projection.runId, content: event.messageParts.legacy.content, messageParts: event.messageParts };
-        handleChatGatewayEvent(host, payload);
-      }
-    }
-    return;
-  }
-
-  if (event.type === "message_parts") return;
-  const normalizedTool = event.type.startsWith("tool_") ? normalizeToolEvent(event) : null;
-  if (event.type.startsWith("tool_") && !normalizedTool) return;
-  if (event.type === "text_delta" && (typeof event.delta !== "string" || ((event.partId !== undefined || event.partText !== undefined) && (typeof event.partId !== "string" || !event.partId || typeof event.partText !== "string")))) return;
-
-  const priorRun = directStreamOrder.get(host);
-  if (event.type !== "run.started" && priorRun?.terminal && (!event.runId || priorRun.runId === event.runId)) return;
-  if (event.type === "run.started") directStreamOrder.delete(host);
-  const isTerminalType = ["complete", "cancelled", "error"].includes(event.type);
-  if (event.sequence !== undefined && event.attempt !== undefined) {
-    const eventRun = event.runId ?? runId ?? "";
-    if (runId && event.runId && event.runId !== runId) return;
-    const prior = directStreamOrder.get(host);
-    if (prior?.runId === eventRun && (prior.terminal || event.attempt < prior.attempt || (event.attempt === prior.attempt && event.sequence <= prior.sequence))) return;
-    directStreamOrder.set(host, { runId: eventRun, attempt: event.attempt, sequence: event.sequence, terminal: isTerminalType });
-  }
-  if (isTerminalType) {
-    const prior = directStreamOrder.get(host);
-    directStreamOrder.set(host, { runId: event.runId ?? runId ?? "", attempt: event.attempt ?? prior?.attempt ?? 0, sequence: event.sequence ?? prior?.sequence ?? 0, terminal: true });
   }
 
   switch (event.type) {
@@ -1013,35 +940,16 @@ export function handleDirectAdapterEvent(host: Record<string, unknown>, event: A
         void loadSessions(host as unknown as SessionsState, { activeMinutes: CHAT_SESSIONS_ACTIVE_MINUTES });
       }
       break;
-    case "thinking_delta": {
-      const pending = pendingStreamUpdateFor(host);
-      pending.thinkingText = (pending.thinkingText ?? (host.chatThinkingText as string) ?? "") + event.delta;
-      pending.thinkingComplete = false;
-      scheduleDirectStreamFlush(host);
-      break;
-    }
-    case "thinking_end":
-      flushDirectStreamUpdates(host);
-      host.chatThinkingComplete = true;
-      break;
-    case "text_delta": {
-      if (event.partId !== undefined && host.chatStreamPartId !== event.partId) { flushDirectStreamUpdates(host); host.chatStreamPartId = event.partId; }
-      if (event.reset) { flushDirectStreamUpdates(host); host.chatStreamSegments = []; host.chatThinkingText = event.thinkingContent ?? ""; host.chatThinkingComplete = false; }
-      const payload = mapAdapterChatEventToPayload(event, runId, sessionKey);
-      if (payload) { pendingStreamUpdateFor(host).textPayload = payload; scheduleDirectStreamFlush(host); }
-      break;
-    }
-    case "complete": case "cancelled": case "protocol.error": case "error": {
+    case "protocol.error":
+    case "error": {
       flushDirectStreamUpdates(host);
       host.chatCancelRequested = false;
-      const payload = mapAdapterChatEventToPayload(event, runId, sessionKey);
-      if (payload) handleChatGatewayEvent(host, payload);
+      handleChatGatewayEvent(host, {
+        runId: event.runId ?? runId ?? "", sessionKey, state: "error",
+        errorMessage: event.type === "protocol.error" ? event.code : event.error,
+      });
       break;
     }
-    case "tool_state": case "tool_start": case "tool_result": case "tool_error": case "tool_progress":
-      flushDirectStreamUpdates(host);
-      if (normalizedTool) handleToolStreamEvent(host as unknown as Parameters<typeof handleToolStreamEvent>[0], normalizedTool, event.runId ?? runId ?? "", sessionKey);
-      break;
   }
 }
 
@@ -1102,16 +1010,18 @@ export function initChatClient(host: Record<string, unknown>): void {
 
 export function clearExpiredChatState(host: Record<string, unknown>, opts?: { preserveDraft?: boolean }): void {
   clearChatRecoveryNotice(host as unknown as Parameters<typeof clearChatRecoveryNotice>[0]);
-  for (const scope of chatSessionHosts(host)) clearPendingStreamUpdate(scope);
+  for (const scope of chatSessionHosts(host)) {
+    clearPendingStreamUpdate(scope);
+    clearChatDisplayStream(scope);
+  }
   denyChatSessions(host, SESSION_EXPIRED_MESSAGE, true, { preserveDraft: opts?.preserveDraft });
   clearChatSessions(host);
-  clearPendingStreamUpdate(host, false);
+  clearPendingStreamUpdate(host);
+  resetChatProjection(host);
   Object.assign(host, {
     connected: false, connectionError: null, chatRecoveryNotice: null, lastError: null,
     chatLoading: false, chatSending: false, chatRunId: null, chatStream: null, chatStreamStartedAt: null,
-    chatThinkingText: "", chatThinkingComplete: false, chatQueue: [],
+    chatRuntimePhase: null, chatThinkingText: "", chatThinkingComplete: false, chatQueue: [],
   });
   (host.refreshSessionsAfterChat as Set<string> | undefined)?.clear();
-  const toolHost = host as unknown as Partial<Parameters<typeof resetToolStream>[0]>;
-  if (toolHost.toolStreamById instanceof Map) resetToolStream(toolHost as Parameters<typeof resetToolStream>[0]);
 }

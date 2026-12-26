@@ -346,7 +346,7 @@ describe('websocket actor boundary', () => {
     await adapter.start();
     const ws = new WebSocket(`ws://127.0.0.1:${port}`); sockets.push(ws);
     await new Promise<void>((res, rej) => { ws.once('open', res); ws.once('error', rej); });
-    if (autoAuth) { ws.send(JSON.stringify({ type: 'auth', token: 'ws-access-token' })); expect(await waitForWsMessage(ws)).toEqual({ type: 'auth_ok' }); }
+    if (autoAuth) { ws.send(JSON.stringify({ type: 'auth', token: 'ws-access-token' })); expect(await waitForWsMessage(ws)).toEqual({ type: 'auth_ok', capabilities: ['parts-stream-v1'] }); }
     return { adapter, ws };
   }
   const simpleCtx = (a: ActorContext) => ({ authenticateAccessToken: vi.fn().mockResolvedValue(a), revalidateActor: vi.fn().mockResolvedValue(a) });

@@ -19,7 +19,7 @@ beforeEach(() => {
   clearChatViewCaches();
   root = document.createElement('div'); document.body.append(root);
   props = { sessionKey: 'one', thinkingLevel: null, messages: [{ id: 'a', role: 'user', content: '原始消息' }],
-    toolMessages: [], streamSegments: [], stream: null, draft: '', queue: [], connected: true, canSend: true,
+    stream: null, draft: '', queue: [], connected: true, canSend: true,
     sessions: null, assistantName: 'Slide', assistantAvatar: null, onSessionKeyChange: noop, onRefresh: noop,
     onToggleFocusMode: noop, onDraftChange: noop, onSend: noop, onQueueRemove: noop, onNewSession: noop,
     onAgentChange: noop, currentAgentId: 'main', onRequestUpdate: vi.fn(() => render(renderChat(props), root)) };

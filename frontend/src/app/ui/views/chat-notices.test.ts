@@ -10,7 +10,7 @@ vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve()
 const noop = () => {};
 function props(error: string): ChatProps {
   return { sessionKey: 'one', onSessionKeyChange: noop, thinkingLevel: null, showThinking: false, showToolCalls: true,
-    loading: false, sending: false, messages: [], toolMessages: [], streamSegments: [], stream: null, streamStartedAt: null,
+    loading: false, sending: false, messages: [], stream: null, streamStartedAt: null,
     draft: '', queue: [], connected: true, canSend: true, disabledReason: error, error, lastError: error,
     sessions: null, focusMode: false, assistantName: 'Slide', assistantAvatar: null,
     onRefresh: noop, onToggleFocusMode: noop, onDraftChange: noop, onSend: noop, onQueueRemove: noop,

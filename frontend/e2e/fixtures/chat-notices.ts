@@ -81,9 +81,25 @@ const snapshot = { version: 1 as const, runId: 'run', attempt: 1, sequence: 1, p
   expire: () => { localStorage.setItem('refreshToken', 'fixture-refresh'); notifySessionExpired(); },
   stream: async () => {
     app.chatRunId = 'run'; app.chatSending = true;
-    handleDirectAdapterEvent(app as any, { type: 'text_delta', runId: 'run', sessionKey: app.sessionKey, delta: '正常流式回答' });
-    handleDirectAdapterEvent(app as any, { type: 'tool_start', runId: 'run', sessionKey: app.sessionKey, toolCallId: 'tool', toolName: 'query', occurredAt: Date.now(), args: {} } as any);
-    handleDirectAdapterEvent(app as any, { type: 'tool_result', runId: 'run', sessionKey: app.sessionKey, toolCallId: 'tool', toolName: 'query', occurredAt: Date.now(), result: { rows: 1 } } as any);
+    const now = Date.now();
+    handleDirectAdapterEvent(app as any, {
+      type: 'stream.snapshot', sessionKey: app.sessionKey,
+      stream: { ...stream, subscriptionId: 'notice-stream' },
+      snapshot: {
+        version: 1, runId: 'run', attempt: 1, sequence: 2, phase: 'generating',
+        parts: [
+          { messageId: 'm-1', part: { id: 'p-text', type: 'text', text: '正常流式回答', source: 'fact', status: 'partial', generation: 'open' } },
+          {
+            messageId: 'm-1',
+            part: {
+              id: 'p-tool', type: 'tool_call', source: 'fact', status: 'partial', generation: 'ended',
+              call: { id: 'tool', type: 'function', function: { name: 'query', arguments: '{}' } },
+              tool: { toolCallId: 'tool', name: 'query', phase: 'settled', outcome: 'ok', occurredAt: now, startedAt: now, settledAt: now, args: {}, preview: { kind: 'json', text: JSON.stringify({ rows: 1 }), truncated: false } },
+            },
+          },
+        ],
+      },
+    } as any);
     await app.updateComplete;
   },
 };

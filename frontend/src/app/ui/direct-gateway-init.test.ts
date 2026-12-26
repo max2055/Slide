@@ -160,7 +160,7 @@ describe('initChatClient', () => {
       client: null, connected: false, lastError: null, chatLoading: true, chatSending: true,
       chatRunId: 'run-1', chatStream: 'partial', chatStreamStartedAt: Date.now(), chatThinkingText: 'thinking',
       chatThinkingComplete: false, chatQueue: [{ id: 'queued' }], refreshSessionsAfterChat: new Set(['run-1']),
-      toolStreamById: new Map(), toolStreamOrder: [], chatToolMessages: [], chatStreamSegments: [], toolStreamSyncTimer: null,
+      chatMessageProjection: null,
     };
     initChatClient(h3); await vi.waitFor(() => expect(AutoWs.latest?.frames.length).toBeGreaterThan(0));
     AutoWs.latest!.closeWith(4001, 'Unauthorized');
@@ -179,7 +179,11 @@ describe('initChatClient', () => {
     (h4.client as any).reconnect();
     await vi.waitFor(() => expect(AutoWs.latest?.frames.length).toBeGreaterThan(0));
     expect(AutoWs.latest!.frames).toContainEqual(expect.objectContaining({ type: 'auth', token: 'fresh-credential' }));
-    oldSock.receive({ type: 'text_delta', delta: 'late private stream' });
+    oldSock.receive({
+      type: 'stream.snapshot', sessionKey: 'one',
+      stream: { version: 1, streamEpoch: 'old', runId: 'old-run', turnId: 'turn', subscriptionId: 'sub', fromSeq: 1, toSeq: 1 },
+      snapshot: { version: 1, runId: 'old-run', attempt: 1, sequence: 1, phase: 'generating', parts: [{ messageId: 'm', part: { id: 'p', type: 'text', text: 'late private stream', source: 'fact', status: 'partial' } }] },
+    });
     expect(h4.chatMessages).toEqual([]);
     (h4.client as any).disconnect();
   });

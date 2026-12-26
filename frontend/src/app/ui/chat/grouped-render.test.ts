@@ -1,6 +1,6 @@
 import { render } from "lit";
 import { describe, expect, it } from "vitest";
-import { renderMessageGroup, renderStreamingGroup } from "./grouped-render.ts";
+import { renderMessageGroup } from "./grouped-render.ts";
 import { normalizeMessage } from "./message-normalizer.ts";
 import { renderTpl } from "../../../testing/test-harness.ts";
 
@@ -10,7 +10,13 @@ const group = (key: string, role: string, messages: Array<{ key: string; message
 
 describe("assistant streaming presentation", () => {
   it("keeps thinking and answer in one stable container across streaming, pre-answer, and completed history", async () => {
-    const h1 = renderTpl(renderStreamingGroup("最终答案", Date.now(), undefined, { name: "Assistant", avatar: null }, undefined, "先检查数据，再给出结论。", false));
+    const h1 = renderTpl(renderMessageGroup(
+      group("assistant-streaming", "assistant", [{
+        key: "part:stream-1",
+        message: { role: "assistant", thinkingStreaming: true, content: [{ type: "thinking", thinking: "先检查数据，再给出结论。" }, { type: "text", text: "最终答案" }] },
+      }], { isStreaming: true }),
+      { showReasoning: true },
+    ));
     await Promise.resolve();
     expect(h1.querySelector(".chat-group.assistant")).toBeTruthy();
     expect(h1.querySelector(".chat-bubble .chat-thinking-disclosure")).toBeTruthy();
@@ -21,7 +27,13 @@ describe("assistant streaming presentation", () => {
     expect(details?.open).toBe(false);
     expect(details?.querySelector("summary")?.textContent).toMatch(/正在整理结论.*先检查数据，再给出结论。/s);
 
-    const h2 = renderTpl(renderStreamingGroup("", Date.now(), undefined, { name: "Assistant", avatar: null }, undefined, "正在分析请求。", false));
+    const h2 = renderTpl(renderMessageGroup(
+      group("assistant-thinking-only", "assistant", [{
+        key: "part:stream-2",
+        message: { role: "assistant", thinkingStreaming: true, content: [{ type: "thinking", thinking: "正在分析请求。" }] },
+      }], { isStreaming: true }),
+      { showReasoning: true },
+    ));
     await Promise.resolve();
     expect(h2.querySelector(".chat-group.assistant")).toBeTruthy();
     expect(h2.querySelector(".chat-bubble .chat-thinking-disclosure")).toBeTruthy();

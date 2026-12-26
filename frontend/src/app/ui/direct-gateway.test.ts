@@ -3,7 +3,7 @@ import { SERVICE_RECOVERED_EVENT } from '../../api/service-recovery.js';
 import { registerChatSend } from './chat-session-state.ts';
 import * as directGateway from './direct-gateway.ts';
 import { ChatAcceptanceTimeoutError, DirectGatewayClient } from './direct-gateway.ts';
-import type { AdapterChatEvent, AdapterSessionCreatedEvent, AdapterTextDeltaEvent, ConnectionState } from './direct-gateway.ts';
+import type { AdapterChatEvent, AdapterSessionCreatedEvent, ConnectionState } from './direct-gateway.ts';
 import { installMockWebSocket, makeChatHost, type MockWebSocket } from '../../testing/test-harness.ts';
 
 function ackLastChat(socket: MockWebSocket): void {
@@ -196,14 +196,14 @@ describe('109-04: DirectGatewayClient', () => {
   });
 
   it('AdapterChatEvent types and protocol v2 frames (new session, idempotency, attachments, queueing)', async () => {
-    const delta: AdapterTextDeltaEvent = { type: 'text_delta', delta: 'hello' };
-    expect(delta).toEqual({ type: 'text_delta', delta: 'hello' });
     const all: AdapterChatEvent[] = [
-      { type: 'session.created', sessionKey: 'server-session' }, { type: 'text_delta', delta: '' },
-      { type: 'tool_start', toolName: 'test', args: {} }, { type: 'tool_result', toolName: 'test', result: null },
-      { type: 'tool_error', toolName: 'test', error: 'err' }, { type: 'complete', finalContent: 'done' }, { type: 'error', error: 'fail' },
+      { type: 'session.created', sessionKey: 'server-session' },
+      { type: 'run.started', runId: 'run-1', sessionKey: 'server-session' },
+      makeStreamSnapshot('server-session', 'run-1', 'sub-1') as AdapterChatEvent,
+      { type: 'protocol.error', code: 'PROTOCOL_INVALID' },
+      { type: 'error', error: 'fail' },
     ];
-    expect(all).toHaveLength(7);
+    expect(all).toHaveLength(5);
 
     const { socket, client } = setup();
     const sent1 = client.request('chat.send', { sessionKey: '', message: 'hello' });
@@ -286,7 +286,7 @@ describe('109-04: DirectGatewayClient', () => {
     expect(await result).toBeInstanceOf(ChatAcceptanceTimeoutError);
     await vi.advanceTimersByTimeAsync(1_000);
     socket.receive({ type: 'auth_ok' });
-    expect(socket.frames).toContainEqual({ type: 'chat.watch', sessionKey: 'server-session' });
+    expect(socket.frames).toContainEqual(expect.objectContaining({ type: 'chat.watch', sessionKey: 'server-session', subscriptionId: expect.any(String) }));
     expect(socket.frames.some(f => f.type === 'chat.send')).toBe(false);
     const snapshot = { type: 'run.snapshot', messageId: original.messageId, run: { id: 'existing-run', sessionId: 'server-session', messageId: original.messageId, idempotencyKey: original.idempotencyKey, state: 'cancelled' } };
     socket.receive(snapshot);
@@ -378,61 +378,85 @@ describe('109-04: DirectGatewayClient', () => {
     expect(() => new DirectGatewayClient({ onEvent, onStateChange, chatAcceptTimeoutMs: timeout })).toThrow(RangeError);
   });
 
-  it('forwards session.created and cancelled events', () => {
+  it('forwards control events and drops retired legacy bare stream frames', () => {
     const { socket } = setup({ auth: false });
     const created: AdapterSessionCreatedEvent = { type: 'session.created', sessionKey: 'server-session' };
-    const cancelled = { type: 'cancelled', runId: 'run-1', sessionKey: 'session-1' };
+    const started = { type: 'run.started', runId: 'run-1', sessionKey: 'session-1' };
     socket.receive(created);
-    socket.receive(cancelled);
+    socket.receive(started);
+    socket.receive({ type: 'text_delta', runId: 'run-1', sessionKey: 'session-1', delta: 'retired' });
+    socket.receive({ type: 'cancelled', runId: 'run-1', sessionKey: 'session-1' });
+    expect(onEvent).toHaveBeenCalledTimes(2);
     expect(onEvent).toHaveBeenCalledWith(created);
-    expect(onEvent).toHaveBeenCalledWith(cancelled);
+    expect(onEvent).toHaveBeenCalledWith(started);
   });
 
-  it('handles thinking/answer deltas, coalescing, reset isolation, empty retraction, and expired cleanup', async () => {
-    const wait = () => new Promise(r => setTimeout(r, 25));
+  it('handles display-stream thinking/answer deltas, coalescing, reset isolation, empty retraction, and expired cleanup', async () => {
+    const wait = () => new Promise(r => setTimeout(r, 40));
+    const delta = (sessionKey: string, runId: string, seq: number, attempt: number, sequence: number, operations: unknown[]) => ({
+      type: 'stream.delta', sessionKey,
+      stream: { version: 1 as const, streamEpoch: 'epoch', runId, turnId: 'turn', subscriptionId: 'sub', fromSeq: seq, toSeq: seq },
+      projection: { version: 1 as const, runId, attempt, sequence, operations },
+    });
 
     // Thinking + answer ordering
     const h1 = makeChatHost({ chatRunId: 'run-1', chatStream: '', chatSending: true });
-    for (const ev of [{ type: 'thinking_delta', delta: 'inspect ' }, { type: 'thinking_delta', delta: 'the target' }, { type: 'thinking_end' }, { type: 'text_delta', delta: 'Done.' }] as const) {
-      directGateway.handleDirectAdapterEvent(h1, ev as any);
-    }
+    directGateway.handleDirectAdapterEvent(h1, makeStreamSnapshot('session-1', 'run-1', 'sub', { seq: 0 }) as any);
+    directGateway.handleDirectAdapterEvent(h1, delta('session-1', 'run-1', 1, 1, 1, [{ type: 'part.start', messageId: 'm1', part: { id: 'r1', type: 'reasoning', text: 'inspect ', format: 'reasoning_content', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
+    directGateway.handleDirectAdapterEvent(h1, delta('session-1', 'run-1', 2, 1, 2, [{ type: 'part.append', partId: 'r1', text: 'the target' }]) as any);
+    directGateway.handleDirectAdapterEvent(h1, delta('session-1', 'run-1', 3, 1, 3, [{ type: 'part.end', partId: 'r1' }, { type: 'part.start', messageId: 'm1', part: { id: 't1', type: 'text', text: 'Done.', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
     await wait();
     expect(h1).toMatchObject({ chatThinkingText: 'inspect the target', chatThinkingComplete: true, chatStream: 'Done.', chatMessages: [] });
 
     // Reset + late attempt & post-final isolation
     const h2 = makeChatHost({ chatRunId: 'run-1', chatStream: '', chatSending: true });
-    const deliver = (ev: any) => directGateway.handleDirectAdapterEvent(h2, { runId: 'run-1', ...ev });
-    deliver({ type: 'thinking_delta', delta: 'discarded thinking', attempt: 1, sequence: 1 });
-    deliver({ type: 'text_delta', delta: 'discarded text', attempt: 1, sequence: 2 });
-    deliver({ type: 'text_delta', delta: 'durable prefix', reset: true, thinkingContent: 'durable reasoning', attempt: 1, sequence: 3 });
-    deliver({ type: 'thinking_delta', delta: ' fresh thinking', attempt: 2, sequence: 4 });
-    deliver({ type: 'thinking_delta', delta: 'late thinking', attempt: 1, sequence: 99 });
-    deliver({ type: 'text_delta', delta: 'durable prefix fresh answer', attempt: 2, sequence: 5 });
+    const durable = { kind: 'checkpoint', reference: 'cp-1' };
+    const anchorParts = [
+      { messageId: 'm0', part: { id: 'r0', type: 'reasoning', text: 'durable reasoning', format: 'reasoning_content', source: 'fact', status: 'completed', durable, generation: 'ended' } },
+      { messageId: 'm0', part: { id: 't0', type: 'text', text: 'durable prefix', source: 'fact', status: 'completed', durable, generation: 'ended' } },
+    ];
+    directGateway.handleDirectAdapterEvent(h2, makeStreamSnapshot('session-1', 'run-1', 'sub', { seq: 0 }) as any);
+    directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 1, 1, 1, [{ type: 'part.start', messageId: 'm1', part: { id: 'r1', type: 'reasoning', text: 'discarded thinking', format: 'reasoning_content', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
+    directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 2, 1, 2, [{ type: 'part.start', messageId: 'm1', part: { id: 't1', type: 'text', text: 'discarded text', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
+    directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 3, 2, 3, [{ type: 'stream.reset', anchor: { id: 'a1', parts: anchorParts } }]) as any);
+    directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 4, 2, 4, [{ type: 'part.start', messageId: 'm2', part: { id: 'r2', type: 'reasoning', text: ' fresh thinking', format: 'reasoning_content', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
+    directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 5, 2, 5, [{ type: 'part.start', messageId: 'm2', part: { id: 't2', type: 'text', text: ' fresh answer', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
+    // Duplicate seq is ignored without altering projection
+    directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 5, 1, 99, [{ type: 'part.start', messageId: 'm1', part: { id: 'r-late', type: 'reasoning', text: 'late thinking', format: 'reasoning_content', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
     await wait();
     expect(h2.chatThinkingText).toBe('durable reasoning fresh thinking');
     expect(h2.chatStream).toBe('durable prefix fresh answer');
-    deliver({ type: 'complete', finalContent: 'fresh answer', thinkingContent: 'valid', attempt: 2, sequence: 6 });
-    deliver({ type: 'text_delta', delta: 'late final mutation', attempt: 2, sequence: 7 });
+    directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 6, 2, 6, [{ type: 'run.terminal', outcome: 'completed', durable: { kind: 'mysql', reference: 'saved' } }]) as any);
+    directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 7, 2, 7, [{ type: 'part.append', partId: 't2', text: 'late final mutation' }]) as any);
     await wait();
     expect(JSON.stringify(h2.chatMessages)).not.toContain('discarded');
+    expect(JSON.stringify(h2.chatMessages)).not.toContain('late final mutation');
     expect(h2.chatStream).toBeNull();
 
-    // Coalescing rapid deltas
+    // Coalescing rapid part.append deltas
     const h3 = makeChatHost({ chatRunId: 'run-1', chatStream: '', chatSending: true });
-    directGateway.handleDirectAdapterEvent(h3, { type: 'text_delta', delta: '第一段' });
-    directGateway.handleDirectAdapterEvent(h3, { type: 'text_delta', delta: '第一段第二段' });
-    expect(h3.chatStream).toBe('');
+    directGateway.handleDirectAdapterEvent(h3, makeStreamSnapshot('session-1', 'run-1', 'sub', { seq: 0 }) as any);
+    directGateway.handleDirectAdapterEvent(h3, delta('session-1', 'run-1', 1, 1, 1, [{ type: 'part.start', messageId: 'm1', part: { id: 't1', type: 'text', text: '第一段', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
+    directGateway.handleDirectAdapterEvent(h3, delta('session-1', 'run-1', 2, 1, 2, [{ type: 'part.append', partId: 't1', text: '第二段' }]) as any);
+    directGateway.handleDirectAdapterEvent(h3, delta('session-1', 'run-1', 3, 1, 3, [{ type: 'part.append', partId: 't1', text: '第三段' }]) as any);
+    expect(h3.chatStream).toBe('第一段');
     await wait();
-    expect(h3.chatStream).toBe('第一段第二段');
+    expect(h3.chatStream).toBe('第一段第二段第三段');
 
     // Empty retraction survives queued flush + terminal events
-    for (const type of ['complete', 'cancelled', 'error'] as const) {
+    for (const outcome of ['completed', 'cancelled', 'failed'] as const) {
       const h4 = makeChatHost({ chatRunId: 'run-1', chatStream: 'bad rendered text', chatSending: true });
-      directGateway.handleDirectAdapterEvent(h4, { type: 'text_delta', delta: 'bad queued text' });
-      directGateway.handleDirectAdapterEvent(h4, { type: 'text_delta', delta: '' });
+      directGateway.handleDirectAdapterEvent(h4, makeStreamSnapshot('session-1', 'run-1', 'sub', { seq: 0 }) as any);
+      directGateway.handleDirectAdapterEvent(h4, delta('session-1', 'run-1', 1, 1, 1, [{ type: 'part.start', messageId: 'm1', part: { id: 't1', type: 'text', text: 'bad', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
+      directGateway.handleDirectAdapterEvent(h4, delta('session-1', 'run-1', 2, 1, 2, [{ type: 'part.append', partId: 't1', text: ' queued text' }]) as any);
+      directGateway.handleDirectAdapterEvent(h4, delta('session-1', 'run-1', 3, 1, 3, [{ type: 'stream.reset', anchor: { id: 'empty', parts: [] } }]) as any);
       await wait();
       expect(h4.chatStream).toBe('');
-      directGateway.handleDirectAdapterEvent(h4, { type, finalContent: '', error: 'MODEL_REPETITION_LOOP' } as any);
+      directGateway.handleDirectAdapterEvent(h4, delta('session-1', 'run-1', 4, 1, 4, [{
+        type: 'run.terminal', outcome,
+        ...(outcome === 'completed' ? { durable: { kind: 'mysql', reference: 'saved' } } : {}),
+        ...(outcome === 'failed' ? { error: 'MODEL_REPETITION_LOOP' } : {}),
+      }]) as any);
       await wait();
       expect(JSON.stringify(h4.chatMessages)).not.toContain('bad');
       expect(h4.chatStream).toBeNull();
@@ -440,10 +464,12 @@ describe('109-04: DirectGatewayClient', () => {
 
     // Expired session clears pending stream updates
     const h5 = makeChatHost({ chatRunId: 'run-1', chatLoading: true, chatSending: true, chatStream: '', chatStreamStartedAt: Date.now(), chatQueue: [{ id: 'queued' }], refreshSessionsAfterChat: new Set(['run-1']) });
-    directGateway.handleDirectAdapterEvent(h5, { type: 'text_delta', delta: 'stale' });
+    directGateway.handleDirectAdapterEvent(h5, makeStreamSnapshot('session-1', 'run-1', 'sub', { seq: 0 }) as any);
+    directGateway.handleDirectAdapterEvent(h5, delta('session-1', 'run-1', 1, 1, 1, [{ type: 'part.start', messageId: 'm1', part: { id: 't1', type: 'text', text: 'stale', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
+    directGateway.handleDirectAdapterEvent(h5, delta('session-1', 'run-1', 2, 1, 2, [{ type: 'part.append', partId: 't1', text: ' tail' }]) as any);
     directGateway.clearExpiredChatState(h5);
     await wait();
-    expect(h5).toMatchObject({ chatStream: null, chatRunId: null, chatLoading: false, chatSending: false });
+    expect(h5).toMatchObject({ chatStream: null, chatRunId: null, chatLoading: false, chatSending: false, chatMessageProjection: null });
   });
 
   it.each(['completed', 'cancelled', 'failed'] as const)('parts %s closes Stop and active-run state synchronously', outcome => {
@@ -452,8 +478,23 @@ describe('109-04: DirectGatewayClient', () => {
     directGateway.handleDirectAdapterEvent(host, makeStreamSnapshot('session-1', 'run-1', 'sub', { terminal: outcome }) as any);
     expect(host.chatRunId).toBeNull();
     expect(host.chatSending).toBe(false);
-    if (outcome !== 'failed') expect(host.chatStream).toBeNull();
+    expect(host.chatStream).toBeNull();
     vi.clearAllTimers();
+  });
+
+  it('keeps chatMessageProjection null when a queued follow-up run starts synchronously on terminal completion', () => {
+    const request = vi.fn().mockReturnValue(new Promise(() => {}));
+    const host = makeChatHost({
+      chatRunId: 'run-1', chatSending: true, chatStream: 'answer',
+      chatQueue: [{ id: 'q-1', text: 'next queued question', createdAt: 1 }],
+      client: { request, watchSession: vi.fn(), cancelChat: vi.fn() },
+    });
+    directGateway.handleDirectAdapterEvent(host, makeStreamSnapshot('session-1', 'run-1', 'sub', { terminal: 'completed' }) as any);
+    expect(request).toHaveBeenCalledWith('chat.send', expect.objectContaining({ message: 'next queued question' }));
+    expect(host.chatRunId).not.toBeNull();
+    expect(host.chatRunId).not.toBe('run-1');
+    expect(host.chatMessageProjection).toBeNull();
+    expect(host.chatStream).toBe('');
   });
 
   it('adopts server session key without resetting active run, isolates per-session failures, and manages parts-stream subscriptions', async () => {

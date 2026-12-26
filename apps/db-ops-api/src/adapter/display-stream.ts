@@ -208,16 +208,21 @@ export class DisplayStreamAuthority<Peer extends object> {
     for (const sub of this.subscriptions.get(run.sessionKey)?.values() ?? []) sub.send(this.delta(run, sub.id, entry));
   }
 
-  watch(peer: Peer, sessionKey: string, id: string, send: Subscription['send'], cursor?: DisplayCursor): boolean {
+  watch(peer: Peer, sessionKey: string, id: string, send: Subscription['send'], cursor?: DisplayCursor, replay = true): boolean {
     if (typeof id !== 'string' || !id || id.length > 512) return false;
     let count = 0;
     for (const subs of this.subscriptions.values()) if (subs.has(peer)) count++;
     if (!this.subscriptions.get(sessionKey)?.has(peer) && count >= this.limits.maxSubscriptionsPerPeer) return false;
     this.prune(sessionKey);
-    const run = this.runs.get(sessionKey) ?? this.create(sessionKey);
-    if (run) this.flush(run);
     const subs = this.subscriptions.get(sessionKey) ?? new Map<Peer, Subscription>();
     this.subscriptions.set(sessionKey, subs);
+    if (!replay) {
+      subs.set(peer, { id, send });
+      this.prune(sessionKey);
+      return true;
+    }
+    const run = this.runs.get(sessionKey) ?? this.create(sessionKey);
+    if (run) this.flush(run);
     const rawSuffix = run && cursor && cursor.streamEpoch === run.epoch && cursor.runId === run.runId && cursor.turnId === run.turnId
       && Number.isSafeInteger(cursor.toSeq) && cursor.toSeq >= 0 && cursor.toSeq <= run.seq && cursor.toSeq >= (run.log[0]?.seq ?? run.seq + 1) - 1
       ? run.log.filter(e => e.seq > cursor.toSeq) : undefined;
@@ -250,20 +255,6 @@ export class DisplayStreamAuthority<Peer extends object> {
     else for (const e of queued) send(e);
     this.prune(sessionKey);
     return true;
-  }
-
-  legacySnapshot(sessionKey: string): Record<string, unknown> | undefined {
-    this.prune();
-    const run = this.runs.get(sessionKey);
-    if (!run || run.state.terminal) return;
-    this.ensureBounded(run);
-    return {
-      type: 'text_delta', runId: run.runId, sessionKey, reset: true, sequence: run.state.sequence, attempt: run.state.attempt,
-      delta: run.state.parts.map(p => p.part.type === 'text' ? p.part.text : '').join(''),
-      thinkingContent: run.state.parts.map(p => p.part.type === 'reasoning' ? p.part.text : '').join(''),
-      projection: { version: 1, runId: run.runId, sequence: run.state.sequence, attempt: run.state.attempt, operations: [{ type: 'stream.snapshot', snapshot: run.state }] },
-      recovery: this.recovery(run),
-    };
   }
 
   unwatch(peer: Peer, sessionKey?: string): void {

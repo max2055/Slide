@@ -145,7 +145,7 @@ describe('DirectAdapter', () => {
       expect(send).toHaveBeenCalledWith(JSON.stringify({ type: 'error', error: 'Invalid message envelope' }), expect.any(Function));
       expect(authenticateAccessToken).not.toHaveBeenCalled();
       await handle({ type: 'auth', token: 'test-token' });
-      expect(send).toHaveBeenCalledWith(JSON.stringify({ type: 'auth_ok' }), expect.any(Function));
+      expect(send).toHaveBeenCalledWith(JSON.stringify({ type: 'auth_ok', capabilities: ['parts-stream-v1'] }), expect.any(Function));
     });
 
     it('contains handler failures to one connection and correlates protocol errors with endpoints', async () => {
@@ -167,7 +167,7 @@ describe('DirectAdapter', () => {
       await expect(new Promise<Record<string, unknown>>((res, rej) => {
         const t = setTimeout(() => rej(new Error('timeout')), 2_000);
         healthy.once('message', raw => { clearTimeout(t); res(JSON.parse(raw.toString())); });
-      })).resolves.toEqual({ type: 'auth_ok' });
+      })).resolves.toEqual({ type: 'auth_ok', capabilities: ['parts-stream-v1'] });
       const closed = new Promise<number>(r => client.once('close', r));
       (client as any)._socket.write(Buffer.from([0x16, 0x03, 0x01, 0x00, 0x00]));
       expect(await closed).toBe(1002); expect(healthy.readyState).toBe(WebSocket.OPEN);
@@ -265,8 +265,17 @@ describe('DirectAdapter', () => {
       expect(actorTools.get('get_instance_connection')).toBeUndefined();
       const a1 = isolatedAdapter({ tools: platformTools, toolsForActor: () => actorTools, llmProvider: toolCallProvider('get_instance_connection', { instance_id: 999_999 }, 'Catalog policy was evaluated.'), actorContextService: authSvcFor(viewer) });
       await a1.start();
-      const events1 = await runWsExchange(28993, 'viewer-token', { type: 'chat.send', message: 'show the connection' }, m => m.type === 'complete');
-      expect(events1).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'auth_ok' }), expect.objectContaining({ type: 'tool_start', toolName: 'get_instance_connection' }), expect.objectContaining({ type: 'tool_error', toolName: 'get_instance_connection' }), expect.objectContaining({ type: 'complete' })]));
+      const isTerminal = (m: Record<string, unknown>) =>
+        (m.type === 'stream.delta' && Array.isArray((m.projection as any)?.operations) && (m.projection as any).operations.some((o: any) => o.type === 'run.terminal'))
+        || (m.type === 'stream.snapshot' && Boolean((m.snapshot as any)?.terminal));
+      const events1 = await runWsExchange(28993, 'viewer-token', { type: 'chat.send', message: 'show the connection' }, isTerminal);
+      const ops1 = events1.flatMap(e => (e.projection as any)?.operations ?? []);
+      expect(events1).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'auth_ok', capabilities: ['parts-stream-v1'] })]));
+      expect(ops1).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'tool.state', event: expect.objectContaining({ name: 'get_instance_connection', phase: 'running' }) }),
+        expect.objectContaining({ type: 'tool.state', event: expect.objectContaining({ name: 'get_instance_connection', phase: 'settled', outcome: 'error' }) }),
+        expect.objectContaining({ type: 'run.terminal', outcome: 'completed' }),
+      ]));
       expect(decrypted).not.toHaveBeenCalled();
 
       vi.stubEnv('AGENT_WS_PORT', '28994');
@@ -276,9 +285,10 @@ describe('DirectAdapter', () => {
       const finish = vi.spyOn(agentRunService, 'finish').mockResolvedValue(true);
       const a2 = isolatedAdapter({ tools: new ToolRegistry(), llmProvider: failingProvider(), actorContextService: authSvcFor(failActor) });
       await a2.start();
-      const events2 = await runWsExchange(28994, 'failure-token', { type: 'chat.send', message: 'trigger provider failure', messageId: 'failure-message', idempotencyKey: 'failure-key' }, m => m.type === 'error');
-      expect(events2).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'error' })]));
-      expect(events2.some(e => e.type === 'complete')).toBe(false);
+      const events2 = await runWsExchange(28994, 'failure-token', { type: 'chat.send', message: 'trigger provider failure', messageId: 'failure-message', idempotencyKey: 'failure-key' }, isTerminal);
+      const ops2 = events2.flatMap(e => (e.projection as any)?.operations ?? []);
+      expect(ops2).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'run.terminal', outcome: 'failed' })]));
+      expect(ops2.some((o: any) => o.type === 'run.terminal' && o.outcome === 'completed')).toBe(false);
       expect(finish).toHaveBeenCalledWith('provider-failure-run', 'failed', expect.objectContaining({ stopReason: 'error', resolution: expect.objectContaining({ reasonCode: 'PROVIDER_ERROR' }) }));
     }, 10_000);
 
@@ -294,7 +304,20 @@ describe('DirectAdapter', () => {
       let terminalPersisted = false, persistedAtDelivery = false;
       const finishStarted = createDeferred<void>(), finishAllowed = createDeferred<void>();
       const finish = vi.spyOn(agentRunService, 'finish').mockImplementation(async () => { finishStarted.resolve(); await finishAllowed.promise; terminalPersisted = true; return true; });
-      const complete = vi.spyOn(agentRunService, 'complete').mockImplementation(async (run, event) => ({ ...run, state: 'completed', result: { event: { ...event, messageSequence: 1 } } }));
+      const complete = vi.spyOn(agentRunService, 'complete').mockImplementation(async (run, event) => ({
+        ...run, state: 'completed',
+        result: {
+          event: {
+            ...event, messageSequence: 1,
+            ...(event.projection ? {
+              projection: {
+                ...event.projection,
+                operations: [...event.projection.operations, { type: 'run.terminal' as const, outcome: 'completed' as const, durable: { kind: 'mysql' as const, reference: `run_${run.id}_assistant` } }],
+              },
+            } : {}),
+          },
+        },
+      }));
       const provider = mkProvider({
         chatStream: async (_m, _t, cb, opts) => {
           await cb.onContentDelta('partial answer');
@@ -306,13 +329,16 @@ describe('DirectAdapter', () => {
       const adapter = isolatedAdapter({ tools: new ToolRegistry(), llmProvider: provider, actorContextService: authSvcFor(failActor) });
       const send = vi.spyOn((adapter as any).socketWriter, 'send');
       if (stopReason === 'timed_out') (adapter as any).policies.chat = { ...(adapter as any).policies.chat, runTimeoutMs: 100 };
+      const isTerminal = (m: Record<string, unknown>) =>
+        (m.type === 'stream.delta' && Array.isArray((m.projection as any)?.operations) && (m.projection as any).operations.some((o: any) => o.type === 'run.terminal'))
+        || (m.type === 'stream.snapshot' && Boolean((m.snapshot as any)?.terminal));
       try {
         await adapter.start();
-        const eventsPromise = runWsExchange(28994, 'failure-token', { type: 'chat.send', message: 'trigger', messageId: 'failure-message', idempotencyKey: 'failure-key' }, m => m.type === 'error' || m.type === 'complete', () => { persistedAtDelivery = terminalPersisted; });
+        const eventsPromise = runWsExchange(28994, 'failure-token', { type: 'chat.send', message: 'trigger', messageId: 'failure-message', idempotencyKey: 'failure-key' }, isTerminal, () => { persistedAtDelivery = terminalPersisted; });
         if (stopReason !== 'completed') {
           await Promise.race([finishStarted.promise, eventsPromise]);
           expect(finish).toHaveBeenCalledTimes(1);
-          expect(send.mock.calls.map(c => JSON.parse(String(c[1])).type)).not.toEqual(expect.arrayContaining([expect.stringMatching(/^(error|complete)$/)]));
+          expect(send.mock.calls.some(c => isTerminal(JSON.parse(String(c[1]))))).toBe(false);
           finishAllowed.resolve();
         }
         const events = await eventsPromise;
@@ -323,8 +349,8 @@ describe('DirectAdapter', () => {
           expect(JSON.stringify(addMessage.mock.calls)).not.toContain('partial answer');
           expect(finish).toHaveBeenCalledWith('provider-failure-run', stopReason === 'error' ? 'failed' : stopReason, expect.objectContaining({ stopReason, resolution: expect.objectContaining({ reasonCode: stopReason === 'timed_out' ? 'RUN_DEADLINE' : 'PROVIDER_ERROR' }) }));
         }
-        expect(events.at(-1)).toMatchObject({ type: stopReason === 'completed' ? 'complete' : 'error', stopReason });
-        if (stopReason === 'completed') expect(events.at(-1)?.messageSequence).toBe(1);
+        const terminalOp = ((events.at(-1)?.projection as any)?.operations ?? []).find((o: any) => o.type === 'run.terminal');
+        expect(terminalOp).toMatchObject({ type: 'run.terminal', outcome: stopReason === 'error' ? 'failed' : stopReason });
       } finally { finishAllowed.resolve(); }
     }, 10_000);
   });

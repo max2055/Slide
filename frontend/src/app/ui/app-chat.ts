@@ -1,6 +1,6 @@
 import { setLastActiveSessionKey } from "./app-last-active-session.ts";
 import { scheduleChatScroll, resetChatScroll } from "./app-scroll.ts";
-import { resetToolStream } from "./app-tool-stream.ts";
+import { resetChatProjection } from "./chat/message-projection.ts";
 import type { ChatSideResult } from "./chat/side-result.ts";
 import { executeSlashCommand } from "./chat/slash-command-executor.ts";
 import { parseSlashCommand, refreshSlashCommands } from "./chat/slash-commands.ts";
@@ -125,7 +125,7 @@ async function sendChatMessageNow(
     previousAttachments?: ChatAttachment[]; restoreAttachments?: boolean; refreshSessions?: boolean;
   },
 ) {
-  resetToolStream(host as unknown as Parameters<typeof resetToolStream>[0]);
+  resetChatProjection(host as unknown as Record<string, unknown>);
   resetChatScroll(host as unknown as Parameters<typeof resetChatScroll>[0]);
   host.chatThinkingText = "";
   host.chatThinkingComplete = false;

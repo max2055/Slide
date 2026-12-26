@@ -41,13 +41,27 @@ function observeAgentSocket(page: Page, sent: Frame[], received: Frame[], urls: 
   });
 }
 
+const isTerminalFrame = (f: Frame): boolean => {
+  if (f.type === 'run.snapshot') return (f.run as { state?: string } | undefined)?.state === 'completed';
+  if (f.type === 'stream.delta') {
+    const ops = (f.projection as { operations?: Array<{ type?: string }> } | undefined)?.operations;
+    return Array.isArray(ops) && ops.some((op) => op.type === 'run.terminal');
+  }
+  if (f.type === 'stream.snapshot') {
+    const stream = f.stream as { runId?: string } | undefined;
+    const snap = f.snapshot as { terminal?: string } | undefined;
+    return stream?.runId !== 'cold' && Boolean(snap?.terminal);
+  }
+  return false;
+};
+
 async function sendAndAwaitCompletion(page: Page, sent: Frame[], received: Frame[], text: string): Promise<Frame> {
   const sentStart = sent.length, receivedStart = received.length, composer = page.locator('chat-compose-area');
   await composer.locator('textarea').fill(text);
   await composer.locator('button[aria-label="Send message"]').click();
   const request = await waitFor(() => sent.slice(sentStart), (f) => f.type === 'chat.send' && f.message === text, `chat.send was not observed for ${text}`);
   await waitFor(() => received.slice(receivedStart), (f) => f.type === 'run.started' && f.messageId === request.messageId, `run.started was not observed for ${String(request.messageId)}`);
-  await waitFor(() => received.slice(receivedStart), (f) => f.type === 'complete', `completion was not observed for ${String(request.messageId)}`);
+  await waitFor(() => received.slice(receivedStart), isTerminalFrame, `completion was not observed for ${String(request.messageId)}`);
   return request;
 }
 
@@ -80,7 +94,7 @@ test('trusted same-origin WSS survives session churn and an interrupted durable 
 
   await expect(page.locator('chat-compose-area textarea')).toBeEnabled({ timeout: 120_000 });
   await waitFor(() => sent.slice(sentStart + 1), (f) => f.type === 'chat.send' && f.messageId === original.messageId && f.idempotencyKey === original.idempotencyKey, 'reconnect did not replay the original durable identity');
-  await waitFor(() => received.slice(receivedStart), (f) => f.type === 'complete' || f.type === 'run.snapshot', 'recovered run did not reach a durable state');
+  await waitFor(() => received.slice(receivedStart), (f) => isTerminalFrame(f) || f.type === 'run.snapshot', 'recovered run did not reach a durable state');
   expect(new Set(received.slice(receivedStart).filter((f) => f.type === 'run.started' && f.messageId === original.messageId).map((f) => String(f.runId))).size).toBeLessThanOrEqual(1);
   await expect(page.getByText('网络连接中断', { exact: false })).toHaveCount(0);
 });

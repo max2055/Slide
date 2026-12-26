@@ -16,7 +16,7 @@ const mkState = () => ({
   agentsList: { defaultId: 'a', agents: [{ id: 'a' }, { id: 'b' }] },
   settings: {}, chatModelOverrides: {}, chatModelCatalog: [], chatStream: null,
   chatMessages: ['old'], chatAttachments: ['old'], chatQueue: ['old'],
-  chatSideResultTerminalRuns: new Set(['old']), resetToolStream: vi.fn(), resetChatScroll: vi.fn(), applySettings: vi.fn(),
+  chatSideResultTerminalRuns: new Set(['old']), resetChatProjection: vi.fn(), resetChatScroll: vi.fn(), applySettings: vi.fn(),
 }) as any;
 
 afterEach(() => { cleanupMounted(); vi.clearAllMocks(); window.history.replaceState({}, '', '/'); });

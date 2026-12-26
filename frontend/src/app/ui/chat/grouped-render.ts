@@ -83,35 +83,6 @@ export function renderReadingIndicatorGroup(assistant?: AssistantIdentity, baseP
   `;
 }
 
-export function renderStreamingGroup(
-  text: string,
-  startedAt: number,
-  onOpenSidebar?: (content: SidebarContent) => void,
-  assistant?: AssistantIdentity,
-  basePath?: string,
-  thinkingText?: string,
-  thinkingComplete = false,
-) {
-  const timestamp = new Date(startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-  return html`
-    <div class="chat-group assistant" data-streaming>
-      ${renderAvatar("assistant", assistant, basePath)}
-      <div class="chat-group-messages">
-        ${renderGroupedMessage(
-          { role: "assistant", content: text.trim() ? [{ type: "text", text }] : [], timestamp: startedAt },
-          `stream:${startedAt}`,
-          { isStreaming: true, showReasoning: false, thinkingText, thinkingComplete },
-          onOpenSidebar,
-        )}
-        <div class="chat-group-footer">
-          <span class="chat-sender-name">${assistant?.name ?? "Assistant"}</span>
-          <span class="chat-group-timestamp">${timestamp}</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
 function renderThinkingDisclosure(text: string, complete: boolean) {
   const summary = complete ? firstReasoningLine(text) : latestCompletedReasoningLine(text);
   const running = !complete;
@@ -607,8 +578,6 @@ function renderGroupedMessage(
   opts: {
     isStreaming: boolean;
     showReasoning: boolean;
-    thinkingText?: string;
-    thinkingComplete?: boolean;
     showToolCalls?: boolean;
     autoExpandToolCalls?: boolean;
     isToolMessageExpanded?: (messageId: string) => boolean;
@@ -649,13 +618,9 @@ function renderGroupedMessage(
   const assistantViewBlocks = normalizedMessage.content.filter(
     (item): item is Extract<MessageContentItem, { type: "canvas" }> => item.type === "canvas",
   );
-  const extractedThinking = opts.showReasoning && role === "assistant" ? extractThinkingCached(message) : null;
+  const thinkingDisclosureText = opts.showReasoning && role === "assistant" ? extractThinkingCached(message) : null;
   const markdown = extractedText?.trim() ? extractedText : null;
-  const streamingThinkingText = opts.thinkingText?.trim() ? opts.thinkingText : null;
-  const thinkingDisclosureText = streamingThinkingText ?? extractedThinking;
-  const thinkingDisclosureComplete = streamingThinkingText
-    ? (opts.thinkingComplete ?? false)
-    : (message as { thinkingStreaming?: boolean }).thinkingStreaming !== true;
+  const thinkingDisclosureComplete = (message as { thinkingStreaming?: boolean }).thinkingStreaming !== true;
   const jsonResult = markdown && !opts.isStreaming ? detectJson(markdown) : null;
   const bubbleClasses = opts.isStreaming ? "chat-bubble streaming" : "chat-bubble";
 

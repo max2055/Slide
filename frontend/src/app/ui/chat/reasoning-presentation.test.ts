@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { stripThinkingTags } from '../format.ts';
 import { stripReasoningTagsFromText } from '../../src/shared/text/reasoning-tags.ts';
 import { extractText } from './message-extract.ts';
-import { renderMessageGroup, renderStreamingGroup } from './grouped-render.ts';
+import { renderMessageGroup } from './grouped-render.ts';
 
 describe('#635 nested reasoning', () => {
   it.each(['think', 'thinking', 'thought', 'antml:thinking', 'antthinking'])('hides all nested %s content', tag => {
@@ -36,10 +36,10 @@ describe('#710 literal reasoning presentation', () => {
   it.each([false, true])('keeps reasoning literal (streaming=%s) and answer Markdown active', async streaming => {
     const host = document.createElement('div');
     const answer = '**正常粗体** `code`';
-    render(streaming
-      ? renderStreamingGroup(answer, Date.now(), undefined, { name: 'Assistant', avatar: null }, undefined, thinking, false)
-      : renderMessageGroup({ kind: 'group', key: 'a', role: 'assistant', timestamp: Date.now(), isStreaming: false,
-        messages: [{ key: 'm', message: { role: 'assistant', content: [{ type: 'thinking', thinking }, { type: 'text', text: answer }] } }] }, { showReasoning: true }), host);
+    render(renderMessageGroup({
+      kind: 'group', key: 'a', role: 'assistant', timestamp: Date.now(), isStreaming: streaming,
+      messages: [{ key: 'm', message: { role: 'assistant', thinkingStreaming: streaming, content: [{ type: 'thinking', thinking }, { type: 'text', text: answer }] } }],
+    }, { showReasoning: true }), host);
     await Promise.resolve();
     expect(host.querySelector('.chat-thinking-disclosure__body')?.textContent?.trim()).toBe(thinking);
     expect(host.querySelector('.chat-thinking-disclosure__body')?.children).toHaveLength(0);

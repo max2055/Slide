@@ -222,7 +222,6 @@ export class DirectAdapter implements IAgentEngine {
   private wsServer: WebSocketServer | null = null;
   private readonly displayStreams: DisplayStreamAuthority<WebSocket>;
   private readonly investigationWatches: InvestigationWatchService;
-  private readonly partsPeers = new WeakSet<WebSocket>();
   private activeRuns = new Map<string, { actorId: number; sessionId: string; controller: AbortController; acceptingSteers: boolean; injections: Array<{ id: string; message: string }> }>();
   private lifecycle = new AbortController();
   private operations = new Set<Promise<unknown>>();
@@ -289,9 +288,7 @@ export class DirectAdapter implements IAgentEngine {
     if (payload.type === 'run.snapshot') {
       const { chatAuthority: _internal, ...run } = payload.run as AgentRun;
       const pending = Boolean((run.result as { completionPending?: boolean } | undefined)?.completionPending);
-      payload = this.partsPeers.has(ws)
-        ? { ...payload, run: { id: run.id, sessionId: run.sessionId, messageId: run.messageId, idempotencyKey: run.idempotencyKey, state: run.state, ...(pending ? { result: { completionPending: true } } : {}) } }
-        : { ...payload, run: pending ? { ...run, result: { completionPending: true } } : run };
+      payload = { ...payload, run: { id: run.id, sessionId: run.sessionId, messageId: run.messageId, idempotencyKey: run.idempotencyKey, state: run.state, ...(pending ? { result: { completionPending: true } } : {}) } };
     }
     return this.socketWriter.send(ws, JSON.stringify(payload), payload);
   }
@@ -449,25 +446,28 @@ export class DirectAdapter implements IAgentEngine {
       },
     };
 
-    const watchPartsStream = (sessionKey: string, subId: string, cursor?: DisplayCursor) =>
+    const watchPartsStream = (sessionKey: string, subId: string, cursor?: DisplayCursor, replay = true) =>
       this.displayStreams.watch(ws, sessionKey, subId,
-        event => this.socketWriter.send(ws, JSON.stringify({ ...event, sessionKey }), { type: event.type, sessionKey, hotDelta: isHotDisplayDelta(event) }), cursor);
+        event => this.socketWriter.send(ws, JSON.stringify({ ...event, sessionKey }), { type: event.type, sessionKey, hotDelta: isHotDisplayDelta(event) }), cursor, replay);
 
     const addSubscriber = (sessionKey: string) => {
       let subs = this.sessionSubscribers.get(sessionKey);
       if (!subs) { subs = new Set(); this.sessionSubscribers.set(sessionKey, subs); }
       subs.add(ws);
     };
-    const subscribeToSession = (sessionKey: string, subscriptionId?: string) => {
+    const subscribeToSession = (sessionKey: string, subscriptionId?: string, replay = true) => {
       addSubscriber(sessionKey);
-      if (this.partsPeers.has(ws)) watchPartsStream(sessionKey, subscriptionRequests.get(sessionKey) ?? subscriptionId ?? randomUUID());
+      watchPartsStream(sessionKey, subscriptionRequests.get(sessionKey) ?? subscriptionId ?? randomUUID(), undefined, replay);
     };
     const sendToSession = (sessionKey: string, payload: Record<string, unknown>, alreadyPublished = false) => {
       const projection = payload.projection as ProjectionFrame | undefined;
-      if (projection && !alreadyPublished) this.displayStreams.publish(sessionKey, projection);
+      if (projection) {
+        if (!alreadyPublished) this.displayStreams.publish(sessionKey, projection);
+        return;
+      }
       const out = { ...payload, sessionKey };
       for (const subscriber of this.sessionSubscribers.get(sessionKey) ?? []) {
-        if (subscriber.readyState !== WebSocket.OPEN || (projection && this.partsPeers.has(subscriber))) continue;
+        if (subscriber.readyState !== WebSocket.OPEN) continue;
         try { this.sendSocketEvent(subscriber, out); } catch { /* close logging captures transport failure */ }
       }
     };
@@ -493,7 +493,7 @@ export class DirectAdapter implements IAgentEngine {
       try { assertChatCredential(connectionActor); }
       catch { dropSubscriptions(); closeAfterAuthFailure(4001, 'Unauthorized'); return false; }
       const key = typeof payload.sessionKey === 'string' ? payload.sessionKey : (payload.run as { sessionId?: string } | undefined)?.sessionId;
-      const isHotFrame = (type === 'stream.delta' && payload.hotDelta === true) || isHotToolEvent(type, payload.phase);
+      const isHotFrame = type === 'stream.delta' && payload.hotDelta === true;
       if (isHotFrame && key && (sessionAuthLeases.get(key) ?? 0) > Date.now()) return ws.readyState === WebSocket.OPEN && authState === 'authenticated';
       const guardGen = authGeneration;
       return (async () => {
@@ -594,9 +594,7 @@ export class DirectAdapter implements IAgentEngine {
             credentialTimer = setTimeout(() => closeAfterAuthFailure(4001, 'Access credential expired'), Math.max(0, cred.expiresAt - Date.now()));
             connectionActor = actor; connectionCeiling = actor; authenticatedUserId = actor.userId; authState = 'authenticated';
             (ws as any)._actorContext = actor; (ws as any)._authState = authState; clearTimeout(authTimer);
-            const partsEnabled = process.env.SLIDE_PARTS_STREAM_ENABLED !== 'false' && Array.isArray(msg.capabilities) && msg.capabilities.includes(PARTS_STREAM_CAPABILITY);
-            if (partsEnabled) this.partsPeers.add(ws);
-            this.sendSocketEvent(ws, { type: 'auth_ok', ...(partsEnabled ? { capabilities: [PARTS_STREAM_CAPABILITY] } : {}) });
+            this.sendSocketEvent(ws, { type: 'auth_ok', capabilities: [PARTS_STREAM_CAPABILITY] });
             console.log('[DirectAdapter] WS authenticated', JSON.stringify({ connectionId, userId: authenticatedUserId }));
           }
         } catch (error) {
@@ -615,7 +613,7 @@ export class DirectAdapter implements IAgentEngine {
       }
       if (authState !== 'authenticated' || !connectionActor) { closeAfterAuthFailure(4002, 'Authenticate first'); return; }
 
-      if (this.partsPeers.has(ws) && (msg.type === 'chat.watch' || msg.type === 'chat.send') && typeof msg.sessionKey === 'string'
+      if ((msg.type === 'chat.watch' || msg.type === 'chat.send') && typeof msg.sessionKey === 'string'
         && typeof msg.subscriptionId === 'string' && msg.subscriptionId.length > 0 && msg.subscriptionId.length <= 512) {
         subscriptionRequests.set(chatSessionId(msg.sessionKey), msg.subscriptionId);
         while (subscriptionRequests.size > this.displayStreams.limits.maxSubscriptionsPerPeer) subscriptionRequests.delete(subscriptionRequests.keys().next().value!);
@@ -712,6 +710,7 @@ export class DirectAdapter implements IAgentEngine {
 
           const idempotencyKey = msg.idempotencyKey as string | undefined;
           const messageId = msg.messageId as string | undefined;
+          const subId = typeof msg.subscriptionId === 'string' && msg.subscriptionId.length > 0 && msg.subscriptionId.length <= 512 ? msg.subscriptionId : randomUUID();
           let replayRunId: string | undefined;
           if (idempotencyKey && messageId) {
             pendingMessages.set(messageId, idempotencyKey);
@@ -725,7 +724,7 @@ export class DirectAdapter implements IAgentEngine {
                 }
                 sessionKey = existingRun.sessionId;
                 await chatDatabaseService.authorizeSession(messageActor, existingRun.sessionId, 'append');
-                grantSessionLease(existingRun.sessionId); subscribeToSession(existingRun.sessionId);
+                grantSessionLease(existingRun.sessionId);
                 try { existingRun = await agentRunService.recoverCompletion(existingRun); }
                 catch (error) {
                   if (closeIfTransportAuthError(error)) return;
@@ -734,6 +733,7 @@ export class DirectAdapter implements IAgentEngine {
                   return;
                 }
                 this.sendSocketEvent(ws, { type: 'run.snapshot', run: existingRun, messageId, sessionKey: existingRun.sessionId });
+                subscribeToSession(existingRun.sessionId, subId);
                 if (existingRun.state === 'completed') await this.extractCompletedMemory(messageActor, existingRun.sessionId, existingRun.id);
                 return;
               }
@@ -751,7 +751,7 @@ export class DirectAdapter implements IAgentEngine {
           const runTimeout = chatPolicy.runTimeoutMs === undefined ? undefined : setTimeout(() => controller.abort(new Error('CHAT_TIMED_OUT')), chatPolicy.runTimeoutMs);
           let persistentRun: { run: AgentRun; created: boolean } | undefined;
           let completionAttempted = false;
-          const turnStartedAt = Date.now(), subId = typeof msg.subscriptionId === 'string' ? msg.subscriptionId : undefined;
+          const turnStartedAt = Date.now();
           try {
             if (!sessionKey) {
               const created = await chatDatabaseService.createSession(messageActor, { title: '新会话' });
@@ -766,19 +766,19 @@ export class DirectAdapter implements IAgentEngine {
               sessionKey = persistentRun.run.sessionId;
               await chatDatabaseService.authorizeSession(messageActor, sessionKey, 'append'); grantSessionLease(sessionKey);
               persistentRun.run = await agentRunService.recoverCompletion(persistentRun.run);
-              subscribeToSession(sessionKey, subId);
               this.sendSocketEvent(ws, { type: 'run.snapshot', run: persistentRun.run, messageId, sessionKey });
+              subscribeToSession(sessionKey, subId);
               if (persistentRun.run.state === 'completed') await this.extractCompletedMemory(messageActor, sessionKey, persistentRun.run.id, controller.signal);
               return;
             }
             if (persistentRun) {
               this.activeRuns.set(persistentRun.run.id, { actorId: messageActor.userId, sessionId: sessionKey, controller, acceptingSteers: true, injections: [] });
-              subscribeToSession(sessionKey, subId);
               this.sendSocketEvent(ws, { type: 'run.started', runId: persistentRun.run.id, sessionKey, messageId });
+              subscribeToSession(sessionKey, subId, false);
             }
             const userFactId = persistentRun ? `run_${persistentRun.run.id}_user` : `msg_${randomUUID()}_user`;
             await chatDatabaseService.addMessage(messageActor, sessionKey, { messageId: userFactId, role: 'user', content: userMessage, metadata: { canonicalRunId: persistentRun?.run.id ?? userFactId, canonicalTurnId: userFactId } });
-            subscribeToSession(sessionKey, subId);
+            if (!persistentRun) subscribeToSession(sessionKey, subId, false);
 
             let completionEvent: Extract<ChatEvent, { type: 'complete' }> | undefined;
             let failureEvent: Extract<ChatEvent, { type: 'error' | 'cancelled' }> | undefined;
@@ -826,6 +826,11 @@ export class DirectAdapter implements IAgentEngine {
                         { type: 'run.terminal', outcome: 'completed', durable: event.messageParts!.durable }],
                     };
                   }
+                } else if (event.projection && !event.projection.operations.some(op => op.type === 'run.terminal')) {
+                  event.projection = {
+                    ...event.projection, operations: [...event.projection.operations,
+                      { type: 'run.terminal', outcome: 'completed', durable: { kind: 'checkpoint', reference: `run_${event.projection.runId}_empty` } }],
+                  };
                 }
                 sendToSession(sessionKey, { ...event });
               }
@@ -938,17 +943,15 @@ export class DirectAdapter implements IAgentEngine {
           try {
             await chatDatabaseService.authorizeSession(connectionActor, watchKey, 'watch');
             if (ws.readyState !== WebSocket.OPEN || authState !== 'authenticated' || authGeneration !== cmdGen) break;
-            if (this.partsPeers.has(ws) && subscriptionRequests.get(watchKey) !== msg.subscriptionId) break;
-            if (this.partsPeers.has(ws)) {
-              if (!watchPartsStream(watchKey, typeof msg.subscriptionId === 'string' ? msg.subscriptionId : '', msg.cursor as DisplayCursor | undefined)) {
-                this.sendSocketEvent(ws, { type: 'protocol.error', code: 'STREAM_SUBSCRIPTION_LIMIT' }); break;
-              }
-              addSubscriber(watchKey); grantSessionLease(watchKey);
-            } else {
-              addSubscriber(watchKey); grantSessionLease(watchKey);
-              const stream = this.displayStreams.legacySnapshot(watchKey);
-              if (stream) this.socketWriter.send(ws, JSON.stringify({ ...stream, sessionKey: watchKey }), { type: String(stream.type ?? 'text_delta'), sessionKey: watchKey });
+            const subId = typeof msg.subscriptionId === 'string' ? msg.subscriptionId : '';
+            if (!subId || subId.length > 512) {
+              this.sendSocketEvent(ws, { type: 'protocol.error', code: 'PROTOCOL_INVALID' }); break;
             }
+            if (subscriptionRequests.get(watchKey) !== subId) break;
+            if (!watchPartsStream(watchKey, subId, msg.cursor as DisplayCursor | undefined)) {
+              this.sendSocketEvent(ws, { type: 'protocol.error', code: 'STREAM_SUBSCRIPTION_LIMIT' }); break;
+            }
+            addSubscriber(watchKey); grantSessionLease(watchKey);
             for (const pending of await agentRunService.pendingCompletions(connectionActor.userId, watchKey)) {
               try {
                 const recovered = await agentRunService.recoverCompletion(pending);

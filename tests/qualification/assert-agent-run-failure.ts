@@ -32,6 +32,19 @@ const adapter = new DirectAdapter({
   actorContextService: { authenticateAccessToken: async () => actor, revalidateActor: async () => actor },
 });
 
+const isTerminalOutcome = (ev: Record<string, unknown>, outcome: 'failed' | 'completed'): boolean => {
+  if (ev.type === 'stream.delta') {
+    const ops = (ev.projection as { operations?: Array<{ type?: string; outcome?: string }> } | undefined)?.operations;
+    return Array.isArray(ops) && ops.some(o => o.type === 'run.terminal' && o.outcome === outcome);
+  }
+  if (ev.type === 'stream.snapshot') {
+    const stream = ev.stream as { runId?: string } | undefined;
+    const snapshot = ev.snapshot as { terminal?: string } | undefined;
+    return stream?.runId !== 'cold' && snapshot?.terminal === outcome;
+  }
+  return false;
+};
+
 try {
   await adapter.start();
   const events = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
@@ -43,7 +56,7 @@ try {
       const ev = JSON.parse(raw.toString()) as Record<string, unknown>; received.push(ev);
       if (ev.type === 'session.created' && typeof ev.sessionKey === 'string') sessionKey = ev.sessionKey;
       if (ev.type === 'auth_ok') ws.send(JSON.stringify({ type: 'chat.send', message: 'trigger deterministic provider failure', messageId, idempotencyKey }));
-      if (ev.type === 'error' && !replayed) {
+      if ((ev.type === 'error' || isTerminalOutcome(ev, 'failed')) && !replayed) {
         if (!sessionKey) { clearTimeout(timeout); ws.close(); reject(new Error('missing created session key')); return; }
         replayed = true; ws.send(JSON.stringify({ type: 'chat.send', sessionKey, message: 'replay deterministic provider failure', messageId, idempotencyKey }));
       }
@@ -52,7 +65,7 @@ try {
     ws.on('error', err => { clearTimeout(timeout); reject(err); });
   });
   const snapshot = events.find(e => e.type === 'run.snapshot') as { run?: { state?: string; id?: string } } | undefined;
-  if (events.some(e => e.type === 'complete') || !events.some(e => e.type === 'error') || snapshot?.run?.state !== 'failed' || !snapshot.run.id) {
+  if (events.some(e => e.type === 'complete' || isTerminalOutcome(e, 'completed')) || !events.some(e => e.type === 'error' || isTerminalOutcome(e, 'failed')) || snapshot?.run?.state !== 'failed' || !snapshot.run.id) {
     throw new Error('failed provider emitted an invalid terminal event sequence');
   }
   const [runs] = await pool.execute<Array<{ state: string; result_json: unknown; error_json: unknown; finished_at: Date | null }>>(

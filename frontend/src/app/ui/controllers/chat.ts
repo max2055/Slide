@@ -1,6 +1,5 @@
 import { clearChatRecoveryNotice } from "../chat/recovery-notice.ts";
-import { resetToolStream } from "../app-tool-stream.ts";
-import { hasActiveChatDisplayStream, hydrateChatProjections } from "../chat/message-projection.ts";
+import { hasActiveChatDisplayStream, hydrateChatProjections, resetChatProjection } from "../chat/message-projection.ts";
 import { extractText, extractRawText } from "../chat/message-extract.ts";
 import { reconcileChatRunLifecycle } from "../chat/run-lifecycle.ts";
 import { formatConnectError } from "../connect-error.ts";
@@ -63,13 +62,6 @@ export type ChatEventPayload = {
   errorMessage?: string;
 };
 
-function maybeResetToolStream(state: ChatState) {
-  const toolHost = state as ChatState & Partial<Parameters<typeof resetToolStream>[0]>;
-  if (toolHost.toolStreamById instanceof Map && Array.isArray(toolHost.toolStreamOrder) && Array.isArray(toolHost.chatToolMessages) && Array.isArray(toolHost.chatStreamSegments)) {
-    resetToolStream(toolHost as Parameters<typeof resetToolStream>[0]);
-  }
-}
-
 export function clearDeniedChatAccess(state: ChatState, error: unknown): boolean {
   const denial = chatAccessDenial(error);
   if (!denial || !isCurrentChatSession(state)) return false;
@@ -107,7 +99,7 @@ export async function loadChatHistory(state: ChatState, opts?: { clearNotices?: 
       state.chatMessages = []; state.chatThinkingLevel = null;
       if (wasDenied) { state.lastError = null; state.client?.resumeChatObservation?.(""); }
       if (!hasActiveChatDisplayStream(state as unknown as Record<string, unknown>)) {
-        maybeResetToolStream(state); state.chatStream = null; state.chatStreamStartedAt = null;
+        resetChatProjection(state as unknown as Record<string, unknown>); state.chatStream = null; state.chatStreamStartedAt = null;
       }
     } catch (err) {
       if (shouldApply(version) && !clearDeniedChatAccess(state, err)) state.lastError = String(err);
@@ -155,7 +147,7 @@ export async function loadChatHistory(state: ChatState, opts?: { clearNotices?: 
     }
     if (wasDenied) { state.lastError = null; state.client?.resumeChatObservation?.(sessionKey); }
     if (hasActiveChatDisplayStream(state as unknown as Record<string, unknown>)) return;
-    maybeResetToolStream(state);
+    resetChatProjection(state as unknown as Record<string, unknown>);
     state.chatStream = null; state.chatStreamStartedAt = null;
   } catch (err) {
     if (!shouldApply(version)) return;

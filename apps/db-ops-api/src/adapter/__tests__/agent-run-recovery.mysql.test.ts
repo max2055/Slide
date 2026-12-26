@@ -195,7 +195,7 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     return { adapter, server };
   }
 
-  async function connect(server: WebSocketServer, userId = 7, nativeParts = false) {
+  async function connect(server: WebSocketServer, userId = 7) {
     const address = server.address();
     if (typeof address === 'string') throw new Error('EXPECTED_TCP_ADDRESS');
     const client = new WebSocket(`ws://127.0.0.1:${address.port}`); clients.push(client);
@@ -210,12 +210,39 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
       handlers.add(pending); void pending.finally(() => handlers.delete(pending));
     });
     const jwt = signAccessToken(await contexts.loadActiveActor(userId, 1), jwtKey);
-    client.send(JSON.stringify({ type: 'auth', [['tok', 'en'].join('')]: jwt, ...(nativeParts ? { capabilities: [PARTS_STREAM_CAPABILITY] } : {}) }));
+    client.send(JSON.stringify({ type: 'auth', [['tok', 'en'].join('')]: jwt, capabilities: [PARTS_STREAM_CAPABILITY] }));
     await vi.waitFor(() => expect(events.some(e => e.type === 'auth_ok')).toBe(true));
     return { client, socket, events, handled, send: (frame: unknown) => client.send(JSON.stringify(frame)) };
   }
 
   const sendFrame = (sessionKey: string, idempotencyKey = randomUUID()) => ({ type: 'chat.send', sessionKey, idempotencyKey, messageId: 'test-message', message: 'inspect' });
+  const runTerminalOp = (events: any[], runId?: string, notRunId?: string) => {
+    for (const e of events) {
+      if (runId && e.stream?.runId !== runId) continue;
+      if (notRunId && e.stream?.runId === notRunId) continue;
+      if (e.type === 'stream.delta') {
+        const term = (e.projection?.operations ?? []).find((o: any) => o.type === 'run.terminal');
+        if (term) return term;
+      } else if (e.type === 'stream.snapshot' && e.stream?.runId !== 'cold' && e.snapshot?.terminal) {
+        return { type: 'run.terminal', outcome: e.snapshot.terminal, error: e.snapshot.error };
+      }
+    }
+    return undefined;
+  };
+  const persistedText = (events: any[], runId?: string, notRunId?: string) => {
+    const deltaText = events
+      .filter(e => e.type === 'stream.delta' && (!runId || e.stream?.runId === runId) && (!notRunId || e.stream?.runId !== notRunId))
+      .flatMap(e => e.projection?.operations ?? [])
+      .filter((o: any) => o.type === 'parts.persisted')
+      .flatMap((o: any) => o.documents ?? [])
+      .flatMap((d: any) => d.parts ?? [])
+      .filter((p: any) => p.type === 'text')
+      .map((p: any) => p.text)
+      .join('');
+    if (deltaText) return deltaText;
+    const snap = [...events].reverse().find(e => e.type === 'stream.snapshot' && e.stream?.runId !== 'cold' && (!runId || e.stream?.runId === runId) && (!notRunId || e.stream?.runId !== notRunId));
+    return (snap?.snapshot?.parts ?? []).filter((p: any) => p.part?.type === 'text').map((p: any) => p.part.text).join('');
+  };
   async function startedRun(peer: Awaited<ReturnType<typeof connect>>) {
     await vi.waitFor(() => expect(peer.events.some(e => e.type === 'run.started')).toBe(true));
     return peer.events.find(e => e.type === 'run.started').runId as string;
@@ -235,10 +262,10 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     },
   );
 
-  it.each([false, true])('C15 acknowledges the cancelled Run before provider settlement (native Parts %s)', async nativeParts => {
+  it('C15 acknowledges the cancelled Run before provider settlement', async () => {
     const controlled = provider(), { server } = await socketAdapter(controlled.implementation);
-    const peer = await connect(server, 7, nativeParts);
-    expect(peer.events.find(e => e.type === 'auth_ok').capabilities?.includes(PARTS_STREAM_CAPABILITY) ?? false).toBe(nativeParts);
+    const peer = await connect(server, 7);
+    expect(peer.events.find(e => e.type === 'auth_ok').capabilities?.includes(PARTS_STREAM_CAPABILITY)).toBe(true);
     const frame = sendFrame('owned:key'); peer.send(frame);
     const runId = await startedRun(peer); await controlled.started;
     const cancel = { type: 'chat.cancel', runId, sessionKey: frame.sessionKey };
@@ -250,11 +277,9 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     peer.send(cancel);
     await vi.waitFor(() => expect(peer.events.some(e => e.code === 'RUN_NOT_CANCELLABLE')).toBe(true));
     expect(receipts()).toHaveLength(1);
-    const reconnected = await connect(server, 7, nativeParts);
-    if (nativeParts) {
-      reconnected.send({ type: 'chat.watch', sessionKey: frame.sessionKey, subscriptionId: 'watch-after-cancel' });
-      await vi.waitFor(() => expect(reconnected.events).toContainEqual(expect.objectContaining({ type: 'stream.snapshot', stream: expect.objectContaining({ runId }), snapshot: expect.objectContaining({ terminal: 'cancelled' }) })));
-    }
+    const reconnected = await connect(server, 7);
+    reconnected.send({ type: 'chat.watch', sessionKey: frame.sessionKey, subscriptionId: 'watch-after-cancel' });
+    await vi.waitFor(() => expect(reconnected.events).toContainEqual(expect.objectContaining({ type: 'stream.snapshot', stream: expect.objectContaining({ runId }), snapshot: expect.objectContaining({ terminal: 'cancelled' }) })));
     reconnected.send(frame);
     await vi.waitFor(() => expect(reconnected.events).toContainEqual(expect.objectContaining({ type: 'run.snapshot', run: expect.objectContaining({ id: runId, state: 'cancelled' }) })));
     expect(controlled.calls()).toBe(1);
@@ -276,7 +301,7 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
       });
     };
     const { server } = await socketAdapter(controlled.implementation, contexts, tools);
-    const peer = await connect(server, 7, true), frame = sendFrame('owned:key');
+    const peer = await connect(server, 7), frame = sendFrame('owned:key');
     peer.send({ type: 'chat.watch', sessionKey: frame.sessionKey, subscriptionId: 'before-cancel' });
     peer.send(frame);
     const runId = await startedRun(peer);
@@ -284,7 +309,7 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     peer.send({ type: 'chat.cancel', runId, sessionKey: frame.sessionKey });
     await vi.waitFor(() => expect(peer.events).toContainEqual(expect.objectContaining({ type: 'run.snapshot', run: expect.objectContaining({ id: runId, state: 'cancelled' }) })));
     await vi.waitFor(() => expect(peer.handled).toContain('chat.send'));
-    const reconnected = await connect(server, 7, true);
+    const reconnected = await connect(server, 7);
     reconnected.send({ type: 'chat.watch', sessionKey: frame.sessionKey, subscriptionId: 'after-cancel' });
     await vi.waitFor(() => expect(reconnected.events.some(e => e.type === 'stream.snapshot')).toBe(true));
     const restored = reconnected.events.find(e => e.type === 'stream.snapshot');
@@ -344,7 +369,8 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     const { server } = await socketAdapter(llm, contexts, tools), peer = await connect(server);
     peer.send(sendFrame('owned:key'));
     const runId = await startedRun(peer);
-    await vi.waitFor(() => expect(peer.events.find(e => e.type === 'complete')?.finalContent).toBe(response.content));
+    await vi.waitFor(() => expect(runTerminalOp(peer.events, runId)).toMatchObject({ outcome: 'completed' }));
+    expect(persistedText(peer.events, runId)).toBe(response.content);
     expect(readMetrics).toHaveBeenCalledTimes(1);
     expect(await service.getForActor(runId, 7, 'owned:key')).toMatchObject({ state: 'completed' });
     const results = observed[1].filter(m => m.role === 'tool' && typeof m.content === 'string').map(m => [m.name, JSON.parse(m.content as string)]);
@@ -365,13 +391,15 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     const { server } = await socketAdapter(llm, contexts, tools), peer = await connect(server);
     peer.send(sendFrame('owned:key'));
     const firstRunId = await startedRun(peer);
-    await vi.waitFor(() => expect(peer.events.find(e => e.type === 'complete' && e.runId === firstRunId)?.finalContent).toBe('AWR batch summarized'), { timeout: 20_000 });
+    await vi.waitFor(() => expect(runTerminalOp(peer.events, firstRunId)).toMatchObject({ outcome: 'completed' }), { timeout: 20_000 });
+    expect(persistedText(peer.events, firstRunId)).toBe('AWR batch summarized');
     expect(awr).toHaveBeenCalledTimes(6);
     expect(await schema.count('agent_canonical_facts')).toBe(7);
     const [cpRow] = await schema.rows("SELECT OCTET_LENGTH(metadata) AS metaBytes, JSON_LENGTH(JSON_EXTRACT(metadata, '$.canonicalRuntimeCheckpoint.completedToolResults')) AS inlineResults FROM chat_sessions WHERE session_id = ?", ['owned:key']);
     expect(cpRow.inlineResults).toBe(0); expect(cpRow.metaBytes).toBeLessThan(256 * 1024);
     peer.send({ ...sendFrame('owned:key'), messageId: 'follow-up', message: 'unrelated question' });
-    await vi.waitFor(() => expect(peer.events.find(e => e.type === 'complete' && e.runId !== firstRunId)?.finalContent).toBe('Follow-up answered'), { timeout: 15_000 });
+    await vi.waitFor(() => expect(runTerminalOp(peer.events, undefined, firstRunId)).toMatchObject({ outcome: 'completed' }), { timeout: 15_000 });
+    expect(persistedText(peer.events, undefined, firstRunId)).toBe('Follow-up answered');
     expect(turn).toBe(3);
   }, 30_000);
 
@@ -394,7 +422,7 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     const { server } = await socketAdapter(llm, contexts, tools), peer = await connect(server), frame = sendFrame('owned:key');
     peer.send(frame);
     const runId = await startedRun(peer);
-    await vi.waitFor(() => expect(peer.events.find(e => e.type === 'error' && e.runId === runId)?.error).toBe('CANONICAL_CAPACITY_EXCEEDED'), { timeout: 15_000 });
+    await vi.waitFor(() => expect(runTerminalOp(peer.events, runId)).toMatchObject({ outcome: 'failed', error: 'CANONICAL_CAPACITY_EXCEEDED' }), { timeout: 15_000 });
     const facts = () => schema.rows('SELECT message_id, entry_json FROM agent_canonical_facts ORDER BY id');
     const originalFacts = await facts();
     expect(originalFacts).toHaveLength(1);
@@ -417,11 +445,14 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     expect(observed).toHaveLength(1);
     peer.send({ ...sendFrame(frame.sessionKey), messageId: 'fresh-query', message: 'look again' });
     if (shouldRecover) {
-      await vi.waitFor(() => expect(peer.events.find(e => e.type === 'complete')?.finalContent).toBe(response.content));
+      await vi.waitFor(() => expect(runTerminalOp(peer.events, undefined, runId)).toMatchObject({ outcome: 'completed' }));
+      expect(persistedText(peer.events, undefined, runId)).toBe(response.content);
       expect(observed).toHaveLength(2);
       expect(observed[1].some(m => m.role === 'tool' && typeof m.content === 'string' && m.content.includes('Tool result unavailable'))).toBe(true);
     } else {
-      await vi.waitFor(() => expect(peer.events.find(e => e.type === 'error' && e.runId !== runId)?.resolution?.reasonCode).toBe('TOOL_SETTLEMENT_UNKNOWN'));
+      await vi.waitFor(() => expect(runTerminalOp(peer.events, undefined, runId)).toMatchObject({ outcome: 'failed' }));
+      const followRun = peer.events.find(e => e.type === 'run.started' && e.runId !== runId)?.runId;
+      expect(await service.getForActor(followRun, 7, frame.sessionKey)).toMatchObject({ state: 'failed', result: expect.objectContaining({ resolution: expect.objectContaining({ reasonCode: 'TOOL_SETTLEMENT_UNKNOWN' }) }) });
       expect(observed).toHaveLength(1);
     }
     expect(oversized).toHaveBeenCalledTimes(1);

@@ -64,9 +64,15 @@ for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
     await page.evaluate(thinking => {
       const fixture = (window as any).historyFixture;
       fixture.props.messages = [];
+      fixture.props.showThinking = true;
       fixture.props.stream = '**流式正文**';
-      fixture.props.thinkingText = thinking;
-      fixture.props.thinkingComplete = false;
+      fixture.props.messageProjection = {
+        version: 1, runId: 'stream-text-test', attempt: 1, sequence: 1, phase: 'generating',
+        parts: [
+          { messageId: 'm-1', part: { id: 'p-reason', type: 'reasoning', text: thinking, format: 'reasoning_content', source: 'fact', status: 'partial', generation: 'open' } },
+          { messageId: 'm-1', part: { id: 'p-text', type: 'text', text: '**流式正文**', source: 'fact', status: 'partial', generation: 'open' } },
+        ],
+      };
       fixture.update();
     }, thinking);
     const streamingDisclosure = page.locator('.chat-thinking-disclosure');

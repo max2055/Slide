@@ -69,7 +69,7 @@ test('MAX-128 accepted and 100 tool boundaries paint actual state within 100ms',
   const result = await page.evaluate(async () => {
     const { handleDirectAdapterEvent } = await import('/src/app/ui/direct-gateway.ts');
     const f = (window as any).historyFixture, frame = () => new Promise<void>(r => requestAnimationFrame(() => r()));
-    const host: any = { chatRunId: null, sessionKey: f.props.sessionKey, chatStream: '', chatMessages: [], chatSending: false, chatQueue: [], settings: {}, applySettings() {}, chatToolMessages: [], chatStreamSegments: [], toolStreamById: new Map(), toolStreamOrder: [] };
+    const host: any = { chatRunId: null, sessionKey: f.props.sessionKey, chatStream: '', chatMessages: [], chatSending: false, chatQueue: [], chatMessageProjection: null, settings: {}, applySettings() {} };
     f.props.messages = []; f.props.canAbort = true; f.props.onAbort = () => {}; f.props.stream = null;
     const update = () => { Object.assign(f.props, { messageProjection: host.chatMessageProjection, runtimePhase: host.chatRuntimePhase, runId: host.chatRunId }); f.update(); };
     const acceptedAt = performance.now();

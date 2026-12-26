@@ -12,7 +12,7 @@ import { renderApp } from "./app-render.ts";
 import { switchChatSession } from "./app-render.helpers.ts";
 import { handleChatScroll as handleChatScrollInternal, resetChatScroll as resetChatScrollInternal, scheduleChatScroll as scheduleChatScrollInternal } from "./app-scroll.ts";
 import { applySettings as applySettingsInternal, loadOverview as loadOverviewInternal, setTab as setTabInternal, onPopState as onPopStateInternal } from "./app-settings.ts";
-import { resetToolStream as resetToolStreamInternal, type ToolStreamEntry } from "./app-tool-stream.ts";
+import { resetChatProjection as resetChatProjectionInternal } from "./chat/message-projection.ts";
 import type { AppViewState } from "./app-view-state.ts";
 import { normalizeAssistantIdentity } from "./assistant-identity.ts";
 import { exportChatMarkdown } from "./chat/export.ts";
@@ -44,7 +44,6 @@ export class SlideApp extends LitElement {
   private i18nController = new I18nController(this);
   private unsubscribeBranding?: () => void;
   private eventLogBuffer: EventLogEntry[] = [];
-  private toolStreamSyncTimer: number | null = null;
   private sidebarCloseTimer: number | null = null;
 
   clientInstanceId = generateUUID();
@@ -53,8 +52,6 @@ export class SlideApp extends LitElement {
   userPermissions: Set<string> | null = null;
   basePath = "";
   chatDraftRevision = 0;
-  toolStreamById = new Map<string, ToolStreamEntry>();
-  toolStreamOrder: string[] = [];
   onSlashAction?: (action: string) => void;
 
   @state() settings: UiSettings = loadSettings();
@@ -85,8 +82,6 @@ export class SlideApp extends LitElement {
   @state() chatMessage = "";
   @state() chatReceiptNotice: string | null = null;
   @state() chatMessages: unknown[] = [];
-  @state() chatToolMessages: unknown[] = [];
-  @state() chatStreamSegments: Array<{ text: string; ts: number }> = [];
   @state() chatStream: string | null = null;
   @state() chatStreamStartedAt: number | null = null;
   @state() chatRunId: string | null = null;
@@ -237,7 +232,7 @@ export class SlideApp extends LitElement {
   }
 
   handleChatScroll(event: Event) { handleChatScrollInternal(this as unknown as Parameters<typeof handleChatScrollInternal>[0], event); }
-  resetToolStream() { resetToolStreamInternal(this as unknown as Parameters<typeof resetToolStreamInternal>[0]); }
+  resetChatProjection() { resetChatProjectionInternal(this as unknown as Record<string, unknown>); }
   resetChatScroll() { resetChatScrollInternal(this as unknown as Parameters<typeof resetChatScrollInternal>[0]); }
   scrollToBottom(opts?: { smooth?: boolean }) {
     resetChatScrollInternal(this as unknown as Parameters<typeof resetChatScrollInternal>[0]);

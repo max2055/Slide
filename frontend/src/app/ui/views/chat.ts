@@ -12,7 +12,6 @@ import { apiClient, authFetch } from "../../../api/index.js";
 import {
   renderMessageGroup,
   renderReadingIndicatorGroup,
-  renderStreamingGroup,
 } from "../chat/grouped-render.ts";
 import { InputHistory } from "../chat/input-history.ts";
 import {
@@ -92,10 +91,6 @@ function mapErrorMessage(error: string): string {
   return Object.hasOwn(ERROR_MESSAGES, code) ? ERROR_MESSAGES[code] : error;
 }
 
-function isHeartbeatAckText(text: string | null | undefined): boolean {
-  return Boolean(text && /^[\s​-‍﻿⁠ ]+$/.test(text));
-}
-
 export type ChatProps = {
   sessionKey: string;
   onSessionKeyChange: (next: string) => void;
@@ -112,12 +107,8 @@ export type ChatProps = {
   runtimePhase?: import("../../../../../packages/agent-core/src/message-projection.ts").RunPhase | null;
   cancelRequested?: boolean;
   messageProjection?: import("../../../../../packages/agent-core/src/message-projection.ts").MessageProjection | null;
-  toolMessages: unknown[];
-  streamSegments: Array<{ text: string; ts: number }>;
   stream: string | null;
   streamStartedAt: number | null;
-  thinkingText?: string;
-  thinkingComplete?: boolean;
   assistantAvatarUrl?: string | null;
   draft: string;
   queue: ChatQueueItem[];
@@ -274,7 +265,47 @@ async function fetchAgentGreeting(requestUpdate: () => void): Promise<void> {
   }
 }
 
-function collectSessionToolContext(messages: unknown[], toolMessages: unknown[]): {
+function buildProjectionMessages(
+  projection: import("../../../../../packages/agent-core/src/message-projection.ts").MessageProjection,
+  history: unknown[],
+  streamStartedAt: number | null,
+): Record<string, unknown>[] {
+  const messages = new Map<string, Record<string, unknown>>();
+  for (const row of projection.parts) {
+    if (row.part.status === "discarded") continue;
+    let message = messages.get(row.messageId);
+    if (!message) {
+      const saved = history.find((m) => (m as { id?: string }).id === (row.factMessageId ?? row.messageId)) as Record<string, unknown> | undefined;
+      message = {
+        ...saved,
+        id: row.messageId,
+        role: "assistant",
+        runId: projection.runId,
+        timestamp: saved?.timestamp ?? streamStartedAt ?? 0,
+        messageParts: {
+          version: 1,
+          id: row.messageId,
+          role: "assistant",
+          runId: projection.runId,
+          source: "fact",
+          status: "partial",
+          projectionMessageId: row.messageId,
+          parts: [],
+          legacy: { id: row.messageId, role: "assistant", content: "" },
+        },
+      };
+      messages.set(row.messageId, message);
+    }
+    (message.messageParts as { parts: unknown[] }).parts.push(row.part);
+  }
+  return [...messages.values()];
+}
+
+function collectSessionToolContext(
+  messages: unknown[],
+  projection?: import("../../../../../packages/agent-core/src/message-projection.ts").MessageProjection | null,
+  streamStartedAt: number | null = null,
+): {
   settledApprovals: Map<string, SettledApprovalStatus>;
   toolArgsByCallId: Map<string, unknown>;
 } {
@@ -291,7 +322,15 @@ function collectSessionToolContext(messages: unknown[], toolMessages: unknown[])
     }
   };
   scan(messages, "msg");
-  scan(toolMessages, "tool");
+  if (projection) {
+    const projected = buildProjectionMessages(projection, messages, streamStartedAt);
+    const toolOutputs = messagePartsToolOutputs(projected);
+    const projectedRows: unknown[] = [];
+    for (const msg of projected) {
+      for (const row of messagePartsRenderRows(msg, toolOutputs) ?? []) projectedRows.push(row.message);
+    }
+    scan(projectedRows, "proj");
+  }
   return {
     settledApprovals: collectSettledApprovalsFromCards(allCards, toolArgsByCallId),
     toolArgsByCallId,
@@ -931,7 +970,8 @@ export function renderChat(props: ChatProps) {
   const sessionApprovalNotes = getOrCreateSessionCacheValue(approvalNotesBySession, props.sessionKey, () => new Map());
   const { settledApprovals, toolArgsByCallId } = collectSessionToolContext(
     Array.isArray(props.messages) ? props.messages : [],
-    Array.isArray(props.toolMessages) ? props.toolMessages : [],
+    props.messageProjection,
+    props.streamStartedAt,
   );
   const availableCredentialToolSet = new Set(availableCredentialTools.map((t) => t.toolName));
 
@@ -1274,14 +1314,7 @@ export function renderChat(props: ChatProps) {
       `;
     }
     if (item.kind === "reading-indicator") {
-      return props.showThinking && props.thinkingText?.trim()
-        ? renderStreamingGroup("", props.streamStartedAt ?? Date.now(), props.onOpenSidebar, assistantIdentity, props.basePath, props.thinkingText, props.thinkingComplete ?? false)
-        : renderReadingIndicatorGroup(assistantIdentity, props.basePath);
-    }
-    if (item.kind === "stream") {
-      return isHeartbeatAckText(item.text)
-        ? nothing
-        : renderStreamingGroup(item.text, item.startedAt, props.onOpenSidebar, assistantIdentity, props.basePath, props.showThinking ? props.thinkingText : undefined, props.thinkingComplete ?? false);
+      return renderReadingIndicatorGroup(assistantIdentity, props.basePath);
     }
     if (item.kind === "group") {
       if (deleted.has(item.key)) return nothing;
@@ -1733,7 +1766,6 @@ let historyItemsMemo: HistoryItemsMemo | null = null;
 
 function buildChatItems(props: ChatProps, historyStart: number, historyEnd: number): Array<ChatItem | MessageGroup> {
   const history = Array.isArray(props.messages) ? props.messages : [];
-  const tools = Array.isArray(props.toolMessages) ? props.toolMessages : [];
   const projectionRunId = historyEnd === history.length && props.messageProjection ? props.messageProjection.runId : null;
   const searchKey = vs.searchOpen ? vs.searchQuery.trim() : "";
   const showToolCalls = Boolean(props.showToolCalls);
@@ -1771,36 +1803,9 @@ function buildChatItems(props: ChatProps, historyStart: number, historyEnd: numb
 
   if (props.messageProjection) {
     const projection = props.messageProjection;
-    const messages = new Map<string, Record<string, unknown>>();
-    for (const row of projection.parts) {
-      if (row.part.status === "discarded") continue;
-      let message = messages.get(row.messageId);
-      if (!message) {
-        const saved = history.find((m) => (m as { id?: string }).id === (row.factMessageId ?? row.messageId)) as Record<string, unknown> | undefined;
-        message = {
-          ...saved,
-          id: row.messageId,
-          role: "assistant",
-          runId: projection.runId,
-          timestamp: saved?.timestamp ?? props.streamStartedAt ?? 0,
-          messageParts: {
-            version: 1,
-            id: row.messageId,
-            role: "assistant",
-            runId: projection.runId,
-            source: "fact",
-            status: "partial",
-            projectionMessageId: row.messageId,
-            parts: [],
-            legacy: { id: row.messageId, role: "assistant", content: "" },
-          },
-        };
-        messages.set(row.messageId, message);
-      }
-      (message.messageParts as { parts: unknown[] }).parts.push(row.part);
-    }
-    const projectionToolOutputs = messagePartsToolOutputs([...messages.values()]);
-    for (const message of messages.values()) {
+    const projectedMessages = buildProjectionMessages(projection, history, props.streamStartedAt);
+    const projectionToolOutputs = messagePartsToolOutputs(projectedMessages);
+    for (const message of projectedMessages) {
       for (const row of messagePartsRenderRows(message, projectionToolOutputs) ?? []) {
         if (!props.showToolCalls && (row.message as { toolCallId?: string }).toolCallId) continue;
         row.message.isStreaming = !projection.terminal;
@@ -1824,38 +1829,9 @@ function buildChatItems(props: ChatProps, historyStart: number, historyEnd: numb
     return groupMessages(items);
   }
 
-  const segments = props.streamSegments ?? [];
-  for (let i = 0; i < tools.length; i++) {
-    const matching = segments.filter((segment, index) => {
-      const boundary = (segment as { beforeToolCallId?: string }).beforeToolCallId;
-      return boundary ? boundary === (tools[i] as Record<string, unknown>).toolCallId : index === i;
-    });
-    for (const segment of matching) {
-      if (segment.text.trim()) {
-        items.push({
-          kind: "stream",
-          key: `stream-seg:${props.sessionKey}:${(segment as { partId?: string }).partId ?? segments.indexOf(segment)}`,
-          text: segment.text,
-          startedAt: segment.ts,
-        });
-      }
-    }
-    if (props.showToolCalls) items.push({ kind: "message", key: messageKey(tools[i], i + history.length), message: tools[i] });
-  }
-  for (let i = tools.length; i < segments.length; i++) {
-    const segment = segments[i];
-    if (!(segment as { beforeToolCallId?: string }).beforeToolCallId && segment.text.trim()) {
-      items.push({ kind: "stream", key: `stream-seg:${props.sessionKey}:${i}`, text: segment.text, startedAt: segment.ts });
-    }
-  }
-
   if (props.stream !== null) {
     const key = props.runId ? `assistant-run:${props.runId}` : `stream:${props.sessionKey}:${props.streamStartedAt ?? "live"}`;
-    items.push(
-      props.stream.trim().length > 0
-        ? { kind: "stream", key, text: props.stream, startedAt: props.streamStartedAt ?? Date.now() }
-        : { kind: "reading-indicator", key },
-    );
+    items.push({ kind: "reading-indicator", key });
   }
 
   return groupMessages(items);

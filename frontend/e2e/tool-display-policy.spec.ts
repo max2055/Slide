@@ -12,12 +12,24 @@ for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
       'git constructor | npm __proto__; git status && npm install', 'env -u FOO git status', 'env -C /work npm install', 'env -S "git status"', 'head -n -5 file'];
     await page.evaluate(async (cmds) => {
       const { handleDirectAdapterEvent } = await import('/src/app/ui/direct-gateway.ts');
-      const { flushToolStreamSync } = await import('/src/app/ui/app-tool-stream.ts');
       const fixture = (window as any).historyFixture;
-      const host: any = { chatRunId: 'summary-run', sessionKey: fixture.props.sessionKey, chatStream: '', chatMessages: [], chatSending: true, chatQueue: [], chatThinkingText: '', settings: {}, applySettings() {}, chatToolMessages: [], chatStreamSegments: [], toolStreamById: new Map(), toolStreamOrder: [], toolStreamSyncTimer: null };
-      for (const [i, command] of cmds.entries()) handleDirectAdapterEvent(host, { type: 'tool_start', runId: 'summary-run', toolCallId: `summary-${i}`, toolName: 'exec', occurredAt: i + 1, args: { command } });
-      flushToolStreamSync(host);
-      Object.assign(fixture.props, { messages: [], sending: true, stream: '', streamSegments: host.chatStreamSegments, toolMessages: host.chatToolMessages });
+      const host: any = { chatRunId: 'summary-run', sessionKey: fixture.props.sessionKey, chatStream: '', chatMessages: [], chatSending: true, chatQueue: [], chatThinkingText: '', chatMessageProjection: null, settings: {}, applySettings() {} };
+      handleDirectAdapterEvent(host, {
+        type: 'stream.snapshot', sessionKey: host.sessionKey,
+        stream: { version: 1, streamEpoch: 'epoch', runId: 'summary-run', turnId: 'turn', subscriptionId: 'sub', fromSeq: 1, toSeq: 1 },
+        snapshot: {
+          version: 1, runId: 'summary-run', attempt: 1, sequence: 1, phase: 'tools',
+          parts: cmds.map((command, i) => ({
+            messageId: 'm-1',
+            part: {
+              id: `part-summary-${i}`, type: 'tool_call', source: 'fact', status: 'partial', generation: 'ended',
+              call: { id: `summary-${i}`, type: 'function', function: { name: 'exec', arguments: JSON.stringify({ command }) } },
+              tool: { toolCallId: `summary-${i}`, name: 'exec', phase: 'running', occurredAt: i + 1, startedAt: i + 1, args: { command } },
+            },
+          })),
+        },
+      } as any);
+      Object.assign(fixture.props, { messages: [], sending: true, stream: '', messageProjection: host.chatMessageProjection });
       fixture.update();
     }, commands);
     const cards = page.locator('.chat-tool-msg-collapse--manual');
@@ -73,7 +85,7 @@ for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
           mkToolMsg('t2', 'call-402', 'slide_delete_server', 1_700_000_002_000, { server_id: 22, host: '10.0.8.22' }, { success: false, errorCode: 'APPROVAL_REQUIRED', data: { approvalId: '402', expiresAt: '2099-06-01T12:00:00.000Z', riskLevel: 'high', approvalScope: 'once' } }),
           mkToolMsg('t3', 'call-cred', 'slide_update_server', 1_700_000_003_000, { server_id: 22 }, { success: false, errorCode: 'PLAINTEXT_CREDENTIAL_DENIED', error: '禁止向 Agent Tool 传递明文凭据' }),
         ],
-        toolMessages: [], stream: null, sending: false,
+        stream: null, sending: false,
       });
       fixture.update();
     });
