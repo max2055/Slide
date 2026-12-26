@@ -232,7 +232,9 @@ export function renderCredentialRefShortcut(card: ToolCard, approvalCtx?: ToolCa
   return html`<div class="chat-tool-credential-hint" role="status">
     <span class="chat-tool-credential-hint__text">${icons["lock"]} ${suggestion.reason === "invalid_ref"
       ? html`<span>一次性凭据引用无效、已消费或已过期，请重新安全签发 <code>credential_ref</code>。</span>`
-      : html`<span>明文凭据不可直接传入工具，请通过安全弹窗签发一次性 <code>credential_ref</code>。</span>`}</span>
+      : suggestion.reason === "missing_credential"
+        ? html`<span>该操作需要安全凭据引用，请通过安全弹窗签发一次性 <code>credential_ref</code> 后继续。</span>`
+        : html`<span>明文凭据不可直接传入工具，请通过安全弹窗签发一次性 <code>credential_ref</code>。</span>`}</span>
     <button type="button" class="btn btn-sm" data-credential-shortcut=${suggestion.toolName} @click=${() => approvalCtx.onOpenCredentialDialog?.(suggestion.toolName)}>安全签发凭据引用</button>
   </div>`;
 }

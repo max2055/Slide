@@ -12,6 +12,7 @@ const REQUIRED_EXPORTS = [
   'slide_update_network_device', 'slide_delete_network_device',
   'slide_list_unclaimed_monitors', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor',
   'slide_sync_monitor', 'slide_rebuild_monitor', 'slide_get_hertzbeat_config',
+  'slide_check_hertzbeat_health', 'slide_reconcile_hertzbeat_inventory',
   'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings',
   'collect_server_diagnostics', 'execute_ssh_readonly',
 ];
@@ -26,7 +27,8 @@ const NON_CONCURRENT = [
 ];
 const CONCURRENT = [
   'list_database_instances', 'query_metrics', 'query_tier2_monitor', 'slide_list_unclaimed_monitors',
-  'slide_get_hertzbeat_config', 'slide_get_alert_rule_bindings', 'slide_get_db_snapshots',
+  'slide_get_hertzbeat_config', 'slide_check_hertzbeat_health', 'slide_reconcile_hertzbeat_inventory',
+  'slide_get_alert_rule_bindings', 'slide_get_db_snapshots',
 ];
 
 it('OCR-0284 / #388: real platform initialization preserves groups without granting tool authority', async () => {

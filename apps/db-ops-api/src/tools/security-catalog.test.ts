@@ -38,6 +38,8 @@ describe('agent tool security catalog', () => {
       ['slide_sync_monitor', def('execute', 'none', [], 'always', 'internal', 'none', { resourceTypes: allRes, anyPermissions: hbSync, requiredInstanceLevel: 'read-write' })],
       ['slide_rebuild_monitor', def('write', 'none', [], 'always', 'internal', 'none', { resourceTypes: allRes, anyPermissions: hbSync, requiredInstanceLevel: 'read-write' })],
       ['slide_get_hertzbeat_config', def('read', 'none', ['config:view'], 'never', 'none', 'none')],
+      ['slide_check_hertzbeat_health', def('read', 'none', [], 'never', 'internal', 'none', { anyPermissions: ['config:view', 'metric:view', 'admin:*'] })],
+      ['slide_reconcile_hertzbeat_inventory', def('read', 'none', [], 'never', 'internal', 'none', { anyPermissions: hbManage })],
       ['slide_get_alert_rule_bindings', def('read', 'none', ['config:view'], 'never', 'none', 'none')],
       ['slide_update_alert_rule_bindings', def('write', 'none', ['config:manage'], 'always', 'internal', 'none')],
       ['execute_sql_readonly', def('execute', 'instance', ['instance:query'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-only' })],

@@ -6,6 +6,7 @@ import { ALERT_RULE_BINDINGS_CONFIG_KEY, AlertRuleBindingsError, alertRuleBindin
 import type { HertzBeatResourceKind } from '../../../monitoring/hertzbeat/bindings.js';
 import { HertzBeatConfigError, hertzBeatConfigService, type PublicHertzBeatConfig } from '../../../monitoring/hertzbeat/config-service.js';
 import { InventoryActionError, managedInventoryService, type AdoptMonitorInput, type SyncOutcome, type UnclaimedCounts, type UnclaimedMonitorItem } from '../../../monitoring/hertzbeat/inventory-service.js';
+import { checkHertzBeatHealth, reconcilableResourceKinds, reconcileHertzBeatInventory } from '../../../monitoring/hertzbeat/inventory-diagnostics.js';
 import { redactSensitiveData } from '../../../security/sensitive-data.js';
 import { toolCatalog } from '../../catalog.js';
 import {
@@ -385,8 +386,100 @@ export const updateAlertRuleBindingsTool: AnyAgentTool = {
   },
 };
 
+export const checkHertzBeatHealthTool: AnyAgentTool = {
+  name: 'slide_check_hertzbeat_health',
+  description: '只读实时检查 HertzBeat 监控组件连通性、认证状态、时序存储可用性、各类型监控任务在线/离线汇总及告警事件同步状态（零凭据泄露，免审批）',
+  parameters: { type: 'object', properties: {}, required: [] },
+  group: 'db_ops', requiresApproval: false, dangerLevel: 1,
+  handler: async (args, context): Promise<ToolResult> => {
+    const guarded = guardHumanUnboundedActor(args, context);
+    if ('error' in guarded) return guarded.error;
+    try {
+      const report = await checkHertzBeatHealth();
+      const status = report.overallStatus === 'healthy' ? 'success' : report.overallStatus === 'disabled' || report.overallStatus === 'degraded' ? 'warning' : 'error';
+      const totals = report.totals;
+      const summary = report.overallStatus === 'healthy'
+        ? `✅ HertzBeat 健康：API 可达且认证正常，共 ${totals?.total ?? 0} 个监控任务（在线 ${totals?.available ?? 0}，异常 ${totals?.unavailable ?? 0}，暂停 ${totals?.unManaged ?? 0}）`
+        : report.overallStatus === 'disabled'
+          ? '⚠️ HertzBeat 集成当前未启用'
+          : report.overallStatus === 'degraded'
+            ? `⚠️ HertzBeat 处于降级状态（${report.issues.join(', ')}），共 ${totals?.total ?? 0} 个监控任务（在线 ${totals?.available ?? 0}，异常 ${totals?.unavailable ?? 0}）`
+            : `❌ HertzBeat 不可用（${report.issues.join(', ')}）`;
+      const nextActions: string[] = [];
+      if (report.overallStatus === 'disabled') nextActions.push('请在「系统设置 → 监控集成」启用并配置 HertzBeat');
+      else if (!report.authOk && report.apiReachable) nextActions.push('请核对监控集成设置中的 HertzBeat 账号密码或 Token');
+      else if (!report.apiReachable) nextActions.push('请核对 HertzBeat 服务进程及网络连通性');
+      else if (totals && totals.unavailable > 0) nextActions.push('可调用 slide_reconcile_hertzbeat_inventory 定位具体离线或漂移的监控资源');
+      return {
+        success: report.overallStatus === 'healthy' || report.overallStatus === 'degraded' || report.overallStatus === 'disabled',
+        status, data: report, summary,
+        details: { overallStatus: report.overallStatus, apiReachable: report.apiReachable, authOk: report.authOk, warehouseAvailable: report.warehouseAvailable, issues: report.issues },
+        next_actions: nextActions,
+      };
+    } catch (error) {
+      return mapInventoryError(error, '检查 HertzBeat 健康状态');
+    }
+  },
+};
+
+export const reconcileHertzBeatInventoryTool: AnyAgentTool = {
+  name: 'slide_reconcile_hertzbeat_inventory',
+  description: '只读对比 Slide 已纳管资源与 HertzBeat Tier 1 监控任务的一致性，一次性输出正常绑定、异常/漂移、仅 Slide 存在（未同步/远端缺失）与仅 HertzBeat 存在（未认领）四类对账清单（免审批，无副作用）',
+  parameters: {
+    type: 'object',
+    properties: {
+      resource_kind: { type: 'string', description: '可选：按资源类型过滤（instance、server 或 network-device）', enum: ['instance', 'server', 'network-device'] },
+      include_paused: { type: 'boolean', description: '是否将已暂停（status=0）的未认领监控计入 hertzbeatOnly，默认 true', default: true },
+      only_drift: { type: 'boolean', description: '设为 true 时省略正常一致列表，仅返回异常与差异明细以节省上下文，默认 false', default: false },
+      limit: { type: 'number', description: '每类清单返回条数上限，默认 30，范围 1-100', default: 30 },
+    },
+    required: [],
+  },
+  group: 'db_ops', requiresApproval: false, dangerLevel: 1,
+  handler: async (args, context): Promise<ToolResult> => {
+    const guarded = guardHumanUnboundedActor(args, context);
+    if ('error' in guarded) return guarded.error;
+    if (args.resource_kind !== undefined && (typeof args.resource_kind !== 'string' || !ALLOWED_HERTZBEAT_RESOURCE_KINDS.has(args.resource_kind as HertzBeatResourceKind))) {
+      return invalidArg('resource_kind 必须为 instance、server 或 network-device');
+    }
+    if (args.include_paused !== undefined && typeof args.include_paused !== 'boolean') return invalidArg('include_paused 必须为布尔值');
+    if (args.only_drift !== undefined && typeof args.only_drift !== 'boolean') return invalidArg('only_drift 必须为布尔值');
+    const limit = args.limit === undefined ? 30 : args.limit;
+    if (!isPositiveSafeInt(limit) || limit > 100) return invalidArg('limit 必须为 1-100 之间的整数');
+    const filterKind = typeof args.resource_kind === 'string' ? args.resource_kind as HertzBeatResourceKind : undefined;
+    const allowedKinds = reconcilableResourceKinds(guarded.actor);
+    if (filterKind && !allowedKinds.includes(filterKind)) {
+      return toolError(`当前账号缺少对账 ${filterKind} 资源所需的管理权限`, 'FORBIDDEN', {
+        next_actions: [`请确认账号具备 ${filterKind === 'instance' ? 'instance:manage' : filterKind === 'server' ? 'servers:manage' : 'network_devices:manage'} 权限`],
+      });
+    }
+    if (!filterKind && allowedKinds.length === 0) {
+      return toolError('当前账号缺少资源对账所需的管理权限', 'FORBIDDEN', {
+        next_actions: ['需要至少具备 instance:manage、servers:manage 或 network_devices:manage 权限之一'],
+      });
+    }
+    try {
+      const result = await reconcileHertzBeatInventory(guarded.actor, {
+        resourceKind: filterKind, includePaused: args.include_paused !== false, onlyDrift: args.only_drift === true, limit,
+      });
+      const { counts } = result;
+      return {
+        success: true, status: result.inSync ? 'success' : 'warning', data: result,
+        summary: result.inSync
+          ? `✅ Slide 与 HertzBeat 资源完全一致（Slide ${counts.slideTotal} 个，HertzBeat ${counts.hertzbeatTotal} 个，全部健康绑定）`
+          : `⚠️ 发现资源不一致：正常 ${counts.matchedHealthy}，异常/漂移 ${counts.matchedUnhealthy}，仅 Slide 存在 ${counts.slideOnly}，仅 HertzBeat 存在 ${counts.hertzbeatOnly}`,
+        details: { inSync: result.inSync, counts, truncated: result.truncated },
+        next_actions: result.nextActions,
+      };
+    } catch (error) {
+      return mapInventoryError(error, '对账 Slide 与 HertzBeat 资源');
+    }
+  },
+};
+
 export const hertzbeatTools = [
   listUnclaimedMonitorsTool, adoptMonitorTool, deleteUnclaimedMonitorTool, syncMonitorTool,
-  rebuildMonitorTool, getHertzBeatConfigTool, getAlertRuleBindingsTool, updateAlertRuleBindingsTool,
+  rebuildMonitorTool, getHertzBeatConfigTool, checkHertzBeatHealthTool, reconcileHertzBeatInventoryTool,
+  getAlertRuleBindingsTool, updateAlertRuleBindingsTool,
 ];
 toolCatalog.registerAll(hertzbeatTools);

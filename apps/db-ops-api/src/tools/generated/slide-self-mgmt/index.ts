@@ -16,6 +16,8 @@ export {
   syncMonitorTool,
   rebuildMonitorTool,
   getHertzBeatConfigTool,
+  checkHertzBeatHealthTool,
+  reconcileHertzBeatInventoryTool,
   getAlertRuleBindingsTool,
   updateAlertRuleBindingsTool,
   hertzbeatTools,

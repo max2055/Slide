@@ -302,4 +302,45 @@ describe("Chat secure credential_ref dialog (#1186 PR 5)", () => {
     await new Promise(r => setTimeout(r, 20));
     expect(dialog.shadowRoot!.querySelector("[data-issued-credential-ref]")).toBeNull();
   });
+
+  it("supports one-click issue-and-send from the credential dialog while scrubbing plaintext immediately", async () => {
+    const onSendMessage = vi.fn().mockResolvedValue("sent");
+    vi.spyOn(toast, "showToast").mockImplementation(noop);
+    const { root } = mountChat({
+      permissions: new Set(["chat:view", "servers:manage"]),
+      onSendMessage,
+    });
+
+    root.querySelector<HTMLButtonElement>("[data-chat-credential-trigger]")!.click();
+    const dialog = root.querySelector<ChatCredentialDialog>("chat-credential-dialog")!;
+    await dialog.updateComplete;
+
+    const fetchSpy = vi.spyOn(apiModule, "authFetch").mockImplementation(async (url) => {
+      if (url === "/api/agent/credentials") {
+        return new Response(
+          JSON.stringify({ credentialRef: "ref-quick-123", toolName: "slide_add_server", expiresAt: "2099-01-01T12:00:00.000Z" }),
+          { status: 201 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    const input = dialog.shadowRoot!.querySelector<HTMLInputElement>("[data-cred-secret-input]")!;
+    input.value = "quick-secret-pass";
+    input.dispatchEvent(new Event("input"));
+
+    dialog.shadowRoot!.querySelector<HTMLButtonElement>("[data-cred-issue-send]")!.click();
+    await vi.waitFor(() => {
+      expect(onSendMessage).toHaveBeenCalledTimes(1);
+    });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/agent/credentials",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(onSendMessage).toHaveBeenCalledWith(
+      expect.stringContaining('credential_ref="ref-quick-123"'),
+      { restoreDraft: true },
+    );
+    expect(onSendMessage.mock.calls[0][0]).not.toContain("quick-secret-pass");
+  });
 });

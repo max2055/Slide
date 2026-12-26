@@ -44,6 +44,8 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   slide_sync_monitor: def('actor', 'execute', 'none', [], 'always', 'internal', 'none', { resourceTypes: ALL_RES, anyPermissions: SYNC_ANY, requiredInstanceLevel: 'read-write' }),
   slide_rebuild_monitor: def('actor', 'write', 'none', [], 'always', 'internal', 'none', { resourceTypes: ALL_RES, anyPermissions: SYNC_ANY, requiredInstanceLevel: 'read-write' }),
   slide_get_hertzbeat_config: def('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),
+  slide_check_hertzbeat_health: def('actor', 'read', 'none', [], 'never', 'internal', 'none', { anyPermissions: Object.freeze(['config:view', 'metric:view', 'admin:*']) }),
+  slide_reconcile_hertzbeat_inventory: def('actor', 'read', 'none', [], 'never', 'internal', 'none', { anyPermissions: MANAGE_ANY }),
   slide_get_alert_rule_bindings: def('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),
   slide_update_alert_rule_bindings: def('actor', 'write', 'none', ['config:manage'], 'always', 'internal', 'none'),
   execute_sql_readonly: def('actor', 'execute', 'instance', ['instance:query'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-only' }),
