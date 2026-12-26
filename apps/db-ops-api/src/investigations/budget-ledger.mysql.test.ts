@@ -156,7 +156,7 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
 
   it('formal migration is registered once and repeats with unchanged ledger', async () => {
     const before = await new MigrationRunner(pool).inspect();
-    for (const id of ['114_investigation_budget_ledger.sql', '175_investigation_budget_cost_nullable.sql']) {
+    for (const id of ['114_investigation_budget_ledger.sql', '175_investigation_budget_cost_nullable.sql', '194_strip_legacy_currency_budget_domains.sql']) {
       expect(before.filter(r => r.migration_id === id)).toHaveLength(1);
       expect(before.find(r => r.migration_id === id)?.status).toBe('completed');
     }
@@ -452,22 +452,47 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
     });
   }, 120_000);
 
-  it('rejects retired pre-175 currency domain snapshots fail-closed after migration 175', async () => {
-    await withPreMigrationUpgrade(schema.admin, schema.options, 'budget_pre175', id => id < '175_', async ({ pool: upgraded, priorDir }) => {
+  it('migrates verified pre-194 currency domain snapshots to pure token policy while leaving tampered rows fail-closed', async () => {
+    await withPreMigrationUpgrade(schema.admin, schema.options, 'budget_pre194', id => id < '194_', async ({ pool: upgraded, priorDir }) => {
       await new MigrationRunner(upgraded, priorDir).run();
       await upgraded.execute("INSERT IGNORE INTO users (id, username, password_hash, email) VALUES (1, 'legacy-fixture', 'not-a-login-hash', 'legacy@example.invalid')");
       const legacyDomain = 'legacy-upgrade-v1';
+      const tamperedDomain = 'legacy-tampered-v1';
       const upgradedPolicy: BudgetPolicy = { maxConcurrent: 3, manualReserved: 1, maxPerResourceConcurrent: 2, maxAutomaticRequestsPerHour: 20, maxAutomaticTokensPerDay: 2_500, maxTotalTokensPerDay: 4_000 };
       const legacySnap = { currency: 'USD', ...upgradedPolicy, maxCostMicrosPerDay: 1_000_000 };
       await upgraded.execute('INSERT INTO investigation_budget_domains (domain_key, policy_hash, policy_snapshot) VALUES (?, ?, ?)', [legacyDomain, sha(legacySnap), JSON.stringify(legacySnap)]);
+      await upgraded.execute('INSERT INTO investigation_budget_domains (domain_key, policy_hash, policy_snapshot) VALUES (?, ?, ?)', [tamperedDomain, '0'.repeat(64), JSON.stringify(legacySnap)]);
+      const legacyEffective = {
+        schemaVersion: 1, version: 2,
+        runtime: { contextWindowTokens: 65536, outputTokens: 8192, summaryOutputTokens: 10240, maxExecutionTokens: 524288 },
+        profileLimits: { deadlineMs: 600000, maxToolCalls: 36, maxProviderAttempts: 8, maxRows: 200, maxBytes: 128000, maxWindowMs: 3600000 },
+        admission: { revision: 1, policy: { ...upgradedPolicy, maxCostMicrosPerDay: 1_000_000 } },
+        updatedAt: '2026-11-20T00:00:00.000Z',
+      };
+      await upgraded.execute(
+        "INSERT INTO system_config (config_key, config_value, value_type, description) VALUES ('investigation.effective_budget.v1', ?, 'json', 'fixture') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)",
+        [JSON.stringify(legacyEffective)],
+      );
 
       await new MigrationRunner(upgraded).run();
       await new MigrationRunner(upgraded).run();
-      expect((await upgraded.query<RowDataPacket[]>("SELECT status FROM app_schema_migrations WHERE migration_id = '175_investigation_budget_cost_nullable.sql'"))[0]).toMatchObject([{ status: 'completed' }]);
+      expect((await upgraded.query<RowDataPacket[]>("SELECT status FROM app_schema_migrations WHERE migration_id = '194_strip_legacy_currency_budget_domains.sql'"))[0]).toMatchObject([{ status: 'completed' }]);
+
+      const [migratedRow] = (await upgraded.query<RowDataPacket[]>('SELECT policy_hash, policy_snapshot FROM investigation_budget_domains WHERE domain_key = ?', [legacyDomain]))[0];
+      const migratedSnap = typeof migratedRow.policy_snapshot === 'string' ? JSON.parse(migratedRow.policy_snapshot) : migratedRow.policy_snapshot;
+      expect(migratedSnap).toEqual(upgradedPolicy);
+      expect(migratedRow.policy_hash).toBe(sha(upgradedPolicy));
+
+      const [cfgRow] = (await upgraded.query<RowDataPacket[]>("SELECT config_value FROM system_config WHERE config_key = 'investigation.effective_budget.v1'"))[0];
+      const cfgParsed = JSON.parse(String(cfgRow.config_value));
+      expect(cfgParsed.admission.policy).toEqual(upgradedPolicy);
 
       const service = new MysqlInvestigationBudgetLedger(() => upgraded, upgradedPolicy);
       const req = await seedRequestRow(upgraded, [1]);
-      await expect(service.reserve({ requestId: req.requestId, operationId: 'initial', domain: legacyDomain, mode: 'manual', profile: req.profile, reserveTokens: 200 }))
+      expect(accepted(await service.reserve({ requestId: req.requestId, operationId: 'initial', domain: legacyDomain, mode: 'manual', profile: req.profile, reserveTokens: 200 }))).toMatchObject({ domain: legacyDomain, reservedTokens: 200 });
+
+      const tamperedReq = await seedRequestRow(upgraded, [2]);
+      await expect(service.reserve({ requestId: tamperedReq.requestId, operationId: 'initial', domain: tamperedDomain, mode: 'manual', profile: tamperedReq.profile, reserveTokens: 200 }))
         .rejects.toMatchObject({ code: 'BUDGET_POLICY_CONFLICT' });
     });
   }, 120_000);

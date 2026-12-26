@@ -134,7 +134,8 @@ investigations-page .inv-mode-switch button.active { background:var(--accent-sub
 investigations-page .workspace-entry-header { display:flex; align-items:center; justify-content:space-between; gap:var(--space-md); flex-wrap:wrap; margin-bottom:var(--space-md); }
 investigations-page .workspace-entry-header h2 { margin:0; font-size:var(--text-xl); }
 investigations-page .inv-tech-dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px 14px; margin:0; padding:12px 14px; border-radius:8px; background:#f8fafc; border:1px solid var(--border); }
-investigations-page .inv-tech-dl dd { font-family:var(--font-mono,monospace); font-size:12px; color:var(--text-strong); margin:2px 0 0; }
+investigations-page .inv-tech-dl > div { min-width:0; }
+investigations-page .inv-tech-dl dd { font-family:var(--font-mono,monospace); font-size:12px; color:var(--text-strong); margin:2px 0 0; overflow-wrap:anywhere; word-break:break-word; }
 investigations-page .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; }
 investigations-page .workspace { display:grid; grid-template-columns:minmax(180px,240px) minmax(0,1fr) minmax(240px,320px); gap:var(--space-md); align-items:start; }
 investigations-page .workspace.workspace-detail { grid-template-columns:minmax(0,1fr); }
