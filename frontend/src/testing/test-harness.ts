@@ -66,7 +66,7 @@ export function mockFetchRoutes(routes: readonly FetchRouteSpec[], fallback?: Fe
   return { spy, calls, restore() { spy.mockRestore(); } };
 }
 
-export function renderTpl(tpl: TemplateResult, existing?: HTMLDivElement): HTMLDivElement {
+export function renderTpl(tpl: unknown, existing?: HTMLDivElement): HTMLDivElement {
   const container = existing ?? document.createElement('div');
   if (!container.isConnected) { document.body.appendChild(container); mountedContainers.add(container); }
   render(tpl, container);

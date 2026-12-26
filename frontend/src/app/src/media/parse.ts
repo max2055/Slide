@@ -1,209 +1,80 @@
-// Shared helpers for parsing MEDIA tokens from command/stdout text.
-
 import { parseFenceSpans } from "../markdown/fences.js";
 
-// Allow optional wrapping backticks and punctuation after the token; capture the core token.
 export const MEDIA_TOKEN_RE = /\bMEDIA:\s*`?([^\n]+)`?/gi;
 
-export type ParsedMediaOutputSegment =
-  | {
-      type: "text";
-      text: string;
-    }
-  | {
-      type: "media";
-      url: string;
-    };
+export type ParsedMediaOutputSegment = { type: "text"; text: string } | { type: "media"; url: string };
 
-export function normalizeMediaSource(src: string) {
-  return src.startsWith("file://") ? src.replace("file://", "") : src;
-}
-
-function cleanCandidate(raw: string) {
-  return raw.replace(/^[\`"'[{(]+/, "").replace(/[\`"'\\})\],]+$/, "");
-}
-
+export const normalizeMediaSource = (src: string) => (src.startsWith("file://") ? src.replace("file://", "") : src);
+const cleanCandidate = (raw: string) => raw.replace(/^[`"'[{(]+/, "").replace(/[`"'\\})\],]+$/, "");
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const HAS_FILE_EXT = /\.\w{1,10}$/;
-
-// Matches ".." as a standalone path segment (start, middle, or end).
 const TRAVERSAL_SEGMENT_RE = /(?:^|[/\\])\.\.(?:[/\\]|$)/;
 
-function hasTraversalOrHomeDirPrefix(candidate: string): boolean {
-  return (
-    candidate.startsWith("../") ||
-    candidate === ".." ||
-    candidate.startsWith("~") ||
-    TRAVERSAL_SEGMENT_RE.test(candidate)
-  );
-}
+const hasTraversalOrHomeDirPrefix = (c: string) =>
+  c.startsWith("../") || c === ".." || c.startsWith("~") || TRAVERSAL_SEGMENT_RE.test(c);
 
-// Broad structural check: does this look like a local file path? Used only for
-// stripping MEDIA: lines from output text — never for media approval.
-function looksLikeLocalFilePath(candidate: string): boolean {
-  return (
-    candidate.startsWith("/") ||
-    candidate.startsWith("./") ||
-    candidate.startsWith("../") ||
-    candidate.startsWith("~") ||
-    WINDOWS_DRIVE_RE.test(candidate) ||
-    candidate.startsWith("\\\\") ||
-    (!SCHEME_RE.test(candidate) && (candidate.includes("/") || candidate.includes("\\")))
-  );
-}
+const looksLikeLocalFilePath = (c: string) =>
+  c.startsWith("/") || c.startsWith("./") || c.startsWith("../") || c.startsWith("~") ||
+  WINDOWS_DRIVE_RE.test(c) || c.startsWith("\\\\") || (!SCHEME_RE.test(c) && (c.includes("/") || c.includes("\\")));
 
-// Recognize safe local file path patterns for media approval, rejecting
-// traversal and home-dir paths so they never reach downstream load/send logic.
-function isLikelyLocalPath(candidate: string): boolean {
-  if (hasTraversalOrHomeDirPrefix(candidate)) {
-    return false;
-  }
-  return (
-    candidate.startsWith("/") ||
-    candidate.startsWith("./") ||
-    WINDOWS_DRIVE_RE.test(candidate) ||
-    candidate.startsWith("\\\\") ||
-    (!SCHEME_RE.test(candidate) && (candidate.includes("/") || candidate.includes("\\")))
-  );
-}
-
-function isValidMedia(
-  candidate: string,
-  opts?: { allowSpaces?: boolean; allowBareFilename?: boolean },
-) {
-  if (!candidate) {
-    return false;
-  }
-  if (candidate.length > 4096) {
-    return false;
-  }
-  if (!opts?.allowSpaces && /\s/.test(candidate)) {
-    return false;
-  }
-  if (/^https?:\/\//i.test(candidate)) {
-    return true;
-  }
-
-  if (isLikelyLocalPath(candidate)) {
-    return true;
-  }
-
-  // Hard reject traversal/home-dir patterns before the bare-filename fallback
-  // to prevent path traversal bypasses (e.g. "../../.env" matching HAS_FILE_EXT).
-  if (hasTraversalOrHomeDirPrefix(candidate)) {
-    return false;
-  }
-
-  // Accept bare filenames (e.g. "image.png") only when the caller opts in.
-  // This avoids treating space-split path fragments as separate media items.
-  if (opts?.allowBareFilename && !SCHEME_RE.test(candidate) && HAS_FILE_EXT.test(candidate)) {
-    return true;
-  }
-
-  return false;
+function isValidMedia(candidate: string, opts?: { allowSpaces?: boolean; allowBareFilename?: boolean }): boolean {
+  if (!candidate || candidate.length > 4096 || (!opts?.allowSpaces && /\s/.test(candidate))) return false;
+  if (/^https?:\/\//i.test(candidate)) return true;
+  if (hasTraversalOrHomeDirPrefix(candidate)) return false;
+  if (looksLikeLocalFilePath(candidate)) return true;
+  return Boolean(opts?.allowBareFilename && !SCHEME_RE.test(candidate) && HAS_FILE_EXT.test(candidate));
 }
 
 function unwrapQuoted(value: string): string | undefined {
   const trimmed = value.trim();
-  if (trimmed.length < 2) {
-    return undefined;
-  }
   const first = trimmed[0];
-  const last = trimmed[trimmed.length - 1];
-  if (first !== last) {
-    return undefined;
-  }
-  if (first !== `"` && first !== "'" && first !== "`") {
-    return undefined;
-  }
-  return trimmed.slice(1, -1).trim();
-}
-
-function mayContainFenceMarkers(input: string): boolean {
-  return input.includes("```") || input.includes("~~~");
-}
-
-// Check if a character offset is inside any fenced code block
-function isInsideFence(fenceSpans: Array<{ start: number; end: number }>, offset: number): boolean {
-  return fenceSpans.some((span) => offset >= span.start && offset < span.end);
+  return trimmed.length >= 2 && first === trimmed[trimmed.length - 1] && (first === `"` || first === "'" || first === "`")
+    ? trimmed.slice(1, -1).trim()
+    : undefined;
 }
 
 export function splitMediaFromOutput(raw: string): {
   text: string;
   mediaUrls?: string[];
-  mediaUrl?: string; // legacy first item for backward compatibility
+  mediaUrl?: string;
   segments?: ParsedMediaOutputSegment[];
 } {
-  // KNOWN: Leading whitespace is semantically meaningful in Markdown (lists, indented fences).
-  // We only trim the end; token cleanup below handles removing `MEDIA:` lines.
   const trimmedRaw = raw.trimEnd();
-  if (!trimmedRaw.trim()) {
-    return { text: "" };
-  }
-  const mayContainMediaToken = /media:/i.test(trimmedRaw);
-  if (!mayContainMediaToken) {
-    return { text: raw };
-  }
+  if (!trimmedRaw.trim()) return { text: "" };
+  if (!/media:/i.test(trimmedRaw)) return { text: raw };
 
   const media: string[] = [];
-  let foundMediaToken = false;
   const segments: ParsedMediaOutputSegment[] = [];
-
+  let foundMediaToken = false;
   const pushTextSegment = (text: string) => {
-    if (!text) {
-      return;
-    }
+    if (!text) return;
     const last = segments[segments.length - 1];
-    if (last?.type === "text") {
-      last.text = `${last.text}\n${text}`;
-      return;
-    }
-    segments.push({ type: "text", text });
+    if (last?.type === "text") last.text = `${last.text}\n${text}`;
+    else segments.push({ type: "text", text });
   };
 
-  // Parse fenced code blocks to avoid extracting MEDIA tokens from inside them
-  const hasFenceMarkers = mayContainFenceMarkers(trimmedRaw);
-  const fenceSpans = hasFenceMarkers ? parseFenceSpans(trimmedRaw) : [];
-
-  // Collect tokens line by line so we can strip them cleanly.
-  const lines = trimmedRaw.split("\n");
+  const hasFences = trimmedRaw.includes("```") || trimmedRaw.includes("~~~");
+  const fenceSpans = hasFences ? parseFenceSpans(trimmedRaw) : [];
   const keptLines: string[] = [];
+  let lineOffset = 0;
 
-  let lineOffset = 0; // Track character offset for fence checking
-  for (const line of lines) {
-    // Skip MEDIA extraction if this line is inside a fenced code block
-    if (hasFenceMarkers && isInsideFence(fenceSpans, lineOffset)) {
-      keptLines.push(line);
-      pushTextSegment(line);
-      lineOffset += line.length + 1; // +1 for newline
-      continue;
-    }
-
-    const trimmedStart = line.trimStart();
-    if (!trimmedStart.startsWith("MEDIA:")) {
-      keptLines.push(line);
-      pushTextSegment(line);
-      lineOffset += line.length + 1; // +1 for newline
-      continue;
-    }
-
-    const matches = Array.from(line.matchAll(MEDIA_TOKEN_RE));
+  for (const line of trimmedRaw.split("\n")) {
+    const inFence = hasFences && fenceSpans.some((s) => lineOffset >= s.start && lineOffset < s.end);
+    const matches = !inFence && line.trimStart().startsWith("MEDIA:") ? Array.from(line.matchAll(MEDIA_TOKEN_RE)) : [];
+    lineOffset += line.length + 1;
     if (matches.length === 0) {
       keptLines.push(line);
       pushTextSegment(line);
-      lineOffset += line.length + 1; // +1 for newline
       continue;
     }
 
     const pieces: string[] = [];
     const lineSegments: ParsedMediaOutputSegment[] = [];
     let cursor = 0;
-
     for (const match of matches) {
       const start = match.index ?? 0;
       pieces.push(line.slice(cursor, start));
-
       const payload = match[1];
       const unwrapped = unwrapQuoted(payload);
       const payloadValue = unwrapped ?? payload;
@@ -212,6 +83,7 @@ export function splitMediaFromOutput(raw: string): {
       let validCount = 0;
       const invalidParts: string[] = [];
       let hasValidMedia = false;
+
       for (const part of parts) {
         const candidate = normalizeMediaSource(cleanCandidate(part));
         if (isValidMedia(candidate, unwrapped ? { allowSpaces: true } : undefined)) {
@@ -225,115 +97,51 @@ export function splitMediaFromOutput(raw: string): {
       }
 
       const trimmedPayload = payloadValue.trim();
-      const looksLikeLocalPath =
-        looksLikeLocalFilePath(trimmedPayload) || trimmedPayload.startsWith("file://");
-      if (
-        !unwrapped &&
-        validCount === 1 &&
-        invalidParts.length > 0 &&
-        /\s/.test(payloadValue) &&
-        looksLikeLocalPath
-      ) {
-        const fallback = normalizeMediaSource(cleanCandidate(payloadValue));
-        if (isValidMedia(fallback, { allowSpaces: true })) {
-          media.splice(mediaStartIndex, media.length - mediaStartIndex, fallback);
-          hasValidMedia = true;
-          foundMediaToken = true;
-          validCount = 1;
-          invalidParts.length = 0;
-        }
-      }
-
-      if (!hasValidMedia && !unwrapped && /\s/.test(payloadValue)) {
-        const spacedFallback = normalizeMediaSource(cleanCandidate(payloadValue));
-        if (isValidMedia(spacedFallback, { allowSpaces: true, allowBareFilename: true })) {
-          media.splice(mediaStartIndex, media.length - mediaStartIndex, spacedFallback);
-          hasValidMedia = true;
-          foundMediaToken = true;
-          validCount = 1;
-          invalidParts.length = 0;
-        }
-      }
-
-      if (!hasValidMedia) {
-        const fallback = normalizeMediaSource(cleanCandidate(payloadValue));
-        if (isValidMedia(fallback, { allowSpaces: true, allowBareFilename: true })) {
-          media.push(fallback);
-          hasValidMedia = true;
-          foundMediaToken = true;
-          invalidParts.length = 0;
-        }
-      }
+      const looksLikeLocalPath = looksLikeLocalFilePath(trimmedPayload) || trimmedPayload.startsWith("file://");
+      const tryFallback = (allowBareFilename: boolean, splice: boolean) => {
+        const fb = normalizeMediaSource(cleanCandidate(payloadValue));
+        if (!isValidMedia(fb, { allowSpaces: true, allowBareFilename })) return;
+        if (splice) media.splice(mediaStartIndex, media.length - mediaStartIndex, fb);
+        else media.push(fb);
+        hasValidMedia = true;
+        foundMediaToken = true;
+        if (splice) validCount = 1;
+        invalidParts.length = 0;
+      };
+      if (!unwrapped && validCount === 1 && invalidParts.length > 0 && /\s/.test(payloadValue) && looksLikeLocalPath) tryFallback(false, true);
+      if (!hasValidMedia && !unwrapped && /\s/.test(payloadValue)) tryFallback(true, true);
+      if (!hasValidMedia) tryFallback(true, false);
 
       if (hasValidMedia) {
-        const beforeText = pieces
-          .join("")
-          .replace(/[ \t]{2,}/g, " ")
-          .trim();
-        if (beforeText) {
-          lineSegments.push({ type: "text", text: beforeText });
-        }
+        const beforeText = pieces.join("").replace(/[ \t]{2,}/g, " ").trim();
+        if (beforeText) lineSegments.push({ type: "text", text: beforeText });
         pieces.length = 0;
-        for (const url of media.slice(mediaStartIndex, mediaStartIndex + validCount)) {
-          lineSegments.push({ type: "media", url });
-        }
-        if (invalidParts.length > 0) {
-          pieces.push(invalidParts.join(" "));
-        }
+        for (const url of media.slice(mediaStartIndex, mediaStartIndex + validCount)) lineSegments.push({ type: "media", url });
+        if (invalidParts.length > 0) pieces.push(invalidParts.join(" "));
       } else if (looksLikeLocalPath) {
-        // Strip MEDIA: lines with local paths even when invalid (e.g. absolute paths
-        // from internal tools. They should never leak as visible text.
         foundMediaToken = true;
       } else {
-        // If no valid media was found in this match, keep the original token text.
         pieces.push(match[0]);
       }
-
       cursor = start + match[0].length;
     }
 
     pieces.push(line.slice(cursor));
-
-    const cleanedLine = pieces
-      .join("")
-      .replace(/[ \t]{2,}/g, " ")
-      .trim();
-
-    // If the line becomes empty, drop it.
+    const cleanedLine = pieces.join("").replace(/[ \t]{2,}/g, " ").trim();
     if (cleanedLine) {
       keptLines.push(cleanedLine);
       lineSegments.push({ type: "text", text: cleanedLine });
     }
-    for (const segment of lineSegments) {
-      if (segment.type === "text") {
-        pushTextSegment(segment.text);
-        continue;
-      }
-      segments.push(segment);
+    for (const seg of lineSegments) {
+      if (seg.type === "text") pushTextSegment(seg.text);
+      else segments.push(seg);
     }
-    lineOffset += line.length + 1; // +1 for newline
   }
 
-  let cleanedText = keptLines
-    .join("\n")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/\n{2,}/g, "\n")
-    .trim();
-
+  const cleanedText = keptLines.join("\n").replace(/[ \t]+\n/g, "\n").replace(/[ \t]{2,}/g, " ").replace(/\n{2,}/g, "\n").trim();
   if (media.length === 0) {
     const parsedText = foundMediaToken ? cleanedText : raw;
-    const result: ReturnType<typeof splitMediaFromOutput> = {
-      text: parsedText,
-      segments: parsedText ? [{ type: "text", text: parsedText }] : [],
-    };
-    return result;
+    return { text: parsedText, segments: parsedText ? [{ type: "text", text: parsedText }] : [] };
   }
-
-  return {
-    text: cleanedText,
-    mediaUrls: media,
-    mediaUrl: media[0],
-    segments: segments.length > 0 ? segments : [{ type: "text", text: cleanedText }],
-  };
+  return { text: cleanedText, mediaUrls: media, mediaUrl: media[0], segments: segments.length > 0 ? segments : [{ type: "text", text: cleanedText }] };
 }
