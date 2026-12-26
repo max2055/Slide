@@ -14,8 +14,8 @@ it('normalizes an interleaved live run, persists source identities, then hydrate
   consume({ type: 'tool_start', toolCallId: 'call', toolName: 'query', args: {}, occurredAt: 1 });
   consume({ type: 'tool_result', toolCallId: 'call', toolName: 'query', result: 'result', occurredAt: 2 });
   consume({ type: 'text_delta', delta: 'beforeafter', partId: 'text/2', partText: 'after' });
-  const candidate = adapter.document('model-message', { id: 'stored-message', role: 'assistant', content: 'beforeafter' });
-  const fact = persistedMessageParts({ ...candidate.legacy, messageParts: candidate } as any);
+  const candidate = adapter.document('model-message', { id: 'stored-message', role: 'assistant' });
+  const fact = persistedMessageParts({ id: 'stored-message', role: 'assistant', content: 'beforeafter', messageParts: candidate } as any);
   const frame = consume({ type: 'message_parts', operations: [{ type: 'parts.persisted', documents: [fact.messageParts] }] });
   const live = adapter.state;
   expect(live.parts.map(p => p.part.type)).toEqual(['reasoning', 'text', 'tool_call', 'text']);
@@ -37,10 +37,11 @@ it('reset removes input and thinking together while keeping a committed tool', (
 });
 
 it('corrupt metadata cannot override the stored identity/content or be acknowledged', () => {
-  const wrong = { version: 1, id: 'other', role: 'assistant', status: 'partial', parts: [], legacy: { content: 'injected' } };
+  const wrong = { version: 1, id: 'other', role: 'assistant', status: 'partial', parts: [] };
   const entry = recordMessageParts({ message_id: 'stored', role: 'assistant', content: 'actual', metadata: { messageParts: wrong } });
   expect(entry.messageParts?.id).toBe('stored');
-  expect(entry.messageParts?.legacy.content).toBe('actual');
+  expect(entry.content).toBe('actual');
+  expect(entry.messageParts?.parts[0]).toMatchObject({ type: 'text', text: 'actual' });
 });
 it('final persistence retains earlier checkpoint-only continuation parts with original message IDs', () => {
   const adapter = new AdapterMessageProjection('run'); adapter.begin('first');
@@ -48,7 +49,7 @@ it('final persistence retains earlier checkpoint-only continuation parts with or
   adapter.state.parts[0].part.durable = { kind: 'checkpoint', reference: 'continuation-anchor' };
   adapter.begin('second');
   adapter.observe({ type: 'text_delta', delta: 'prefixsuffix', partId: 'second/text', partText: 'suffix' }, 2, 2);
-  const doc = adapter.finalDocument({ id: 'stored', role: 'assistant', content: 'prefixsuffix' });
+  const doc = adapter.finalDocument({ id: 'stored', role: 'assistant' });
   expect(doc.parts.map(p => p.id)).toEqual(['first/text', 'second/text']);
   expect(doc.parts.map(p => p.sourceMessageId)).toEqual(['first', 'second']);
 });
@@ -59,7 +60,7 @@ it('split sensitive JSON stays display-only and never leaks through input or per
     operations: adapter.input({ id: 'provider-call', function: { name: 'query', arguments: arguments_ } }) }, 1, i + 1));
   expect(JSON.stringify(frames)).not.toContain('hidden');
   expect(adapter.state.parts[0].part).toMatchObject({ type: 'tool_input', text: '{"password":"[REDACTED]","sql":"SELECT 1"}' });
-  expect(adapter.finalDocument({ id: 'stored', role: 'assistant', content: '' }).parts).toEqual([]);
+  expect(adapter.finalDocument({ id: 'stored', role: 'assistant' }).parts).toEqual([]);
   adapter.observe({ type: 'tool_start', toolCallId: 'provider-call', toolName: 'query', args: {}, occurredAt: 1 }, 1, 4);
   expect(adapter.state.parts.map(p => p.part.type)).toEqual(['tool_call']);
 });
@@ -70,11 +71,11 @@ it('final business history retains already acknowledged narration and tools with
   adapter.observe({ type: 'tool_start', toolCallId: 'call', toolName: 'query', args: {}, occurredAt: 1 }, 1, 2);
   adapter.observe({ type: 'tool_result', toolCallId: 'call', toolName: 'query', result: 'ok', occurredAt: 2 }, 1, 3);
   const fact = persistedMessageParts({ id: 'canonical-model', role: 'assistant', content: 'before',
-    messageParts: adapter.document('model', { id: 'canonical-model', role: 'assistant', content: 'before' }) } as any);
+    messageParts: adapter.document('model', { id: 'canonical-model', role: 'assistant' }) } as any);
   adapter.observe({ type: 'message_parts', operations: [{ type: 'parts.persisted', documents: [fact.messageParts!] }] }, 1, 4);
   adapter.begin('final'); adapter.observe({ type: 'text_delta', delta: 'after', partId: 'final/text', partText: 'after' }, 1, 5);
-  const candidate = adapter.finalDocument({ id: 'business-final', role: 'assistant', content: 'after' });
-  const stored = persistedMessageParts({ ...candidate.legacy, messageParts: candidate } as any);
+  const candidate = adapter.finalDocument({ id: 'business-final', role: 'assistant' });
+  const stored = persistedMessageParts({ id: 'business-final', role: 'assistant', content: 'after', messageParts: candidate } as any);
   const history = hydrateMessageProjection('run', [stored.messageParts!]);
   expect(history.parts.map(p => p.part.id)).toEqual(['model/text', 'model/tool/call', 'final/text']);
   expect(history.parts[1].part).toMatchObject({ type: 'tool_call', tool: { toolCallId: 'call', phase: 'persisted', outcome: 'ok' } });

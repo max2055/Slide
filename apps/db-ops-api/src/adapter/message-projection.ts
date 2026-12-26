@@ -88,15 +88,15 @@ export class AdapterMessageProjection {
     this.state = reduceMessageProjection(this.state, frame);
     return frame;
   }
-  document(messageId: string, legacy: MessageParts['legacy']): MessageParts {
-    const doc = projectionMessageParts(this.state, messageId, legacy);
+  document(messageId: string, meta: { id?: string; role: MessageParts['role']; turnId?: string; source?: MessageParts['source'] }): MessageParts {
+    const doc = projectionMessageParts(this.state, messageId, meta);
     doc.parts = doc.parts.filter(p => p.type !== 'tool_input');
     return doc;
   }
-  finalDocument(legacy: MessageParts['legacy'], retract = false): MessageParts {
+  finalDocument(meta: { id?: string; role: MessageParts['role']; turnId?: string; source?: MessageParts['source'] }, retract = false): MessageParts {
     const state = retract ? reduceMessageProjection(this.state, { version: 1, runId: this.runId, attempt: this.state.attempt,
       sequence: this.state.sequence + 1, operations: [{ type: 'stream.reset', anchor: this.anchor }] }) : this.state;
-    const doc = projectionMessageParts(state, this.messageId, legacy);
+    const doc = projectionMessageParts(state, this.messageId, meta);
     // Business REST history reads the final chat message, not the canonical
     // tool ledger. Retain the whole display turn with the same source identities.
     doc.parts = structuredClone(state.parts.filter(p => p.part.type !== 'tool_input').map(p => ({ ...p.part, sourceMessageId: p.messageId })));

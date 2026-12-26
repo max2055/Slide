@@ -118,8 +118,8 @@ function formatStopReason(
 }
 
 function messageTimestampMs(message: Record<string, unknown>, fallbackIso?: string): number {
-  const parts = message.messageParts as { createdAt?: string; legacy?: { timestamp?: unknown; createdAt?: unknown } } | undefined;
-  for (const candidate of [message.timestamp, message.createdAt, parts?.createdAt, parts?.legacy?.timestamp, parts?.legacy?.createdAt, fallbackIso]) {
+  const parts = message.messageParts as { createdAt?: string } | undefined;
+  for (const candidate of [message.timestamp, message.createdAt, parts?.createdAt, fallbackIso]) {
     if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) return candidate;
     if (typeof candidate === 'string' && candidate.trim()) {
       const parsed = Date.parse(candidate);

@@ -111,7 +111,7 @@ test('MAX-126 native parts reset atomically and hydrate the same durable history
     const update = () => { Object.assign(f.props, { messages: [], sending: true, showThinking: true, stream: host.chatStream, messageProjection: host.chatMessageProjection }); f.update(); };
     send([{ type: 'part.start', messageId: 'model-1', part: part('first', 'text', '已确认前文') }, { type: 'part.end', partId: 'first' }]);
     const durable = { kind: 'mysql', reference: 'saved-prefix' };
-    const prefix = { version: 1, id: 'saved-prefix', projectionMessageId: 'model-1', role: 'assistant', runId: 'native-run', source: 'fact', status: 'completed', durable, parts: [{ ...part('first', 'text', '已确认前文'), status: 'completed', durable, generation: 'ended' }], legacy: { id: 'saved-prefix', role: 'assistant', content: '已确认前文' } };
+    const prefix = { version: 1, id: 'saved-prefix', projectionMessageId: 'model-1', role: 'assistant', runId: 'native-run', source: 'fact', status: 'completed', durable, parts: [{ ...part('first', 'text', '已确认前文'), status: 'completed', durable, generation: 'ended' }] };
     send([{ type: 'parts.persisted', documents: [prefix] }, { type: 'tool.state', messageId: 'model-1', partId: 'tool-part', event: { toolCallId: 'committed-call', name: 'mysql_query', phase: 'settled', outcome: 'ok', occurredAt: 2, preview: { kind: 'text', text: '1 row', truncated: false } } }]);
     const anchor = { id: 'saved-anchor', parts: structuredClone(getChatProjection(host).parts) };
     send([{ type: 'part.start', messageId: 'model-2', part: part('invalid-text', 'text', '待撤回正文') }, { type: 'part.start', messageId: 'model-2', part: part('invalid-thinking', 'reasoning', '待撤回思考') }, { type: 'part.start', messageId: 'model-2', part: part('invalid-input', 'tool_input', '{"sql":') }]);
@@ -134,8 +134,7 @@ test('MAX-126 native parts reset atomically and hydrate the same durable history
     const f = (window as any).nativeFixture, durable = { kind: 'mysql', reference: 'saved-final' };
     f.send([{ type: 'part.start', messageId: 'model-3', part: f.part('last', 'text', '最终答复') }, { type: 'part.end', partId: 'last' }], 3);
     const doc = { version: 1, id: 'saved-final', projectionMessageId: 'model-3', role: 'assistant', runId: 'native-run', source: 'fact', status: 'completed', durable, runTerminal: 'completed',
-      parts: getChatProjection(f.host).parts.filter((p: any) => p.part.id !== 'first').map((p: any) => ({ ...p.part, sourceMessageId: p.messageId, status: 'completed', durable, ...(p.part.tool ? { tool: { ...p.part.tool, phase: 'persisted' } } : {}) })),
-      legacy: { id: 'saved-final', role: 'assistant', content: '最终答复' } };
+      parts: getChatProjection(f.host).parts.filter((p: any) => p.part.id !== 'first').map((p: any) => ({ ...p.part, sourceMessageId: p.messageId, status: 'completed', durable, ...(p.part.tool ? { tool: { ...p.part.tool, phase: 'persisted' } } : {}) })) };
     f.send([{ type: 'parts.persisted', documents: [doc] }, { type: 'run.terminal', outcome: 'completed', durable }], 3);
     const live = structuredClone(getChatProjection(f.host, 'native-run').parts);
     const messages = [{ id: 'saved-prefix', role: 'assistant', messageParts: f.prefix }, { id: 'saved-final', role: 'assistant', messageParts: doc }];

@@ -90,7 +90,7 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     const [size] = await schema.rows("SELECT OCTET_LENGTH(entry_json) AS bytes FROM agent_canonical_facts WHERE message_id = 'result'");
     expect(size.bytes).toBeGreaterThan(8 * 1024 * 1024);
     expect((await store.getPage(actor, 'owned')).messages.find(f => f.id === 'result')?.content === content).toBe(true);
-    await expect(append([{ ...result(), id: 'oversized', content: '"测'.repeat(1_300_000) }], { marker: 'too-large' })).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
+    await expect(append([{ ...result(), id: 'oversized', content: '"测'.repeat(1_800_000) }], { marker: 'too-large' })).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
     expect(await schema.count('agent_canonical_facts')).toBe(2);
     expect((await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint).toEqual({ marker: 'settled' });
   }, 30_000);
@@ -125,7 +125,7 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     await rejectUnchanged([reordered]);
   });
 
-  it.each(['metadata', 'timestamp', 'name', 'unknown-field', 'parts-text', 'parts-added', 'parts-legacy', 'parts-attempt', 'parts-request', 'parts-terminal', 'parts-tool'])('rejects same-ID %s changes atomically', async field => {
+  it.each(['metadata', 'timestamp', 'name', 'unknown-field', 'parts-text', 'parts-added', 'parts-content-hash', 'parts-attempt', 'parts-request', 'parts-terminal', 'parts-tool'])('rejects same-ID %s changes atomically', async field => {
     const entry = intent();
     await append([entry]);
     const changed = structuredClone(entry);
@@ -135,7 +135,7 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     if (field === 'unknown-field') changed.extension = { changed: true };
     if (field === 'parts-text') changed.messageParts!.parts[0] = { ...changed.messageParts!.parts[0], type: 'text', text: 'different' };
     if (field === 'parts-added') changed.messageParts!.parts.push({ id: 'extra', type: 'text', text: 'different', status: 'partial', source: 'fact' });
-    if (field === 'parts-legacy') changed.messageParts!.legacy.extension = 'different';
+    if (field === 'parts-content-hash') changed.messageParts!.contentHash = '0'.repeat(64);
     if (field === 'parts-attempt') changed.messageParts!.attempt = 2;
     if (field === 'parts-request') changed.messageParts!.sourceRequestId = 'different';
     if (field === 'parts-terminal') changed.messageParts!.runTerminal = 'failed';
@@ -213,43 +213,44 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     await rejectUnchanged([settled, result()]);
   });
 
-  it('serializes the legacy checkpoint result turn before its first commit, then accepts its equivalent projection', async () => {
+  it('serializes the checkpoint result turn before its first commit, then accepts its equivalent projection', async () => {
     const fallback = checkpointFacts({ canonical_run_id: 'run', completedToolResults: [result()] }, 'run')[0];
     fallback.messageParts!.turnId = 'run';
-    fallback.messageParts!.legacy.turnId = 'run';
     fallback.turnId = 'turn';
     await append([intent(), fallback]);
     const persisted = (await store.getPage(actor, 'owned')).messages.find(m => m.id === 'result')!;
-    expect(persisted.messageParts).toMatchObject({ turnId: 'turn', projectionMessageId: 'result', legacy: { turnId: 'turn' }, parts: [{ sourceMessageId: 'result', generation: 'ended' }] });
+    expect(persisted.messageParts).toMatchObject({ turnId: 'turn', projectionMessageId: 'result', parts: [{ sourceMessageId: 'result', generation: 'ended' }] });
     await append([intent(), persisted]);
     const conflict = structuredClone(persisted);
-    conflict.messageParts!.legacy.metadata = { different: true };
+    conflict.messageParts!.contentHash = '0'.repeat(64);
     await rejectUnchanged([intent(), conflict]);
     const wrong = structuredClone(persisted);
     wrong.messageParts!.turnId = 'wrong';
     await rejectUnchanged([intent(), wrong]);
   });
 
-  it('accepts pre-upgrade checkpoint defaults without rewriting committed legacy JSON', async () => {
+  it('accepts pre-upgrade checkpoint defaults without rewriting committed JSON', async () => {
     const fallback = migrateMessageParts(result(), { status: 'partial' });
     fallback.messageParts.turnId = 'run';
-    fallback.messageParts.legacy.turnId = 'run';
-    const legacy = acknowledgeMessageParts(fallback, { status: 'completed', durable: { kind: 'checkpoint', reference: 'result' } });
+    const priorEntry = acknowledgeMessageParts(fallback, { status: 'completed', durable: { kind: 'checkpoint', reference: 'result' } });
     const [turns] = await pool.query<RowDataPacket[]>("SELECT id FROM chat_messages WHERE message_id = 'turn'");
-    await pool.query('INSERT INTO agent_canonical_facts (session_id, message_id, turn_sequence, ordinal, entry_json) VALUES (?, ?, ?, ?, ?)', ['owned', 'result', turns[0].id, 10002, JSON.stringify(legacy)]);
+    await pool.query('INSERT INTO agent_canonical_facts (session_id, message_id, turn_sequence, ordinal, entry_json) VALUES (?, ?, ?, ?, ?)', ['owned', 'result', turns[0].id, 10002, JSON.stringify(priorEntry)]);
     const before = await rows();
     await append([fallback]);
     expect(await rows()).toEqual(before);
-    expect((await store.getPage(actor, 'owned')).messages.find(m => m.id === 'result')?.messageParts?.legacy.turnId).toBe('turn');
+    expect((await store.getPage(actor, 'owned')).messages.find(m => m.id === 'result')?.messageParts?.turnId).toBe('turn');
     const changed = structuredClone(fallback);
     changed.metadata = { changed: true };
     await rejectUnchanged([changed]);
   });
 
-  it('never normalizes an arbitrary legacy turn mismatch away', async () => {
+  it('never normalizes an arbitrary turn mismatch away', async () => {
+    const forged = migrateMessageParts(result(), { status: 'partial' });
+    forged.messageParts.contentHash = '0'.repeat(64);
+    await rejectUnchanged([forged]);
     const fallback = migrateMessageParts(result(), { status: 'partial' });
     await append([fallback]);
-    fallback.messageParts.legacy.turnId = 'wrong';
+    fallback.messageParts.turnId = 'wrong';
     await rejectUnchanged([fallback]);
   });
 

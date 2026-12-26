@@ -924,7 +924,7 @@ export class InvestigationExecutor {
       const checkpoint = { ...payload, canonical_run_id: binding.runId, canonical_turn_id: access.messageId };
       const facts = checkpointFacts(checkpoint, binding.runId).filter(m => m.role === 'tool' || m.tool_calls?.length).map(m => {
         const doc = m.messageParts && structuredClone(m.messageParts);
-        if (doc) { doc.runId = binding.runId; doc.turnId = access.messageId; doc.legacy.runId = binding.runId; doc.legacy.turnId = access.messageId; }
+        if (doc) { doc.runId = binding.runId; doc.turnId = access.messageId; }
         return { ...m, runId: binding.runId, turnId: access.messageId, ...(doc ? { messageParts: doc } : {}) };
       });
       const ack = facts.map(m => persistedMessageParts(m, 'checkpoint', m.tool_calls?.some(call => !facts.some(r => r.tool_call_id === call.id)) ? 'partial' : 'completed'));

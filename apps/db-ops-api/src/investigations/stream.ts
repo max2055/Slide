@@ -9,9 +9,23 @@ import { validateInvestigationStreamEvent, type InvestigationStreamEvent } from 
 import { InvestigationObservationDatabase, captureObservation, observationRows, decode, invalidObservation } from './observation-db.js';
 import { InvestigationStoreError } from './store.js';
 
-export function publicDocument(document: MessageParts): MessageParts {
-  const safe = redactEvidence(structuredClone(document)) as MessageParts;
-  safe.parts = safe.parts.filter(p => p.type !== 'reasoning');
+export function publicDocument(document: MessageParts): ProjectionDocument {
+  const allowlisted: ProjectionDocument = {
+    version: document.version,
+    id: document.id,
+    role: document.role,
+    source: document.source,
+    status: document.status,
+    ...(document.runId !== undefined ? { runId: document.runId } : {}),
+    ...(document.turnId !== undefined ? { turnId: document.turnId } : {}),
+    ...(document.projectionMessageId !== undefined ? { projectionMessageId: document.projectionMessageId } : {}),
+    ...(document.runTerminal !== undefined ? { runTerminal: document.runTerminal } : {}),
+    ...(document.durable !== undefined ? { durable: structuredClone(document.durable) } : {}),
+    ...(document.attempt !== undefined ? { attempt: document.attempt } : {}),
+    ...(document.sourceRequestId !== undefined ? { sourceRequestId: document.sourceRequestId } : {}),
+    parts: structuredClone(document.parts).filter(p => p.type !== 'reasoning'),
+  };
+  const safe = redactEvidence(allowlisted) as ProjectionDocument;
   for (const p of safe.parts) {
     if (p.type === 'tool_call') {
       try { p.call.function.arguments = JSON.stringify(redactEvidence(JSON.parse(p.call.function.arguments))); } catch { p.call.function.arguments = '{}'; }
@@ -20,9 +34,7 @@ export function publicDocument(document: MessageParts): MessageParts {
     }
     if ('text' in p && typeof p.text === 'string') p.text = p.text.slice(-8192);
   }
-  safe.parts = projectionDocuments([safe]).flatMap(d => d.parts);
-  safe.legacy = { id: safe.id, role: safe.role, content: safe.parts.map(p => p.type === 'text' || p.type === 'runtime_notice' ? p.text : '').join('') };
-  return safe;
+  return projectionDocuments([safe])[0];
 }
 
 export interface InvestigationProjection {

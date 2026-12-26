@@ -177,7 +177,7 @@ describe("InMemorySessionStore (runtime JSONL retired)", () => {
 
     // Round-11: uncommitted mutations evicted on rejection so re-hydration returns last committed snapshot
     const r11 = new InMemorySessionStore({ maxSessions: 2, maxCanonicalBytes: 4096 });
-    for (const k of ["a", "b"]) await r11.save(mkCp(r11, k, "original", `saved-${k}`));
+    for (const k of ["a", "b"]) await r11.save(mkCp(r11, k, "x".repeat(450), `saved-${k}`));
     const mut = r11.getOrCreate("a"); mut.addMessage("user", "x".repeat(400));
     mut.metadata.runtime_checkpoint = { checkpoint_id: "rejected-a", pendingToolCalls: [{ id: "tc-new" }] };
     await expect(r11.save(mut)).rejects.toThrow("SESSION_CHECKPOINT_CAPACITY_EXCEEDED");
@@ -186,7 +186,7 @@ describe("InMemorySessionStore (runtime JSONL retired)", () => {
     await expect(r11.flushAll()).resolves.toBeGreaterThanOrEqual(1);
 
     const rej11 = new InMemorySessionStore({ maxSessions: 2, maxCanonicalBytes: 4096, maxCanonicalMessages: 2 });
-    for (let i = 0; i < 30; i++) await expect(rej11.save(mkCp(rej11, `oversize-${i}`, "x".repeat(1800)))).rejects.toThrow(/CAPACITY_EXCEEDED/);
+    for (let i = 0; i < 30; i++) await expect(rej11.save(mkCp(rej11, `oversize-${i}`, "x".repeat(2400)))).rejects.toThrow(/CAPACITY_EXCEEDED/);
     expect([(rej11 as any).cache.size <= 2, (await rej11.listSessions()).length]).toEqual([true, 0]);
   });
 });

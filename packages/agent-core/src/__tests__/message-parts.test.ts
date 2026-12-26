@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { acknowledgeMessageParts, compatibleMessageParts, migrateMessageParts, projectProviderMessages, restoreLegacyMessage } from '../message-parts.js';
+import { acknowledgeMessageParts, compatibleMessageParts, migrateMessageParts, projectProviderMessages, readMessageParts } from '../message-parts.js';
 import { InMemorySessionStore, Session } from '../session.js';
 import { checkpointFacts } from '../runtime/checkpoint.js';
 import type { Message } from '../types.js';
@@ -17,7 +17,7 @@ const image: Message = { id: 'image', role: 'user', content: [{ type: 'text', te
 it('roundtrips legacy messages, preserves links/signatures/version errors, and validates checkpoint/durable boundaries', () => {
   for (const m of legacy) {
     const doc = migrateMessageParts(m);
-    expect([restoreLegacyMessage(doc.messageParts), migrateMessageParts(doc), doc.messageParts.parts.map(p => p.id)]).toEqual([m, doc, migrateMessageParts(m).messageParts.parts.map(p => p.id)]);
+    expect([migrateMessageParts(doc), doc.messageParts.parts.map(p => p.id), 'legacy' in doc.messageParts]).toEqual([doc, migrateMessageParts(m).messageParts.parts.map(p => p.id), false]);
   }
   const aDoc = migrateMessageParts(legacy[2]).messageParts;
   expect([aDoc.parts.map(p => p.type), aDoc.parts.at(-1), migrateMessageParts(legacy[3]).messageParts.parts[0]]).toEqual([
@@ -51,7 +51,7 @@ it('projects reasoning, images, files, and compacted text within policy and budg
   expect([projectProviderMessages(msgs, { supportsVision: false, reasoning: 'omit' }).every(m => !m.thinking_blocks && !m.reasoning_content), msgs[0].thinking_blocks]).toEqual([true, legacy[2].thinking_blocks]);
 
   const migImg = migrateMessageParts(image), hash = JSON.stringify(migImg);
-  expect([projectProviderMessages([migImg], { supportsVision: true, reasoning: 'omit', budget: { maxBytes: 5, maxTokens: 4096 } })[0].content, JSON.stringify(migImg), restoreLegacyMessage(migImg.messageParts)]).toEqual([image.content, hash, image]);
+  expect([projectProviderMessages([migImg], { supportsVision: true, reasoning: 'omit', budget: { maxBytes: 5, maxTokens: 4096 } })[0].content, JSON.stringify(migImg)]).toEqual([image.content, hash]);
 
   for (const [policy, input, err] of [
     [{ supportsVision: false, reasoning: 'omit' }, image, 'ATTACHMENT_UNSUPPORTED'],
@@ -68,7 +68,14 @@ it('projects reasoning, images, files, and compacted text within policy and budg
   expect(projectProviderMessages([{ id: 'file', role: 'user', content: 'text', attachments: [{ kind: 'file', reference: 'source-file', bytes: 3, text: 'abc' }] }], { supportsVision: false, reasoning: 'omit' })[0].content).toBe('textabc');
 
   const orig = migrateMessageParts(legacy[2]);
-  expect([projectProviderMessages([{ ...orig, source: 'derived', content: 'compact' }], { supportsVision: false, reasoning: 'omit' })[0].content, restoreLegacyMessage(orig.messageParts)]).toEqual(['compact', legacy[2]]);
+  expect(projectProviderMessages([{ ...orig, source: 'derived', content: 'compact' }], { supportsVision: false, reasoning: 'omit' })[0].content).toBe('compact');
+  expect(String(projectProviderMessages([{ ...orig, source: 'derived' }], { supportsVision: false, reasoning: 'omit' })[0].content)).not.toContain('<think>');
+
+  const validDoc = { ...orig.messageParts, contentHash: 'a'.repeat(64) };
+  expect(readMessageParts(validDoc).contentHash).toBe('a'.repeat(64));
+  for (const bad of ['', 'A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), `${'a'.repeat(64)}\n`, null, 123]) {
+    expect(() => readMessageParts({ ...orig.messageParts, contentHash: bad })).toThrow('INVALID_MESSAGE_PARTS');
+  }
 });
 
 it('commits snapshots atomically, preserves failure/cancelled status, and keeps tool intent partial until settled', async () => {
@@ -79,7 +86,7 @@ it('commits snapshots atomically, preserves failure/cancelled status, and keeps 
   expect([s.messages.at(-1)?.messageParts?.status, mgr.exportSnapshot('history')]).toEqual(['partial', old]);
   s.messages.pop(); await mgr.save(s); mgr.invalidate('history');
   const loaded = mgr.getOrCreate('history');
-  expect([loaded.messages, loaded.messages.at(-1)?.messageParts?.status, restoreLegacyMessage(loaded.messages.at(-1)!.messageParts!).content]).toEqual([s.messages, 'completed', 'candidate']);
+  expect([loaded.messages, loaded.messages.at(-1)?.messageParts?.status, loaded.messages.at(-1)?.content]).toEqual([s.messages, 'completed', 'candidate']);
 
   const unl = new InMemorySessionStore(), s2 = unl.getOrCreate('status-check');
   s2.addMessage('assistant', 'cancelled-prefix', { metadata: { stopReason: 'cancelled' } }); await unl.save(s2);

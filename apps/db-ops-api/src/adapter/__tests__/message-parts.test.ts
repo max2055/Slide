@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { persistedMessageParts, recordMessageParts } from '../message-parts.js';
+import { messageContentHash, persistedMessageParts, recordMessageParts } from '../message-parts.js';
 import { createMessageProjection, projectionDocuments, projectionMessageParts, reduceMessageProjection } from '@slide/agent-core/message-projection';
 import type { PartStatus, SessionEntry } from '@slide/agent-core';
 
@@ -13,16 +13,28 @@ it.each<PartStatus>(['partial', 'completed', 'failed', 'discarded'])('MAX-471 pr
   expect(row).toEqual(before);
 });
 
-it.each([['cancelled', 'partial'], ['timed_out', 'partial'], ['failed', 'failed'], ['discarded', 'discarded'], [undefined, 'completed']])('MAX-471 derives missing legacy status from %s', (stopReason, status) => {
+it.each([['cancelled', 'partial'], ['timed_out', 'partial'], ['failed', 'failed'], ['discarded', 'discarded'], [undefined, 'completed']])('MAX-471 derives missing status from %s', (stopReason, status) => {
   const row = { message_id: 'legacy', role: 'assistant' as const, content: 'old text', metadata: { stopReason } };
-  expect(recordMessageParts(row).messageParts).toMatchObject({ status, legacy: { content: 'old text' } });
+  expect(recordMessageParts(row).messageParts).toMatchObject({ status, contentHash: messageContentHash('old text'), parts: [{ type: 'text', text: 'old text' }] });
 });
 
 it('MAX-471 validates documents before trusting status and retains old text for malformed documents', () => {
   const entry = persistedMessageParts({ id: 'history', role: 'assistant', content: 'stored text' } as SessionEntry, 'mysql', 'partial');
   const doc = { ...entry.messageParts!, parts: [{ id: 'bad', type: 'text', text: 42 }] };
   expect(recordMessageParts({ message_id: 'history', role: 'assistant', content: 'stored text', metadata: { messageParts: doc } }).messageParts)
-    .toMatchObject({ status: 'completed', legacy: { content: 'stored text' } });
+    .toMatchObject({ status: 'completed', contentHash: messageContentHash('stored text'), parts: [{ type: 'text', text: 'stored text' }] });
+
+  const missingHash = structuredClone(entry.messageParts!);
+  delete missingHash.contentHash;
+  expect(recordMessageParts({ message_id: 'history', role: 'assistant', content: 'stored text', metadata: { messageParts: missingHash } }).messageParts)
+    .toMatchObject({ status: 'completed', contentHash: messageContentHash('stored text'), parts: [{ type: 'text', text: 'stored text' }] });
+
+  const mismatchedHash = { ...entry.messageParts!, contentHash: '0'.repeat(64) };
+  expect(recordMessageParts({ message_id: 'history', role: 'assistant', content: 'stored text', metadata: { messageParts: mismatchedHash } }).messageParts)
+    .toMatchObject({ status: 'completed', contentHash: messageContentHash('stored text'), parts: [{ type: 'text', text: 'stored text' }] });
+
+  expect(recordMessageParts({ message_id: 'history', role: 'assistant', content: 'tampered text', metadata: { messageParts: entry.messageParts } }).messageParts)
+    .toMatchObject({ status: 'completed', contentHash: messageContentHash('tampered text'), parts: [{ type: 'text', text: 'tampered text' }] });
 });
 
 it('reconstructs exact tool_result content after double displayPart projection on large redacted/edge-case JSON payloads', () => {
@@ -36,9 +48,9 @@ it('reconstructs exact tool_result content after double displayPart projection o
     const initial = persistedMessageParts({ id, runId: 'run-1', turnId: 'turn-1', role: 'tool', tool_call_id: `call-${idx}`, name: 'slide_get_hertzbeat_template', content: raw } as SessionEntry, 'checkpoint', 'completed');
     const docs = projectionDocuments([initial.messageParts!]);
     const state = reduceMessageProjection(createMessageProjection('run-1'), { version: 1, runId: 'run-1', attempt: 1, sequence: 1, operations: [{ type: 'parts.persisted', documents: docs }] });
-    const legacy = { id, runId: 'run-1', turnId: 'turn-1', role: 'tool' as const, tool_call_id: `call-${idx}`, name: 'slide_get_hertzbeat_template', content: raw, source: 'fact' as const };
-    const projectedDoc = projectionMessageParts(state, id, legacy);
-    const rePersisted = persistedMessageParts({ ...legacy, messageParts: projectedDoc }, 'checkpoint', 'completed');
+    const entryMeta = { id, runId: 'run-1', turnId: 'turn-1', role: 'tool' as const, tool_call_id: `call-${idx}`, name: 'slide_get_hertzbeat_template', content: raw, source: 'fact' as const };
+    const projectedDoc = projectionMessageParts(state, id, entryMeta);
+    const rePersisted = persistedMessageParts({ ...entryMeta, messageParts: projectedDoc }, 'checkpoint', 'completed');
     expect(rePersisted.messageParts?.parts[0]).toMatchObject({ type: 'tool_result', content: raw });
   }
 });

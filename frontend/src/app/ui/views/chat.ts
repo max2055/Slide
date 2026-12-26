@@ -291,7 +291,6 @@ function buildProjectionMessages(
           status: "partial",
           projectionMessageId: row.messageId,
           parts: [],
-          legacy: { id: row.messageId, role: "assistant", content: "" },
         },
       };
       messages.set(row.messageId, message);

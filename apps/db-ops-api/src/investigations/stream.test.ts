@@ -24,12 +24,17 @@ describe('durable investigation reducer', () => {
     expect(late.runs.run.parts).toEqual(initial.runs.run.parts);
     expect(late.sequence).toBe(3);
   });
-  it('removes unbounded reasoning and redacts tool arguments before display', () => {
+  it('removes unbounded reasoning, contentHash, stale pre-upgrade fields, and redacts tool arguments before display', () => {
     const durable = { kind: 'mysql', reference: 'm' };
     const doc = publicDocument({ version: 1, id: 'm', role: 'assistant', runId: 'r', turnId: 't', source: 'fact', status: 'completed', durable,
+      contentHash: 'a'.repeat(64),
+      legacy: { reasoning_content: 'stale hidden chain', tool_calls: [{ id: 'tc', type: 'function', function: { name: 'inspect', arguments: '{"sql":"SELECT 1","token":"fake-secret"}' } }] },
+      extraSecret: 'must-strip',
       parts: [{ id: 'think', type: 'reasoning', format: 'think', text: 'hidden chain', source: 'fact', status: 'completed', durable },
-        { id: 'tool', type: 'tool_call', call: { id: 'tc', type: 'function', function: { name: 'inspect', arguments: '{"token":"fake-secret"}' } }, source: 'fact', status: 'completed', durable }], legacy: { reasoning_content: 'hidden chain' } } as any);
-    expect(JSON.stringify(doc)).not.toMatch(/hidden chain|fake-secret/);
+        { id: 'tool', type: 'tool_call', call: { id: 'tc', type: 'function', function: { name: 'inspect', arguments: '{"token":"fake-secret"}' } }, source: 'fact', status: 'completed', durable }] } as any);
+    expect(JSON.stringify(doc)).not.toMatch(/hidden chain|fake-secret|SELECT 1|must-strip|contentHash|legacy|extraSecret/);
+    expect('contentHash' in doc).toBe(false);
+    expect('legacy' in doc).toBe(false);
     expect(doc.parts).toHaveLength(1);
   });
 });

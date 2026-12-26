@@ -43,8 +43,16 @@ export function messagePartsDisplay(message: unknown): Record<string, unknown> {
       return { ...original, id: doc.id, role: doc.role, content };
     }
     const attachments = doc.parts.filter((part): part is Extract<MessagePart, { type: 'attachment' }> => part.type === 'attachment' && part.status !== 'discarded');
-    if (!attachments.length) return { ...doc.legacy, ...original, id: doc.id, role: doc.role };
-    const content = typeof doc.legacy.content === 'string' ? [{ type: 'text', text: doc.legacy.content }] : (doc.legacy.content ?? []).filter(b => b.type === 'text');
+    const derivedText = doc.parts
+      .filter((p): p is Extract<MessagePart, { type: 'text' | 'runtime_notice' }> => (p.type === 'text' || p.type === 'runtime_notice') && p.status !== 'discarded')
+      .map(p => p.text)
+      .join('');
+    if (!attachments.length) return { ...original, id: doc.id, role: doc.role, ...(original.content === undefined ? { content: derivedText } : {}) };
+    const content = typeof original.content === 'string'
+      ? [{ type: 'text', text: original.content }]
+      : Array.isArray(original.content)
+        ? original.content.filter((b: Record<string, unknown>) => b?.type === 'text')
+        : derivedText ? [{ type: 'text', text: derivedText }] : [];
     return { ...original, id: doc.id, role: doc.role, content: [...content, ...attachments.map(p => formatPartAttachment(p.attachment))] };
   } catch { return original; }
 }

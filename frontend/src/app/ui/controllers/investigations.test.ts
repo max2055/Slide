@@ -17,7 +17,7 @@ const snapshot = (): InvestigationSnapshot => ({
 const event = (sequence: number, state = 'cancelled') =>
   ({ schemaVersion: 1, investigationId: 'one', sequence, runId: 'run', type: 'run.terminal', occurredAt: new Date().toISOString(), payload: { state } }) as any;
 const obsClient = (onCb: (cb: (e: any) => void) => void) => ({ observeInvestigation: (_id: string, cb: (e: any) => void) => { onCb(cb); return () => {}; } }) as any;
-const pageDoc = (id: string) => ({ id, role: 'user', parts: [], legacy: { id, role: 'user', content: id } });
+const pageDoc = (id: string) => ({ id, role: 'user', parts: [{ id: `${id}/part/0`, type: 'text', text: id, source: 'fact', status: 'completed', durable: { kind: 'mysql', reference: id } }] });
 const routeBasic = (path: string, extra: Record<string, unknown> = {}) =>
   Promise.resolve(path.endsWith('/facts') ? { documents: [], nextBefore: null } : path.endsWith('/results') ? { items: [], nextBefore: null } : { id: path.slice(1), ...extra }) as any;
 
@@ -62,7 +62,7 @@ describe('investigation observation, authority, and timeline', () => {
       { id: 'earlier-answer', role: 'assistant', runId: 'earlier-run', turnId: 'earlier-prompt' },
       { id: 'prompt', role: 'user', runId: 'legacy_run_prompt', turnId: 'legacy_turn_prompt' },
       { id: 'answer', role: 'assistant', runId: 'run', turnId: 'prompt' },
-    ].map(d => ({ ...d, version: 1, source: 'fact', status: 'completed', durable: { kind: 'mysql', reference: d.id }, parts: [], legacy: { id: d.id, role: d.role, content: d.id } })) as InvestigationSnapshot['documents'];
+    ].map(d => ({ ...d, version: 1, source: 'fact', status: 'completed', durable: { kind: 'mysql', reference: d.id }, parts: [{ id: `${d.id}/part/0`, type: 'text', text: d.id, source: 'fact', status: 'completed', durable: { kind: 'mysql', reference: d.id } }] })) as InvestigationSnapshot['documents'];
     s2.projection.runs.run.parts = [{ messageId: 'stream-answer', factMessageId: 'answer', part: { id: 'answer-text', type: 'text', text: 'answer', source: 'fact', status: 'partial' } }];
     const tl = investigationMessages(s2);
     expect(investigationRunMessages(tl, 'run').map(m => m.id)).toEqual(['prompt', 'answer']);

@@ -819,7 +819,11 @@ export class DirectAdapter implements IAgentEngine {
                     metadata: { durationMs, canonicalRunId: event.messageParts?.runId, canonicalTurnId: userFactId, messageParts: event.messageParts },
                   });
                   if (event.messageParts) {
-                    event.messageParts = persistedMessageParts({ ...event.messageParts.legacy, messageParts: event.messageParts, metadata: { stopReason: 'completed' } } as import('@slide/agent-core').SessionEntry).messageParts;
+                    event.messageParts = persistedMessageParts({
+                      id: event.messageParts.id, role: event.messageParts.role, content,
+                      runId: event.messageParts.runId, turnId: event.messageParts.turnId ?? userFactId, source: event.messageParts.source,
+                      messageParts: event.messageParts, metadata: { stopReason: 'completed' },
+                    } as import('@slide/agent-core').SessionEntry).messageParts;
                     if (event.projection) event.projection = {
                       ...event.projection, operations: [...event.projection.operations,
                         { type: 'parts.persisted', documents: projectionDocuments([event.messageParts!]) },
@@ -1141,8 +1145,7 @@ export class DirectAdapter implements IAgentEngine {
         runtime_policy: { entry: policy.entry, source: policy.source, longChat: policy.longChat, maxIterations: policy.maxIterations, runTimeoutMs: policy.runTimeoutMs },
       };
       const facts = checkpointFacts(checkpoint, runId).filter(m => m.role === 'tool' || m.tool_calls?.length).map(m => {
-        const legacy = { ...m, runId, turnId: userFactId }; delete legacy.messageParts;
-        const doc = projection.document(m.id!, legacy);
+        const doc = projection.document(m.id!, { id: m.id, role: m.role, turnId: userFactId, source: m.source });
         return { ...m, runId, turnId: userFactId, ...(doc.parts.length ? { messageParts: doc } : {}) };
       });
       const documents = projectionDocuments(facts.map(m => persistedMessageParts(m, 'checkpoint',
@@ -1272,10 +1275,10 @@ export class DirectAdapter implements IAgentEngine {
       const displayContent = thinkingContent ? `<think>${thinkingContent}</think>\n\n${cleanContent}` : cleanContent;
 
       const prevMsgs = [...session.messages], prevCp = session.metadata.runtime_checkpoint;
-      const legacy = { id: `run_${runId}_assistant`, runId, turnId: userFactId, role: 'assistant' as const, content: displayContent, source: 'fact' as const };
+      const finalMeta = { id: `run_${runId}_assistant`, runId, turnId: userFactId, role: 'assistant' as const, content: displayContent, source: 'fact' as const };
       if (displayContent && !_actor) {
-        const doc = projection.finalDocument(legacy, stopReason !== 'completed');
-        session.addMessage('assistant', displayContent, { ...(thinkingContent ? { reasoning_content: thinkingContent } : {}), ...legacy, messageParts: doc, metadata: { stopReason } });
+        const doc = projection.finalDocument(finalMeta, stopReason !== 'completed');
+        session.addMessage('assistant', displayContent, { ...(thinkingContent ? { reasoning_content: thinkingContent } : {}), ...finalMeta, messageParts: doc, metadata: { stopReason } });
       }
       if (!_actor && stopReason === 'completed' && session.metadata && 'runtime_checkpoint' in session.metadata) delete session.metadata.runtime_checkpoint;
       if (!_actor) {
@@ -1284,8 +1287,8 @@ export class DirectAdapter implements IAgentEngine {
       }
 
       terminalEmitted = true;
-      let messageParts = projection.finalDocument(legacy, stopReason !== 'completed');
-      if (!_actor && displayContent) messageParts = persistedMessageParts({ ...legacy, messageParts, metadata: { stopReason } }, 'checkpoint').messageParts!;
+      let messageParts = projection.finalDocument(finalMeta, stopReason !== 'completed');
+      if (!_actor && displayContent) messageParts = persistedMessageParts({ ...finalMeta, messageParts, metadata: { stopReason } }, 'checkpoint').messageParts!;
       const terminalContent = { finalContent: cleanContent, thinkingContent, stopReason, resolution: result.resolution, messageParts };
       if (stopReason === 'completed') await deliver({ type: 'complete', ...terminalContent });
       else if (stopReason === 'cancelled') await deliver({ type: 'cancelled', ...terminalContent });
