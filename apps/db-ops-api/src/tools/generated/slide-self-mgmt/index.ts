@@ -5,7 +5,7 @@
  */
 
 export { checkStatusTool } from './check_status.js';
-export { addDatabaseTool, deleteDatabaseTool, probeDatabaseTool, databaseCrudTools } from './database_crud_tools.js';
+export { addDatabaseTool, batchAddDatabasesTool, deleteDatabaseTool, probeDatabaseTool, databaseCrudTools } from './database_crud_tools.js';
 export { addNetworkDeviceTool } from './add_network_device.js';
 export { updateNetworkDeviceTool, deleteNetworkDeviceTool, networkDeviceCrudTools } from './network_device_crud_tools.js';
 export { addServerTool, updateServerTool, deleteServerTool, serverCrudTools } from './server_crud_tools.js';
@@ -34,7 +34,7 @@ export { getServerMetricsTool } from './server_tools.js';
 export { getServerAlertsTool } from './server_tools.js';
 export { analyzeServerHealthTool } from './server_tools.js';
 export { getServerDiagnosticsTool } from './server_tools.js';
-export { collectServerDiagnosticsTool, executeSshReadonlyTool, sshReadonlyTools } from './ssh_readonly_tools.js';
+export { collectServerDiagnosticsTool, executeSshReadonlyTool, discoverHostDatabasesTool, sshReadonlyTools } from './ssh_readonly_tools.js';
 export { listResourcesTool, getResourceObservationsTool, getResourceRelationsTool, diagnoseResourceTool } from './resource_tools.js';
 
 // 导出工具数组，方便批量注册

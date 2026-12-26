@@ -24,11 +24,13 @@ describe('agent tool security catalog', () => {
     const allRes = ['instance', 'server', 'network_device'];
     const expected: Array<[string, Record<string, unknown>]> = [
       ['slide_add_database', def('write', 'database-target', ['instance:create'], 'always', 'none', 'use')],
+      ['slide_batch_add_databases', def('write', 'database-target', ['instance:create'], 'always', 'registered-database', 'use')],
       ['slide_delete_database', def('write', 'instance', ['instance:delete'], 'mandatory', 'internal', 'none', { requiredInstanceLevel: 'admin' })],
       ['slide_probe_database', def('execute', 'instance', ['instance:manage'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-write' })],
       ['slide_add_server', def('write', 'server', ['servers:manage'], 'always', 'none', 'use')],
       ['slide_update_server', def('write', 'server', ['servers:manage'], 'always', 'none', 'use')],
       ['slide_delete_server', def('write', 'server', ['servers:manage'], 'mandatory', 'internal', 'none')],
+      ['slide_discover_host_databases', def('execute', 'server', ['servers:manage'], 'never', 'registered-server', 'use')],
       ['slide_add_network_device', def('write', 'network_device', ['network_devices:manage'], 'always', 'none', 'none')],
       ['slide_update_network_device', def('write', 'network_device', ['network_devices:manage'], 'always', 'none', 'none')],
       ['slide_delete_network_device', def('write', 'network_device', ['network_devices:manage'], 'mandatory', 'internal', 'none')],

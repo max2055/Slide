@@ -3,6 +3,7 @@ import { authorizeDatabaseScanTarget, type DatabaseScanRequest } from './databas
 import { agentSandboxConfigService } from './agent-sandbox-config-service.js';
 import { agentExecutionConfigService } from './agent-execution-config-service.js';
 import { sandboxClient } from './sandbox-client.js';
+import { runDirectDatabaseScan, type DirectEndpointProber } from './direct-database-scanner.js';
 
 interface SandboxScanClient { configured(): boolean; status(signal?: AbortSignal): Promise<unknown>; scanDatabaseEndpoints(request: DatabaseScanRequest, signal?: AbortSignal): Promise<unknown>; }
 interface SandboxConfigReader { get(): Promise<{ enabled: boolean; reasonCode: string }>; }
@@ -35,20 +36,46 @@ export class DatabaseNetworkScanService {
     private readonly sandboxConfig: SandboxConfigReader,
     private readonly sandbox: SandboxScanClient,
     private readonly executionConfig: ExecutionConfigReader,
-    private readonly policyOptions: { allowedCidrs?: readonly string[]; production?: boolean } = {},
+    private readonly policyOptions: {
+      allowedCidrs?: readonly string[];
+      production?: boolean;
+      directAllowedCidrs?: readonly string[];
+      directProber?: DirectEndpointProber;
+      envProvider?: () => NodeJS.ProcessEnv;
+    } = {},
   ) {}
 
-  async scan(input: DatabaseScanRequest): Promise<ToolResult<Record<string, unknown>>> {
+  private resolveDirectAllowedCidrs(): readonly string[] | undefined {
+    if (this.policyOptions.directAllowedCidrs !== undefined) return this.policyOptions.directAllowedCidrs;
+    const raw = (this.policyOptions.envProvider ?? (() => process.env))().SLIDE_AGENT_DIRECT_SCAN_ALLOWED_CIDRS;
+    if (typeof raw !== 'string' || !raw.trim()) return undefined;
+    return raw.split(',').map((entry) => entry.trim()).filter(Boolean);
+  }
+
+  private async tryDirectScan(input: DatabaseScanRequest, signal?: AbortSignal): Promise<ToolResult<Record<string, unknown>> | null> {
+    const directAllowedCidrs = this.resolveDirectAllowedCidrs();
+    if (directAllowedCidrs === undefined) return null;
+    let directTarget;
+    try { directTarget = authorizeDatabaseScanTarget(input, { allowedCidrs: directAllowedCidrs, production: true }); }
+    catch (error) { return failure(error instanceof Error ? error.message : 'SCAN_CIDR_DENIED'); }
+    const directResult = await runDirectDatabaseScan(directTarget, { prober: this.policyOptions.directProber, signal });
+    return { success: true, data: directResult as unknown as Record<string, unknown> };
+  }
+
+  async scan(input: DatabaseScanRequest, options?: { signal?: AbortSignal }): Promise<ToolResult<Record<string, unknown>>> {
     let target;
     try { target = authorizeDatabaseScanTarget(input, this.policyOptions); }
     catch (error) { return failure(error instanceof Error ? error.message : 'SCAN_INPUT_INVALID'); }
     const sandboxState = await this.sandboxConfig.get();
-    if (!sandboxState.enabled) return failure(sandboxState.reasonCode);
+    if (!sandboxState.enabled) return (await this.tryDirectScan(input, options?.signal)) ?? failure(sandboxState.reasonCode);
+    // Sandbox mode is enabled: never downgrade past an explicit restricted-network kill-switch or sandbox security policy check.
     if (!(await this.executionConfig.get()).restrictedNetworkEnabled) return failure('SANDBOX_NETWORK_DISABLED');
-    if (!this.sandbox.configured()) return failure('SANDBOX_UNAVAILABLE');
+    if (!this.sandbox.configured()) return (await this.tryDirectScan(input, options?.signal)) ?? failure('SANDBOX_UNAVAILABLE');
     try {
       const status = await this.sandbox.status(AbortSignal.timeout(4000)) as Record<string, any>;
-      if (status?.status !== 'ok' || status.daemon?.reachable !== true || status.daemon?.rootless !== true || status.policy?.network !== 'restricted') return failure('SANDBOX_NETWORK_NOT_READY');
+      if (status?.status !== 'ok' || status.daemon?.reachable !== true || status.daemon?.rootless !== true || status.policy?.network !== 'restricted') {
+        return failure('SANDBOX_NETWORK_NOT_READY');
+      }
       const result = await this.sandbox.scanDatabaseEndpoints({ cidr: target.cidr, profile: target.profile }, AbortSignal.timeout(125_000));
       if (!validScanResult(result)) return failure('NETWORK_SCAN_FAILED');
       if (result.timedOut) return failure('NETWORK_SCAN_TIMEOUT');
@@ -57,7 +84,7 @@ export class DatabaseNetworkScanService {
       return {
         success: true,
         data: {
-          scanId: result.jobId, status: 'completed', cidr: target.cidr, profile: target.profile,
+          scanId: result.jobId, scanMode: 'sandbox', status: 'completed', cidr: target.cidr, profile: target.profile,
           hostsWithOpenPorts: new Set(endpoints.map((e) => e.host)).size, openPorts: endpoints.length,
           results: endpoints, outputTruncated: result.outputTruncated,
         },

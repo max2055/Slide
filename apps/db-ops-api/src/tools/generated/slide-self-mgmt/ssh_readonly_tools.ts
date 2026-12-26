@@ -2,7 +2,9 @@
 import type { Client } from 'ssh2';
 import type { ActorContext } from '../../../auth/actor-context.js';
 import { hasPermission } from '../../../auth/require-permission.js';
+import { instanceDatabaseService } from '../../../instance-database-service.js';
 import { isFatalSshCommandError } from '../../../linux-host-evidence-service.js';
+import { canReadResource } from '../../../resources/resource-service.js';
 import { redactSensitiveText } from '../../../security/log-redaction.js';
 import { serverDatabaseService } from '../../../server-database-service.js';
 import { serverDiagnosticService, type ServerDiagnostics } from '../../../server-diagnostic-service.js';
@@ -18,6 +20,52 @@ const DIAGNOSTIC_SECTIONS = ['services', 'listeningPorts', 'topProcesses', 'syst
 type DiagnosticSectionKey = typeof DIAGNOSTIC_SECTIONS[number];
 const ALLOWED_COLLECT_KEYS = new Set(['serverId', 'section', 'maxRows']);
 const ALLOWED_SSH_KEYS = new Set(['serverId', 'preset', 'sort', 'unit', 'priority', 'since_minutes', 'lines', 'timeoutMs']);
+const ALLOWED_DISCOVER_HOST_DB_KEYS = new Set(['serverId', 'timeoutMs']);
+const DB_PROCESS_PATTERNS: ReadonlyArray<{ pattern: RegExp; dbType: string; defaultPort: number }> = [
+  { pattern: /^(?:mysqld|mariadbd)$/i, dbType: 'mysql', defaultPort: 3306 },
+  { pattern: /^(?:postgres|postmaster)$/i, dbType: 'postgresql', defaultPort: 5432 },
+  { pattern: /^(?:ora_pmon_([a-zA-Z0-9_$#-]+)|tnslsnr)$/i, dbType: 'oracle', defaultPort: 1521 },
+  { pattern: /^dmserver$/i, dbType: 'dameng', defaultPort: 5236 },
+  { pattern: /^redis-server$/i, dbType: 'redis', defaultPort: 6379 },
+  { pattern: /^mongod$/i, dbType: 'mongodb', defaultPort: 27017 },
+];
+const DEFAULT_PORT_TO_DB_TYPE: Readonly<Record<number, string>> = Object.freeze({
+  3306: 'mysql', 5432: 'postgresql', 1521: 'oracle', 5236: 'dameng', 6379: 'redis', 27017: 'mongodb', 9200: 'elasticsearch', 1433: 'mssql',
+});
+
+export function parseHostDatabaseDiscoveryOutput(ssStdout: string, psStdout: string): {
+  activeProcesses: Array<{ pid: number; comm: string; dbType: string; oracleSid?: string }>;
+  listeningPorts: Array<{ address: string; port: number; inferredDbType: string | null }>;
+} {
+  const activeProcesses: Array<{ pid: number; comm: string; dbType: string; oracleSid?: string }> = [];
+  for (const line of psStdout.split(/\r?\n/)) {
+    const match = /^(\d+)\s+(\S+)$/.exec(line.trim());
+    if (!match) continue;
+    const pid = Number(match[1]), comm = match[2];
+    for (const rule of DB_PROCESS_PATTERNS) {
+      const procMatch = rule.pattern.exec(comm);
+      if (!procMatch) continue;
+      activeProcesses.push({ pid, comm, dbType: rule.dbType, ...(procMatch[1] ? { oracleSid: procMatch[1] } : {}) });
+      break;
+    }
+  }
+  const seenPorts = new Map<number, { address: string; port: number; inferredDbType: string | null }>();
+  for (const line of ssStdout.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 4) continue;
+    const portMatch = /:(\d+)$/.exec(cols[3]);
+    if (!portMatch) continue;
+    const port = Number(portMatch[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+    const address = cols[3].slice(0, cols[3].length - portMatch[0].length) || '*';
+    const isLoopback = (addr: string) => addr.startsWith('127.') || addr === '[::1]' || addr === '::1';
+    if (!seenPorts.has(port) || (isLoopback(seenPorts.get(port)!.address) && !isLoopback(address))) {
+      seenPorts.set(port, { address, port, inferredDbType: DEFAULT_PORT_TO_DB_TYPE[port] ?? null });
+    }
+  }
+  return { activeProcesses, listeningPorts: [...seenPorts.values()].sort((a, b) => a.port - b.port) };
+}
+
 export const READONLY_SSH_PRESETS = ['uptime', 'uname', 'free', 'df', 'vmstat', 'ss_listen', 'ps_top', 'systemctl_status', 'journalctl_tail'] as const;
 export type ReadonlySshPreset = typeof READONLY_SSH_PRESETS[number];
 
@@ -259,5 +307,122 @@ export const executeSshReadonlyTool: AnyAgentTool = {
   },
 };
 
-export const sshReadonlyTools = [collectServerDiagnosticsTool, executeSshReadonlyTool];
+export const discoverHostDatabasesTool: AnyAgentTool = {
+  name: 'slide_discover_host_databases',
+  description: '在指定已纳管 Linux 服务器上执行只读白名单命令（ss -lntH 与 ps -eo pid=,comm=，零配置文件读取与 argv 暴露），识别本机运行的数据库进程（MySQL/PostgreSQL/Oracle/达梦/Redis/MongoDB）、Oracle SID 与监听端口，并标注是否已被 Slide 纳管',
+  parameters: {
+    type: 'object',
+    properties: {
+      serverId: { type: 'number', description: '目标已纳管服务器 ID（正整数）' },
+      timeoutMs: { type: 'number', description: '命令超时毫秒数（1000-10000，默认 5000）', default: DEFAULT_SSH_TIMEOUT_MS },
+    },
+    required: ['serverId'],
+  },
+  group: GROUP, requiresApproval: false, dangerLevel: 2, requiredPermissions: ['servers:manage'],
+  handler: async (args, context): Promise<ToolResult> => {
+    const guarded = guardServerExecuteActor(args, context, ALLOWED_DISCOVER_HOST_DB_KEYS);
+    if ('error' in guarded) return guarded.error;
+    const timeoutMs = args.timeoutMs === undefined ? DEFAULT_SSH_TIMEOUT_MS : args.timeoutMs;
+    if (!isPositiveInt(timeoutMs) || timeoutMs < MIN_SSH_TIMEOUT_MS || timeoutMs > MAX_SSH_TIMEOUT_MS) {
+      return invalidArg(`timeoutMs 必须为 ${MIN_SSH_TIMEOUT_MS}-${MAX_SSH_TIMEOUT_MS} 之间的整数`);
+    }
+    let server: Awaited<ReturnType<typeof serverDatabaseService.getServerById>>;
+    try { server = await serverDatabaseService.getServerById(guarded.serverId); }
+    catch { return toolError('无法读取服务器配置', 'SERVER_LOOKUP_UNAVAILABLE'); }
+    if (!server) return toolError('目标服务器不存在', 'SERVER_NOT_FOUND');
+    if (!isSupportedServerOs(server.os_type)) return toolError('目标服务器操作系统不支持 Linux 只读数据库盘点', 'HOST_OS_UNSUPPORTED');
+    let credentials: Awaited<ReturnType<typeof serverDatabaseService.getDecryptedCredentials>>;
+    try { credentials = await serverDatabaseService.getDecryptedCredentials(guarded.serverId); }
+    catch { return toolError('无法读取服务器 SSH 凭据', 'SERVER_CREDENTIALS_UNAVAILABLE'); }
+    const secretValue = credentials ? (server.credential_type === 'password' ? credentials.password : credentials.privateKey) : undefined;
+    if (!credentials || !secretValue) {
+      return toolError('目标服务器缺少可用的 SSH 凭据', 'SERVER_CREDENTIALS_UNAVAILABLE', { next_actions: ['请先在服务器配置中补全有效 SSH 凭据'] });
+    }
+    let client: Client | null = null, fatal = false;
+    try {
+      client = await sshSessionPool.getConnection(server.host, server.port, credentials.username, server.credential_type, secretValue, server.host_key_fingerprint, server.ssh_trust_mode);
+      const [ssRes, psRes] = await sshSessionPool.execCommands(client, ['LC_ALL=C LANG=C ss -lntH', 'LC_ALL=C LANG=C ps -eo pid=,comm='], { timeoutMs, maxOutputBytes: SSH_UPSTREAM_MAX_BYTES });
+      if (!ssRes || !psRes || (ssRes.exitCode === null && ssRes.signal === null) || (psRes.exitCode === null && psRes.signal === null)) {
+        fatal = true;
+        return toolError('SSH 命令协议响应异常', 'SSH_COMMAND_PROTOCOL_ERROR', { details: { serverId: guarded.serverId } });
+      }
+      if (ssRes.exitCode !== 0 || psRes.exitCode !== 0) {
+        return toolError(
+          `主机数据库盘点命令执行失败（ss exit=${ssRes.exitCode ?? 'null'}, ps exit=${psRes.exitCode ?? 'null'}）`,
+          'HOST_DB_DISCOVERY_COMMAND_FAILED',
+          {
+            details: { serverId: guarded.serverId, ssExitCode: ssRes.exitCode, psExitCode: psRes.exitCode },
+            next_actions: ['确认目标 Linux 主机已安装 iproute2（ss）与 procps（ps）且当前只读账号具备执行权限'],
+          },
+        );
+      }
+      const parsed = parseHostDatabaseDiscoveryOutput(scrubSshOutput(ssRes.stdout), scrubSshOutput(psRes.stdout));
+      const activeDbTypes = new Set(parsed.activeProcesses.map((p) => p.dbType));
+      const oracleSids = [...new Set(parsed.activeProcesses.map((p) => p.oracleSid).filter((s): s is string => Boolean(s)))];
+      let existingInstances: Awaited<ReturnType<typeof instanceDatabaseService.getManagedInstances>> = [];
+      let inventoryCorrelationUnavailable = false;
+      try { existingInstances = await instanceDatabaseService.getManagedInstances(); }
+      catch { inventoryCorrelationUnavailable = true; }
+      const visibleByPort = new Map<number, { id: number; name: string; dbType: string }>();
+      const serverHostLower = server.host.trim().toLowerCase();
+      for (const inst of existingInstances) {
+        if (!canReadResource(guarded.actor, { type: 'instance', id: inst.id })) continue;
+        if (inst.host.trim().toLowerCase() === serverHostLower) visibleByPort.set(inst.port, { id: inst.id, name: inst.name, dbType: inst.db_type });
+      }
+      const candidates = parsed.listeningPorts
+        .filter((entry) => entry.inferredDbType !== null || (activeDbTypes.size > 0 && entry.port >= 1024 && entry.port !== server.port))
+        .slice(0, 64)
+        .map((entry) => {
+          const managed = visibleByPort.get(entry.port);
+          const dbType = entry.inferredDbType ?? (activeDbTypes.size === 1 ? [...activeDbTypes][0]! : 'unknown');
+          return {
+            host: server.host, port: entry.port, listenAddress: entry.address, databaseType: dbType,
+            confirmedByProcess: dbType !== 'unknown' && activeDbTypes.has(dbType),
+            ...(dbType === 'oracle' && oracleSids.length === 1 ? { databaseName: oracleSids[0] } : {}),
+            alreadyManaged: Boolean(managed),
+            ...(managed ? { managedInstanceId: managed.id, managedInstanceName: managed.name } : {}),
+          };
+        });
+      const knownCandidates = candidates.filter((c) => c.databaseType !== 'unknown' || c.alreadyManaged);
+      const unmanaged = knownCandidates.filter((c) => !c.alreadyManaged);
+      const otherListening = candidates.filter((c) => c.databaseType === 'unknown' && !c.alreadyManaged).slice(0, 20);
+      const buildDiscoveryResult = (procCap: number, candCap: number, otherCap: number): ToolResult => {
+        const processesTruncated = parsed.activeProcesses.length > procCap;
+        const candidatesTruncated = knownCandidates.length > candCap;
+        return {
+          success: true,
+          status: inventoryCorrelationUnavailable || processesTruncated || candidatesTruncated ? 'warning' : 'success',
+          data: {
+            serverId: guarded.serverId, host: server.host,
+            activeDatabaseProcesses: parsed.activeProcesses.slice(0, procCap),
+            ...(processesTruncated ? { totalActiveDatabaseProcesses: parsed.activeProcesses.length, processesTruncated: true } : {}),
+            oracleSids,
+            discoveredDatabases: knownCandidates.slice(0, candCap),
+            otherListeningPorts: otherListening.slice(0, otherCap),
+            ...(inventoryCorrelationUnavailable ? { inventoryCorrelation: 'unavailable' } : {}),
+          },
+          summary: `服务器 ${server.host} (#${guarded.serverId}) 盘点完成：检测到 ${parsed.activeProcesses.length} 个数据库进程、${knownCandidates.length} 个数据库候选端口（${inventoryCorrelationUnavailable ? '资产库核对不可用' : `其中 ${unmanaged.length} 个未纳管`}）`,
+          details: { serverId: guarded.serverId, processCount: parsed.activeProcesses.length, candidateCount: knownCandidates.length, unmanagedCount: unmanaged.length, ...(inventoryCorrelationUnavailable ? { inventoryCorrelationUnavailable: true } : {}) },
+          next_actions: unmanaged.length > 0 ? ['可使用 slide_batch_add_databases 批量纳管未纳管的数据库实例（通过 Chat 锁形按钮安全签发一次性 credential_ref）'] : [],
+        };
+      };
+      for (const [procCap, candCap, otherCap] of [[64, 64, 20], [32, 32, 10], [16, 16, 0], [8, 8, 0]] as const) {
+        const candidate = buildDiscoveryResult(procCap, candCap, otherCap);
+        if (fitsChatToolResultBudget('slide_discover_host_databases', candidate, context?.policyDecision)) return candidate;
+      }
+      return buildOversizedChatToolResult('slide_discover_host_databases', 'HOST_DB_DISCOVERY_RESULT_TOO_LARGE', '主机数据库盘点结果超出 16 KiB 工具返回上限', ['请通过 execute_ssh_readonly 的 ss_listen 预设分段核对端口'], context?.policyDecision);
+    } catch (error) {
+      if (isFatalSshCommandError(error)) fatal = true;
+      const code = stableErrorCode(error, 'HOST_DB_DISCOVERY_FAILED');
+      return toolError(`主机数据库盘点失败：${code}`, code, {
+        details: { serverId: guarded.serverId },
+        next_actions: ['核对服务器 SSH 连通性、超时配置及主机密钥信任状态后重试'],
+      });
+    } finally {
+      if (client) (fatal ? sshSessionPool.closeConnection(client) : sshSessionPool.releaseConnection(client));
+    }
+  },
+};
+
+export const sshReadonlyTools = [collectServerDiagnosticsTool, executeSshReadonlyTool, discoverHostDatabasesTool];
 toolCatalog.registerAll(sshReadonlyTools);

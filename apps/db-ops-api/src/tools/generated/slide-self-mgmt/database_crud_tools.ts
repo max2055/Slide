@@ -1,11 +1,13 @@
 /** Tier 1 Database CRUD & On-Demand Probe Agent Tools */
 import { hasInstanceAccess, hasUnrestrictedInstanceAccess } from '../../../auth/require-instance-access.js';
+import { hasPermission } from '../../../auth/require-permission.js';
 import { CredentialRotationRequiredError } from '../../../credential-rotation.js';
 import { instanceDatabaseService } from '../../../instance-database-service.js';
-import { DATABASE_PASSWORD_TOO_LONG } from '../../../monitoring/hertzbeat/app-profiles.js';
+import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from '../../../monitoring/hertzbeat/app-profiles.js';
 import { inventoryMutations } from '../../../monitoring/hertzbeat/inventory-mutations.js';
 import { managedInventoryService } from '../../../monitoring/hertzbeat/inventory-service.js';
 import { probeInstanceOnDemand } from '../../../on-demand-db.js';
+import { credentialReferenceService } from '../../../security/credential-reference-service.js';
 import { toolCatalog } from '../../catalog.js';
 import type { AnyAgentTool, ToolResult } from '../../types.js';
 import {
@@ -33,7 +35,7 @@ export const addDatabaseTool: AnyAgentTool = {
       port: { type: 'number', description: '数据库端口（1-65535）' },
       environment: { type: 'string', description: '所属环境，默认 development', enum: ['development', 'testing', 'staging', 'production'], default: 'development' },
       username: { type: 'string', description: '数据库用户名（使用 credential_ref 时必填）' },
-      credential_ref: { type: 'string', description: '可选：通过 POST /api/agent/credentials 签发的一次性密码引用' },
+      credential_ref: { type: 'string', description: '可选：通过 Chat 输入框锁形按钮安全弹窗（POST /api/agent/credentials）签发的一次性密码引用；严禁让用户手调接口或传明文' },
       database_name: { type: 'string', description: '可选：默认数据库名 / Oracle 服务名' },
       description: { type: 'string', description: '可选：实例描述' },
       max_connections: { type: 'number', description: '可选：最大连接数（1-10000）' },
@@ -174,5 +176,310 @@ export const probeDatabaseTool: AnyAgentTool = {
   },
 };
 
-export const databaseCrudTools = [addDatabaseTool, deleteDatabaseTool, probeDatabaseTool];
+const MAX_BATCH_DATABASE_TARGETS = 20;
+
+interface ValidatedBatchTarget {
+  name: string;
+  db_type: string;
+  host: string;
+  port: number;
+  environment: string;
+  username: string;
+  database_name?: string;
+  description?: string;
+  hertzbeat_collection_interval?: number;
+  hertzbeat_monitor_host?: string;
+  hertzbeat_monitor_port?: number;
+}
+
+export const batchAddDatabasesTool: AnyAgentTool = {
+  name: 'slide_batch_add_databases',
+  description: '批量新增纳管数据库实例（支持 mysql、postgresql、oracle、dameng，单批最多 20 个）。支持一次审批与单个共享 credential_ref 在本次批量调用内一次性消费并分别加密写库，自动跳过已存在实例，可选创建后探活；严禁传递明文密码',
+  parameters: {
+    type: 'object',
+    properties: {
+      targets: {
+        type: 'array',
+        description: '待纳管的数据库目标列表（1-20 项，可直接承接 discover_database_endpoints 扫描结果）',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: '数据库实例名称（同环境唯一）' },
+            db_type: { type: 'string', description: '数据库类型', enum: ['mysql', 'postgresql', 'oracle', 'dameng'] },
+            host: { type: 'string', description: '数据库主机地址或 IP' },
+            port: { type: 'number', description: '数据库端口（1-65535）' },
+            environment: { type: 'string', description: '所属环境，默认 development', enum: ['development', 'testing', 'staging', 'production'] },
+            username: { type: 'string', description: '可选：覆盖顶层共享用户名' },
+            database_name: { type: 'string', description: '可选：默认数据库名 / Oracle 服务名' },
+            description: { type: 'string', description: '可选：实例描述' },
+            hertzbeat_collection_interval: { type: 'number', description: '可选：HertzBeat 采集周期（30-3600 秒）' },
+            hertzbeat_monitor_host: { type: 'string', description: '可选：HertzBeat 监控探测覆盖主机' },
+            hertzbeat_monitor_port: { type: 'number', description: '可选：HertzBeat 监控探测覆盖端口（1-65535）' },
+          },
+          required: ['name', 'db_type', 'host', 'port'],
+        },
+      },
+      username: { type: 'string', description: '共享数据库用户名（使用 credential_ref 时若目标项未单独指定则必填）' },
+      credential_ref: { type: 'string', description: '可选：通过 Chat 输入框锁形按钮安全弹窗（POST /api/agent/credentials）为 slide_batch_add_databases 签发的一次性共享密码引用；本次调用内部消费一次并加密写入本批所有新实例' },
+      skip_existing: { type: 'boolean', description: '遇到同名或同物理地址已纳管实例时自动跳过并记录，默认 true', default: true },
+      probe_after_create: { type: 'boolean', description: '创建后对新建实例按需发起连通性探活（需具备 instance:manage 权限且已配置密码），默认 false', default: false },
+      approvalId: { type: 'string', description: '可选：经审批通过后服务端签发的审批 ID' },
+    },
+    required: ['targets'],
+  },
+  group: 'db_ops',
+  requiresApproval: true,
+  dangerLevel: 3,
+  requiredPermissions: ['instance:create'],
+  handler: async (args, context): Promise<ToolResult> => {
+    const guarded = guardCrudActor(args, context, {
+      allowCredentialRef: true,
+      serviceDeniedMessage: '服务主体禁止直接批量纳管数据库实例',
+      boundaryDeniedMessage: '受限委派会话禁止批量新建数据库实例',
+    });
+    if ('error' in guarded) return guarded.error;
+    const { actor } = guarded;
+
+    if (!Array.isArray(args.targets) || args.targets.length === 0 || args.targets.length > MAX_BATCH_DATABASE_TARGETS) {
+      return invalidArg(`targets 必须为 1-${MAX_BATCH_DATABASE_TARGETS} 项的数组`);
+    }
+    if (args.username !== undefined && typeof args.username !== 'string') return invalidArg('username 必须为字符串');
+    if (args.credential_ref !== undefined && (typeof args.credential_ref !== 'string' || !args.credential_ref.trim())) {
+      return invalidArg('credential_ref 不能为空');
+    }
+    if (args.skip_existing !== undefined && typeof args.skip_existing !== 'boolean') return invalidArg('skip_existing 必须为布尔值');
+    if (args.probe_after_create !== undefined && typeof args.probe_after_create !== 'boolean') return invalidArg('probe_after_create 必须为布尔值');
+
+    const sharedUsername = typeof args.username === 'string' ? args.username.trim() : '';
+    const credentialRefValue = optionalNonEmptyString(args.credential_ref);
+    const skipExisting = args.skip_existing !== false;
+    const probeAfterCreate = args.probe_after_create === true;
+
+    const validatedTargets: ValidatedBatchTarget[] = [];
+    const seenNames = new Set<string>();
+    const seenEndpoints = new Set<string>();
+
+    for (let index = 0; index < args.targets.length; index++) {
+      const raw = args.targets[index];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return invalidArg(`targets[${index}] 必须为对象`);
+      }
+      const item = raw as Record<string, unknown>;
+      const name = typeof item.name === 'string' ? item.name.trim() : '';
+      const dbType = typeof item.db_type === 'string' ? item.db_type.trim() : '';
+      const host = typeof item.host === 'string' ? item.host.trim() : '';
+      const port = item.port;
+      const environment = item.environment === undefined ? 'development' : item.environment;
+      if (!name) return invalidArg(`targets[${index}].name 不能为空`);
+      if (!CREATABLE_DB_TYPES.has(dbType)) return invalidArg(`targets[${index}].db_type 必须为 mysql、postgresql、oracle 或 dameng`);
+      if (!host) return invalidArg(`targets[${index}].host 不能为空`);
+      if (!isIntInRange(port, 1, 65535)) return invalidArg(`targets[${index}].port 必须为 1-65535 的整数`);
+      if (typeof environment !== 'string' || !STANDARD_ENVIRONMENTS.has(environment)) {
+        return invalidArg(`targets[${index}].environment 必须为 development、testing、staging 或 production`);
+      }
+      for (const k of ['username', 'database_name', 'description'] as const) {
+        if (item[k] !== undefined && typeof item[k] !== 'string') return invalidArg(`targets[${index}].${k} 必须为字符串`);
+      }
+      const overrideErr = validateMonitorOverrideArgs(item);
+      if (overrideErr) return invalidArg(`targets[${index}]: ${overrideErr}`);
+
+      const resolvedUsername = (typeof item.username === 'string' && item.username.trim()) || sharedUsername;
+      if (credentialRefValue && !resolvedUsername) {
+        return invalidArg(`targets[${index}] 通过 credential_ref 写入密码时必须提供非空 username`);
+      }
+
+      const nameKey = `${environment}:${name.toLowerCase()}`;
+      if (seenNames.has(nameKey)) return invalidArg(`批次内存在重复实例名：${name} (${environment})`);
+      seenNames.add(nameKey);
+
+      const dbNameKey = typeof item.database_name === 'string' ? item.database_name.trim().toLowerCase() : '';
+      const endpointKey = `${host.toLowerCase()}:${port}:${dbNameKey}`;
+      if (seenEndpoints.has(endpointKey)) return invalidArg(`批次内存在重复数据库地址：${host}:${port}${dbNameKey ? `/${dbNameKey}` : ''}`);
+      seenEndpoints.add(endpointKey);
+
+      validatedTargets.push({
+        name,
+        db_type: dbType,
+        host,
+        port,
+        environment,
+        username: resolvedUsername,
+        ...(typeof item.database_name === 'string' && item.database_name.trim() ? { database_name: item.database_name.trim() } : {}),
+        ...(typeof item.description === 'string' ? { description: item.description } : {}),
+        ...(item.hertzbeat_collection_interval !== undefined ? { hertzbeat_collection_interval: item.hertzbeat_collection_interval as number } : {}),
+        ...(item.hertzbeat_monitor_host !== undefined ? { hertzbeat_monitor_host: item.hertzbeat_monitor_host as string } : {}),
+        ...(item.hertzbeat_monitor_port !== undefined ? { hertzbeat_monitor_port: item.hertzbeat_monitor_port as number } : {}),
+      });
+    }
+
+    let consumedPassword: string | undefined;
+    if (credentialRefValue) {
+      let secret: string | null;
+      try {
+        secret = await credentialReferenceService.consume(credentialRefValue, actor.userId, batchAddDatabasesTool.name);
+      } catch {
+        return toolError('凭据引用存储暂不可用，请稍后重试', 'CREDENTIAL_REFERENCE_UNAVAILABLE');
+      }
+      if (secret === null) {
+        return toolError('凭据引用无效、已过期或已消费', 'INVALID_CREDENTIAL_REF', {
+          details: { retryable: false, credentialConsumed: 'unknown' },
+          next_actions: ['不要复用该引用；请在 Chat 安全弹窗重新为 slide_batch_add_databases 签发 credential_ref'],
+        });
+      }
+      if (!secret.trim()) {
+        return toolError('批量纳管失败：EMPTY_PASSWORD', 'EMPTY_PASSWORD', {
+          details: { retryable: false, credentialConsumed: true },
+          next_actions: ['使用非空密码重新签发 credential_ref 后重试'],
+        });
+      }
+      if (!isDatabasePasswordWithinLimit(secret)) {
+        return toolError(`批量纳管失败：${DATABASE_PASSWORD_TOO_LONG}`, DATABASE_PASSWORD_TOO_LONG, {
+          details: { retryable: false, credentialConsumed: true },
+          next_actions: ['使用不超过 90 字节的密码重新签发 credential_ref 后重试'],
+        });
+      }
+      consumedPassword = secret;
+    }
+
+    const isAdmin = actor.username.toLowerCase() === 'admin' || actor.roles.includes('admin');
+    const canProbe = isAdmin || hasPermission(new Set(actor.permissions), 'instance:manage');
+    const autoGrantUserId = hasUnrestrictedInstanceAccess(actor) ? undefined : actor.userId;
+
+    const created: Array<Record<string, unknown>> = [];
+    const skippedExisting: Array<Record<string, unknown>> = [];
+    const failed: Array<Record<string, unknown>> = [];
+
+    try {
+      for (const target of validatedTargets) {
+        const body: Record<string, unknown> = {
+          name: target.name,
+          db_type: target.db_type,
+          host: target.host,
+          port: target.port,
+          environment: target.environment,
+          username: target.username,
+          ...(consumedPassword !== undefined ? { password: consumedPassword } : {}),
+          ...(target.database_name !== undefined ? { database_name: target.database_name } : {}),
+          ...(target.description !== undefined ? { description: target.description } : {}),
+          ...(target.hertzbeat_collection_interval !== undefined ? { hertzbeat_collection_interval: target.hertzbeat_collection_interval } : {}),
+          ...(target.hertzbeat_monitor_host !== undefined ? { hertzbeat_monitor_host: target.hertzbeat_monitor_host } : {}),
+          ...(target.hertzbeat_monitor_port !== undefined ? { hertzbeat_monitor_port: target.hertzbeat_monitor_port } : {}),
+        };
+
+        try {
+          const mutation = await inventoryMutations.createDatabaseInstance({
+            body,
+            autoGrantAdminUserId: autoGrantUserId,
+            createdBy: actor.userId,
+          });
+          if (!mutation.success || !mutation.instanceId) {
+            const isDeleting = Boolean(mutation.error?.includes('正在删除'));
+            const existing = !isDeleting && (
+              mutation.existingInstanceId !== undefined
+              || Boolean(mutation.error && (mutation.error.includes('已存在') || mutation.error.includes('已被') || mutation.error.includes('已纳管')))
+            );
+            if (existing && skipExisting) {
+              const visibleId = mutation.existingInstanceId !== undefined && hasInstanceAccess(actor, mutation.existingInstanceId, 'read-only')
+                ? mutation.existingInstanceId
+                : undefined;
+              skippedExisting.push({
+                name: target.name,
+                db_type: target.db_type,
+                host: target.host,
+                port: target.port,
+                ...(visibleId !== undefined ? { existingInstanceId: visibleId } : {}),
+                reason: 'DATABASE_EXISTS',
+              });
+              continue;
+            }
+            const safeCode = isSafeErrorCode(mutation.error) ? mutation.error : (existing ? 'DATABASE_EXISTS' : 'CREATE_DATABASE_FAILED');
+            failed.push({
+              name: target.name,
+              db_type: target.db_type,
+              host: target.host,
+              port: target.port,
+              errorCode: safeCode,
+            });
+            continue;
+          }
+
+          let probe: Record<string, unknown> | undefined;
+          if (probeAfterCreate) {
+            if (!consumedPassword) {
+              probe = { skipped: true, reason: 'PENDING_CREDENTIALS' };
+            } else if (!canProbe) {
+              probe = { skipped: true, reason: 'MISSING_PERMISSION' };
+            } else {
+              try {
+                const probeRes = await probeInstanceOnDemand(mutation.instanceId);
+                probe = { connected: probeRes.connected, version: probeRes.version ?? null };
+              } catch {
+                probe = { connected: false, version: null, errorCode: 'DATABASE_PROBE_FAILED' };
+              }
+            }
+          }
+
+          created.push({
+            instanceId: mutation.instanceId,
+            name: target.name,
+            db_type: target.db_type,
+            host: target.host,
+            port: target.port,
+            environment: target.environment,
+            credentialStatus: consumedPassword ? 'configured' : 'pending_credentials',
+            hertzbeat: mutation.hertzbeat ?? { synced: false, syncStatus: 'none' },
+            ...(probe ? { probe } : {}),
+          });
+        } catch {
+          failed.push({
+            name: target.name,
+            db_type: target.db_type,
+            host: target.host,
+            port: target.port,
+            errorCode: 'CREATE_DATABASE_FAILED',
+          });
+        }
+      }
+    } finally {
+      consumedPassword = undefined;
+    }
+
+    const total = validatedTargets.length;
+    const allFailed = created.length === 0 && skippedExisting.length === 0 && failed.length > 0;
+    const partial = failed.length > 0 && !allFailed;
+    const nextActions: string[] = [];
+    if (failed.length > 0) {
+      nextActions.push(`有 ${failed.length} 个数据库创建失败，请核对失败错误码后单独重试（原 credential_ref 已消费，如含密码需重新签发）`);
+    }
+    if (created.some((entry) => entry.credentialStatus === 'pending_credentials')) {
+      nextActions.push('无凭据登记的实例可通过 slide_update_db_config 补充凭据后启用监控与探活');
+    }
+
+    return {
+      success: !allFailed,
+      status: allFailed ? 'error' : partial ? 'warning' : 'success',
+      ...(allFailed ? { error: `批量纳管全部失败（${failed.length}/${total}）`, errorCode: 'BATCH_CREATE_DATABASE_FAILED' } : {}),
+      data: {
+        total,
+        createdCount: created.length,
+        skippedCount: skippedExisting.length,
+        failedCount: failed.length,
+        created,
+        skippedExisting,
+        failed,
+      },
+      summary: `批量纳管完成：新建 ${created.length} 个，跳过已存在 ${skippedExisting.length} 个，失败 ${failed.length} 个（共 ${total} 个目标）`,
+      details: {
+        total,
+        createdCount: created.length,
+        skippedCount: skippedExisting.length,
+        failedCount: failed.length,
+        ...(credentialRefValue ? { credentialConsumed: true } : {}),
+      },
+      next_actions: nextActions,
+    };
+  },
+};
+
+export const databaseCrudTools = [addDatabaseTool, batchAddDatabasesTool, deleteDatabaseTool, probeDatabaseTool];
 toolCatalog.registerAll(databaseCrudTools);

@@ -33,7 +33,7 @@ describe('Credential creation input and failure boundary', () => {
       'slide_get_hertzbeat_config', 'slide_check_hertzbeat_health', 'slide_reconcile_hertzbeat_inventory',
       'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings',
       'execute_sql_readonly', 'slide_explain_sql', 'slide_get_schema_objects', 'slide_get_db_snapshots',
-      'collect_server_diagnostics', 'execute_ssh_readonly',
+      'collect_server_diagnostics', 'execute_ssh_readonly', 'slide_discover_host_databases',
     ]) {
       const res = await request(synthSec, tool);
       expect([res.statusCode, res.json()], tool).toEqual([403, { reasonCode: 'TOOL_NOT_AVAILABLE' }]);
@@ -47,7 +47,7 @@ describe('Credential creation input and failure boundary', () => {
     expect([okMax.statusCode, okMax.json(), execute.mock.calls.length, execute.mock.calls[0][1][3] !== maxVal, okMax.body.includes(maxVal)])
       .toEqual([201, expect.objectContaining({ credentialRef: expect.any(String), toolName: 'slide_update_db_config', expiresAt: expect.any(String) }), 1, true, false]);
 
-    for (const writeTool of ['slide_add_database', 'slide_add_server', 'slide_update_server']) {
+    for (const writeTool of ['slide_add_database', 'slide_batch_add_databases', 'slide_add_server', 'slide_update_server']) {
       const res = await request(synthSec, writeTool);
       expect([res.statusCode, res.json(), res.body.includes(synthSec)], writeTool).toEqual([201, expect.objectContaining({ credentialRef: expect.any(String), toolName: writeTool }), false]);
     }

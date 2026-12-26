@@ -29,6 +29,7 @@ const def = (
 const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = Object.freeze({
   slide_check_status: def('actor', 'execute', 'none', ['config:view'], 'on-risk', 'configured-provider', 'use'),
   slide_add_database: def('actor', 'write', 'database-target', ['instance:create'], 'always', 'none', 'use'),
+  slide_batch_add_databases: def('actor', 'write', 'database-target', ['instance:create'], 'always', 'registered-database', 'use'),
   slide_update_db_config: def('actor', 'write', 'instance', ['instance:update'], 'always', 'registered-database', 'use'),
   slide_delete_database: def('actor', 'write', 'instance', ['instance:delete'], 'mandatory', 'internal', 'none', { requiredInstanceLevel: 'admin' }),
   slide_probe_database: def('actor', 'execute', 'instance', ['instance:manage'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-write' }),
@@ -54,6 +55,7 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   slide_get_db_snapshots: def('actor', 'read', 'instance', ['instance:view'], 'never', 'internal', 'none', { requiredInstanceLevel: 'read-only' }),
   collect_server_diagnostics: def('actor', 'execute', 'server', ['servers:manage'], 'never', 'registered-server', 'use'),
   execute_ssh_readonly: def('actor', 'execute', 'server', ['servers:manage'], 'never', 'registered-server', 'use'),
+  slide_discover_host_databases: def('actor', 'execute', 'server', ['servers:manage'], 'never', 'registered-server', 'use'),
   slide_record_feedback: def('actor', 'write', 'none', [], 'never', 'none', 'none'),
   list_database_instances: def('actor', 'read', 'instance', ['instance:view'], 'never', 'none', 'none'),
   get_instance_connection: def('actor', 'secret', 'instance', ['instance:view'], 'always', 'none', 'use'),
