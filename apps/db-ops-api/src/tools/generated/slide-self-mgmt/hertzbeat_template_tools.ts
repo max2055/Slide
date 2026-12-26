@@ -6,7 +6,7 @@
 
 import { isSafeHertzBeatAppName } from '../../../monitoring/hertzbeat/client.js';
 import { InventoryActionError } from '../../../monitoring/hertzbeat/inventory-service.js';
-import { hertzBeatTemplateService } from '../../../monitoring/hertzbeat/template-service.js';
+import { hertzBeatTemplateService, type TemplateYamlEdit } from '../../../monitoring/hertzbeat/template-service.js';
 import { redactSensitiveData } from '../../../security/sensitive-data.js';
 import { toolCatalog } from '../../catalog.js';
 import type { AnyAgentTool, ToolExecutionContext, ToolResult } from '../../types.js';
@@ -15,6 +15,34 @@ import { guardCrudActor, invalidArg, isIntInRange, toolError } from './crud-tool
 const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{1,64}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const SNAPSHOT_ID_RE = /^[a-z0-9][a-z0-9_.-]{4,96}$/i;
+const MAX_TOOL_TEMPLATE_EDITS = 20;
+const MAX_TOOL_EDIT_CHARS = 32_768;
+
+function parseTemplateEdits(raw: unknown): { edits: TemplateYamlEdit[] } | { error: ToolResult } {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_TOOL_TEMPLATE_EDITS) {
+    return { error: invalidArg(`edits 必须为 1-${MAX_TOOL_TEMPLATE_EDITS} 项的数组`) };
+  }
+  const edits: TemplateYamlEdit[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { error: invalidArg(`edits[${i}] 必须为包含 target 和 replacement 的对象`) };
+    }
+    const obj = item as Record<string, unknown>;
+    const extraKeys = Object.keys(obj).filter((k) => k !== 'target' && k !== 'replacement');
+    if (extraKeys.length > 0) {
+      return { error: invalidArg(`edits[${i}] 包含未知字段：${extraKeys.slice(0, 5).join(', ')}`) };
+    }
+    if (!Object.prototype.hasOwnProperty.call(obj, 'target') || typeof obj.target !== 'string' || obj.target.length === 0 || obj.target.length > MAX_TOOL_EDIT_CHARS) {
+      return { error: invalidArg(`edits[${i}].target 必须为非空字符串（<= ${MAX_TOOL_EDIT_CHARS} 字符）`) };
+    }
+    if (!Object.prototype.hasOwnProperty.call(obj, 'replacement') || typeof obj.replacement !== 'string' || obj.replacement.length > MAX_TOOL_EDIT_CHARS) {
+      return { error: invalidArg(`edits[${i}].replacement 必须为字符串（<= ${MAX_TOOL_EDIT_CHARS} 字符）`) };
+    }
+    edits.push({ target: obj.target, replacement: obj.replacement });
+  }
+  return { edits };
+}
 
 const guardTemplateActor = (args: Record<string, unknown>, context: ToolExecutionContext | undefined) =>
   guardCrudActor(args, context, {
@@ -37,9 +65,13 @@ function mapTemplateError(error: unknown, operationLabel: string): ToolResult {
     if (code === 'TEMPLATE_CONTRACT_VIOLATION') {
       nextActions.push('请先修复违反 Slide 核心指标/凭据占位符契约的错误，再调用 slide_preview_hertzbeat_template_change 验证');
     } else if (code === 'TEMPLATE_HASH_MISMATCH') {
-      nextActions.push('传入的 yaml 与 expected_yaml_hash 不一致，请先重新调用 slide_preview_hertzbeat_template_change 获取最新 proposedHash');
+      nextActions.push('传入的 yaml/edits 生成结果与 expected_yaml_hash 不一致（可能存在远端模板漂移），请先重新调用 slide_preview_hertzbeat_template_change 获取最新 proposedHash');
     } else if (code === 'TEMPLATE_CONCURRENT_MODIFICATION') {
       nextActions.push('远端模板已被其他操作更新，请先重新读取最新模板并预览 Diff');
+    } else if (code === 'TEMPLATE_EDIT_NOT_FOUND') {
+      nextActions.push('edits 中的 target 未在当前远端模板中精确匹配，请先用 slide_get_hertzbeat_template 读取对应片段后重试');
+    } else if (code === 'TEMPLATE_EDIT_AMBIGUOUS') {
+      nextActions.push('edits 中的 target 在模板中命中多处，请补充更多上下文行使其唯一匹配');
     } else if (code === 'HERTZBEAT_NOT_ENABLED') {
       nextActions.push('请先在监控集成页面启用并配置 HertzBeat');
     }
@@ -102,14 +134,27 @@ export const getHertzBeatTemplateTool: AnyAgentTool = {
 
 export const previewHertzBeatTemplateChangeTool: AnyAgentTool = {
   name: 'slide_preview_hertzbeat_template_change',
-  description: '只读预览并校验拟修改的 HertzBeat 监控模板 YAML：执行 YAML 语法、明文凭据拦截、Slide 核心指标/快照契约守卫，输出有界 Diff、受影响监控任务数与用于审批应用的 proposedHash（免审批，无副作用）',
+  description: '只读预览并校验拟修改的 HertzBeat 监控模板 YAML：支持传入局部精确替换 edits（大模板如 mysql/postgresql/oracle 强烈推荐，仅需读取修改处上下文无需输出整份 YAML）或完整 yaml，执行 YAML 语法、明文凭据拦截、Slide 核心指标/快照契约守卫，输出有界 Diff、受影响监控任务数与用于审批应用的 proposedHash（免审批，无副作用）',
   parameters: {
     type: 'object',
     properties: {
       app: { type: 'string', description: '目标 HertzBeat 应用模板标识，例如 mysql、linux' },
-      yaml: { type: 'string', description: '完整的目标监控模板 YAML 内容（严禁包含明文密码或私钥）' },
+      edits: {
+        type: 'array',
+        description: '推荐（与 yaml 二选一）：按顺序应用于当前远端模板的精确局部替换列表（1-20 项）；每项 target 必须在模板中唯一匹配',
+        items: {
+          type: 'object',
+          properties: {
+            target: { type: 'string', description: '当前模板中精确且唯一匹配的原文片段' },
+            replacement: { type: 'string', description: '替换后的目标片段（严禁包含明文密码或私钥）' },
+          },
+          required: ['target', 'replacement'],
+        },
+      },
+      yaml: { type: 'string', description: '可选（与 edits 二选一）：完整的目标监控模板 YAML 内容（严禁包含明文密码或私钥）' },
+      expected_current_hash: { type: 'string', description: '可选（与 edits 配合使用）：slide_get_hertzbeat_template 返回的 64 位 yamlHash，用于校验远端模板未漂移' },
     },
-    required: ['app', 'yaml'],
+    required: ['app'],
   },
   group: 'db_ops',
   requiresApproval: false,
@@ -120,10 +165,27 @@ export const previewHertzBeatTemplateChangeTool: AnyAgentTool = {
     if ('error' in guarded) return guarded.error;
     const app = typeof args.app === 'string' ? args.app.trim() : '';
     if (!isSafeHertzBeatAppName(app)) return invalidArg('app 必须为合法的 HertzBeat 模板标识');
-    if (typeof args.yaml !== 'string' || !args.yaml.trim()) return invalidArg('yaml 不能为空');
+    const hasYaml = args.yaml !== undefined;
+    const hasEdits = args.edits !== undefined;
+    if (hasYaml === hasEdits) return invalidArg('必须且只能提供 yaml 或 edits 之一');
+    if (args.expected_current_hash !== undefined && (typeof args.expected_current_hash !== 'string' || !SHA256_HEX_RE.test(args.expected_current_hash.trim()))) {
+      return invalidArg('expected_current_hash 必须为 64 位 SHA-256 哈希');
+    }
+
+    let parsedEdits: TemplateYamlEdit[] | null = null;
+    if (hasYaml) {
+      if (typeof args.yaml !== 'string' || !args.yaml.trim()) return invalidArg('yaml 不能为空');
+    } else {
+      const parsed = parseTemplateEdits(args.edits);
+      if ('error' in parsed) return parsed.error;
+      parsedEdits = parsed.edits;
+    }
 
     try {
-      const preview = await hertzBeatTemplateService.previewTemplateChange(app, args.yaml);
+      const expectedCurrentHash = typeof args.expected_current_hash === 'string' ? args.expected_current_hash.trim() : undefined;
+      const preview = parsedEdits
+        ? await hertzBeatTemplateService.previewTemplateEdits(app, parsedEdits, expectedCurrentHash)
+        : await hertzBeatTemplateService.previewTemplateChange(app, args.yaml as string, expectedCurrentHash);
       return {
         success: preview.valid,
         status: preview.valid ? 'success' : 'error',
@@ -141,7 +203,7 @@ export const previewHertzBeatTemplateChangeTool: AnyAgentTool = {
           errors: preview.errors,
         },
         next_actions: preview.valid
-          ? ['确认 Diff 与影响范围后，可携带 expected_yaml_hash=proposedHash 调用 slide_apply_hertzbeat_template（需强制单次审批）']
+          ? ['确认 Diff 与影响范围后，可携带相同的 edits（或 yaml）与 expected_yaml_hash=proposedHash 调用 slide_apply_hertzbeat_template（需强制单次审批）']
           : ['请先修复上述契约错误后重新调用 slide_preview_hertzbeat_template_change'],
       };
     } catch (error) {
@@ -152,18 +214,30 @@ export const previewHertzBeatTemplateChangeTool: AnyAgentTool = {
 
 export const applyHertzBeatTemplateTool: AnyAgentTool = {
   name: 'slide_apply_hertzbeat_template',
-  description: '通过强制单次人工审批将经契约守卫校验的监控模板热更新至 HertzBeat（PUT /api/apps/define/yml）：写入前自动备份当前远端模板快照供一键回滚、核对 expected_yaml_hash、成功后立即清理 Slide 模板缓存并写入审计日志（绝不删除模板）',
+  description: '通过强制单次人工审批将经契约守卫校验的监控模板热更新至 HertzBeat（PUT /api/apps/define/yml）：支持传入与预览一致的 edits（大模板推荐）或完整 yaml，写入前自动备份当前远端模板快照供一键回滚、核对 expected_yaml_hash、成功后立即清理 Slide 模板缓存并写入审计日志（绝不删除模板）',
   parameters: {
     type: 'object',
     properties: {
       app: { type: 'string', description: '目标 HertzBeat 应用模板标识' },
-      yaml: { type: 'string', description: '经 slide_preview_hertzbeat_template_change 校验通过的完整 YAML' },
+      edits: {
+        type: 'array',
+        description: '推荐（与 yaml 二选一）：与预览阶段一致的精确局部替换列表（1-20 项）',
+        items: {
+          type: 'object',
+          properties: {
+            target: { type: 'string', description: '当前模板中精确且唯一匹配的原文片段' },
+            replacement: { type: 'string', description: '替换后的目标片段（严禁包含明文密码或私钥）' },
+          },
+          required: ['target', 'replacement'],
+        },
+      },
+      yaml: { type: 'string', description: '可选（与 edits 二选一）：经 slide_preview_hertzbeat_template_change 校验通过的完整 YAML' },
       expected_yaml_hash: { type: 'string', description: '预览返回的 64 位 SHA-256 proposedHash，防止审批前后内容漂移' },
       expected_current_hash: { type: 'string', description: '可选：预览返回的 currentHash，用于并发乐观锁校验' },
       note: { type: 'string', description: '可选：变更说明（记录在备份快照与审计日志中）' },
       approvalId: { type: 'string', description: '可选：经强制单次审批通过后服务端签发的审批 ID' },
     },
-    required: ['app', 'yaml', 'expected_yaml_hash'],
+    required: ['app', 'expected_yaml_hash'],
   },
   group: 'db_ops',
   requiresApproval: true,
@@ -174,7 +248,17 @@ export const applyHertzBeatTemplateTool: AnyAgentTool = {
     if ('error' in guarded) return guarded.error;
     const app = typeof args.app === 'string' ? args.app.trim() : '';
     if (!isSafeHertzBeatAppName(app)) return invalidArg('app 必须为合法的 HertzBeat 模板标识');
-    if (typeof args.yaml !== 'string' || !args.yaml.trim()) return invalidArg('yaml 不能为空');
+    const hasYaml = args.yaml !== undefined;
+    const hasEdits = args.edits !== undefined;
+    if (hasYaml === hasEdits) return invalidArg('必须且只能提供 yaml 或 edits 之一');
+    let parsedEdits: TemplateYamlEdit[] | null = null;
+    if (hasYaml) {
+      if (typeof args.yaml !== 'string' || !args.yaml.trim()) return invalidArg('yaml 不能为空');
+    } else {
+      const parsed = parseTemplateEdits(args.edits);
+      if ('error' in parsed) return parsed.error;
+      parsedEdits = parsed.edits;
+    }
     if (typeof args.expected_yaml_hash !== 'string' || !SHA256_HEX_RE.test(args.expected_yaml_hash.trim())) {
       return invalidArg('expected_yaml_hash 必须为 64 位 SHA-256 哈希');
     }
@@ -188,7 +272,7 @@ export const applyHertzBeatTemplateTool: AnyAgentTool = {
     try {
       const outcome = await hertzBeatTemplateService.applyTemplate(guarded.actor, {
         app,
-        yaml: args.yaml,
+        ...(parsedEdits ? { edits: parsedEdits } : { yaml: args.yaml as string }),
         expectedYamlHash: args.expected_yaml_hash.trim(),
         ...(typeof args.expected_current_hash === 'string' ? { expectedCurrentHash: args.expected_current_hash.trim() } : {}),
         ...(typeof args.note === 'string' ? { note: args.note } : {}),

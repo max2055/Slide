@@ -6,6 +6,7 @@ import type { ActorContext } from '../../auth/actor-context.js';
 import { InventoryActionError } from './inventory-service.js';
 import {
   HertzBeatTemplateService,
+  applyTemplateEdits,
   computeBoundedTemplateDiff,
   hashTemplateYaml,
   validateHertzBeatTemplateContract,
@@ -264,5 +265,75 @@ describe('HertzBeat template contract & snapshot rollback service (Phase 4)', ()
     await expect(service.rollbackTemplate(adminActor, { app: longApp, snapshotId: oldestId })).rejects.toMatchObject({
       code: 'TEMPLATE_SNAPSHOT_CORRUPTED',
     });
+  });
+
+  it('supports fail-closed incremental edits for preview and apply while enforcing secret, ambiguity, drift, and hash guards', async () => {
+    const validMysqlYaml = readFileSync(resolve(defineDir, 'app-mysql.yml'), 'utf8');
+    let remote = validMysqlYaml;
+    const { pool } = makeInMemorySystemConfigPool();
+    const client = {
+      getAppDefineYml: vi.fn(async () => ({ kind: 'found' as const, data: remote })),
+      applyAppDefineYml: vi.fn(async (next: string) => { remote = next; return { kind: 'found' as const, data: true as const }; }),
+      listMonitorsByApp: vi.fn(async () => ({ kind: 'found' as const, data: [{ id: 101 }] })),
+    };
+    const service = new HertzBeatTemplateService({
+      resolveRuntime: async () => ({ sourceId: 'hb-main', client, readCache: { clear: vi.fn() } } as any),
+      poolProvider: () => pool,
+      logConfigChange: vi.fn().mockResolvedValue(undefined),
+    });
+
+    // Missing or ambiguous targets fail closed
+    expect(() => applyTemplateEdits('a: 1\nb: 1\n', [{ target: 'missing', replacement: 'x' }])).toThrowError(InventoryActionError);
+    expect(() => applyTemplateEdits('x: 1\nx: 1\n', [{ target: 'x: 1', replacement: 'x: 2' }])).toThrowError(InventoryActionError);
+
+    // Preview with edits on real 46 KB app-mysql.yml returns exact diff and proposedHash without writing
+    const currentHash = hashTemplateYaml(validMysqlYaml);
+    const edit = {
+      target: 'category: db\n# The monitoring type eg: linux windows tomcat mysql aws...\napp: mysql\n',
+      replacement: '# slide-preview-check\ncategory: db\n# The monitoring type eg: linux windows tomcat mysql aws...\napp: mysql\n',
+    };
+    const preview = await service.previewTemplateEdits('mysql', [edit], currentHash);
+    expect(preview.valid).toBe(true);
+    expect(preview.currentHash).toBe(currentHash);
+    expect(preview.diff).toMatchObject({ changed: true, addedLines: 1, removedLines: 0 });
+    expect(preview.affectedMonitorCount).toBe(1);
+    expect(client.applyAppDefineYml).not.toHaveBeenCalled();
+
+    // Plaintext secret introduced via edits is rejected by contract guard
+    const secretPreview = await service.previewTemplateEdits('mysql', [{
+      target: edit.target,
+      replacement: `${edit.target}password: leaked-plaintext\n`,
+    }]);
+    expect(secretPreview.valid).toBe(false);
+    expect(secretPreview.errors.some((e) => e.startsWith('TEMPLATE_LITERAL_SECRET_DENIED'))).toBe(true);
+
+    // Concurrent drift fails closed with 409 for both edits and full-yaml preview
+    await expect(service.previewTemplateEdits('mysql', [edit], '0'.repeat(64)))
+      .rejects.toMatchObject({ code: 'TEMPLATE_CONCURRENT_MODIFICATION' });
+    await expect(service.previewTemplateChange('mysql', validMysqlYaml, '0'.repeat(64)))
+      .rejects.toMatchObject({ code: 'TEMPLATE_CONCURRENT_MODIFICATION' });
+    await expect(service.applyTemplate(adminActor, {
+      app: 'mysql',
+      yaml: validMysqlYaml,
+      edits: 'bad' as any,
+      expectedYamlHash: currentHash,
+    })).rejects.toMatchObject({ code: 'TEMPLATE_INPUT_AMBIGUOUS' });
+
+    // Apply with edits verifies expectedYamlHash and updates remote cleanly
+    await expect(service.applyTemplate(adminActor, {
+      app: 'mysql',
+      edits: [edit],
+      expectedYamlHash: 'f'.repeat(64),
+    })).rejects.toMatchObject({ code: 'TEMPLATE_HASH_MISMATCH' });
+
+    const applied = await service.applyTemplate(adminActor, {
+      app: 'mysql',
+      edits: [edit],
+      expectedYamlHash: preview.proposedHash,
+      expectedCurrentHash: currentHash,
+    });
+    expect(applied.applied).toBe(true);
+    expect(applied.newHash).toBe(preview.proposedHash);
+    expect(remote).toContain('# slide-preview-check\ncategory: db\n');
   });
 });

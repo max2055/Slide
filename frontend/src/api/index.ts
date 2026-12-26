@@ -11,9 +11,10 @@ const REFRESH_UNCERTAIN_KEY = 'slide-refresh-uncertain';
 const REFRESH_LOCK_NAME = 'slide-auth-token-refresh';
 const LOGIN_SESSION_STORAGE_KEY = 'slide_login_session_id';
 const LOGIN_SESSION_TOKEN_FP_KEY = 'slide_login_token_fp';
+const LOGIN_SESSION_CLOCK_GUARD_FP_KEY = 'slide_login_clock_guard_fp';
 const SENSITIVE_STORAGE_KEYS = [
   'token', 'refreshToken', 'permissions', 'user', 'event_rca_result', 'sql-console-tabs',
-  REFRESH_UNCERTAIN_KEY, LOGIN_SESSION_STORAGE_KEY, LOGIN_SESSION_TOKEN_FP_KEY,
+  REFRESH_UNCERTAIN_KEY, LOGIN_SESSION_STORAGE_KEY, LOGIN_SESSION_TOKEN_FP_KEY, LOGIN_SESSION_CLOCK_GUARD_FP_KEY,
 ] as const;
 
 function tokenFingerprint(token: string): string {
@@ -24,6 +25,26 @@ function tokenFingerprint(token: string): string {
     h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
   }
   return `${h1.toString(16)}:${h2.toString(16)}:${token.length}`;
+}
+
+function parseJwtExpSeconds(token: string | null): number | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+    const decoded = typeof atob === 'function' ? atob(padded) : Buffer.from(padded, 'base64').toString('utf8');
+    const payload = JSON.parse(decoded) as { exp?: unknown };
+    return typeof payload?.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+function isJwtExpired(token: string | null, skewSeconds = 5): boolean {
+  const exp = parseJwtExpSeconds(token);
+  return exp !== null && Date.now() >= (exp - skewSeconds) * 1000;
 }
 
 function isRefreshUncertainFor(refreshToken: string | null): boolean {
@@ -93,6 +114,8 @@ class ApiClient {
 
   setToken(token: string | null) {
     this.sessionGeneration++;
+    this.refreshPromise = null;
+    localStorage.removeItem(LOGIN_SESSION_CLOCK_GUARD_FP_KEY);
     if (token) {
       const id = createLoginSessionId();
       this.loginSessionId = id;
@@ -104,6 +127,16 @@ class ApiClient {
     this.storeToken(token);
   }
 
+  private shouldProactivelyRefresh(token: string | null): boolean {
+    if (!token || !isJwtExpired(token)) return false;
+    return localStorage.getItem(LOGIN_SESSION_CLOCK_GUARD_FP_KEY) !== tokenFingerprint(token);
+  }
+
+  private recordFreshTokenClockGuard(token: string | null): void {
+    if (token && isJwtExpired(token)) localStorage.setItem(LOGIN_SESSION_CLOCK_GUARD_FP_KEY, tokenFingerprint(token));
+    else localStorage.removeItem(LOGIN_SESSION_CLOCK_GUARD_FP_KEY);
+  }
+
   private storeToken(token: string | null) {
     this.sessionToken = token || null;
     if (token) {
@@ -111,6 +144,7 @@ class ApiClient {
       localStorage.setItem('token', token);
       localStorage.setItem(LOGIN_SESSION_TOKEN_FP_KEY, tokenFingerprint(token));
     } else {
+      localStorage.removeItem(LOGIN_SESSION_CLOCK_GUARD_FP_KEY);
       localStorage.removeItem('token');
       localStorage.removeItem(LOGIN_SESSION_TOKEN_FP_KEY);
     }
@@ -137,6 +171,7 @@ class ApiClient {
       });
       if (data.token) {
         this.setToken(data.token);
+        this.recordFreshTokenClockGuard(data.token);
         if (data.refreshToken) this.setRefreshToken(data.refreshToken);
         return data.token;
       }
@@ -194,6 +229,7 @@ class ApiClient {
         const data = await response.json();
         if (!this.isSameLoginSession(pinned)) return null;
         this.storeToken(data.token);
+        this.recordFreshTokenClockGuard(data.token);
         this.setRefreshToken(data.refreshToken);
         window.dispatchEvent(new Event(ACCESS_TOKEN_REFRESHED_EVENT));
         return data.token;
@@ -208,7 +244,10 @@ class ApiClient {
 
   private startRefresh(expectedCurrentToken: string | null, origin: SessionOrigin): Promise<string | null> {
     if (!this.refreshPromise) {
-      this.refreshPromise = this.attemptTokenRefresh(expectedCurrentToken, origin).finally(() => { this.refreshPromise = null; });
+      const pending = this.attemptTokenRefresh(expectedCurrentToken, origin).finally(() => {
+        if (this.refreshPromise === pending) this.refreshPromise = null;
+      });
+      this.refreshPromise = pending;
     }
     return this.refreshPromise;
   }
@@ -228,8 +267,28 @@ class ApiClient {
       if (token) headers.set('Authorization', `Bearer ${token}`);
       return fetch(url, { ...options, headers, method });
     };
-    const origin = this.captureOrigin(), requestToken = this.getToken();
+    const origin = this.captureOrigin();
+    let requestToken = this.getToken();
     const hadAccessToken = Boolean(requestToken), hadRefreshToken = Boolean(this.getRefreshToken());
+    let proactivelyRefreshed = false;
+
+    if (refreshAccess && !options.signal?.aborted && hadRefreshToken && this.shouldProactivelyRefresh(requestToken)) {
+      if (isRefreshUncertainFor(this.getRefreshToken())) return this.uncertainRefreshResponse();
+      const newToken = await this.startRefresh(requestToken, origin);
+      if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      if (!this.isSameLoginSession(origin)) {
+        return new Response(JSON.stringify({ error: '无效的认证令牌' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (newToken) {
+        requestToken = newToken;
+        proactivelyRefreshed = true;
+      } else if (isRefreshUncertainFor(this.getRefreshToken())) {
+        return this.uncertainRefreshResponse();
+      } else {
+        return new Response(JSON.stringify({ error: '无效的认证令牌' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+      }
+    }
+
     let response: Response;
     try { response = await executeFetch(requestToken); }
     catch (error) { if (!options.signal?.aborted) reportServiceUnavailable(); throw error; }
@@ -238,6 +297,10 @@ class ApiClient {
 
     if (response.status === 401 && refreshAccess) {
       if (!this.isSameLoginSession(origin)) return response;
+      if (proactivelyRefreshed) {
+        notifySessionExpired();
+        return response;
+      }
       if (isRefreshUncertainFor(this.getRefreshToken())) return this.uncertainRefreshResponse();
       const newToken = await this.startRefresh(requestToken, origin);
       if (!this.isSameLoginSession(origin)) return response;

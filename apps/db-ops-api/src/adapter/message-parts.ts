@@ -25,7 +25,14 @@ export function persistedMessageParts(entry: SessionEntry, kind: 'mysql' | 'chec
         let content: unknown = entry.content;
         if (typeof content === 'string') { try { content = JSON.parse(content); } catch { /* plain */ } }
         const preview = buildToolPreview(content, entry.tool_call_id ?? '').text;
-        doc.parts = doc.parts.map(part => part.type === 'tool_result' && part.toolCallId === entry.tool_call_id && part.content === preview ? { ...part, content: entry.content } : part);
+        let secondInput: unknown = preview;
+        try { secondInput = JSON.parse(preview); } catch { /* truncated or plain */ }
+        const projectedPreview = buildToolPreview(secondInput, entry.tool_call_id ?? '').text;
+        doc.parts = doc.parts.map(part =>
+          part.type === 'tool_result' && part.toolCallId === entry.tool_call_id && (part.content === preview || part.content === projectedPreview)
+            ? { ...part, content: entry.content }
+            : part
+        );
       }
       if (entry.role === 'assistant') {
         doc.parts = doc.parts.map(part => {

@@ -269,6 +269,13 @@ describe("Chat secure credential_ref dialog (#1186 PR 5)", () => {
     root.querySelector<HTMLButtonElement>("[data-chat-credential-trigger]")!.click();
     const dialog = root.querySelector<ChatCredentialDialog>("chat-credential-dialog")!;
     await dialog.updateComplete;
+    const appDialog = dialog.shadowRoot!.querySelector("app-dialog[data-chat-credential-dialog]") as (HTMLElement & { updateComplete: Promise<boolean> }) | null;
+    expect(appDialog).toBeTruthy();
+    await appDialog!.updateComplete;
+    const nativeDialog = appDialog!.shadowRoot!.querySelector<HTMLDialogElement>("dialog[role='dialog']");
+    expect(nativeDialog?.getAttribute("aria-modal")).toBe("true");
+    expect(nativeDialog?.getAttribute("aria-labelledby")).toBe("app-dialog-title");
+    expect(appDialog!.shadowRoot!.querySelector("#app-dialog-title")?.textContent?.trim()).toBe("安全签发一次性凭据引用");
 
     const select = dialog.shadowRoot!.querySelector<HTMLSelectElement>("select.cred-form-select")!;
     select.value = "slide_add_server"; select.dispatchEvent(new Event("change"));
@@ -314,6 +321,13 @@ describe("Chat secure credential_ref dialog (#1186 PR 5)", () => {
     root.querySelector<HTMLButtonElement>("[data-chat-credential-trigger]")!.click();
     const dialog = root.querySelector<ChatCredentialDialog>("chat-credential-dialog")!;
     await dialog.updateComplete;
+    const appDialog = dialog.shadowRoot!.querySelector("app-dialog[data-chat-credential-dialog]") as (HTMLElement & { updateComplete: Promise<boolean> }) | null;
+    expect(appDialog).toBeTruthy();
+    await appDialog!.updateComplete;
+    const nativeDialog = appDialog!.shadowRoot!.querySelector<HTMLDialogElement>("dialog[role='dialog']");
+    expect(nativeDialog?.getAttribute("aria-modal")).toBe("true");
+    expect(nativeDialog?.getAttribute("aria-labelledby")).toBe("app-dialog-title");
+    expect(appDialog!.shadowRoot!.querySelector("#app-dialog-title")?.textContent?.trim()).toBe("安全签发一次性凭据引用");
 
     const fetchSpy = vi.spyOn(apiModule, "authFetch").mockImplementation(async (url) => {
       if (url === "/api/agent/credentials") {
