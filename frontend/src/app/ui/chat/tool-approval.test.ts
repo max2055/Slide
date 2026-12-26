@@ -105,9 +105,9 @@ describe("permissions, suggestions, and settled card tracking", () => {
 
     expect(getAvailableCredentialTools(null)).toEqual([]);
     expect(getAvailableCredentialTools(new Set(["chat:view"]))).toEqual([]);
-    expect(getAvailableCredentialTools(new Set(["instance:create"])).map(t => t.toolName)).toEqual(["slide_add_database"]);
+    expect(getAvailableCredentialTools(new Set(["instance:create"])).map(t => t.toolName)).toEqual(["slide_add_database", "slide_batch_add_databases"]);
     expect(getAvailableCredentialTools(new Set(["servers:manage"])).map(t => t.toolName)).toEqual(["slide_add_server", "slide_update_server"]);
-    expect(getAvailableCredentialTools(new Set(["*"])).map(t => t.toolName)).toEqual(["slide_add_database", "slide_update_db_config", "slide_add_server", "slide_update_server"]);
+    expect(getAvailableCredentialTools(new Set(["*"])).map(t => t.toolName)).toEqual(["slide_add_database", "slide_batch_add_databases", "slide_update_db_config", "slide_add_server", "slide_update_server"]);
 
     expect(detectCredentialRefSuggestion({ name: "slide_add_database", outputText: JSON.stringify({ success: false, errorCode: "PLAINTEXT_CREDENTIAL_DENIED" }) })).toEqual({ toolName: "slide_add_database", reason: "plaintext" });
     expect(detectCredentialRefSuggestion({ name: "slide_update_db_config", outputText: JSON.stringify({ success: false, errorCode: "INVALID_CREDENTIAL_REF" }) })).toEqual({ toolName: "slide_update_db_config", reason: "invalid_ref" });

@@ -55,12 +55,12 @@ export function canActorDiscoverTool(actor: ActorContext, tool: AnyAgentTool): b
   const security = getToolSecurityDefinition(tool.name);
   if (!security || security.audience !== 'actor') return false;
   if (tool.ownerOnly && !actor.roles.includes('admin')) return false;
-  if (tool.name === 'query_tier2_monitor' && (actor.principalKind === 'service' || actor.resourceBoundary)) return false;
+  if ((tool.name === 'query_tier2_monitor' || tool.name === 'discover_database_endpoints') && (actor.principalKind === 'service' || actor.resourceBoundary)) return false;
   const perms = new Set([...security.permissions, ...(tool.requiredPermissions ?? [])]);
   return [...perms].every((p) => actorHasPermission(actor, p)) && actorSatisfiesAnyPermission(actor, security.anyPermissions);
 }
 
-const INVENTORY_CREATE_TOOLS = new Set(['slide_add_database', 'slide_add_server', 'slide_add_network_device']);
+const INVENTORY_CREATE_TOOLS = new Set(['slide_add_database', 'slide_batch_add_databases', 'slide_add_server', 'slide_add_network_device']);
 const INVENTORY_DIRECT_MUTATION_RESOURCES = new Set(['database-target', 'instance', 'server', 'network_device']);
 const HERTZBEAT_HUMAN_UNBOUNDED_TOOLS = new Set([
   'slide_list_unclaimed_monitors', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor', 'slide_sync_monitor',
@@ -68,7 +68,8 @@ const HERTZBEAT_HUMAN_UNBOUNDED_TOOLS = new Set([
   'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings', 'query_tier2_monitor',
 ]);
 const HERTZBEAT_RESOURCE_WRITE_TOOLS = new Set(['slide_sync_monitor', 'slide_rebuild_monitor']);
-const DIRECT_READONLY_DIAGNOSTIC_TOOLS = new Set(['execute_sql_readonly', 'slide_explain_sql', 'slide_get_schema_objects', 'collect_server_diagnostics', 'execute_ssh_readonly']);
+const DIRECT_READONLY_DIAGNOSTIC_TOOLS = new Set(['execute_sql_readonly', 'slide_explain_sql', 'slide_get_schema_objects', 'collect_server_diagnostics', 'execute_ssh_readonly', 'slide_discover_host_databases']);
+const NETWORK_SCAN_TOOLS = new Set(['discover_database_endpoints']);
 const RESOURCE_WRITE_PERM: Record<string, string> = { instance: 'instance:update', server: 'servers:manage', network_device: 'network_devices:manage' };
 
 export function decideToolPolicy(
@@ -90,9 +91,11 @@ export function decideToolPolicy(
     return fail('MISSING_PERMISSION');
   }
   const isHbHuman = HERTZBEAT_HUMAN_UNBOUNDED_TOOLS.has(tool.name);
-  const isInvWriteOrProbe = (security.effect === 'write' && INVENTORY_DIRECT_MUTATION_RESOURCES.has(security.resource)) || tool.name === 'slide_probe_database';
-  if ((isInvWriteOrProbe || isHbHuman || DIRECT_READONLY_DIAGNOSTIC_TOOLS.has(tool.name)) && actor.principalKind === 'service') return fail('SERVICE_ACTOR_DENIED');
-  if ((INVENTORY_CREATE_TOOLS.has(tool.name) || isHbHuman) && actor.resourceBoundary) return fail('RESOURCE_BOUNDARY_DENIED');
+  const isNetScan = NETWORK_SCAN_TOOLS.has(tool.name);
+  const isInvWriteOrProbe = (security.effect === 'write' && INVENTORY_DIRECT_MUTATION_RESOURCES.has(security.resource))
+    || INVENTORY_CREATE_TOOLS.has(tool.name) || tool.name === 'slide_probe_database';
+  if ((isInvWriteOrProbe || isHbHuman || isNetScan || DIRECT_READONLY_DIAGNOSTIC_TOOLS.has(tool.name)) && actor.principalKind === 'service') return fail('SERVICE_ACTOR_DENIED');
+  if ((INVENTORY_CREATE_TOOLS.has(tool.name) || isHbHuman || isNetScan) && actor.resourceBoundary) return fail('RESOURCE_BOUNDARY_DENIED');
   if (resolvedResource.error) return fail(resolvedResource.error);
 
   if (HERTZBEAT_RESOURCE_WRITE_TOOLS.has(tool.name)) {

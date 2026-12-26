@@ -34,7 +34,7 @@ function collectSchemaPropertyNames(schema: unknown, prefix = '', seen = new Wea
   return out;
 }
 
-const CREDENTIAL_REF_TOOLS = new Set(['slide_add_database', 'slide_update_db_config', 'slide_add_server', 'slide_update_server']);
+const CREDENTIAL_REF_TOOLS = new Set(['slide_add_database', 'slide_batch_add_databases', 'slide_update_db_config', 'slide_add_server', 'slide_update_server']);
 const findViolations = (toolName: string, schema: unknown, allowCredentialRef = true) =>
   collectSchemaPropertyNames(schema).filter(({ key }) => isForbiddenCredentialFieldName(key, { allowCredentialRef })).map(({ path }) => `${toolName}:${path}`);
 

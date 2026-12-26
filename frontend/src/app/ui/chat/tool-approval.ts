@@ -22,7 +22,7 @@ export interface InlineApprovalRecord {
 }
 export interface RedactedArgEntry { key: string; value: string; redacted: boolean; }
 export interface RedactedArgsSummary { entries: RedactedArgEntry[]; truncatedCount: number; }
-export type CredentialRefToolName = "slide_add_database" | "slide_update_db_config" | "slide_add_server" | "slide_update_server";
+export type CredentialRefToolName = "slide_add_database" | "slide_batch_add_databases" | "slide_update_db_config" | "slide_add_server" | "slide_update_server";
 export type CredentialInputMode = "password" | "private_key";
 export interface CredentialRefToolMeta {
   toolName: CredentialRefToolName; label: string; secretLabel: string;
@@ -31,6 +31,7 @@ export interface CredentialRefToolMeta {
 
 export const CREDENTIAL_REF_TOOLS: readonly CredentialRefToolMeta[] = Object.freeze([
   { toolName: "slide_add_database", label: "新增数据库实例", secretLabel: "数据库登录密码", hint: "仅用于本次新增数据库实例的单次加密写入，不会进入对话上下文。", requiredPermission: "instance:create", modes: ["password"] },
+  { toolName: "slide_batch_add_databases", label: "批量新增数据库实例", secretLabel: "数据库共享登录密码", hint: "签发一次即用于本批次全部数据库实例的加密写入，调用后立即消费失效，不会进入对话上下文。", requiredPermission: "instance:create", modes: ["password"] },
   { toolName: "slide_update_db_config", label: "更新数据库配置", secretLabel: "数据库登录密码", hint: "仅用于本次更新数据库实例凭据的单次加密写入。", requiredPermission: "instance:update", modes: ["password"] },
   { toolName: "slide_add_server", label: "新增服务器", secretLabel: "SSH 登录密码或私钥", hint: "支持 SSH 密码或 PEM 私钥，签发后仅用于本次新增服务器写入。", requiredPermission: "servers:manage", modes: ["password", "private_key"] },
   { toolName: "slide_update_server", label: "更新服务器", secretLabel: "SSH 登录密码或私钥", hint: "支持 SSH 密码或 PEM 私钥，签发后仅用于本次更新服务器写入。", requiredPermission: "servers:manage", modes: ["password", "private_key"] },
