@@ -74,8 +74,27 @@ try {
   const server = (adapter as any).wsServer; if (!server.address()) await once(server, 'listening');
   const port = server.address().port;
   console.log(JSON.stringify({ pid: process.pid, port, cwd: process.cwd(), command: 'tsx agent-runtime.ts mysql', schema: database, log: process.env.QUALIFICATION_RUNTIME_LOG }));
+  const streamOps = (e: any): any[] => (e.type === 'stream.delta' && Array.isArray(e.projection?.operations) ? e.projection.operations : []);
+  const terminalOutcomeOf = (e: any): string | undefined => {
+    const op = streamOps(e).find((o: any) => o.type === 'run.terminal');
+    if (op?.outcome) return op.outcome;
+    if (e.type === 'stream.snapshot' && e.stream?.runId !== 'cold' && e.snapshot?.terminal) return e.snapshot.terminal;
+    return undefined;
+  };
+  const hasTextDelta = (e: any): boolean =>
+    streamOps(e).some((o: any) => (o.type === 'part.start' && o.part?.type === 'text') || o.type === 'part.append' || o.type === 'part.replace');
+  const matchesTerminal = (e: any, terminal: string): boolean => {
+    if (terminal === 'complete' && e.type === 'complete') return true;
+    if (terminal === 'run.snapshot' || terminal === 'stream.snapshot') return e.type === terminal;
+    const outcome = terminalOutcomeOf(e);
+    if (terminal === 'complete') return outcome === 'completed';
+    if (terminal === 'cancelled') return outcome === 'cancelled';
+    if (terminal === 'error') return outcome === 'failed' || outcome === 'timed_out' || outcome === 'partial' || e.type === 'error';
+    return e.type === terminal;
+  };
   async function socketExchange(command: Record<string, unknown>, terminal: string, cancelOnDelta = false) {
     const ws = new WebSocket(`ws://127.0.0.1:${port}`); const events: any[] = [];
+    let cancelSent = false;
     try { return await new Promise<any[]>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error(`WS qualification timeout: command=${command.type} terminal=${terminal} events=${events.map(e => e.type).join(',')}`)), 15000);
       ws.on('open', () => ws.send(JSON.stringify({ type: 'auth', token })));
@@ -83,8 +102,8 @@ try {
       ws.on('error', (e: Error) => { clearTimeout(timeout); reject(e); });
       ws.on('message', (raw: Buffer) => { const e = JSON.parse(raw.toString()); events.push(e);
         if (e.type === 'auth_ok') ws.send(JSON.stringify(command));
-        if (cancelOnDelta && e.type === 'text_delta') { const run = events.find(r => r.type === 'run.started'); ws.send(JSON.stringify({ type: 'chat.cancel', runId: run.runId, sessionKey: run.sessionKey })); }
-        if (e.type === terminal) { clearTimeout(timeout); resolve(events); }
+        if (cancelOnDelta && !cancelSent && hasTextDelta(e)) { const run = events.find(r => r.type === 'run.started'); if (run) { cancelSent = true; ws.send(JSON.stringify({ type: 'chat.cancel', runId: run.runId, sessionKey: run.sessionKey })); } }
+        if (matchesTerminal(e, terminal)) { clearTimeout(timeout); resolve(events); }
       });
     }); } finally { ws.close(); if (ws.readyState !== WebSocket.CLOSED) await once(ws, 'close'); }
   }
@@ -111,15 +130,25 @@ try {
     if (success && !scenario.includes('reset')) assert.equal(messages[0].content, scenario === 'length' ? '第一段第二段' : '安全结论');
     if (scenario.includes('reset')) {
       assert(!JSON.stringify(history).includes('discarded'));
-      const reset = events.find(e => e.type === 'text_delta' && e.reset);
-      assert(reset?.anchorId && reset.sourceRequestId && reset.discardedBytes > 0);
-      assert.equal(events.at(-1).thinkingContent, scenario === 'tool-reset' ? 'durable reasoningvalid reasoning' : 'valid reasoning');
+      const resetEvent = events.find(e => streamOps(e).some((o: any) => o.type === 'stream.reset'));
+      const resetOp = resetEvent ? streamOps(resetEvent).find((o: any) => o.type === 'stream.reset') : undefined;
+      assert(resetOp?.anchor?.id, 'expected stream.reset operation with anchor');
+      const persistedDocs = events
+        .flatMap(e => streamOps(e))
+        .filter((o: any) => o.type === 'parts.persisted')
+        .flatMap((o: any) => o.documents ?? []);
+      const finalDoc = [...persistedDocs].reverse().find((d: any) => d.role === 'assistant');
+      const finalReasoning = (finalDoc?.parts ?? []).filter((p: any) => p.type === 'reasoning').map((p: any) => p.text).join('');
+      assert.equal(finalReasoning, scenario === 'tool-reset' ? 'durable reasoningvalid reasoning' : 'valid reasoning');
       if (scenario === 'tool-reset') {
-        assert.equal(reset.delta, 'durable narration'); assert.equal(reset.thinkingContent, 'durable reasoning');
+        const anchorText = (resetOp.anchor.parts ?? []).filter((p: any) => p.part?.type === 'text').map((p: any) => p.part.text).join('');
+        const anchorReasoning = (resetOp.anchor.parts ?? []).filter((p: any) => p.part?.type === 'reasoning').map((p: any) => p.part.text).join('');
+        assert.equal(anchorText, 'durable narration'); assert.equal(anchorReasoning, 'durable reasoning');
         assert.equal(toolExecutions, 1);
         const [effects] = await pool.query<any[]>('SELECT COUNT(*) AS count FROM stream_fixture_effects'); assert.equal(effects[0].count, 1);
       }
-      console.log(JSON.stringify({ scenario, anchorId: reset.anchorId, sourceRequestId: reset.sourceRequestId, discardedBytes: reset.discardedBytes, toolExecutions, attempt: events.at(-1).attempt }));
+      const terminalEvent = [...events].reverse().find(e => terminalOutcomeOf(e) !== undefined);
+      console.log(JSON.stringify({ scenario, anchorId: resetOp.anchor.id, toolExecutions, attempt: terminalEvent?.projection?.attempt ?? terminalEvent?.snapshot?.attempt }));
     }
     const groups = platformLogs.query({ component: 'agent' }).groups;
     assert(groups.some(g => g.eventType === 'runtime.model.start' && g.correlationIds.includes(started.runId)));
@@ -157,12 +186,15 @@ try {
   const foreground = socketExchange({ type: 'chat.send', sessionKey: watched.session_id, message: '检查数据库', messageId: randomUUID(), idempotencyKey: randomUUID() }, 'complete');
   void foreground.catch(() => {});
   await snapshotReady;
-  const watcher = await socketExchange({ type: 'chat.watch', sessionKey: watched.session_id }, 'text_delta');
-  const snapshot = watcher.find(e => e.type === 'text_delta');
-  assert(snapshot.reset && snapshot.attempt === 2 && snapshot.delta === '安全结论' && snapshot.thinkingContent === 'valid reasoning');
+  const watcher = await socketExchange({ type: 'chat.watch', sessionKey: watched.session_id, subscriptionId: randomUUID() }, 'stream.snapshot');
+  const snapshotEvent = watcher.find(e => e.type === 'stream.snapshot');
+  const snap = snapshotEvent?.snapshot;
+  const snapText = (snap?.parts ?? []).filter((p: any) => p.part?.type === 'text').map((p: any) => p.part.text).join('');
+  const snapReasoning = (snap?.parts ?? []).filter((p: any) => p.part?.type === 'reasoning').map((p: any) => p.part.text).join('');
+  assert(snap && snap.attempt === 2 && snapText === '安全结论' && snapReasoning === 'valid reasoning');
   assert(!JSON.stringify(watcher).includes('discarded'));
   releaseSnapshot(); await foreground;
-  console.log(JSON.stringify({ scenario: 'active-WS-reconnect-effective-attempt-snapshot', passed: true, attempt: snapshot.attempt, sequence: snapshot.sequence }));
+  console.log(JSON.stringify({ scenario: 'active-WS-reconnect-effective-attempt-snapshot', passed: true, attempt: snap.attempt, sequence: snap.sequence }));
 
   // Kill a real process after a tool checkpoint and during a provisional next attempt.
   const crashedSession = await chatDatabaseService.createSession(actor, { title: 'stream crash restore' });

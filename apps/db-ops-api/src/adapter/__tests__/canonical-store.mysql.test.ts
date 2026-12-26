@@ -418,16 +418,15 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
         await Promise.all(pending);
         expect(events.find(e => e.type === 'error')).toBeUndefined();
         expect(terminalOp()).toMatchObject({ outcome: 'completed' });
-        const persistedText = events
+        const persistedDocs = events
           .filter(e => e.type === 'stream.delta')
           .flatMap(e => e.projection?.operations ?? [])
           .filter((o: any) => o.type === 'parts.persisted')
-          .flatMap((o: any) => o.documents ?? [])
-          .flatMap((d: any) => d.parts ?? [])
-          .filter((p: any) => p.type === 'text')
-          .map((p: any) => p.text)
-          .join('');
-        expect(persistedText).toBe('answer');
+          .flatMap((o: any) => o.documents ?? []);
+        const finalDoc = [...persistedDocs].reverse().find((d: any) => d.role === 'assistant');
+        const finalTextParts = (finalDoc?.parts ?? []).filter((p: any) => p.type === 'text');
+        expect(finalDoc?.legacy?.content).toBe('answer');
+        expect(finalTextParts.at(-1)?.text).toBe('answer');
         client.close();
         await adapter.dispose();
         adapters.pop();

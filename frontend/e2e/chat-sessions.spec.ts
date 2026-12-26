@@ -105,7 +105,7 @@ for (const width of includeLegacyViewports ? [1440, 390] : [1440]) {
   });
 }
 
-type ChatSend = { messageId: string; idempotencyKey: string; message: string; sessionKey?: string };
+type ChatSend = { messageId: string; idempotencyKey: string; message: string; sessionKey?: string; subscriptionId?: string };
 
 async function enterChatFromMenu(page: Page, greetingFails = true, existingSession = false) {
   const sockets: WebSocketRoute[] = [], sends: ChatSend[] = [], session = 'receipt-session';
@@ -202,7 +202,7 @@ test('MAX-723 unconfirmed chat keeps the draft after session allocation and retr
 
   await authenticate(2); await expect(uncertainty).toHaveCount(1); expect(sends).toHaveLength(1);
   await send.click(); await expect.poll(() => sends.length).toBe(2);
-  expect(sends[1]).toMatchObject({ ...sends[0], sessionKey: session });
+  expect(sends[1]).toMatchObject({ ...sends[0], sessionKey: session, subscriptionId: expect.any(String) });
   confirm(sockets[1]); await expect(uncertainty).toHaveCount(0); await expect(input).toHaveValue('');
   const stop = page.getByRole('button', { name: '停止生成' });
   await expect(stop).toBeEnabled();
@@ -243,7 +243,7 @@ for (const existingSession of [true, false]) {
     await expect(input).toBeDisabled(); await expect(input).toHaveValue(sends[0].message); await expect(uncertainty).toHaveCount(1);
     await authenticate(2); await expect(uncertainty).toHaveCount(1); expect(sends).toHaveLength(1);
     await input.press('Enter'); await expect.poll(() => sends.length).toBe(2);
-    expect(sends[1]).toMatchObject({ ...sends[0], sessionKey: session });
+    expect(sends[1]).toMatchObject({ ...sends[0], sessionKey: session, subscriptionId: expect.any(String) });
     confirm(sockets[1]); await expect(uncertainty).toHaveCount(0); await expect(input).toHaveValue('');
     await info.attach('receipt-frames.json', { body: JSON.stringify({ existingSession, closeCode: 4008, sendsAfterReconnect: 1, sends }, null, 2), contentType: 'application/json' });
   });
@@ -285,7 +285,7 @@ test('MAX-723 empty history refresh keeps the unresolved receipt until confirmat
   await expect(refresh).toBeEnabled(); await expect(uncertainty).toHaveCount(1); await expect(input).toHaveValue(sends[0].message);
   expect(sends).toHaveLength(1);
   await input.press('Enter'); await expect.poll(() => sends.length).toBe(2);
-  expect(sends[1]).toMatchObject({ ...sends[0], sessionKey: session });
+  expect(sends[1]).toMatchObject({ ...sends[0], sessionKey: session, subscriptionId: expect.any(String) });
   confirm(sockets[1]); await expect(uncertainty).toHaveCount(0); await expect(input).toHaveValue('');
   await info.attach('receipt-frames.json', { body: JSON.stringify({ closeCode: 1006, historyStatus: response.status(), messages: [], sendsAfterRefresh: 1, sends }, null, 2), contentType: 'application/json' });
 });

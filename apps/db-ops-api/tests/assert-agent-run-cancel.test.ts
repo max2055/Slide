@@ -148,7 +148,14 @@ describe('cancel qualification poll lifecycle', () => {
     h1.begin();
     await started.promise;
     await until(() => h1.socket.types().includes('chat.send'), 'chat.send emitted');
-    h1.socket.emit('message', JSON.stringify({ type: 'cancelled' }));
+    const cancelledFrame = JSON.stringify({
+      type: 'stream.delta',
+      projection: { version: 1, runId: 'run-1', attempt: 1, sequence: 1, operations: [{ type: 'run.terminal', outcome: 'cancelled' }] },
+    });
+    const hasCancelledTerminal = (events: Array<Record<string, unknown>>) => events.some((e) =>
+      e.type === 'stream.delta' && Array.isArray((e.projection as { operations?: Array<{ type?: string; outcome?: string }> } | undefined)?.operations)
+      && ((e.projection as { operations: Array<{ type?: string; outcome?: string }> }).operations).some((o) => o.type === 'run.terminal' && o.outcome === 'cancelled'));
+    h1.socket.emit('message', cancelledFrame);
     await delay(20);
     expect([sawSettle, h1.socket.closeCount]).toEqual([false, 1]);
     lookup.resolve('run-1');
@@ -156,7 +163,7 @@ describe('cancel qualification poll lifecycle', () => {
     h1.closeDb();
     const settled = outcome.value as { ok: true; value: Array<Record<string, unknown>> };
     expect(settled.ok).toBe(true);
-    expect(settled.value.some((e) => e.type === 'cancelled')).toBe(true);
+    expect(hasCancelledTerminal(settled.value)).toBe(true);
     expect(h1.socket.types()).toEqual(['auth', 'chat.send']);
     expect(h1.queriedWhileClosed()).toBe(0);
     expect(outcome.unhandled).toEqual([]);
@@ -166,8 +173,8 @@ describe('cancel qualification poll lifecycle', () => {
     h2.begin();
     await until(() => h2.socket.types().includes('chat.cancel'), 'chat.cancel emitted');
     expect(JSON.parse(h2.socket.sent.at(-1) ?? '{}')).toEqual({ type: 'chat.cancel', runId: 'run-42', sessionKey: 'session-1' });
-    h2.socket.emit('message', JSON.stringify({ type: 'cancelled' }));
-    expect((await h2.pending).some((e) => e.type === 'cancelled')).toBe(true);
+    h2.socket.emit('message', cancelledFrame);
+    expect(hasCancelledTerminal(await h2.pending)).toBe(true);
     expect(h2.socket.types()).toEqual(['auth', 'chat.send', 'chat.cancel']);
     expect(h2.socket.closeCount).toBe(1);
   });

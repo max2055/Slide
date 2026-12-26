@@ -15,6 +15,19 @@ export interface CancelQualificationWatch {
 export const isDirectExecution = (argv1: string | undefined = process.argv[1], moduleUrl: string = import.meta.url): boolean =>
   Boolean(argv1) && resolve(argv1!) === fileURLToPath(moduleUrl);
 
+const isStreamTerminalOutcome = (event: Record<string, unknown>, outcome: 'cancelled' | 'completed'): boolean => {
+  if (event.type === 'stream.delta') {
+    const ops = (event.projection as { operations?: Array<{ type?: string; outcome?: string }> } | undefined)?.operations;
+    return Array.isArray(ops) && ops.some((o) => o.type === 'run.terminal' && o.outcome === outcome);
+  }
+  if (event.type === 'stream.snapshot') {
+    const stream = event.stream as { runId?: string } | undefined;
+    const snapshot = event.snapshot as { terminal?: string } | undefined;
+    return stream?.runId !== 'cold' && snapshot?.terminal === outcome;
+  }
+  return false;
+};
+
 export function collectCancelEvents(options: CancelQualificationWatch): Promise<Array<Record<string, unknown>>> {
   const timeoutMs = options.timeoutMs ?? 10_000, maxPolls = options.maxPolls ?? 40, pollDelayMs = options.pollDelayMs ?? 25;
   return new Promise((resolve, reject) => {
@@ -67,7 +80,7 @@ export function collectCancelEvents(options: CancelQualificationWatch): Promise<
       received.push(event);
       if (event.type === 'auth_ok') send({ type: 'chat.send', message: 'wait for cancellation', messageId: options.messageId, idempotencyKey: options.idempotencyKey });
       if (event.type === 'session.created' && typeof event.sessionKey === 'string') startPoll(event.sessionKey);
-      if (event.type === 'cancelled') finish(() => resolve(received));
+      if (isStreamTerminalOutcome(event, 'cancelled')) finish(() => resolve(received));
     });
     ws.on('error', (error) => finish(() => reject(error)));
   });
@@ -106,7 +119,7 @@ async function main(): Promise<void> {
       findRunId: async () => (await pool.execute<Array<{ id: string }>>('SELECT id FROM agent_runs WHERE actor_id = ? AND idempotency_key = ?', [actor.userId, idempotencyKey]))[0][0]?.id,
       messageId, idempotencyKey,
     });
-    if (!events.some((e) => e.type === 'cancelled') || events.some((e) => e.type === 'complete')) throw new Error('cancel produced an invalid event sequence');
+    if (!events.some((e) => isStreamTerminalOutcome(e, 'cancelled')) || events.some((e) => e.type === 'complete' || isStreamTerminalOutcome(e, 'completed'))) throw new Error('cancel produced an invalid event sequence');
     const [runs] = await pool.execute<Array<{ state: string; finished_at: Date | null }>>('SELECT state, finished_at FROM agent_runs WHERE actor_id = ? AND idempotency_key = ?', [actor.userId, idempotencyKey]);
     if (runs[0]?.state !== 'cancelled' || !runs[0]?.finished_at) throw new Error('cancelled Agent run was not durably persisted');
     console.log(`agent-run cancellation valid: actor=${actor.userId} state=${runs[0].state}`);
