@@ -23,17 +23,29 @@ for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
     await expect(page.locator('notice-fixture .chat')).toBeVisible();
     for (const [sampleIndex, value] of [{ message: '```', tail: '尾部完整' }, ['``````', '```', '尾部完整'], { ok: true }, '普通文本输出'].entries()) {
       const text = typeof value === 'string' ? value : JSON.stringify(value);
-      await page.evaluate(async text => {
+      await page.evaluate(async ([sampleIndex, text]) => {
         const { handleDirectAdapterEvent } = await import('/src/app/ui/direct-gateway.ts');
-        const { flushToolStreamSync } = await import('/src/app/ui/app-tool-stream.ts');
         const app = (window as any).noticeFixture.app;
-        app.chatRunId = 'tools'; app.chatSending = true;
-        const id = 'tool-' + Math.random();
-        handleDirectAdapterEvent(app, { type: 'tool_start', runId: 'tools', sessionKey: 'one', toolCallId: id, toolName: 'query', args: {}, occurredAt: 1 });
-        handleDirectAdapterEvent(app, { type: 'tool_result', runId: 'tools', sessionKey: 'one', toolCallId: id, toolName: 'query', result: text, occurredAt: 2 });
-        flushToolStreamSync(app);
+        const runId = `tools-${sampleIndex}`;
+        app.chatRunId = runId; app.chatSending = true;
+        const id = `tool-${sampleIndex}`;
+        handleDirectAdapterEvent(app, {
+          type: 'stream.snapshot', sessionKey: 'one',
+          stream: { version: 1, streamEpoch: `epoch-${sampleIndex}`, runId, turnId: 'turn', subscriptionId: `sub-${sampleIndex}`, fromSeq: 1, toSeq: 1 },
+          snapshot: {
+            version: 1, runId, attempt: 1, sequence: 1, phase: 'tools',
+            parts: [{
+              messageId: 'm-1',
+              part: {
+                id: `part-${id}`, type: 'tool_call', source: 'fact', status: 'partial', generation: 'ended',
+                call: { id, type: 'function', function: { name: 'query', arguments: '{}' } },
+                tool: { toolCallId: id, name: 'query', phase: 'settled', outcome: 'ok', occurredAt: 2, startedAt: 1, settledAt: 2, args: {}, preview: { kind: 'text', text, truncated: false } },
+              },
+            }],
+          },
+        } as any);
         await app.updateComplete;
-      }, text);
+      }, [sampleIndex, text] as const);
       const summary = page.locator('.chat-tool-msg-summary').last();
       await summary.focus();
       await expect(summary).toBeFocused();

@@ -41,7 +41,7 @@ function mountChat(overrides: Partial<ChatProps> = {}) {
   const root = document.body.appendChild(document.createElement("div"));
   let props: ChatProps = {
     sessionKey: "session-alpha", onSessionKeyChange: noop, thinkingLevel: null, showThinking: false,
-    showToolCalls: true, loading: false, sending: false, messages: [], toolMessages: [], streamSegments: [],
+    showToolCalls: true, loading: false, sending: false, messages: [],
     stream: null, streamStartedAt: null, draft: "", queue: [], connected: true, canSend: true,
     disabledReason: null, error: null, lastError: null, sessions: null, focusMode: false,
     assistantName: "Slide", assistantAvatar: null, onRefresh: noop, onToggleFocusMode: noop,

@@ -20,7 +20,7 @@ const scrollHost = {
 };
 const props: ChatProps = {
   sessionKey: 'fixture-one', onSessionKeyChange: noop, thinkingLevel: null, showThinking: false, showToolCalls: true,
-  loading: false, sending: false, messages, toolMessages: [], streamSegments: [], stream: null, streamStartedAt: null,
+  loading: false, sending: false, messages, stream: null, streamStartedAt: null,
   draft: '', queue: [], connected: true, canSend: true, disabledReason: null, error: null, lastError: null,
   sessions: null, focusMode: false, assistantName: 'Slide Agent', assistantAvatar: null,
   onRefresh: noop, onToggleFocusMode: noop, onDraftChange: noop, onRequestUpdate: update, onSend: noop,
@@ -48,7 +48,14 @@ render(renderChat(props), root);
     root.replaceChildren(app);
     await app.updateComplete;
   },
-  switchSession: () => { props.sessionKey = 'fixture-two'; props.messages = [{ id: 'new-user', role: 'user', content: '全新会话问题' }]; props.stream = null; update(); },
+  switchSession: () => { props.sessionKey = 'fixture-two'; props.messages = [{ id: 'new-user', role: 'user', content: '全新会话问题' }]; props.stream = null; props.messageProjection = null; update(); },
   send: () => { resetChatScroll(scrollHost); props.messages = [...props.messages, { id: 'sent', role: 'user', content: '新提问' }]; update(); scheduleChatScroll(scrollHost, true); },
-  stream: () => { props.stream = '新增流式回复'; update(); scheduleChatScroll(scrollHost, true); },
+  stream: () => {
+    props.stream = '新增流式回复';
+    props.messageProjection = {
+      version: 1, runId: 'fixture-stream', attempt: 1, sequence: 1, phase: 'generating',
+      parts: [{ messageId: 'm-stream', part: { id: 'p-stream', type: 'text', text: '新增流式回复', source: 'fact', status: 'partial', generation: 'open' } }],
+    };
+    update(); scheduleChatScroll(scrollHost, true);
+  },
 };

@@ -37,7 +37,6 @@ type LifecycleHost = {
   chatManualRefreshInFlight: boolean;
   chatLoading: boolean;
   chatMessages: unknown[];
-  chatToolMessages: unknown[];
   chatStream: string | null;
   popStateHandler: () => void;
   topbarObserver: ResizeObserver | null;
@@ -167,13 +166,12 @@ export function handleUpdated(host: LifecycleHost, changed: Map<PropertyKey, unk
   }
   const hasProjection = Boolean((host as { chatMessageProjection?: unknown }).chatMessageProjection);
   const hasThinking = Boolean((host as { chatThinkingText?: string }).chatThinkingText);
-  if (!host.chatMessages.length && !host.chatToolMessages.length && !host.chatStream && !hasProjection && !hasThinking) {
+  if (!host.chatMessages.length && !host.chatStream && !hasProjection && !hasThinking) {
     return;
   }
   if (
     host.tab === "chat" &&
     (changed.has("chatMessages") ||
-      changed.has("chatToolMessages") ||
       changed.has("chatStream") ||
       changed.has("chatThinkingText") ||
       changed.has("chatMessageProjection") ||

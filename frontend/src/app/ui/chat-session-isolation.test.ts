@@ -12,7 +12,7 @@ vi.mock('./app-scroll.ts', () => ({ scheduleChatScroll: vi.fn(), resetChatScroll
 function host(): any {
   const state: any = makeChatHost({
     sessionKey: 'A', chatSideResultTerminalRuns: new Set(), chatModelCatalog: [], chatModelOverrides: {}, sessionsResult: null,
-    resetToolStream: vi.fn(), resetChatScroll: vi.fn(),
+    resetChatProjection: vi.fn(), resetChatScroll: vi.fn(),
     client: { request: vi.fn().mockResolvedValue({ messages: [] }), watchSession: vi.fn(), cancelChat: vi.fn() },
   });
   state.handleSendChat = (text: string) => handleSendChat(state, text);
@@ -40,8 +40,17 @@ describe('MAX-134 independent conversations', () => {
     // Draft, queue, stream & recovery notice separation
     const s1 = host(); s1.chatRunId = 'run-A'; s1.chatMessage = 'A draft'; s1.chatAttachments = [{ id: 'image-A' }];
     s1.chatQueue = [{ id: 'queued-A', text: 'A follow-up' }]; s1.chatRecoveryNotice = 'A recovery';
-    handleDirectAdapterEvent(s1, { type: 'thinking_delta', sessionKey: 'A', runId: 'run-A', delta: 'A thinking' });
-    handleDirectAdapterEvent(s1, { type: 'text_delta', sessionKey: 'A', runId: 'run-A', delta: 'A still running' });
+    handleDirectAdapterEvent(s1, {
+      type: 'stream.snapshot', sessionKey: 'A',
+      stream: { version: 1, streamEpoch: 'epoch-A', runId: 'run-A', turnId: 'turn-A', subscriptionId: 'sub-A', fromSeq: 1, toSeq: 1 },
+      snapshot: {
+        version: 1, runId: 'run-A', attempt: 1, sequence: 1, phase: 'generating',
+        parts: [
+          { messageId: 'm-A', part: { id: 'r-A', type: 'reasoning', text: 'A thinking', format: 'reasoning_content', source: 'fact', status: 'partial', generation: 'open' } },
+          { messageId: 'm-A', part: { id: 't-A', type: 'text', text: 'A still running', source: 'fact', status: 'partial', generation: 'open' } },
+        ],
+      },
+    } as any);
     await handleSendChat(s1, '/new'); s1.chatMessage = 'B draft'; await settle();
     expect([s1.chatMessage, s1.chatStream, s1.chatThinkingText, s1.chatQueue, s1.chatRecoveryNotice]).toEqual(['B draft', null, '', [], null]);
     handleDirectAdapterEvent(s1, { type: 'run.started', sessionKey: 'A', runId: 'run-A', messageId: 'old' });

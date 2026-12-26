@@ -137,7 +137,7 @@ describe.skipIf(!port)('MAX-626 real MySQL/JWT/REST/WS slash-command acceptance'
     c.send({ type: 'chat.steer', requestId: 'other-session', sessionKey: 'unknown', message: 'must not inject' });
     expect(await c.wait(e => e.requestId === 'other-session')).toMatchObject({ status: 'unavailable' });
     g.release();
-    await c.wait(e => e.type === 'complete');
+    await c.wait(e => e.type === 'run.snapshot' && e.run?.state === 'completed');
     expect(providerMessages.some(msgs => JSON.stringify(msgs).includes('focus on rollback'))).toBe(true);
     expect(await schema.rows('SELECT id,state FROM agent_runs WHERE session_id = ?', [sessionKey])).toEqual([{ id: started.runId, state: 'completed' }]);
     expect((await chatDatabaseService.getMessages(actor, sessionKey)).filter(m => m.content === 'focus on rollback')).toHaveLength(1);

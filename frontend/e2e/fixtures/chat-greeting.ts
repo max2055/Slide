@@ -19,7 +19,7 @@ function update() {
 const noop = () => {};
 const props: ChatProps = {
   sessionKey: 'greeting-fixture', onSessionKeyChange: noop, thinkingLevel: null, showThinking: false, showToolCalls: true,
-  loading: false, sending: false, messages: [], toolMessages: [], streamSegments: [], stream: null, streamStartedAt: null,
+  loading: false, sending: false, messages: [], stream: null, streamStartedAt: null,
   draft: '', queue: [], connected: true, canSend: true, disabledReason: null, error: null, lastError: null,
   sessions: null, focusMode: false, assistantName: 'Slide', assistantAvatar: null,
   onRefresh: update, onToggleFocusMode: noop, onDraftChange: draft => { props.draft = draft; update(); },

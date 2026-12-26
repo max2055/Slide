@@ -403,10 +403,31 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
         client.send(JSON.stringify({ type: 'auth', [TOK_FIELD]: signAccessToken(actor, jwtKey) }));
         await vi.waitFor(() => expect(events.some(e => e.type === 'auth_ok')).toBe(true));
         client.send(JSON.stringify({ type: 'chat.send', sessionKey: 'owned', idempotencyKey: `runtime-${attempt}`, messageId: `request-${attempt}`, message: 'inspect' }));
-        await vi.waitFor(() => expect(events.some(e => e.type === 'complete' || e.type === 'error')).toBe(true), { timeout: 10_000 });
+        const terminalOp = () => {
+          for (const e of events) {
+            if (e.type === 'stream.delta') {
+              const term = (e.projection?.operations ?? []).find((o: any) => o.type === 'run.terminal');
+              if (term) return term;
+            } else if (e.type === 'stream.snapshot' && e.stream?.runId !== 'cold' && e.snapshot?.terminal) {
+              return { type: 'run.terminal', outcome: e.snapshot.terminal, error: e.snapshot.error };
+            }
+          }
+          return undefined;
+        };
+        await vi.waitFor(() => expect(events.some(e => e.type === 'error') || Boolean(terminalOp())).toBe(true), { timeout: 10_000 });
         await Promise.all(pending);
         expect(events.find(e => e.type === 'error')).toBeUndefined();
-        expect(events.find(e => e.type === 'complete')).toMatchObject({ finalContent: 'answer' });
+        expect(terminalOp()).toMatchObject({ outcome: 'completed' });
+        const persistedText = events
+          .filter(e => e.type === 'stream.delta')
+          .flatMap(e => e.projection?.operations ?? [])
+          .filter((o: any) => o.type === 'parts.persisted')
+          .flatMap((o: any) => o.documents ?? [])
+          .flatMap((d: any) => d.parts ?? [])
+          .filter((p: any) => p.type === 'text')
+          .map((p: any) => p.text)
+          .join('');
+        expect(persistedText).toBe('answer');
         client.close();
         await adapter.dispose();
         adapters.pop();

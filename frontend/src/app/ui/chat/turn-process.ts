@@ -132,7 +132,7 @@ export function buildTurnFlowEntries(
     let turnContainsStreaming = false;
     while (i < items.length) {
       const candidate = items[i];
-      if (candidate.kind === "stream" || candidate.kind === "reading-indicator") { turnContainsStreaming = true; break; }
+      if (candidate.kind === "reading-indicator") { turnContainsStreaming = true; break; }
       if (isNonTurnItem(candidate)) break;
       const group = candidate as MessageGroup;
       if (group.isStreaming) turnContainsStreaming = true;

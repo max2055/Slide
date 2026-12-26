@@ -37,7 +37,7 @@ function mockBoundaries() {
   vi.spyOn(agentRunService, 'pendingCompletions').mockResolvedValue([]);
 }
 
-async function peer(port: number, subscriptionId: string, modern = true) {
+async function peer(port: number, subscriptionId: string) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}`), events: any[] = [], received = new Map<any, number>(), listeners = new Set<() => void>();
   socket.on('message', raw => { const e = JSON.parse(raw.toString()); events.push(e); received.set(e, performance.now()); for (const n of listeners) n(); });
   const wait = (pred: () => boolean) => new Promise<void>((resolve, reject) => {
@@ -46,7 +46,7 @@ async function peer(port: number, subscriptionId: string, modern = true) {
     listeners.add(finish); finish();
   });
   await once(socket, 'open');
-  socket.send(JSON.stringify({ type: 'auth', token: 'fixture-token', ...(modern ? { capabilities: ['parts-stream-v1'] } : {}) }));
+  socket.send(JSON.stringify({ type: 'auth', token: 'fixture-token', capabilities: ['parts-stream-v1'] }));
   await wait(() => events.some(e => e.type === 'auth_ok'));
   return { socket, events, received, wait, subscriptionId, watch: (cursor?: unknown) => socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: 'fixture', subscriptionId, cursor })) };
 }
@@ -110,7 +110,7 @@ it('MAX-128 accepted receipt precedes actual waiting-model phase within 100ms ov
   });
 }, 15_000);
 
-it('real WS old/new clients, disconnect/refresh, capture suffix and bounded long result preserve projection without tool replay', async () => {
+it('real WS single-track peers, disconnect/refresh, capture suffix and bounded long result preserve projection without tool replay', async () => {
   const toolGate = createDeferred<void>(); let executions = 0, requests = 0;
   const tools = new ToolRegistry();
   tools.register({
@@ -141,12 +141,12 @@ it('real WS old/new clients, disconnect/refresh, capture suffix and bounded long
       };
     });
     try {
-      const legacy = await peer(port, 'legacy', false); sockets.push(legacy.socket); legacy.watch();
+      const sender = await peer(port, 'sender'); sockets.push(sender.socket); sender.watch();
       const modern = await peer(port, 'live'); sockets.push(modern.socket); modern.watch();
       const modern2 = await peer(port, 'other'); sockets.push(modern2.socket); modern2.watch();
       await modern2.wait(() => modern2.events.some(e => e.type === 'stream.snapshot'));
       const sendAt = performance.now();
-      legacy.socket.send(JSON.stringify({ type: 'chat.send', sessionKey: 'fixture', message: 'stream fixture' }));
+      sender.socket.send(JSON.stringify({ type: 'chat.send', sessionKey: 'fixture', message: 'stream fixture', subscriptionId: 'sender' }));
       await modern.wait(() => executions > 0 && modern.events.some(e => e.projection?.operations.some((o: any) => o.type === 'tool.state' && o.event.phase === 'running')));
       expect(executions).toBe(1);
       const before = fold(modern.events, 'live'), streamRun = before.cursor!.runId;
@@ -161,24 +161,23 @@ it('real WS old/new clients, disconnect/refresh, capture suffix and bounded long
       expect([restored.projection?.phase, restored.projection?.attempt, restored.projection?.anchorId]).toEqual([before.projection?.phase, before.projection?.attempt, before.projection?.anchorId]);
       toolGate.resolve();
       const term = (p: typeof modern) => p.events.some(e => e.snapshot?.terminal || e.projection?.operations.some((o: any) => o.type === 'run.terminal'));
-      await Promise.all([modern2.wait(() => term(modern2)), resumed.wait(() => term(resumed)), refresh.wait(() => term(refresh)), legacy.wait(() => legacy.events.some(e => e.type === 'complete'))]);
-      const uninterrupted = fold(modern2.events, 'other'), continuation = fold(resumed.events, 'resumed', before), fresh = fold(refresh.events, 'refresh');
-      expect(continuation.projection).toEqual(uninterrupted.projection); expect(fresh.projection).toEqual(uninterrupted.projection);
+      await Promise.all([modern2.wait(() => term(modern2)), resumed.wait(() => term(resumed)), refresh.wait(() => term(refresh)), sender.wait(() => term(sender))]);
+      const uninterrupted = fold(modern2.events, 'other'), continuation = fold(resumed.events, 'resumed', before), fresh = fold(refresh.events, 'refresh'), senderState = fold(sender.events, 'sender');
+      expect(continuation.projection).toEqual(uninterrupted.projection); expect(fresh.projection).toEqual(uninterrupted.projection); expect(senderState.projection).toEqual(uninterrupted.projection);
       expect(fresh.projection?.terminal).toBe('completed'); expect(fresh.projection?.durable).toBeTruthy();
       const phases = modern2.events.flatMap(e => e.projection?.operations ?? []).filter(op => op.type === 'run.status').map(op => op.phase);
       expect(phases).toEqual(expect.arrayContaining(['waiting_model', 'generating', 'tools', 'saving']));
       const sendToFirstPhaseMs = modern2.received.get(modern2.events.find(e => e.projection?.operations.some((op: any) => op.type === 'run.status')))! - sendAt;
       expect(sendToFirstPhaseMs).toBeLessThanOrEqual(100);
-      if (process.env.MAX128_SERVER_METRICS_FILE) writeFileSync(process.env.MAX128_SERVER_METRICS_FILE, JSON.stringify({ sendToFirstPhaseMs, phases, timing: 'local WS sender/receiver performance.now for send-to-state; this legacy send has no admission receipt; server publish-to-writer/send callback measured in server monotonic clock separately; queue duration starts at last operation in coalesced frame', raw: serverTimings }, null, 2));
+      if (process.env.MAX128_SERVER_METRICS_FILE) writeFileSync(process.env.MAX128_SERVER_METRICS_FILE, JSON.stringify({ sendToFirstPhaseMs, phases, timing: 'local WS sender/receiver performance.now for send-to-state; server publish-to-writer/send callback measured in server monotonic clock separately; queue duration starts at last operation in coalesced frame', raw: serverTimings }, null, 2));
       expect(fresh.projection?.parts.filter(p => p.part.type === 'tool_call')).toHaveLength(1);
       expect(executions).toBe(1); expect(requests).toBe(2);
       expect(modern2.events.some(e => e.type === 'text_delta' || e.type === 'complete')).toBe(false);
-      const text = legacy.events.filter(e => e.type === 'text_delta');
-      expect(text.at(-1).delta).toBe(chunk.repeat(1000) + 'end');
-      expect(uninterrupted.projection?.parts.filter(p => p.part.type === 'text').map(p => 'text' in p.part ? p.part.text : '').join('')).toBe(text.at(-1).delta);
-      const oldBytes = measure(legacy.events), newBytes = measure(modern2.events);
-      expect(newBytes.bodyBytes / oldBytes.bodyBytes).toBeLessThan(0.2); expect(newBytes.bodyBytes).toBeLessThan(700_000);
-      process.stdout.write('MAX-127 WS payload fixture ' + JSON.stringify({ fragments: 1000, generatedBodyBytes: 100_000, sample: 'one run/two peers; per-provider-fragment setImmediate', legacy: oldBytes, parts: newBytes, reduction: 1 - newBytes.bodyBytes / oldBytes.bodyBytes, capacity: (adapter as any).displayStreams.stats() }) + '\n');
+      expect(sender.events.some(e => e.type === 'text_delta' || e.type === 'complete')).toBe(false);
+      expect(uninterrupted.projection?.parts.filter(p => p.part.type === 'text').map(p => 'text' in p.part ? p.part.text : '').join('')).toBe(chunk.repeat(1000) + 'end');
+      const newBytes = measure(modern2.events);
+      expect(newBytes.bodyBytes).toBeLessThan(700_000);
+      process.stdout.write('MAX-127 WS payload fixture ' + JSON.stringify({ fragments: 1000, generatedBodyBytes: 100_000, sample: 'one run/two peers; per-provider-fragment setImmediate', parts: newBytes, capacity: (adapter as any).displayStreams.stats() }) + '\n');
     } finally { toolGate.resolve(); }
   });
 }, 30_000);
@@ -187,17 +186,17 @@ it('real WS receive fault injection makes Gateway drop duplicates/old subscripti
   const { JSDOM } = createRequire(new URL('../../../../../frontend/package.json', import.meta.url))('jsdom');
   const dom = new JSDOM('', { url: 'http://localhost' });
   for (const key of ['window', 'document', 'HTMLElement', 'customElements', 'localStorage', 'location', 'navigator']) vi.stubGlobal(key, dom.window[key]);
-  const { DirectGatewayClient, handleDirectAdapterEvent } = await import(new URL('../../../../../frontend/src/app/ui/direct-gateway.ts', import.meta.url).pathname);
+  const { DirectGatewayClient, handleDirectAdapterEvent, flushDirectStreamUpdates } = await import(new URL('../../../../../frontend/src/app/ui/direct-gateway.ts', import.meta.url).pathname);
   const { getChatProjection } = await import(new URL('../../../../../frontend/src/app/ui/chat/message-projection.ts', import.meta.url).pathname);
   const gate = createDeferred<void>(); let entered = false;
   const llmProvider = baseProvider({ chatStream: async (_m, _t, c) => { await c.onContentDelta('first'); entered = true; await gate.promise; await c.onContentDelta('second'); return { ...final, content: 'firstsecond' }; } });
-  const host: any = { sessionKey: 'fixture', chatRunId: null, chatStream: '', chatThinkingText: '', chatToolMessages: [], chatStreamSegments: [], toolStreamById: new Map(), toolStreamOrder: [], chatMessages: [], chatQueue: [], chatSending: false, settings: { lastActiveSessionKey: '' }, applySettings() {}, refreshSessionsAfterChat: new Set(), client: null };
+  const host: any = { sessionKey: 'fixture', chatRunId: null, chatStream: '', chatThinkingText: '', chatMessageProjection: null, chatMessages: [], chatQueue: [], chatSending: false, settings: { lastActiveSessionKey: '' }, applySettings() {}, refreshSessionsAfterChat: new Set(), client: null };
   const gateway = new DirectGatewayClient({ onEvent: (e: any) => handleDirectAdapterEvent(host, e), onStateChange: () => {} });
   try {
     await withAdapter({ llmProvider }, async ({ port, sockets }) => {
       try {
         const live = await peer(port, 'native'); sockets.push(live.socket);
-        Object.assign(gateway as any, { ws: live.socket, authenticated: true, partsStream: true });
+        Object.assign(gateway as any, { ws: live.socket, authenticated: true });
         (gateway as any).streamSubscriptions.set('fixture', 'native');
         live.watch();
         live.socket.send(JSON.stringify({ type: 'chat.send', sessionKey: 'fixture', message: 'fixture', subscriptionId: 'admission-old' }));
@@ -206,7 +205,7 @@ it('real WS receive fault injection makes Gateway drop duplicates/old subscripti
         const stream = live.events.filter(e => e.stream && e.stream.runId !== 'cold');
         expect(stream.every(e => e.stream.subscriptionId === 'native')).toBe(true);
         for (const e of stream) (gateway as any).dispatchEvent(e);
-        handleDirectAdapterEvent(host, { type: 'thinking_end' });
+        flushDirectStreamUpdates(host);
         const runId = stream.at(-1).stream.runId, oldState = getChatProjection(host, runId);
         expect(host.chatStream).toBe('first');
         (gateway as any).dispatchEvent(stream.at(-1)); expect(getChatProjection(host, runId)).toBe(oldState);
@@ -228,7 +227,7 @@ it('real WS receive fault injection makes Gateway drop duplicates/old subscripti
         expect(sends.every(e => e.type !== 'chat.send')).toBe(true);
       } finally { gate.resolve(); }
     });
-  } finally { gate.resolve(); handleDirectAdapterEvent(host, { type: 'thinking_end' }); gateway.disconnect(); dom.window.close(); }
+  } finally { gate.resolve(); flushDirectStreamUpdates(host); gateway.disconnect(); dom.window.close(); }
 }, 20_000);
 
 it('MAX-454 real WS publishes only reducer-accepted frames and agrees with fresh history snapshots', async () => {
@@ -344,5 +343,71 @@ it('marks DisplayStreamAuthority failed on crash and serializes pipelined chat.w
       expect(events.some(e => e.type === 'stream.snapshot' && e.stream?.subscriptionId === 'pipelined')).toBe(true);
     }, { timeout: 5_000 });
     expect(closedCode).toBeNull(); expect(events.some(e => e.type === 'auth_ok')).toBe(true);
+  });
+}, 15_000);
+
+it('fresh chat.send emits no cold snapshot before first stream frame and preserves preparing UI state', async () => {
+  const { JSDOM } = createRequire(new URL('../../../../../frontend/package.json', import.meta.url))('jsdom');
+  const dom = new JSDOM('', { url: 'http://localhost' });
+  for (const key of ['window', 'document', 'HTMLElement', 'customElements', 'localStorage', 'location', 'navigator']) vi.stubGlobal(key, dom.window[key]);
+  const { DirectGatewayClient, handleDirectAdapterEvent, flushDirectStreamUpdates } = await import(new URL('../../../../../frontend/src/app/ui/direct-gateway.ts', import.meta.url).pathname);
+  const addMessageGate = createDeferred<void>(), providerGate = createDeferred<void>();
+  const llmProvider = baseProvider({ chatStream: async (_m, _t, cb) => { await providerGate.promise; await cb.onContentDelta('fresh answer'); return { ...final, content: 'fresh answer' }; } });
+  const requestSpy = vi.fn().mockResolvedValue({ messages: [] });
+  const host: any = {
+    sessionKey: 'fixture', chatRunId: 'admitted-msg', chatStream: '', chatStreamStartedAt: 100, chatThinkingText: '',
+    chatMessageProjection: null, chatRuntimePhase: null, chatMessages: [{ role: 'user', content: 'hello' }],
+    chatQueue: [], chatSending: true, settings: { lastActiveSessionKey: '' }, applySettings() {},
+    refreshSessionsAfterChat: new Set(), client: { request: requestSpy }, connected: true,
+  };
+  const gateway = new DirectGatewayClient({ onEvent: (e: any) => handleDirectAdapterEvent(host, e), onStateChange: () => {} });
+  try {
+    await withAdapter({ llmProvider }, async ({ adapter, port, sockets }) => {
+      vi.spyOn(agentRunService, 'findByIdempotencyKey').mockResolvedValue(null);
+      vi.spyOn(agentRunService, 'claim').mockResolvedValue({ created: true, run: { id: 'fresh-run', actorId: actor.userId, sessionId: 'fixture', messageId: 'admitted-msg', idempotencyKey: 'fresh-key', state: 'running' } });
+      vi.spyOn(agentRunService, 'complete').mockImplementation(async (run, event) => ({
+        ...run, state: 'completed',
+        result: { event: { ...event, projection: event.projection ? { ...event.projection, operations: [...event.projection.operations, { type: 'run.terminal', outcome: 'completed', durable: { kind: 'mysql', reference: `run_${run.id}_assistant` } }] } : undefined } },
+      }));
+      vi.spyOn(adapter as any, 'extractCompletedMemory').mockResolvedValue(undefined);
+      vi.spyOn(chatDatabaseService, 'addMessage').mockImplementation(async () => { await addMessageGate.promise; return 1; });
+      try {
+        const live = await peer(port, 'fresh-sub'); sockets.push(live.socket);
+        Object.assign(gateway as any, { ws: live.socket, authenticated: true });
+        (gateway as any).streamSubscriptions.set('fixture', 'fresh-sub');
+        live.socket.on('message', raw => (gateway as any).dispatchEvent(JSON.parse(raw.toString())));
+        live.socket.send(JSON.stringify({ type: 'chat.send', sessionKey: 'fixture', message: 'hello', messageId: 'admitted-msg', idempotencyKey: 'fresh-key', subscriptionId: 'fresh-sub' }));
+        await live.wait(() => live.events.some(e => e.type === 'run.started'));
+        await nextTick();
+        expect(live.events.some(e => e.type === 'stream.snapshot' && e.recovery?.cold)).toBe(false);
+        expect(host.chatRuntimePhase).toBe('preparing');
+        expect(host.chatStream).toBe('');
+        expect(host.chatStreamStartedAt).toBe(100);
+        expect(host.chatMessages).toHaveLength(1);
+        expect(requestSpy).not.toHaveBeenCalled();
+        addMessageGate.resolve();
+        await live.wait(() => live.events.some(e => e.type === 'stream.snapshot' && e.stream?.runId === 'fresh-run'));
+        expect(live.events.some(e => e.type === 'stream.snapshot' && e.recovery?.cold)).toBe(false);
+        providerGate.resolve();
+        await live.wait(() => live.events.some(e => e.type === 'run.snapshot' && e.run?.state === 'completed'));
+      } finally { addMessageGate.resolve(); providerGate.resolve(); }
+    });
+  } finally { addMessageGate.resolve(); providerGate.resolve(); flushDirectStreamUpdates(host); gateway.disconnect(); dom.window.close(); }
+}, 15_000);
+
+it('rejects authorized chat.watch with missing, empty, non-string, or oversized subscriptionId as PROTOCOL_INVALID', async () => {
+  await withAdapter({}, async ({ port, sockets }) => {
+    const live = await peer(port, 'valid-sub'); sockets.push(live.socket);
+    const badPayloads: Array<Record<string, unknown>> = [
+      { type: 'chat.watch', sessionKey: 'fixture' },
+      { type: 'chat.watch', sessionKey: 'fixture', subscriptionId: '' },
+      { type: 'chat.watch', sessionKey: 'fixture', subscriptionId: 123 },
+      { type: 'chat.watch', sessionKey: 'fixture', subscriptionId: 'x'.repeat(513) },
+    ];
+    for (const [index, payload] of badPayloads.entries()) {
+      live.socket.send(JSON.stringify(payload));
+      await live.wait(() => live.events.filter(e => e.type === 'protocol.error' && e.code === 'PROTOCOL_INVALID').length === index + 1);
+    }
+    expect(live.events.some(e => e.code === 'STREAM_SUBSCRIPTION_LIMIT')).toBe(false);
   });
 }, 15_000);

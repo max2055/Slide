@@ -49,8 +49,6 @@ export type AppViewState = {
   chatDraftRevision?: number;
   chatAttachments: ChatAttachment[];
   chatMessages: unknown[];
-  chatToolMessages: unknown[];
-  chatStreamSegments: Array<{ text: string; ts: number }>;
   chatStream: string | null;
   chatStreamStartedAt: number | null;
   chatRunId: string | null;
@@ -111,7 +109,7 @@ export type AppViewState = {
   handleAbortChat: () => Promise<void>;
   removeQueuedMessage: (id: string) => void;
   handleChatScroll: (event: Event) => void;
-  resetToolStream: () => void;
+  resetChatProjection: () => void;
   resetChatScroll: () => void;
   handleOpenSidebar: (content: SidebarContent) => void;
   handleCloseSidebar: () => void;

@@ -56,13 +56,13 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
     return { status: res.status, body: await res.text() };
   };
   const wsPeer = (userId: number) => [...(adapter as any).wsServer.clients].find((ws: any) => ws._actorContext?.userId === userId) as WebSocket;
-  async function client(jwt: string, parts = false) {
+  async function client(jwt: string) {
     const socket = new WebSocket(`ws://127.0.0.1:${(adapter as any).wsServer.address().port}`);
     clients.push(socket);
     const events: any[] = [];
     socket.on('message', d => events.push(JSON.parse(d.toString())));
     await new Promise<void>((res, rej) => { socket.once('open', res); socket.once('error', rej); });
-    socket.send(JSON.stringify({ type: 'auth', token: jwt, ...(parts ? { capabilities: ['parts-stream-v1'] } : {}) }));
+    socket.send(JSON.stringify({ type: 'auth', token: jwt, capabilities: ['parts-stream-v1'] }));
     await vi.waitFor(() => expect(events.some(e => e.type === 'auth_ok')).toBe(true));
     return { socket, events };
   }
@@ -211,7 +211,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
       const state: any = {
         sessionKey: hidden, chatMessages: [{ content: 'MF_I2_HIDDEN_PRIVATE' }], chatMessage: 'A draft', chatAttachments: [], chatQueue: [],
         chatLoading: false, chatSending: false, chatRunId: null, chatStream: null, chatStreamStartedAt: null,
-        chatThinkingText: '', chatToolMessages: [], chatStreamSegments: [], toolStreamById: new Map(), toolStreamOrder: [], toolStreamSyncTimer: null,
+        chatThinkingText: '', chatMessageProjection: null,
         refreshSessionsAfterChat: new Set(), settings: {}, applySettings() {},
       };
       const retiredA = chatSessionHost(state); activateChatSession(state, other);
@@ -247,7 +247,11 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
         (gateway as any).dispatchEvent({ type: 'error', code: 'CHAT_SESSION_NOT_FOUND', runId: 'unknown-run' });
         expect(state.chatMessages).toBe(preservedB); expect(state.chatMessage).toBe('B draft');
         expect([...(gateway as any).pendingChatAcknowledgements.keys()]).toEqual(pendingB);
-        (gateway as any).dispatchEvent({ type: 'complete', sessionKey: hidden, finalContent: 'MF_I2_LATE_A' });
+        (gateway as any).dispatchEvent({
+          type: 'stream.snapshot', sessionKey: hidden,
+          stream: { version: 1, streamEpoch: 'late', runId: 'late-a', turnId: 'turn', subscriptionId: (gateway as any).streamSubscriptions.get(hidden) ?? 'sub-a', fromSeq: 1, toSeq: 1 },
+          snapshot: { version: 1, runId: 'late-a', attempt: 1, sequence: 1, phase: 'generating', parts: [{ messageId: 'm-a', part: { id: 'p-a', type: 'text', text: 'MF_I2_LATE_A', source: 'fact', status: 'partial' } }] },
+        });
         retiredA.chatMessages = [{ content: 'MF_I2_LATE_RECEIVER' }];
         expect(state.chatMessages).toBe(preservedB);
         activateChatSession(state, hidden); expect(state.chatMessages).toEqual([]); expect(state.chatAccessDenied).toBe(true);
@@ -267,9 +271,9 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
     });
   }, 12000);
 
-  it.each(['watch', 'replay'].flatMap(entry => [false, true].flatMap(parts =>
-    ['expired', 'unbound', 'version'].flatMap(binding => ['acquire', 'begin'].map(fault => ({ entry, parts, binding, fault }))))))(
-    'MF-I1 $entry parts=$parts $binding recovery-$fault keeps staged SQL private', async ({ entry, parts, binding, fault }) => {
+  it.each(['watch', 'replay'].flatMap(entry =>
+    ['expired', 'unbound', 'version'].flatMap(binding => ['acquire', 'begin'].map(fault => ({ entry, binding, fault })))))(
+    'MF-I1 $entry $binding recovery-$fault keeps staged SQL private', async ({ entry, binding, fault }) => {
       const a = await actor(68401, binding === 'expired' ? 1 : 60);
       const run = (await runs.claim(a.userId, session, randomUUID(), randomUUID(), a)).run;
       const interrupted = new AgentRunService(() => ({ query: pool.query.bind(pool), getConnection: async () => { throw new Error('staging interruption'); } }) as never);
@@ -277,7 +281,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
       if (binding === 'expired') await new Promise(r => setTimeout(r, Math.max(0, run.chatAuthority!.expiresAt - Date.now() + 20)));
       if (binding === 'unbound') await pool.query('UPDATE agent_runs SET chat_session_version=NULL,chat_credential_ref=NULL,chat_credential_expires_ms=NULL WHERE id=?', [run.id]);
       if (binding === 'version') await pool.query('UPDATE users SET session_version=2 WHERE id=68401');
-      const live = await client(await authJwt(), parts), count = modelCalls, tools = toolCalls;
+      const live = await client(await authJwt()), count = modelCalls, tools = toolCalls;
       const getConn = pool.getConnection.bind(pool);
       const failure = vi.spyOn(pool, 'getConnection').mockImplementationOnce(async () => {
         if (fault === 'acquire') throw new Error('MF-I1 recovery acquisition fault');
@@ -305,7 +309,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
       expect(await schema.rows("SELECT id FROM chat_messages WHERE session_id=? AND role='assistant'", [session])).toHaveLength(0);
       expect(live.events.some(e => JSON.stringify(e).includes('MF_I1_STAGED_PRIVATE'))).toBe(false);
       expect([modelCalls, toolCalls]).toEqual([count, tools]);
-      observed.push({ id: `MF-I1-${entry}-${parts ? 'parts' : 'legacy'}-${binding}-${fault}`, status: 'passed' });
+      observed.push({ id: `MF-I1-${entry}-parts-${binding}-${fault}`, status: 'passed' });
     });
 
   it.each(['identity', 'acl-share', 'owner', 'linked-investigation'])('MF-I3 %s SQL failure stays temporary at admission and output', async stage => {
@@ -339,7 +343,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
     });
     const output = await client(jwt), outputClosed: number[] = [];
     output.socket.on('close', c => outputClosed.push(c));
-    output.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: session }));
+    output.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: session, subscriptionId: randomUUID() }));
     await vi.waitFor(() => expect((adapter as any).sessionSubscribers.get(session)?.size).toBe(1));
     await withFault(async () => {
       (adapter as any).sendSocketEvent(wsPeer(b.userId), { type: 'complete', sessionKey: session, finalContent: 'MF_I3_OUTBOUND_PRIVATE' });
@@ -348,7 +352,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
       expect(output.events.some(e => ['CHAT_SESSION_NOT_FOUND', 'CHAT_FORBIDDEN'].includes(e.code))).toBe(false);
     });
     const recovered = await client(jwt);
-    recovered.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: session }));
+    recovered.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: session, subscriptionId: randomUUID() }));
     await vi.waitFor(() => expect((adapter as any).sessionSubscribers.get(session)?.size).toBe(1));
     expect((await call(`/api/chat/history?sessionKey=${session}`, 'GET', undefined, jwt)).status).toBe(200);
     expect([modelCalls, toolCalls]).toEqual([count, tools]);
@@ -433,7 +437,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
     expect((await call('/api/chat/send', 'POST', { sessionKey: other, message: 'read-only share' }, jwt)).status).toBe(404);
     const live = await client(await authJwt()), messageId = randomUUID(), idempotencyKey = randomUUID();
     live.socket.send(JSON.stringify({ type: 'chat.send', sessionKey: session, message: 'real WS controlled response', messageId, idempotencyKey }));
-    await vi.waitFor(() => expect(live.events.some(e => e.type === 'complete')).toBe(true), { timeout: 3000 });
+    await vi.waitFor(() => expect(live.events.some(e => e.type === 'run.snapshot' && e.run?.state === 'completed')).toBe(true), { timeout: 3000 });
     const stored = await runs.findByIdempotencyKey(68401, idempotencyKey);
     expect(stored?.state).toBe('completed'); expect(JSON.stringify(live.events)).not.toContain('credentialRef'); expect(stored?.chatAuthority?.credentialRef).toHaveLength(64);
     const bound = (await chatDatabaseService.createSession(await actor())).session_id;
@@ -463,8 +467,8 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
       const { loadChatHistory } = await import(new URL('../../../../frontend/src/app/ui/controllers/chat.ts', import.meta.url).href);
       const state: any = {
         client: null, connected: false, sessionKey: session, chatMessages: [], chatMessage: '', chatAttachments: [], chatLoading: false, chatSending: false,
-        chatThinkingLevel: null, chatRunId: null, chatStream: null, chatStreamStartedAt: null, chatThinkingText: '', chatToolMessages: [],
-        chatStreamSegments: [], toolStreamById: new Map(), toolStreamOrder: [], toolStreamSyncTimer: null, chatQueue: [], lastError: null,
+        chatThinkingLevel: null, chatRunId: null, chatStream: null, chatStreamStartedAt: null, chatThinkingText: '',
+        chatMessageProjection: null, chatQueue: [], lastError: null,
         settings: {}, applySettings() {}, refreshSessionsAfterChat: new Set(),
       };
       const changes: string[] = [], sent = vi.spyOn(WebSocket.prototype, 'send');
@@ -479,12 +483,16 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
       try {
         gateway.connect(); await vi.waitFor(() => expect(state.connected).toBe(true));
         await loadChatHistory(state); expect(JSON.stringify(state.chatMessages)).toContain('PRIVATE_OWNER_HISTORY');
-        state.chatStream = 'stale private stream'; state.chatToolMessages = [{ content: 'stale private tool' }];
+        state.chatStream = 'stale private stream'; state.chatMessageProjection = { runId: 'stale', parts: [] };
         await revoke();
         await expect(gateway.sendChat(session, 'must be refused before model')).rejects.toThrow();
         await vi.waitFor(() => expect(state.chatMessages).toEqual([]));
-        expect(state.chatStream).toBeNull(); expect(state.chatToolMessages).toEqual([]);
-        wsPeer(68401).send(JSON.stringify({ type: 'complete', sessionKey: session, runId: 'retired', finalContent: 'FAULT_INJECTED_LATE_PRIVATE' }));
+        expect(state.chatStream).toBeNull(); expect(state.chatMessageProjection).toBeNull();
+        wsPeer(68401).send(JSON.stringify({
+          type: 'stream.snapshot', sessionKey: session,
+          stream: { version: 1, streamEpoch: 'late', runId: 'retired', turnId: 'turn', subscriptionId: (gateway as any).streamSubscriptions.get(session) ?? 'sub-retired', fromSeq: 1, toSeq: 1 },
+          snapshot: { version: 1, runId: 'retired', attempt: 1, sequence: 1, phase: 'saving', terminal: 'completed', runState: 'completed', durable: { kind: 'mysql', reference: 'late' }, parts: [{ messageId: 'm-late', part: { id: 'p-late', type: 'text', text: 'FAULT_INJECTED_LATE_PRIVATE', source: 'fact', status: 'completed', durable: { kind: 'mysql', reference: 'late' } } }] },
+        }));
         await new Promise(r => setTimeout(r, 30)); expect(JSON.stringify(state.chatMessages)).not.toContain('FAULT_INJECTED_LATE_PRIVATE');
         await grant(); await loadChatHistory(state); expect(JSON.stringify(state.chatMessages)).toContain('PRIVATE_OWNER_HISTORY');
         const originalMessages = state.chatMessages;
@@ -547,7 +555,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
 
   it('MF2-observer: observer expiry leaves owner scope active', () => caseDone('MF2-observer', async () => {
     const owner = scope(await actor()); await chatDatabaseService.grantSessionShare(await actor(), session, 68402, 'read');
-    const watcher = await client(await authJwt(68402, 1)); watcher.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: session }));
+    const watcher = await client(await authJwt(68402, 1)); watcher.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: session, subscriptionId: randomUUID() }));
     await vi.waitFor(() => expect(watcher.socket.readyState).toBe(WebSocket.CLOSED), { timeout: 1800 });
     await expect(owner.check()).resolves.toBeUndefined();
   }));
@@ -555,7 +563,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
   it('MF2-reconnect: fresh observer never rebinds durable execution', () => caseDone('MF2-reconnect', async () => {
     const a = await actor(68401, 1), run = (await runs.claim(a.userId, session, randomUUID(), randomUUID(), a)).run;
     const before = run.chatAuthority, observer = await client(await authJwt());
-    observer.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: session }));
+    observer.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: session, subscriptionId: randomUUID() }));
     await vi.waitFor(() => expect((adapter as any).sessionSubscribers.get(session)?.size).toBe(1));
     expect((await runs.getForActor(run.id, a.userId, session))?.chatAuthority).toEqual(before);
     expect(before?.expiresAt).toBe(chatCredential(a)?.expiresAt);
@@ -591,7 +599,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
     await chatDatabaseService.grantSessionShare(a, session, b.userId, 'read');
     await chatDatabaseService.grantSessionShare(a, second, b.userId, 'read');
     const watcher = await client(await authJwt(68402));
-    for (const key of [session, second]) watcher.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: key }));
+    for (const key of [session, second]) watcher.socket.send(JSON.stringify({ type: 'chat.watch', sessionKey: key, subscriptionId: randomUUID() }));
     await vi.waitFor(() => expect((adapter as any).sessionSubscribers.get(second)?.size).toBe(1));
     await pool.query('DELETE FROM chat_session_shares WHERE session_id=? AND recipient_user_id=?', [session, b.userId]);
     const peer = wsPeer(b.userId);

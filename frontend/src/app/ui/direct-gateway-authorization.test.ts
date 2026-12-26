@@ -15,8 +15,6 @@ function host(): any {
     chatQueue: [{ id: 'queued', text: 'queued', createdAt: 0 }],
     chatSending: true, chatRunId: 'old-run', chatStream: 'private stream', chatStreamStartedAt: 1,
     chatThinkingText: 'private reasoning', chatThinkingComplete: true,
-    chatToolMessages: [{ content: 'private tool' }], chatStreamSegments: [{ text: 'private segment' }],
-    toolStreamById: new Map([['tool', {}]]), toolStreamOrder: ['tool'],
     chatMessageProjection: { parts: ['private projection'] }, chatSideResult: { text: 'private result' },
     sidebarOpen: true, sidebarContent: 'private detail',
     refreshSessionsAfterChat: new Set(['old-run']), settings: {},
@@ -27,7 +25,7 @@ function appHost(overrides: Record<string, unknown> = {}): any {
   return makeChatHost({
     connected: false, sessionKey: 'one', chatDraftRevision: 1, chatAccessDenied: false,
     updateComplete: Promise.resolve(true), querySelector: () => null,
-    applySettings: vi.fn(), resetToolStream: vi.fn(), resetChatScroll: vi.fn(),
+    applySettings: vi.fn(), resetChatProjection: vi.fn(), resetChatScroll: vi.fn(),
     ...overrides,
   });
 }
@@ -35,10 +33,9 @@ function appHost(overrides: Record<string, unknown> = {}): any {
 function expectCleared(state: ReturnType<typeof host>) {
   expect(state).toMatchObject({
     chatMessages: [], chatStream: null, chatRunId: null, chatThinkingText: '',
-    chatToolMessages: [], chatStreamSegments: [], chatMessageProjection: null,
+    chatMessageProjection: null,
     chatSideResult: null, sidebarContent: null, chatQueue: [], chatSending: false, chatLoading: false,
   });
-  expect(state.toolStreamById.size).toBe(0);
 }
 
 const makePartsSnap = (sessionKey: string, subscriptionId: unknown, text: string) => ({
@@ -203,13 +200,13 @@ describe('MAX-684 denied chat state and credential recovery', () => {
     let complete!: (v: Response) => void;
     vi.spyOn(apiClient, 'fetchResponseWithAuth').mockImplementation(() => new Promise(r => { complete = r; }));
     const pending = loadChatHistory(state);
-    handleDirectAdapterEvent(state, { type: 'text_delta', sessionKey: 'one', runId: 'old-run', delta: 'late stream' });
+    handleDirectAdapterEvent(state, makePartsSnap('one', 'sub', 'late stream') as any);
     socket.receive({ type: 'error', code, error: 'denied', sessionKey: 'one' });
     expectCleared(state);
     complete(Response.json({ messages: [{ content: 'late history' }] }));
     await pending;
     socket.receive({ type: 'run.started', sessionKey: 'one', runId: 'old-run' });
-    socket.receive({ type: 'complete', sessionKey: 'one', runId: 'old-run', finalContent: 'late completion' });
+    socket.receive(makePartsSnap('one', 'sub', 'late completion'));
     await vi.advanceTimersByTimeAsync(100);
     expectCleared(state);
     await sendChatMessage(state, 'blocked send');
@@ -331,7 +328,7 @@ describe('MAX-684 denied chat state and credential recovery', () => {
     expect(c1.state.chatStream).toBe('private stream');
     await vi.advanceTimersByTimeAsync(1_000);
     const next1 = MockWebSocket.instances.at(-1)!; next1.onopen?.(new Event('open')); next1.receive({ type: 'auth_ok' });
-    expect(next1.frames).toContainEqual({ type: 'chat.watch', sessionKey: 'one' });
+    expect(next1.frames).toContainEqual(expect.objectContaining({ type: 'chat.watch', sessionKey: 'one', subscriptionId: expect.any(String) }));
     expect(next1.frames.some(f => f.type === 'chat.send' || f.type === 'chat.steer')).toBe(false);
 
     // 4001 clears visible/hidden content and blocks old sockets & retry closures
@@ -388,7 +385,7 @@ describe('MAX-684 denied chat state and credential recovery', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     const next5 = MockWebSocket.instances.at(-1)!; next5.onopen?.(new Event('open')); next5.receive({ type: 'auth_ok' });
     expect(next5.frames).toContainEqual(expect.objectContaining({ type: 'auth', token: 'credential-B' }));
-    expect(next5.frames).toContainEqual({ type: 'chat.watch', sessionKey: 'one' });
+    expect(next5.frames).toContainEqual(expect.objectContaining({ type: 'chat.watch', sessionKey: 'one', subscriptionId: expect.any(String) }));
     expect(next5.frames.some(f => f.type === 'chat.send')).toBe(false);
   });
 
@@ -416,7 +413,7 @@ describe('MAX-684 denied chat state and credential recovery', () => {
     expect(next1).not.toBe(c1.socket);
     next1.onopen?.(new Event('open')); next1.receive({ type: 'auth_ok' });
     expect(next1.frames).toContainEqual(expect.objectContaining({ type: 'auth', token: 'credential-B' }));
-    expect(next1.frames).toContainEqual({ type: 'chat.watch', sessionKey: 'one' });
+    expect(next1.frames).toContainEqual(expect.objectContaining({ type: 'chat.watch', sessionKey: 'one', subscriptionId: expect.any(String) }));
     expect(next1.frames.some(f => f.type === 'chat.send')).toBe(false);
     c1.client.disconnect();
 
@@ -449,7 +446,7 @@ describe('MAX-684 denied chat state and credential recovery', () => {
     const next3 = MockWebSocket.instances.at(-1)!;
     next3.onopen?.(new Event('open')); next3.receive({ type: 'auth_ok' });
     expect(next3.frames).toContainEqual(expect.objectContaining({ type: 'auth', token: 'credential-B' }));
-    expect(next3.frames).toContainEqual({ type: 'chat.watch', sessionKey: 'one' });
+    expect(next3.frames).toContainEqual(expect.objectContaining({ type: 'chat.watch', sessionKey: 'one', subscriptionId: expect.any(String) }));
     expect(next3.frames.some(f => f.type === 'chat.send')).toBe(false);
     expect(c3.changes).toHaveBeenLastCalledWith('connected');
     c3.client.disconnect();

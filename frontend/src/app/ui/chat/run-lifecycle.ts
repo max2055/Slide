@@ -1,4 +1,4 @@
-import { resetToolStream } from "../app-tool-stream.ts";
+import { resetChatProjection } from "./message-projection.ts";
 import type { SessionRunStatus, SessionsListResult } from "../types.ts";
 
 export const CHAT_RUN_STATUS_TOAST_DURATION_MS = 5_000;
@@ -6,11 +6,12 @@ export const CHAT_RUN_STATUS_TOAST_DURATION_MS = 5_000;
 export type ChatRunUiStatus = { phase: "done" | "interrupted"; runId: string | null; sessionKey: string; occurredAt: number };
 type TimerHandle = ReturnType<typeof globalThis.setTimeout>;
 
-type RunLifecycleHost = Partial<Parameters<typeof resetToolStream>[0]> & {
+type RunLifecycleHost = {
   sessionKey: string;
   chatRunId?: string | null;
   chatStream?: string | null;
   chatStreamStartedAt?: number | null;
+  chatMessageProjection?: unknown;
   chatSideResultTerminalRuns?: Set<string>;
   chatRunStatus?: ChatRunUiStatus | null;
   chatRunStatusClearTimer?: TimerHandle | number | null;
@@ -37,10 +38,6 @@ const toSessionKey = (value: string | null | undefined): string | null =>
 const clearTimer = (timer: TimerHandle | number | null | undefined) => {
   if (timer != null) globalThis.clearTimeout(timer as TimerHandle);
 };
-
-const canResetToolStream = (host: RunLifecycleHost): host is Parameters<typeof resetToolStream>[0] =>
-  host.toolStreamById instanceof Map && Array.isArray(host.toolStreamOrder) &&
-  Array.isArray(host.chatToolMessages) && Array.isArray(host.chatStreamSegments);
 
 function scheduleRunStatusClear(host: RunLifecycleHost, status: ChatRunUiStatus) {
   clearTimer(host.chatRunStatusClearTimer);
@@ -83,7 +80,7 @@ export function reconcileChatRunLifecycle(host: RunLifecycleHost, options: Recon
   if (options.clearChatStream) { host.chatStream = null; host.chatStreamStartedAt = null; }
   if (options.clearLocalRun) host.chatRunId = null;
   if (options.clearSideResultTerminalRuns) host.chatSideResultTerminalRuns?.clear();
-  if (options.clearToolStream && canResetToolStream(host)) resetToolStream(host);
+  if (options.clearToolStream) resetChatProjection(host as unknown as Record<string, unknown>);
   if (options.outcome) {
     const status: ChatRunUiStatus = { phase: options.outcome, runId, sessionKey, occurredAt };
     reconcileSessionRows(host, options, occurredAt);

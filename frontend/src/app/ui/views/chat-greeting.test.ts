@@ -6,7 +6,7 @@ import { deferred, flushMicrotasks, jsonResponse, stubBrowserApis } from '../../
 
 const noop = () => {};
 const props: any = {
-  sessionKey: 'one', thinkingLevel: null, messages: [], toolMessages: [], streamSegments: [], stream: null,
+  sessionKey: 'one', thinkingLevel: null, messages: [], stream: null,
   draft: '', queue: [], connected: true, canSend: true, sessions: null, assistantName: 'Slide', assistantAvatar: null,
   onSessionKeyChange: noop, onRefresh: noop, onToggleFocusMode: noop, onDraftChange: noop, onSend: noop,
   onQueueRemove: noop, onNewSession: noop, onAgentChange: noop, currentAgentId: 'main', onRequestUpdate: noop,

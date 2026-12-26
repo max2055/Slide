@@ -243,10 +243,10 @@ export function renderApp(state: AppViewState) {
           ${state.tab === "events" || state.tab === "alerts" ? html`<event-center-page .permissions=${legacyPermissions}></event-center-page>` : nothing}
           ${isChat ? renderChat({
             connected: state.connected, loading: state.chatLoading, sending: state.chatSending, canAbort: Boolean(state.chatRunId),
-            draft: state.chatMessage, attachments: state.chatAttachments, messages: state.chatMessages, toolMessages: state.chatToolMessages,
-            stream: state.chatStream, streamSegments: state.chatStreamSegments, streamStartedAt: state.chatStreamStartedAt,
+            draft: state.chatMessage, attachments: state.chatAttachments, messages: state.chatMessages,
+            stream: state.chatStream, streamStartedAt: state.chatStreamStartedAt,
             runId: state.chatRunId, runtimePhase: state.chatRuntimePhase, cancelRequested: state.chatCancelRequested,
-            messageProjection: state.chatMessageProjection, thinkingText: state.chatThinkingText, thinkingComplete: state.chatThinkingComplete,
+            messageProjection: state.chatMessageProjection,
             sideResult: state.chatSideResult, sideResultTerminalRuns: state.chatSideResultTerminalRuns, thinkingLevel: state.chatThinkingLevel,
             modelCatalog: state.chatModelCatalog, modelsLoading: state.chatModelsLoading, modelOverrides: state.chatModelOverrides,
             composerSelectors: renderChatComposerSelectors(state), queue: state.chatQueue, manualRefreshInFlight: state.chatManualRefreshInFlight,

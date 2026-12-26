@@ -31,12 +31,12 @@ const combinedFailure = (primary: unknown, cleanup: unknown[]) => cleanup.length
 
 test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refresh and unique completion', async ({ page, browser }) => {
   const require = createRequire(new URL('../../apps/db-ops-api/package.json', import.meta.url));
-  const mysql = require('mysql2/promise'), WebSocket = require('ws');
+  const mysql = require('mysql2/promise');
   const schema = `slide_stream_${randomUUID().replaceAll('-', '')}`;
   const connection = await mysql.createConnection({ host: process.env.DB_HOST ?? '127.0.0.1', port: Number(process.env.DB_PORT ?? 3306), user: process.env.DB_USER ?? 'root', password: process.env.DB_PASSWORD });
   const workspace = await mkdtemp(join(tmpdir(), 'slide-stream-live-'));
-  let adapter: DirectAdapter | undefined, legacy: any, rest: any, releaseTool: (() => void) | undefined;
-  const raw: Record<string, object[]> = { legacy: [], parts: [] }, serverTimings: object[] = [];
+  let adapter: DirectAdapter | undefined, rest: any, releaseTool: (() => void) | undefined;
+  const raw: { parts: object[]; retired: object[] } = { parts: [], retired: [] }, serverTimings: object[] = [];
   const stages: Array<{ stage: string; start: number; end?: number }> = [], cleanup: Array<{ stage: string; at: number }> = [];
   const environment = { load: loadavg(), cores: cpus().length, platform: platform(), release: release() };
   let startupStart: number | undefined, startupEnd: number | undefined, startupCpu: NodeJS.CpuUsage | undefined;
@@ -126,6 +126,7 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
       socket.send = (data: string, callback: (error?: Error) => void) => {
         const ev = JSON.parse(data), at = performance.now();
         if (ev.type === 'stream.delta' || ev.type === 'stream.snapshot') raw.parts.push(ev);
+        if (ev.type === 'text_delta' || ev.type === 'complete') raw.retired.push(ev);
         const phase = ev.snapshot?.phase ?? ev.projection?.operations?.find((op: any) => op.type === 'run.status')?.phase;
         if (ev.type === 'run.started' && startupStart === undefined) { startupStart = at; startupCpu = process.cpuUsage(); startupLoop = performance.eventLoopUtilization(); }
         if (phase === 'waiting_model' && startupStart !== undefined && startupEnd === undefined) {
@@ -134,10 +135,6 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
         send(data, (err?: Error) => { serverTimings.push({ type: ev.type, phase, at, sendCallbackMs: performance.now() - at }); callback?.(err); });
       };
     });
-    legacy = new WebSocket(`ws://127.0.0.1:${port}`);
-    legacy.on('message', (data: Buffer) => { const ev = JSON.parse(data.toString()); raw.legacy.push(ev); if (ev.type === 'auth_ok') legacy.send(JSON.stringify({ type: 'chat.watch', sessionKey: session.session_id })); });
-    await once(legacy, 'open'); legacy.send(JSON.stringify({ type: 'auth', token }));
-    await expect.poll(() => raw.legacy.some((e: any) => e.type === 'auth_ok')).toBe(true);
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('Tracing.start', { categories: 'devtools.timeline,v8.execute,blink.user_timing', transferMode: 'ReturnAsStream' });
     const mount = async () => {
@@ -148,8 +145,8 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
         const f = (window as any).historyFixture;
         f.props.messages = []; f.props.sessionKey = sessionKey; f.props.showToolCalls = true;
         const update = (t: any) => { Object.assign(f.props, { messageProjection: t.chatMessageProjection, runtimePhase: t.chatRuntimePhase, runId: t.chatRunId, messages: t.chatMessages, sending: t.chatSending, stream: t.chatStream }); f.update(); };
-        const host: any = new Proxy({ sessionKey, connected: true, chatRunId: null, chatStream: '', chatThinkingText: '', chatToolMessages: [], chatStreamSegments: [],
-          toolStreamById: new Map(), toolStreamOrder: [], chatMessages: [], chatQueue: [], chatSending: false, settings: {}, applySettings() {}, refreshSessionsAfterChat: new Set() },
+        const host: any = new Proxy({ sessionKey, connected: true, chatRunId: null, chatStream: '', chatThinkingText: '',
+          chatMessageProjection: null, chatMessages: [], chatQueue: [], chatSending: false, settings: {}, applySettings() {}, refreshSessionsAfterChat: new Set() },
         { set(t, k, v) { Reflect.set(t, k, v); update(t); return true; } });
         (window as any).__apiClient = { getToken: () => token };
         const samples: any[] = [], received: any[] = []; let latestProjection: any;
@@ -188,7 +185,7 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
     await expect.poll(() => Boolean(releaseTool)).toBe(true);
     await expect(page.locator('.chat-tool-msg-collapse')).toHaveCount(100, { timeout: 15000 });
     const before = await page.evaluate(() => ({ samples: (window as any).live.samples }));
-    const uninterrupted = { parts: [...raw.parts], legacy: [...raw.legacy] };
+    const uninterrupted = { parts: [...raw.parts] };
     await page.screenshot({ path: test.info().outputPath('MAX-129-live-tools.png'), fullPage: true });
     await page.evaluate(() => (window as any).live.gateway.disconnect());
     await mount();
@@ -213,8 +210,10 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
       for (const ev of events) { jsonBytes += Buffer.byteLength(JSON.stringify(ev)); text(ev); }
       return { bodyBytes, jsonBytes, wsBytesUpperBound: jsonBytes + events.length * 14, metadataAndFrameBytesUpperBound: jsonBytes + events.length * 14 - bodyBytes, frames: events.length };
     };
-    const parts = metrics(uninterrupted.parts), old = metrics(uninterrupted.legacy), reduction = 1 - parts.bodyBytes / old.bodyBytes;
-    expect(parts.bodyBytes).toBeGreaterThanOrEqual(100_000); expect(reduction).toBeGreaterThanOrEqual(.8);
+    const parts = metrics(uninterrupted.parts);
+    expect(parts.bodyBytes).toBeGreaterThanOrEqual(100_000);
+    expect(parts.bodyBytes).toBeLessThan(700_000);
+    expect(raw.retired).toEqual([]);
     expect(acceptedToActualMs).toBeGreaterThanOrEqual(0); expect(acceptedToActualMs).toBeLessThanOrEqual(100);
     const samples = [...before.samples, ...after.samples].filter(s => s.type.startsWith('stream.'));
     const p95 = (vals: number[]) => [...vals].sort((a, b) => a - b)[Math.ceil(vals.length * .95) - 1];
@@ -222,9 +221,9 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
     await writeFile(test.info().outputPath('MAX-129-live-metrics.json'), JSON.stringify({
       sourceHead: head, hardware: { cpu: cpus()[0].model, cores: cpus().length, memoryBytes: totalmem(), platform: platform(), release: release() }, browser: browser.version(),
       pid: process.pid, port, schema, cwd: process.cwd(), mode: 'real UI login/JWT/SQL identity, WS/MySQL/Gateway/reducer/renderChat; provider controlled; tools SELECT 1 plus isolated counter',
-      fragments: 1000, generatedBytes: 100000, legacy: old, parts, reduction, refreshFrames: raw.parts.length - parts.frames,
-      comparisonBoundary: 'same run prefix through 100th tool paused, before first refresh; all original connection subscriptions',
-      includingRefresh: { parts: metrics(raw.parts), legacy: metrics(raw.legacy) }, acceptedToActualMs, paintP95, applyP95: p95(samples.map(s => s.applyMs)),
+      fragments: 1000, generatedBytes: 100000, parts, refreshFrames: raw.parts.length - parts.frames,
+      comparisonBoundary: 'single-track parts-stream-v1 prefix through 100th tool paused, before first refresh',
+      includingRefresh: { parts: metrics(raw.parts) }, acceptedToActualMs, paintP95, applyP95: p95(samples.map(s => s.applyMs)),
       timing: 'same browser performance.now; 2 rAF conservative paint bound; server callback clock separately',
       executions, requests, assistantMessages: messages.length, durable: after.projection.durable, capacity: (adapter as any).displayStreams.stats(), samples, serverTimings,
     }, null, 2));
@@ -247,7 +246,6 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
       try { await task(); } catch (err) { errors.push(err); } finally { cleanup.push({ stage: `${stage}-end`, at: performance.now() }); }
     };
     await step('browser-close', () => closeStreamingPage(page)); releaseTool?.();
-    await step('legacy-close', async () => { if (legacy && legacy.readyState !== legacy.CLOSED) { const closed = once(legacy, 'close'); legacy.close(); await closed; } });
     await step('adapter-close', async () => { await adapter?.dispose(); });
     await step('rest-close', async () => { await rest?.close(); });
     await step('database-close', () => dbConnection.close());
