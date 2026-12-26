@@ -13,7 +13,7 @@ import { publicInstanceDto } from '../../../security/public-dto.js';
 
 export const listDatabaseInstancesTool: AnyAgentTool = {
   name: 'list_database_instances',
-  description: '列出所有数据库实例的基本信息（id, name, db_type, host, port, health_status, environment）。用于获取可用实例列表和实例 ID。不返回密码等敏感信息。',
+  description: '列出所有数据库实例的基本信息（id, name, db_type, host, port, health_status, environment 及 HertzBeat 监控绑定状态）。用于获取可用实例列表和实例 ID。不返回密码等敏感信息。',
   parameters: {
     type: 'object',
     properties: {
@@ -56,6 +56,9 @@ export const listDatabaseInstancesTool: AnyAgentTool = {
           health_status: publicInstance.health_status,
           environment: inst.environment,
           status: inst.status,
+          hertzbeat_monitor_id: inst.hertzbeat_monitor_id ?? null,
+          hertzbeat_sync_status: inst.hertzbeat_sync_status ?? 'none',
+          hertzbeat_app: inst.hertzbeat_app ?? null,
         };
       });
 

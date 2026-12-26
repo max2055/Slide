@@ -4,18 +4,18 @@
 
 ---
 
-## 1. 当前已注册工具总览（`#1186` PR 1–PR 5 + `#1196` PR 2 后）
+## 1. 当前已注册工具总览（`#1186` + `#1196` + HertzBeat 只读诊断扩展后）
 
 | 集合 | 数量 | 位置 | 说明 |
 |---|---:|---|---|
-| `TOOL_SECURITY_CATALOG` | **65** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed） |
-| `toolCatalog`（`loadPlatformTools()` 后） | **58** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 56 个 actor 可见工具 + 2 个活跃 internal 完成工具 |
-| Actor 可见 `ToolRegistry` | **56** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
+| `TOOL_SECURITY_CATALOG` | **61** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed：53 Actor + 1 internal + 7 调查专用） |
+| `toolCatalog`（`loadPlatformTools()` 后） | **54** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 53 个 Actor 可见平台工具 + 1 个活跃 internal 完成工具（`slide_complete_cron`） |
+| Actor 可见 `ToolRegistry`（`loadPlatformTools()` 后） | **53** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
 | 后台调查专用工具（不在 `toolCatalog`） | **7** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity`、`read_oracle_activity`、`read_dameng_activity`、`read_linux_diagnostics`、`read_network_device_status` |
 
-> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1186` PR 4 抽离共享 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`），新增 6 个受控只读 SQL/数据库诊断/白名单 SSH 工具并启用摘要型直连审计；`#1186` PR 5 落地前端 Chat 内联审批与安全 `credential_ref` 签发弹框；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`（OR 权限 `metric:view`/`config:view`/`admin:*`，拒绝服务主体与 `resourceBoundary`）。
+> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1186` PR 4 抽离共享 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`），新增 6 个受控只读 SQL/数据库诊断/白名单 SSH 工具并启用摘要型直连审计；`#1186` PR 5 落地前端 Chat 内联审批与安全 `credential_ref` 签发弹框；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`；本批扩展新增 2 个 HertzBeat 只读诊断与对账工具（`slide_check_hertzbeat_health`、`slide_reconcile_hertzbeat_inventory`）及前端 Chat 凭据一键签发并发送引导。
 
-### 1.1 Actor 可见平台工具（56 项）
+### 1.1 Actor 可见平台工具（53 项）
 
 | 工具名 | `effect` | `resource` | `permissions` / `instanceLevel` | `approval` | `network` / `credentials` | `concurrencySafe` |
 |---|---|---|---|---|---|---|
@@ -52,17 +52,14 @@
 | `slide_sync_monitor` | `execute` | `none` *(跨资源)* | `any(instance:update, servers/net:manage)` / `read-write` | `always` | `internal` / `none` | `false` |
 | `slide_rebuild_monitor` | `write` | `none` *(跨资源)* | `any(instance:update, servers/net:manage)` / `read-write` | `always` | `internal` / `none` | `false` |
 | `slide_get_hertzbeat_config` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
+| `slide_check_hertzbeat_health` | `read` | `none` | `any(config:view, metric:view, admin:*)` | `never` | `internal` / `none` | `true` |
+| `slide_reconcile_hertzbeat_inventory` | `read` | `none` | `any(instance\|servers\|network_devices:manage)` | `never` | `internal` / `none` | `true` |
 | `slide_get_alert_rule_bindings` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
 | `slide_update_alert_rule_bindings` | `write` | `none` | `config:manage` | `always` | `internal` / `none` | `false` |
 | `list_resources` | `read` | `none` | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_observations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_relations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
 | `diagnose_resource` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
-| `get_evidence_bundle` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
-| `get_evidence_item` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
-| `evaluate_evidence` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
-| `record_evidence_decision` | `write` | `none` *(跨资源)* | `[]` / `read-only` | `never` | `none` / `none` | `false` |
-| `verify_operation_recovery` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
 | `query_metrics` | `read` | `instance` *(跨资源)* | `metric:view` | `never` | `none` / `none` | `true` |
 | `query_tier2_monitor` | `read` | `none` | `anyOf(metric:view, config:view, admin:*)` | `never` | `internal` / `none` | `true` |
 | `list_active_alerts` | `read` | `instance` | `alert:view` | `never` | `none` / `none` | `true` |
@@ -76,9 +73,9 @@
 | `execute_code` | `execute` | `none` | `ai:execute` | `always` | `none` / `none` | `false` |
 | `discover_database_endpoints` | `execute` | `network-scan` | `network:discover` | `always` | `restricted` / `none` | `false` |
 
-### 1.2 内部完成与调查专用工具（9 项）
+### 1.2 内部完成与调查专用工具（8 项）
 
-- **活跃内部完成工具（2 项，不在 Actor `ToolRegistry`）**：`slide_complete_analysis`、`slide_complete_cron`。
+- **活跃内部完成工具（1 项，不在 Actor `ToolRegistry`）**：`slide_complete_cron`（旧 `slide_complete_analysis` 已退役）。
 - **后台调查动态注册工具（7 项，不在 `toolCatalog`）**：`search_case_references`、`read_mysql_activity`、`read_postgres_activity`、`read_oracle_activity`、`read_dameng_activity`、`read_linux_diagnostics`、`read_network_device_status`。
 
 ---

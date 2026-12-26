@@ -8,7 +8,7 @@ import { createTestActor } from '../../../../tests/helpers/index.js';
 const mocks = vi.hoisted(() => ({
   listUnclaimed: vi.fn(), getUnclaimedCounts: vi.fn(), adoptMonitor: vi.fn(), deleteUnclaimedMonitor: vi.fn(),
   syncResource: vi.fn(), rebuildResource: vi.fn(), getPublicConfig: vi.fn(), getPublicBindings: vi.fn(),
-  saveBindings: vi.fn(), logConfigChange: vi.fn(), approvalEnabled: { current: false },
+  saveBindings: vi.fn(), logConfigChange: vi.fn(), checkHertzBeatHealth: vi.fn(), reconcileHertzBeatInventory: vi.fn(), approvalEnabled: { current: false },
 }));
 
 vi.mock('../../../monitoring/hertzbeat/inventory-service.js', async () => {
@@ -24,11 +24,15 @@ vi.mock('../../../monitoring/hertzbeat/alert-rule-bindings-service.js', async ()
   return { ...actual, alertRuleBindingsService: Object.assign(Object.create(Object.getPrototypeOf(actual.alertRuleBindingsService)), actual.alertRuleBindingsService, { getPublic: mocks.getPublicBindings, save: mocks.saveBindings }) };
 });
 vi.mock('../../../audit/audit-log.js', () => ({ auditLogManager: { logConfigChange: mocks.logConfigChange } }));
+vi.mock('../../../monitoring/hertzbeat/inventory-diagnostics.js', async () => {
+  const actual = await vi.importActual<typeof import('../../../monitoring/hertzbeat/inventory-diagnostics.js')>('../../../monitoring/hertzbeat/inventory-diagnostics.js');
+  return { ...actual, checkHertzBeatHealth: mocks.checkHertzBeatHealth, reconcileHertzBeatInventory: mocks.reconcileHertzBeatInventory };
+});
 vi.mock('../../../security/agent-execution-config-service.js', () => ({ agentExecutionConfigService: { get: async () => ({ approvalEnabled: mocks.approvalEnabled.current }) } }));
 
 import {
-  adoptMonitorTool, deleteUnclaimedMonitorTool, getAlertRuleBindingsTool, getHertzBeatConfigTool,
-  hertzbeatTools, listUnclaimedMonitorsTool, rebuildMonitorTool, syncMonitorTool, updateAlertRuleBindingsTool,
+  adoptMonitorTool, checkHertzBeatHealthTool, deleteUnclaimedMonitorTool, getAlertRuleBindingsTool, getHertzBeatConfigTool,
+  hertzbeatTools, listUnclaimedMonitorsTool, reconcileHertzBeatInventoryTool, rebuildMonitorTool, syncMonitorTool, updateAlertRuleBindingsTool,
 } from './hertzbeat_tools.js';
 import { canActorDiscoverTool, decideToolPolicy, executeToolWithPolicy } from '../../policy.js';
 import { createCronToolRegistry } from '../../../adapter/get-agent-engine.js';
@@ -307,6 +311,40 @@ describe('HertzBeat inventory lifecycle & alert-rule-binding Agent tools', () =>
       mocks.saveBindings.mockResolvedValueOnce({ bindings: { items: [], source: 'db', hasDbOverride: true }, changed: false, count: 0 });
       expect(await updateAlertRuleBindingsTool.handler({ items: [] }, { actor: adminActor })).toMatchObject({ success: true, data: { changed: false, count: 0 } });
       expect(mocks.logConfigChange).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('slide_check_hertzbeat_health & slide_reconcile_hertzbeat_inventory', () => {
+    it('returns live health diagnostics and enforces zero-credential + human-unbounded guard', async () => {
+      mocks.checkHertzBeatHealth.mockResolvedValueOnce({
+        enabled: true, sourceId: 'hb-main', apiOrigin: 'http://hb.internal:1157', authMode: 'password', configStatus: 'ready',
+        apiReachable: true, authOk: true, warehouseAvailable: true, overallStatus: 'healthy',
+        summaryByApp: [{ app: 'mysql', category: 'db', total: 2, available: 2, unavailable: 0, unManaged: 0 }],
+        totals: { total: 2, available: 2, unavailable: 0, unManaged: 0 },
+        eventSync: { upstreamStatus: 'fresh', scanStatus: 'complete', lastSuccessAt: null, lastCompleteAt: null },
+        issues: [], checkedAt: '2026-12-24T12:00:00.000Z',
+      });
+      const res = await checkHertzBeatHealthTool.handler({}, { actor: adminActor });
+      expect(res).toMatchObject({ success: true, status: 'success', details: { overallStatus: 'healthy' } });
+      expect(res.summary).toContain('共 2 个监控任务');
+      expect(await checkHertzBeatHealthTool.handler({ password: 'bad' }, { actor: adminActor })).toMatchObject({ success: false, errorCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
+    });
+
+    it('reconciles Slide vs HertzBeat inventory with permission filtering and drift summary', async () => {
+      mocks.reconcileHertzBeatInventory.mockResolvedValueOnce({
+        sourceId: 'hb-main', checkedAt: '2026-12-24T12:00:00.000Z', resourceKindFilter: 'instance',
+        includePaused: true, onlyDrift: true, inSync: false,
+        counts: { slideTotal: 3, hertzbeatTotal: 3, matchedHealthy: 1, matchedUnhealthy: 1, slideOnly: 1, hertzbeatOnly: 1, skippedPausedUnclaimed: 0 },
+        matchedHealthy: [], matchedUnhealthy: [{ resourceKind: 'instance', resourceId: 2, monitorId: 202 }],
+        slideOnly: [{ resourceKind: 'instance', resourceId: 3, reason: 'UNBOUND' }], hertzbeatOnly: [{ monitorId: 203, app: 'mysql', resourceKind: 'instance' }],
+        truncated: { matchedHealthy: false, matchedUnhealthy: false, slideOnly: false, hertzbeatOnly: false },
+        nextActions: ['发现 1 个未认领的 HertzBeat 监控任务'],
+      });
+      const res = await reconcileHertzBeatInventoryTool.handler({ resource_kind: 'instance', only_drift: true, limit: 20 }, { actor: adminActor });
+      expect(res).toMatchObject({ success: true, status: 'warning', details: { inSync: false } });
+      expect(mocks.reconcileHertzBeatInventory).toHaveBeenCalledWith(adminActor, { resourceKind: 'instance', includePaused: true, onlyDrift: true, limit: 20 });
+      expect(await reconcileHertzBeatInventoryTool.handler({ resource_kind: 'invalid' }, { actor: adminActor })).toMatchObject({ success: false, errorCode: 'INVALID_ARGUMENTS' });
+      expect(await reconcileHertzBeatInventoryTool.handler({ credential_ref: 'ref-1' }, { actor: adminActor })).toMatchObject({ success: false, errorCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
     });
   });
 });

@@ -141,8 +141,7 @@ export class ChatCredentialDialog extends LitElement {
     if (this.submitError) this.submitError = "";
   }
 
-  private async handleSubmit(event?: Event): Promise<void> {
-    event?.preventDefault();
+  private async submitCredential(autoSend: boolean): Promise<void> {
     if (this.submitting) return;
     const meta = this.currentToolMeta();
     if (!meta) { this.submitError = "当前账号无权为支持一次性凭据引用的工具签发凭据。"; return; }
@@ -156,7 +155,13 @@ export class ChatCredentialDialog extends LitElement {
       if (outcome.ok === false) { this.submitError = outcome.error; return; }
       this.clearSecretBuffer();
       this.issued = { credentialRef: outcome.credentialRef, toolName: outcome.toolName, expiresAt: outcome.expiresAt };
+      if (autoSend && this.canSend) this.emitIssuedAction("send");
     } finally { if (generation === this.submitGeneration) this.submitting = false; }
+  }
+
+  private async handleSubmit(event?: Event): Promise<void> {
+    event?.preventDefault();
+    await this.submitCredential(false);
   }
 
   private async handleCopyRef(): Promise<void> {
@@ -228,6 +233,7 @@ export class ChatCredentialDialog extends LitElement {
           <button type="button" class="btn-primary" ?disabled=${!this.canSend} @click=${() => this.emitIssuedAction("send")}>直接发送给助手</button>
         ` : html`
           <button type="button" class="btn" ?disabled=${this.submitting} @click=${this.handleClose}>取消</button>
+          ${this.canSend ? html`<button type="button" class="btn" data-cred-issue-send ?disabled=${this.submitting || !tools.length} @click=${() => this.submitCredential(true)}>${this.submitting ? "正在安全签发…" : "签发并发送给助手"}</button>` : nothing}
           <button type="button" class="btn-primary" ?disabled=${this.submitting || !tools.length} @click=${this.handleSubmit}>${this.submitting ? "正在安全签发…" : "签发 credential_ref"}</button>
         `}
       </div>

@@ -30,7 +30,8 @@ describe('Credential creation input and failure boundary', () => {
       'analyze_server_health', 'get_server_diagnostics', 'slide_probe_database', 'slide_delete_database', 'slide_delete_server',
       'slide_add_network_device', 'slide_update_network_device', 'slide_delete_network_device', 'slide_list_unclaimed_monitors',
       'slide_adopt_monitor', 'slide_delete_unclaimed_monitor', 'slide_sync_monitor', 'slide_rebuild_monitor',
-      'slide_get_hertzbeat_config', 'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings',
+      'slide_get_hertzbeat_config', 'slide_check_hertzbeat_health', 'slide_reconcile_hertzbeat_inventory',
+      'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings',
       'execute_sql_readonly', 'slide_explain_sql', 'slide_get_schema_objects', 'slide_get_db_snapshots',
       'collect_server_diagnostics', 'execute_ssh_readonly',
     ]) {

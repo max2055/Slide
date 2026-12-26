@@ -64,7 +64,8 @@ const INVENTORY_CREATE_TOOLS = new Set(['slide_add_database', 'slide_add_server'
 const INVENTORY_DIRECT_MUTATION_RESOURCES = new Set(['database-target', 'instance', 'server', 'network_device']);
 const HERTZBEAT_HUMAN_UNBOUNDED_TOOLS = new Set([
   'slide_list_unclaimed_monitors', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor', 'slide_sync_monitor',
-  'slide_rebuild_monitor', 'slide_get_hertzbeat_config', 'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings', 'query_tier2_monitor',
+  'slide_rebuild_monitor', 'slide_get_hertzbeat_config', 'slide_check_hertzbeat_health', 'slide_reconcile_hertzbeat_inventory',
+  'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings', 'query_tier2_monitor',
 ]);
 const HERTZBEAT_RESOURCE_WRITE_TOOLS = new Set(['slide_sync_monitor', 'slide_rebuild_monitor']);
 const DIRECT_READONLY_DIAGNOSTIC_TOOLS = new Set(['execute_sql_readonly', 'slide_explain_sql', 'slide_get_schema_objects', 'collect_server_diagnostics', 'execute_ssh_readonly']);
@@ -102,6 +103,16 @@ export function decideToolPolicy(
   } else if (tool.name === 'slide_list_unclaimed_monitors') {
     const canKind = {
       instance: actorHasPermission(actor, 'instance:create') && actorHasPermission(actor, 'instance:manage'),
+      server: actorHasPermission(actor, 'servers:manage'),
+      'network-device': actorHasPermission(actor, 'network_devices:manage'),
+    };
+    if (args.resource_kind !== undefined) {
+      if (typeof args.resource_kind !== 'string' || !ALLOWED_HERTZBEAT_RESOURCE_KINDS.has(args.resource_kind as any)) return fail('RESOURCE_INVALID');
+      if (!canKind[args.resource_kind as keyof typeof canKind]) return fail('MISSING_PERMISSION');
+    } else if (!canKind.instance && !canKind.server && !canKind['network-device']) return fail('MISSING_PERMISSION');
+  } else if (tool.name === 'slide_reconcile_hertzbeat_inventory') {
+    const canKind = {
+      instance: actorHasPermission(actor, 'instance:manage'),
       server: actorHasPermission(actor, 'servers:manage'),
       'network-device': actorHasPermission(actor, 'network_devices:manage'),
     };

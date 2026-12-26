@@ -294,10 +294,13 @@ class ServerDiagnosticService {
   async listServerSummaries(maxRows = 100): Promise<Record<string, unknown>[]> {
     const pool = dbConnection.getPool();
     if (!this.deps.serverDatabaseService.getServerById || !pool) return [];
-    const [rows] = await (pool as any).execute(`SELECT id, host, port, label, os_type, status, last_check_at, collection_enabled FROM servers WHERE lifecycle_state <> 'deleted' ORDER BY host LIMIT ${Math.min(Math.max(maxRows, 1), 100)}`);
+    const [rows] = await (pool as any).execute(`SELECT id, host, port, label, os_type, status, last_check_at, collection_enabled, hertzbeat_monitor_id, hertzbeat_sync_status, hertzbeat_app FROM servers WHERE lifecycle_state <> 'deleted' ORDER BY host LIMIT ${Math.min(Math.max(maxRows, 1), 100)}`);
     return (rows as any[]).map(s => ({
       id: s.id, host: s.host, port: s.port, label: s.label, os_type: normalizeServerOs(s.os_type) ?? 'unsupported',
       status: s.status, last_check_at: s.last_check_at ? new Date(s.last_check_at).toISOString() : null, collection_enabled: Boolean(s.collection_enabled),
+      hertzbeat_monitor_id: s.hertzbeat_monitor_id != null ? Number(s.hertzbeat_monitor_id) : null,
+      hertzbeat_sync_status: typeof s.hertzbeat_sync_status === 'string' ? s.hertzbeat_sync_status : 'none',
+      hertzbeat_app: typeof s.hertzbeat_app === 'string' ? s.hertzbeat_app : null,
     }));
   }
 

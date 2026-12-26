@@ -111,6 +111,7 @@ describe("permissions, suggestions, and settled card tracking", () => {
 
     expect(detectCredentialRefSuggestion({ name: "slide_add_database", outputText: JSON.stringify({ success: false, errorCode: "PLAINTEXT_CREDENTIAL_DENIED" }) })).toEqual({ toolName: "slide_add_database", reason: "plaintext" });
     expect(detectCredentialRefSuggestion({ name: "slide_update_db_config", outputText: JSON.stringify({ success: false, errorCode: "INVALID_CREDENTIAL_REF" }) })).toEqual({ toolName: "slide_update_db_config", reason: "invalid_ref" });
+    expect(detectCredentialRefSuggestion({ name: "slide_add_server", outputText: JSON.stringify({ success: false, errorCode: "INVALID_ARGUMENTS", error: "提供 username 时必须同时提供 credential_ref，或留空以无凭据模式登记服务器" }) })).toEqual({ toolName: "slide_add_server", reason: "missing_credential" });
     expect(detectCredentialRefSuggestion({ name: "slide_add_database", outputText: JSON.stringify({ success: false, errorCode: "INVALID_ARGUMENTS", error: "通过 credential_ref 写入密码时必须提供非空 username" }) })).toBeNull();
     expect(detectCredentialRefSuggestion({ name: "slide_delete_database", outputText: JSON.stringify({ success: false, errorCode: "PLAINTEXT_CREDENTIAL_DENIED" }) })).toBeNull();
     expect(detectCredentialRefSuggestion({ name: "slide_add_database", outputText: JSON.stringify({ success: true, data: { id: 1 } }) })).toBeNull();

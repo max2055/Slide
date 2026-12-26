@@ -47,7 +47,7 @@ export function rejectPlaintextCredentialArgs(
     success: false, status: 'error', error: options.message ?? '禁止向 Agent Tool 传递明文凭据',
     errorCode: 'PLAINTEXT_CREDENTIAL_DENIED', details: { forbiddenFields: violations },
     next_actions: options.nextActions ?? (options.allowCredentialRef !== false
-      ? ['通过 POST /api/agent/credentials 签发短期单次 credential_ref 后重试']
+      ? ['请在 Chat 对话框点击「安全签发凭据引用」或输入框下方锁形按钮（POST /api/agent/credentials）签发短期单次 credential_ref 后重试']
       : ['请勿通过 Agent 传递凭据参数，凭据请在 Slide 对应资源页面维护']),
   };
 }

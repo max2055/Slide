@@ -103,9 +103,10 @@ export function isApprovalExpired(expiresAt: string | undefined, now = Date.now(
   return Number.isFinite(ts) && ts <= now;
 }
 
-export interface CredentialRefSuggestion { toolName: CredentialRefToolName; reason: "plaintext" | "invalid_ref"; }
+export interface CredentialRefSuggestion { toolName: CredentialRefToolName; reason: "plaintext" | "invalid_ref" | "missing_credential"; }
 
 const INVALID_REF_CODES = new Set(["INVALID_CREDENTIAL_REF", "CREDENTIAL_REF_INVALID", "CREDENTIAL_REF_EXPIRED", "CREDENTIAL_REFERENCE_INVALID"]);
+const MISSING_CREDENTIAL_CODES = new Set(["EMPTY_CREDENTIAL", "SERVER_CREDENTIALS_INVALID", "CREDENTIAL_REQUIRED_FOR_REBUILD"]);
 
 export function detectCredentialRefSuggestion(card: Pick<ToolCard, "name" | "outputText" | "text">): CredentialRefSuggestion | null {
   if (!isCredentialRefToolName(card.name)) return null;
@@ -114,11 +115,16 @@ export function detectCredentialRefSuggestion(card: Pick<ToolCard, "name" | "out
   const errorCode = typeof parsed.errorCode === "string" ? parsed.errorCode : "";
   if (errorCode === "PLAINTEXT_CREDENTIAL_DENIED") return { toolName: card.name, reason: "plaintext" };
   if (INVALID_REF_CODES.has(errorCode)) return { toolName: card.name, reason: "invalid_ref" };
+  if (MISSING_CREDENTIAL_CODES.has(errorCode)) return { toolName: card.name, reason: "missing_credential" };
   const combinedHint = [
     typeof parsed.error === "string" ? parsed.error : "",
     ...(Array.isArray(parsed.next_actions) ? parsed.next_actions.filter((v): v is string => typeof v === "string") : []),
   ].join(" ");
-  return combinedHint.includes("/api/agent/credentials") ? { toolName: card.name, reason: "plaintext" } : null;
+  if (combinedHint.includes("/api/agent/credentials")) return { toolName: card.name, reason: "plaintext" };
+  if (errorCode === "INVALID_ARGUMENTS" && combinedHint.includes("必须同时提供 credential_ref")) {
+    return { toolName: card.name, reason: "missing_credential" };
+  }
+  return null;
 }
 
 const SETTLED_ERROR_CODE_MAP: Record<string, SettledApprovalStatus> = {

@@ -37,7 +37,7 @@ export const updateDbConfigTool: AnyAgentTool = {
       name: { type: 'string', description: '新实例名称' }, host: { type: 'string', description: '新主机地址' },
       port: { type: 'number', description: '新端口' }, username: { type: 'string', description: '新用户名' },
       database_name: { type: 'string', description: '新默认数据库名 / Oracle 服务名' },
-      credential_ref: { type: 'string', description: '新密码的短期单次凭据引用' },
+      credential_ref: { type: 'string', description: '新密码的短期单次凭据引用（请引导用户在 Chat 输入框锁形按钮安全弹窗签发，底层走 POST /api/agent/credentials）' },
       environment: { type: 'string', description: '新环境', enum: ['development', 'testing', 'staging', 'production'] },
       description: { type: 'string', description: '新描述' },
       ...MONITOR_OVERRIDE_SCHEMA_PROPS,
