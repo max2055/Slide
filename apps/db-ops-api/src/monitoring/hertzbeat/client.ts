@@ -307,6 +307,20 @@ export class HertzBeatClient {
     if (!isSafeHertzBeatAppName(app)) return Promise.resolve({ kind: 'upstream_unavailable', reason: 'INVALID_APP_NAME' });
     return this.requestEnvelope(`/api/apps/${encodeURIComponent(app)}/define`, { signal, headers: { 'accept-language': 'zh-CN' }, maxResponseBytes: APP_DEFINE_MAX_BYTES });
   }
+  async getAppDefineYml(app: string, signal?: AbortSignal): Promise<HertzBeatResult<string>> {
+    if (!isSafeHertzBeatAppName(app)) return { kind: 'upstream_unavailable', reason: 'INVALID_APP_NAME' };
+    const res = await this.requestEnvelope<unknown>(`/api/apps/${encodeURIComponent(app)}/define/yml`, { signal, headers: { 'accept-language': 'zh-CN' }, maxResponseBytes: APP_DEFINE_MAX_BYTES });
+    if (res.kind !== 'found') return res;
+    if (typeof res.data !== 'string' || !res.data.trim()) return { kind: 'upstream_unavailable', reason: 'APP_DEFINE_YML_INVALID' };
+    return { kind: 'found', data: res.data };
+  }
+  async applyAppDefineYml(defineYaml: string, signal?: AbortSignal): Promise<HertzBeatResult<true>> {
+    if (typeof defineYaml !== 'string' || !defineYaml.trim() || Buffer.byteLength(defineYaml, 'utf8') > APP_DEFINE_MAX_BYTES) {
+      return { kind: 'upstream_unavailable', reason: 'APP_DEFINE_YML_INVALID' };
+    }
+    const res = await this.requestEnvelope<unknown>('/api/apps/define/yml', { method: 'PUT', body: { define: defineYaml }, signal, timeoutMs: this.writeTimeoutMs });
+    return res.kind !== 'found' ? res : { kind: 'found', data: true };
+  }
   listAlerts(query: Record<string, string>, signal?: AbortSignal): Promise<HertzBeatResult<unknown>> {
     return this.requestEnvelope('/api/alerts', { query, signal });
   }

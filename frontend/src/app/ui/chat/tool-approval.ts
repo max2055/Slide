@@ -22,7 +22,13 @@ export interface InlineApprovalRecord {
 }
 export interface RedactedArgEntry { key: string; value: string; redacted: boolean; }
 export interface RedactedArgsSummary { entries: RedactedArgEntry[]; truncatedCount: number; }
-export type CredentialRefToolName = "slide_add_database" | "slide_batch_add_databases" | "slide_update_db_config" | "slide_add_server" | "slide_update_server";
+export type CredentialRefToolName =
+  | "slide_add_database"
+  | "slide_batch_add_databases"
+  | "slide_update_db_config"
+  | "slide_add_server"
+  | "slide_update_server"
+  | "slide_bootstrap_server_readonly_user";
 export type CredentialInputMode = "password" | "private_key";
 export interface CredentialRefToolMeta {
   toolName: CredentialRefToolName; label: string; secretLabel: string;
@@ -35,6 +41,7 @@ export const CREDENTIAL_REF_TOOLS: readonly CredentialRefToolMeta[] = Object.fre
   { toolName: "slide_update_db_config", label: "更新数据库配置", secretLabel: "数据库登录密码", hint: "仅用于本次更新数据库实例凭据的单次加密写入。", requiredPermission: "instance:update", modes: ["password"] },
   { toolName: "slide_add_server", label: "新增服务器", secretLabel: "SSH 登录密码或私钥", hint: "支持 SSH 密码或 PEM 私钥，签发后仅用于本次新增服务器写入。", requiredPermission: "servers:manage", modes: ["password", "private_key"] },
   { toolName: "slide_update_server", label: "更新服务器", secretLabel: "SSH 登录密码或私钥", hint: "支持 SSH 密码或 PEM 私钥，签发后仅用于本次更新服务器写入。", requiredPermission: "servers:manage", modes: ["password", "private_key"] },
+  { toolName: "slide_bootstrap_server_readonly_user", label: "引导初始化服务器只读账号", secretLabel: "临时高权 SSH 密码或私钥（如 root）", hint: "仅用于本次临时登录目标主机创建只读 OS 用户并自动纳管，用完即焚绝不入库，不会进入对话上下文。", requiredPermission: "servers:manage", modes: ["password", "private_key"] },
 ]);
 
 const CREDENTIAL_REF_TOOL_SET = new Set<string>(CREDENTIAL_REF_TOOLS.map((t) => t.toolName));

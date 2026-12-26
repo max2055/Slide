@@ -60,12 +60,14 @@ export function canActorDiscoverTool(actor: ActorContext, tool: AnyAgentTool): b
   return [...perms].every((p) => actorHasPermission(actor, p)) && actorSatisfiesAnyPermission(actor, security.anyPermissions);
 }
 
-const INVENTORY_CREATE_TOOLS = new Set(['slide_add_database', 'slide_batch_add_databases', 'slide_add_server', 'slide_add_network_device']);
+const INVENTORY_CREATE_TOOLS = new Set(['slide_add_database', 'slide_batch_add_databases', 'slide_add_server', 'slide_bootstrap_server_readonly_user', 'slide_add_network_device']);
 const INVENTORY_DIRECT_MUTATION_RESOURCES = new Set(['database-target', 'instance', 'server', 'network_device']);
 const HERTZBEAT_HUMAN_UNBOUNDED_TOOLS = new Set([
   'slide_list_unclaimed_monitors', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor', 'slide_sync_monitor',
   'slide_rebuild_monitor', 'slide_get_hertzbeat_config', 'slide_check_hertzbeat_health', 'slide_reconcile_hertzbeat_inventory',
-  'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings', 'query_tier2_monitor',
+  'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings',
+  'slide_get_hertzbeat_template', 'slide_preview_hertzbeat_template_change', 'slide_apply_hertzbeat_template', 'slide_rollback_hertzbeat_template',
+  'query_tier2_monitor',
 ]);
 const HERTZBEAT_RESOURCE_WRITE_TOOLS = new Set(['slide_sync_monitor', 'slide_rebuild_monitor']);
 const DIRECT_READONLY_DIAGNOSTIC_TOOLS = new Set(['execute_sql_readonly', 'slide_explain_sql', 'slide_get_schema_objects', 'collect_server_diagnostics', 'execute_ssh_readonly', 'slide_discover_host_databases']);

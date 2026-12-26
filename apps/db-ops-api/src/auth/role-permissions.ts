@@ -35,10 +35,11 @@ export const DEFAULT_ROLE_POLICIES: RoleToolPolicy[] = [
 export const DANGER_OPERATIONS: Record<string, DangerLevel> = {
   slide_update_config: 2, slide_update_db_config: 3, slide_update_llm_config: 2, slide_check_status: 2,
   slide_add_database: 3, slide_batch_add_databases: 3, slide_delete_database: 4, slide_probe_database: 2,
-  slide_add_server: 3, slide_update_server: 3, slide_delete_server: 4,
+  slide_add_server: 3, slide_update_server: 3, slide_delete_server: 4, slide_bootstrap_server_readonly_user: 4,
   slide_add_network_device: 3, slide_update_network_device: 3, slide_delete_network_device: 4,
   slide_adopt_monitor: 3, slide_delete_unclaimed_monitor: 4, slide_sync_monitor: 3, slide_rebuild_monitor: 3,
-  slide_update_alert_rule_bindings: 3, get_instance_connection: 4, slide_delete_instance: 3, slide_update_db_credentials: 3,
+  slide_update_alert_rule_bindings: 3, slide_apply_hertzbeat_template: 4, slide_rollback_hertzbeat_template: 4,
+  get_instance_connection: 4, slide_delete_instance: 3, slide_update_db_credentials: 3,
   slide_restart_service: 3, slide_reset_system: 4, slide_rotate_secrets: 4,
   db_delete_data: 3, db_truncate_table: 4, user_create_admin: 3, user_delete_admin: 4, user_modify_role: 2,
 };

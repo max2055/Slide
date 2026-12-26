@@ -4,18 +4,18 @@
 
 ---
 
-## 1. 当前已注册工具总览（`#1186` + `#1196` + 诊断/发现/批量纳管扩展后）
+## 1. 当前已注册工具总览（`#1186` + `#1196` + Agent 运维四阶段扩展后）
 
 | 集合 | 数量 | 位置 | 说明 |
 |---|---:|---|---|
-| `TOOL_SECURITY_CATALOG` | **63** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed：55 Actor + 1 internal + 7 调查专用） |
-| `toolCatalog`（`loadPlatformTools()` 后） | **56** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 55 个 Actor 可见平台工具 + 1 个活跃 internal 完成工具（`slide_complete_cron`） |
-| Actor 可见 `ToolRegistry`（`loadPlatformTools()` 后） | **55** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
+| `TOOL_SECURITY_CATALOG` | **68** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed：60 Actor + 1 internal + 7 调查专用） |
+| `toolCatalog`（`loadPlatformTools()` 后） | **61** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 60 个 Actor 可见平台工具 + 1 个活跃 internal 完成工具（`slide_complete_cron`） |
+| Actor 可见 `ToolRegistry`（`loadPlatformTools()` 后） | **60** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
 | 后台调查专用工具（不在 `toolCatalog`） | **7** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity`、`read_oracle_activity`、`read_dameng_activity`、`read_linux_diagnostics`、`read_network_device_status` |
 
-> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1186` PR 4 抽离共享 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`），新增 6 个受控只读 SQL/数据库诊断/白名单 SSH 工具并启用摘要型直连审计；`#1186` PR 5 落地前端 Chat 内联审批与安全 `credential_ref` 签发弹框；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`；后续扩展新增 HertzBeat 只读健康/对账（`slide_check_hertzbeat_health`、`slide_reconcile_hertzbeat_inventory`）、批量纳管（`slide_batch_add_databases`）、主机只读数据库盘点（`slide_discover_host_databases`）及 `discover_database_endpoints` 白名单直连降级与 Chat 凭据一键签发。
+> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1186` PR 4 抽离共享 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`），新增 6 个受控只读 SQL/数据库诊断/白名单 SSH 工具并启用摘要型直连审计；`#1186` PR 5 落地前端 Chat 内联审批与安全 `credential_ref` 签发弹框；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`；2026-12-24 四阶段扩展新增 9 个运维闭环工具（`slide_check_hertzbeat_health`、`slide_reconcile_hertzbeat_inventory`、`slide_batch_add_databases`、`slide_bootstrap_server_readonly_user`、`slide_discover_host_databases` 及 4 个 HertzBeat 模板治理工具），并增强 `discover_database_endpoints` 白名单直连探测与前端一键签发并发送。
 
-### 1.1 Actor 可见平台工具（55 项）
+### 1.1 Actor 可见平台工具（60 项）
 
 | 工具名 | `effect` | `resource` | `permissions` / `instanceLevel` | `approval` | `network` / `credentials` | `concurrencySafe` |
 |---|---|---|---|---|---|---|
@@ -45,6 +45,7 @@
 | `slide_add_server` | `write` | `server` | `servers:manage` | `always` | `none` / `use` | `false` |
 | `slide_update_server` | `write` | `server` | `servers:manage` | `always` | `none` / `use` | `false` |
 | `slide_delete_server` | `write` | `server` | `servers:manage` | **`mandatory`** | `internal` / `none` | `false` |
+| `slide_bootstrap_server_readonly_user` | `execute` | `server` | `servers:manage` | **`mandatory`** | `restricted` / `use` | `false` |
 | `slide_add_network_device` | `write` | `network_device` | `network_devices:manage` | `always` | `none` / `none` | `false` |
 | `slide_update_network_device` | `write` | `network_device` | `network_devices:manage` | `always` | `none` / `none` | `false` |
 | `slide_delete_network_device` | `write` | `network_device` | `network_devices:manage` | **`mandatory`** | `internal` / `none` | `false` |
@@ -58,6 +59,10 @@
 | `slide_reconcile_hertzbeat_inventory` | `read` | `none` | `any(instance\|servers\|network_devices:manage)` | `never` | `internal` / `none` | `true` |
 | `slide_get_alert_rule_bindings` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
 | `slide_update_alert_rule_bindings` | `write` | `none` | `config:manage` | `always` | `internal` / `none` | `false` |
+| `slide_get_hertzbeat_template` | `read` | `none` | `config:view` | `never` | `internal` / `none` | `true` |
+| `slide_preview_hertzbeat_template_change` | `read` | `none` | `config:view` | `never` | `internal` / `none` | `true` |
+| `slide_apply_hertzbeat_template` | `write` | `none` | `config:manage` | **`mandatory`** | `internal` / `none` | `false` |
+| `slide_rollback_hertzbeat_template` | `write` | `none` | `config:manage` | **`mandatory`** | `internal` / `none` | `false` |
 | `list_resources` | `read` | `none` | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_observations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_relations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
