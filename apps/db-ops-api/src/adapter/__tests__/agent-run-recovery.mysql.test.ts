@@ -408,7 +408,7 @@ describe.skipIf(!port)('T04-A durable terminal and real WebSocket regressions', 
     ['slide_oracle_awr_report', ['slide_oracle_awr_report'], true],
     ['execute_code', ['query_metrics', 'execute_code'], false],
   ] as const)('capacity failure permits a fresh same-session run only for read-only batches (%s)', async (label, batch, shouldRecover) => {
-    const oversized = vi.fn(async () => ({ samples: 'x'.repeat(6 * 1024 * 1024) })), companion = vi.fn(async () => ({ success: true })), tools = new ToolRegistry();
+    const oversized = vi.fn(async () => ({ samples: 'x'.repeat(9 * 1024 * 1024) })), companion = vi.fn(async () => ({ success: true })), tools = new ToolRegistry();
     for (const name of batch)
       tools.register({ name, execute: name === batch[0] ? oversized : companion, description: 'Capacity fixture', parameters: { type: 'object', properties: {} }, readOnly: name !== 'execute_code', concurrencySafe: name !== 'execute_code', exclusive: name === 'execute_code' });
     const observed: Parameters<NonNullable<LLMProvider['chatStream']>>[0][] = [];

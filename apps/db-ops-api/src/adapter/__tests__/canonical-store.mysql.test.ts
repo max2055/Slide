@@ -90,7 +90,7 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     const [size] = await schema.rows("SELECT OCTET_LENGTH(entry_json) AS bytes FROM agent_canonical_facts WHERE message_id = 'result'");
     expect(size.bytes).toBeGreaterThan(8 * 1024 * 1024);
     expect((await store.getPage(actor, 'owned')).messages.find(f => f.id === 'result')?.content === content).toBe(true);
-    await expect(append([{ ...result(), id: 'oversized', content: '"测'.repeat(1_300_000) }], { marker: 'too-large' })).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
+    await expect(append([{ ...result(), id: 'oversized', content: '"测'.repeat(1_800_000) }], { marker: 'too-large' })).rejects.toThrow('CANONICAL_CAPACITY_EXCEEDED');
     expect(await schema.count('agent_canonical_facts')).toBe(2);
     expect((await chatDatabaseService.getSessionMetadata(actor, 'owned'))?.canonicalRuntimeCheckpoint).toEqual({ marker: 'settled' });
   }, 30_000);
