@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AgentSandboxConfigService } from './agent-sandbox-config-service.js';
 
 describe('AgentSandboxConfigService', () => {
-  const svc = (execute: ReturnType<typeof vi.fn>) => new AgentSandboxConfigService(() => ({ execute }));
+  const svc = (execute: any) => new AgentSandboxConfigService(() => ({ execute }));
 
   it('defaults an absent setting to disabled', async () => {
     await expect(svc(vi.fn().mockResolvedValue([[]])).get()).resolves.toEqual({ enabled: false, reasonCode: 'SANDBOX_DISABLED' });

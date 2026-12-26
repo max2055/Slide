@@ -44,7 +44,8 @@ describe.each(policies)('GitHub #585 $name policy', ({ authorize, reasonCode }) 
     }
   });
   it.each(['8.8.8.8', '2606:4700:4700::1111', '10.20.30.40'])('preserves native target %s and returns the resolved address', async address => {
-    await expect(authorize({ host: 'target.example.invalid', port: 12345, dbType: 'mysql' }, { lookup: async () => [{ address }] })).resolves.toMatchObject({ address, port: 12345 });
+    const target = { host: 'target.example.invalid', port: 12345, dbType: 'mysql' };
+    await expect(authorize(target, { lookup: async () => [{ address }] })).resolves.toMatchObject({ address, port: 12345 });
   });
 });
 
