@@ -145,6 +145,8 @@ export class HealthScoreTab extends LitElement {
     return html`<metric-chart title="历史健康评分（不代表当前健康）" .timeData=${timeData} .series=${[{ name: "总分", data: totalScores, color: "var(--accent)" }]} percentage height="320px"></metric-chart>`;
   }
 
+  private _getLatestScore(): number | null { return null; }
+
   override render() {
     if (!this.instanceId) return nothing;
     if (this.accessError) {
