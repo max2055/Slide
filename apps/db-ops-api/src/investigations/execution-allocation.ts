@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { BudgetPolicy, LegacyBudgetPolicy } from './budget-ledger.js';
+import type { BudgetPolicy } from './budget-ledger.js';
 import type { InvestigationProfile } from './contracts.js';
 import { investigationProfileHash } from './profiles.js';
 import { stableHash } from './trigger-policy.js';
@@ -53,7 +53,7 @@ export function freezeExecutionAllocation(configuration: TaskExecutionConfigurat
 }
 
 export function readExecutionAllocation(value: unknown, binding: Binding, policy: BudgetPolicy,
-  trustedConfiguration?: Readonly<TaskExecutionConfiguration>, legacyDomainPolicy?: LegacyBudgetPolicy): FrozenExecutionAllocation | undefined {
+  trustedConfiguration?: Readonly<TaskExecutionConfiguration>): FrozenExecutionAllocation | undefined {
   const formal = trustedConfiguration?.id === 'MAX-222/task-v1' || binding.domain.startsWith('task.max222.') || binding.executionDomain != null;
   if (formal && (value === undefined || binding.executionDomain === null || (binding.executionDomain != null && binding.executionDomain !== binding.domain))) throw invalid();
   if (value === undefined) return undefined;
@@ -63,17 +63,5 @@ export function readExecutionAllocation(value: unknown, binding: Binding, policy
     && (!trustedConfiguration || !isDeepStrictEqual(candidate.configuration, taskExecutionConfiguration(trustedConfiguration, binding.domain, policy)))) throw invalid();
   const expected = freezeExecutionAllocation(candidate.configuration, binding, policy);
   if (isDeepStrictEqual(candidate, expected)) return expected;
-  if (legacyDomainPolicy) {
-    const retained: BudgetPolicy = {
-      maxConcurrent: legacyDomainPolicy.maxConcurrent, manualReserved: legacyDomainPolicy.manualReserved,
-      maxPerResourceConcurrent: legacyDomainPolicy.maxPerResourceConcurrent, maxAutomaticRequestsPerHour: legacyDomainPolicy.maxAutomaticRequestsPerHour,
-      maxAutomaticTokensPerDay: legacyDomainPolicy.maxAutomaticTokensPerDay, maxTotalTokensPerDay: legacyDomainPolicy.maxTotalTokensPerDay,
-    };
-    if (!isDeepStrictEqual(retained, policy)) throw invalid();
-    const { hash: _h, ...base } = expected;
-    const legacyPayload = { ...base, policyHash: allocationHash(legacyDomainPolicy) };
-    const expectedLegacy: FrozenExecutionAllocation = { ...legacyPayload, hash: allocationHash(legacyPayload) };
-    if (isDeepStrictEqual(candidate, expectedLegacy)) return expectedLegacy;
-  }
   throw invalid();
 }

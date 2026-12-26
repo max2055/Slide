@@ -13,7 +13,7 @@ for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
     await page.evaluate(async (cmds) => {
       const { handleDirectAdapterEvent } = await import('/src/app/ui/direct-gateway.ts');
       const fixture = (window as any).historyFixture;
-      const host: any = { chatRunId: 'summary-run', sessionKey: fixture.props.sessionKey, chatStream: '', chatMessages: [], chatSending: true, chatQueue: [], chatThinkingText: '', chatMessageProjection: null, settings: {}, applySettings() {} };
+      const host: any = { chatRunId: 'summary-run', sessionKey: fixture.props.sessionKey, chatStream: '', chatMessages: [], chatSending: true, chatQueue: [], chatMessageProjection: null, settings: {}, applySettings() {} };
       handleDirectAdapterEvent(host, {
         type: 'stream.snapshot', sessionKey: host.sessionKey,
         stream: { version: 1, streamEpoch: 'epoch', runId: 'summary-run', turnId: 'turn', subscriptionId: 'sub', fromSeq: 1, toSeq: 1 },

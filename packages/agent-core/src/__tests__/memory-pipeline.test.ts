@@ -148,7 +148,7 @@ it.each(['delete', 'edit'])('source %s invalidates even shared evidence without 
 });
 
 it('handles tombstones vs in-flight/reimport, crash reservations (#MAX-465), budgets, export/restore, and provider limits', async () => {
-  // Delete tombstone defeats in-flight, restart & legacy reimport
+  // Delete tombstone defeats in-flight and restart re-extraction
   const input = source('I prefer blue.'); const p = make(echo()); await p.run(snap(input));
   const id = (await p.list(scope))[0].id;
   const ready = deferred(), gate = deferred();
@@ -156,14 +156,6 @@ it('handles tombstones vs in-flight/reimport, crash reservations (#MAX-465), bud
   const pending = blocked.run(snap(input, 'second')); await ready.promise; await store.delete(scope, id); gate.resolve();
   expect([(await pending)?.state, await p.list(scope)]).toEqual(['cancelled', []]);
   await make(echo()).run(snap(input, 'third')); expect(await make(echo()).list(scope)).toEqual([]);
-  await fs.writeFile(path.join(directory, 'MEMORY.md'), '# Human notes');
-  await store.importLegacy(scope, '# Human notes'); await store.importLegacy(scope, '# Human notes');
-  const exp = JSON.parse(await store.export(scope));
-  expect([exp.schemaVersion, exp.records.length]).toEqual([1, 1]);
-  expect(exp.records[0]).toMatchObject({ evidence: 'legacy/unknown', status: 'uncertain', sources: [], sharedWith: [] });
-  expect(await fs.readFile(path.join(directory, 'MEMORY.md'), 'utf8')).toBe('# Human notes');
-  await store.delete(scope, exp.records[0].id); await store.importLegacy(scope, '# Human notes');
-  expect(await p.list(scope)).toEqual([]);
 
   // Versioned restore preserves evidence, strips grants, rejects bad metadata/scope, respects tombstones
   const sRest = { ...scope, sessionId: 'restore' };
@@ -179,6 +171,8 @@ it('handles tombstones vs in-flight/reimport, crash reservations (#MAX-465), bud
   await expect(store.importVersioned(sRest, bad1)).rejects.toThrow('EXPORT_INVALID');
   const bad2 = structuredClone(exported); bad2.records[0].jobIds = ['bad_key'];
   await expect(store.importVersioned(sRest, bad2)).rejects.toThrow('EXPORT_INVALID');
+  const badLegacy = structuredClone(exported); badLegacy.records[0].evidence = 'legacy/unknown'; badLegacy.records[0].sources = [];
+  await expect(store.importVersioned(sRest, badLegacy)).rejects.toThrow('EXPORT_INVALID');
 
   // Finite limits & cached usage exclusion + provider extraction zero tools & full malformed usage
   const sLim = { ...scope, sessionId: 'lim' }, eLim = echo();

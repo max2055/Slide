@@ -1,6 +1,6 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import {
-  assertMemoryScope, memoryHash, recordKey, scopeKey, subjectKey, unsafeMemoryText, validateVersionedMemoryImport,
+  assertMemoryScope, recordKey, scopeKey, validateVersionedMemoryImport,
   type MemoryJob, type MemoryKind, type MemoryRecord, type MemoryScope, type MemorySource, type MemoryState, type MemoryStoreBackend,
 } from '@slide/agent-core';
 import { dbConnection } from '../db-connection.js';
@@ -169,21 +169,6 @@ export class MySqlMemoryStore implements MemoryStoreBackend {
       for (const r of records) {
         if (!state.tombstones.includes(recordKey(r)) && !state.records.some(existing => existing.id === r.id)) state.records.push(r);
       }
-    });
-  }
-
-  async importLegacy(scope: MemoryScope, text: string): Promise<void> {
-    assertMemoryScope(scope);
-    if (!text.trim() || text.length > 16000 || unsafeMemoryText(text)) throw new Error('MEMORY_LEGACY_UNSAFE');
-    await this.transaction(state => {
-      const id = 'legacy_' + memoryHash([scopeKey(scope), text]);
-      if (state.records.some(r => r.id === id) || state.tombstones.includes(subjectKey(scope, 'fact', 'legacy MEMORY.md'))) return;
-      const now = new Date().toISOString();
-      state.records.push({
-        id, schemaVersion: 1, scope, kind: 'fact', subject: 'legacy MEMORY.md', content: text,
-        sources: [], confidence: 0, operation: 'new', evidence: 'legacy/unknown', status: 'uncertain',
-        createdAt: now, updatedAt: now, jobIds: [], supersedes: [], sharedWith: [], invalidSourceIds: [],
-      });
     });
   }
 }

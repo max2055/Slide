@@ -123,7 +123,7 @@ export function makeChatHost(overrides: Record<string, unknown> = {}) {
     client: null as unknown, connected: true, sessionKey: 'session-1', basePath: '', hello: null, chatAvatarUrl: null,
     chatMessages: [] as unknown[], chatMessage: '', chatAttachments: [] as unknown[], chatQueue: [] as unknown[],
     chatLoading: false, chatSending: false, chatThinkingLevel: null, chatRunId: null as string | null,
-    chatStream: null as string | null, chatStreamStartedAt: null as number | null, chatThinkingText: '', chatThinkingComplete: false,
+    chatStream: null as string | null, chatStreamStartedAt: null as number | null,
     chatMessageProjection: null as unknown,
     chatSideResult: null as unknown, sidebarOpen: false, sidebarContent: null as string | null, lastError: null as string | null,
     connectionError: null as string | null, refreshSessionsAfterChat: new Set<string>(), settings: { lastActiveSessionKey: '' } as Record<string, unknown>,

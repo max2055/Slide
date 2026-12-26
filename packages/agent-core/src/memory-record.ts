@@ -7,7 +7,7 @@ export interface MemoryScope { workspaceId: string; actorId: string; sessionId: 
 export interface MemorySource { id: string; hash: string; quote: string; }
 export interface MemoryCandidate { kind: MemoryKind; subject: string; content: string; sources: MemorySource[]; confidence: number; operation: 'new' | 'update' | 'conflict' | 'negate'; }
 export interface MemoryRecord extends MemoryCandidate {
-  schemaVersion: 1; id: string; scope: MemoryScope; evidence: 'user_statement' | 'legacy/unknown';
+  schemaVersion: 1; id: string; scope: MemoryScope; evidence: 'user_statement';
   status: 'active' | 'superseded' | 'uncertain'; createdAt: string; updatedAt: string;
   jobIds: string[]; supersedes: string[]; sharedWith: string[]; invalidSourceIds: string[];
 }
@@ -30,7 +30,6 @@ export interface MemoryStoreBackend {
   invalidate(scope: MemoryScope, live: Map<string, string>, ids: string[]): Promise<void>;
   export(scope: MemoryScope): Promise<string>;
   importVersioned(scope: MemoryScope, value: unknown): Promise<void>;
-  importLegacy(scope: MemoryScope, text: string): Promise<void>;
 }
 
 export const memoryHash = (value: unknown): string => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -72,17 +71,16 @@ export function validateVersionedMemoryImport(scope: MemoryScope, value: unknown
   const records = structuredClone(data.records);
   for (const r of records) {
     if (!r || Object.keys(r).some(k => !IMPORT_KEYS.has(k)) || r.schemaVersion !== 1 || scopeKey(r.scope) !== scopeKey(scope)
-      || !/^(?:mem|legacy)_[a-f0-9]{64}$/.test(r.id) || !MEMORY_KINDS.includes(r.kind) || typeof r.subject !== 'string' || !r.subject.trim() || r.subject.length > 200
+      || !/^mem_[a-f0-9]{64}$/.test(r.id) || !MEMORY_KINDS.includes(r.kind) || typeof r.subject !== 'string' || !r.subject.trim() || r.subject.length > 200
       || typeof r.content !== 'string' || !r.content.trim() || r.content.length > 16000 || unsafeMemoryText(`${r.content}\n${r.subject}`)
       || !Number.isFinite(r.confidence) || r.confidence < 0 || r.confidence > 1 || !['new', 'update', 'conflict', 'negate'].includes(r.operation)
       || !/^\d{4}-\d{2}-\d{2}T/.test(r.createdAt) || !Number.isFinite(Date.parse(r.createdAt))
       || !/^\d{4}-\d{2}-\d{2}T/.test(r.updatedAt) || !Number.isFinite(Date.parse(r.updatedAt))
-      || !['user_statement', 'legacy/unknown'].includes(r.evidence) || !Array.isArray(r.sources) || !Array.isArray(r.jobIds) || !Array.isArray(r.supersedes) || !Array.isArray(r.invalidSourceIds)
-      || r.jobIds.some(id => !/^extract_[a-f0-9]{64}$/.test(id)) || r.supersedes.some(id => !/^(?:mem|legacy)_[a-f0-9]{64}$/.test(id))
+      || r.evidence !== 'user_statement' || !Array.isArray(r.sources) || !r.sources.length || !Array.isArray(r.jobIds) || !Array.isArray(r.supersedes) || !Array.isArray(r.invalidSourceIds)
+      || r.jobIds.some(id => !/^extract_[a-f0-9]{64}$/.test(id)) || r.supersedes.some(id => !/^mem_[a-f0-9]{64}$/.test(id))
       || r.invalidSourceIds.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(id) || unsafeMemoryText(id))
-      || r.sources.some(src => !src || Object.keys(src).some(k => !['id', 'hash', 'quote'].includes(k)) || typeof src.id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(src.id) || unsafeMemoryText(src.id) || !/^[a-f0-9]{64}$/.test(src.hash) || src.quote !== r.content)
-      || (r.evidence === 'user_statement' && !r.sources.length)) throw new Error('MEMORY_EXPORT_INVALID');
-    const expectedId = r.id.startsWith('legacy_') ? `legacy_${memoryHash([scopeKey(scope), r.content])}` : `mem_${memoryHash([subjectKey(scope, r.kind, r.subject), r.content, r.operation])}`;
+      || r.sources.some(src => !src || Object.keys(src).some(k => !['id', 'hash', 'quote'].includes(k)) || typeof src.id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(src.id) || unsafeMemoryText(src.id) || !/^[a-f0-9]{64}$/.test(src.hash) || src.quote !== r.content)) throw new Error('MEMORY_EXPORT_INVALID');
+    const expectedId = `mem_${memoryHash([subjectKey(scope, r.kind, r.subject), r.content, r.operation])}`;
     if (r.id !== expectedId) throw new Error('MEMORY_EXPORT_INVALID');
     r.scope = structuredClone(scope); r.status = 'uncertain'; r.sharedWith = [];
   }
@@ -174,16 +172,6 @@ export class InMemoryMemoryStore implements MemoryStoreBackend {
     const records = validateVersionedMemoryImport(scope, value);
     await this.transaction(state => {
       for (const r of records) if (!state.tombstones.includes(recordKey(r)) && !state.records.some(x => x.id === r.id)) state.records.push(r);
-    });
-  }
-  async importLegacy(scope: MemoryScope, text: string): Promise<void> {
-    assertMemoryScope(scope);
-    if (!text.trim() || text.length > 16000 || unsafeMemoryText(text)) throw new Error('MEMORY_LEGACY_UNSAFE');
-    await this.transaction(state => {
-      const id = `legacy_${memoryHash([scopeKey(scope), text])}`;
-      if (state.records.some(r => r.id === id) || state.tombstones.includes(subjectKey(scope, 'fact', 'legacy MEMORY.md'))) return;
-      const now = new Date().toISOString();
-      state.records.push({ id, schemaVersion: 1, scope: structuredClone(scope), kind: 'fact', subject: 'legacy MEMORY.md', content: text, sources: [], confidence: 0, operation: 'new', evidence: 'legacy/unknown', status: 'uncertain', createdAt: now, updatedAt: now, jobIds: [], supersedes: [], sharedWith: [], invalidSourceIds: [] });
     });
   }
 }

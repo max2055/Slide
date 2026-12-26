@@ -29,7 +29,7 @@ import type { InvestigationProfile } from './contracts.js';
 import { InvestigationEffectiveBudgetService, resolveAdmissionConfiguration, type InvestigationAdmissionConfiguration } from './effective-budget.js';
 import { resolveInvestigationRuntime } from './runtime-configuration.js';
 import { InvestigationCaseReferences } from './case-references.js';
-import { MysqlInvestigationBudgetLedger, budgetUsage, loadVerifiedLegacyDomainPolicy, type BudgetPolicy, type BudgetUsage, type BudgetReservation } from './budget-ledger.js';
+import { MysqlInvestigationBudgetLedger, budgetUsage, type BudgetPolicy, type BudgetUsage, type BudgetReservation } from './budget-ledger.js';
 import { createReadPostgresActivityTool, readPostgresActivityTool } from './postgres-activity-tool.js';
 import { createReadMysqlActivityTool } from './mysql-activity-tool.js';
 import { createReadOracleActivityTool } from './oracle-activity-tool.js';
@@ -562,10 +562,9 @@ export class InvestigationExecutor {
         const snap = decode(req.request_snapshot);
         return req.execution_domain?.toString() ?? (typeof snap?.budgetReceipt?.domain === 'string' ? snap.budgetReceipt.domain : undefined) ?? activeAdmission?.domain ?? this.options.budget.domain;
       };
-      const loadAllocation = async (c: InvestigationConnection, req: { execution_domain?: unknown; request_snapshot: unknown }) => {
+      const loadAllocation = async (_c: InvestigationConnection, req: { execution_domain?: unknown; request_snapshot: unknown }) => {
         const snap = decode(req.request_snapshot), dom = domainOf(req);
-        const legacy = snap?.executionAllocation ? await loadVerifiedLegacyDomainPolicy(c, dom, this.options.budget.policy) : undefined;
-        return readExecutionAllocation(snap?.executionAllocation, { requestId, investigationId, profile, domain: dom, executionDomain: req.execution_domain?.toString() ?? null, mode }, this.options.budget.policy, this.options.budget.taskExecution, legacy);
+        return readExecutionAllocation(snap?.executionAllocation, { requestId, investigationId, profile, domain: dom, executionDomain: req.execution_domain?.toString() ?? null, mode }, this.options.budget.policy, this.options.budget.taskExecution);
       };
 
       if (!state) {

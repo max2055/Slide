@@ -190,7 +190,7 @@ it('real WS receive fault injection makes Gateway drop duplicates/old subscripti
   const { getChatProjection } = await import(new URL('../../../../../frontend/src/app/ui/chat/message-projection.ts', import.meta.url).pathname);
   const gate = createDeferred<void>(); let entered = false;
   const llmProvider = baseProvider({ chatStream: async (_m, _t, c) => { await c.onContentDelta('first'); entered = true; await gate.promise; await c.onContentDelta('second'); return { ...final, content: 'firstsecond' }; } });
-  const host: any = { sessionKey: 'fixture', chatRunId: null, chatStream: '', chatThinkingText: '', chatMessageProjection: null, chatMessages: [], chatQueue: [], chatSending: false, settings: { lastActiveSessionKey: '' }, applySettings() {}, refreshSessionsAfterChat: new Set(), client: null };
+  const host: any = { sessionKey: 'fixture', chatRunId: null, chatStream: '', chatMessageProjection: null, chatMessages: [], chatQueue: [], chatSending: false, settings: { lastActiveSessionKey: '' }, applySettings() {}, refreshSessionsAfterChat: new Set(), client: null };
   const gateway = new DirectGatewayClient({ onEvent: (e: any) => handleDirectAdapterEvent(host, e), onStateChange: () => {} });
   try {
     await withAdapter({ llmProvider }, async ({ port, sockets }) => {
@@ -355,7 +355,7 @@ it('fresh chat.send emits no cold snapshot before first stream frame and preserv
   const llmProvider = baseProvider({ chatStream: async (_m, _t, cb) => { await providerGate.promise; await cb.onContentDelta('fresh answer'); return { ...final, content: 'fresh answer' }; } });
   const requestSpy = vi.fn().mockResolvedValue({ messages: [] });
   const host: any = {
-    sessionKey: 'fixture', chatRunId: 'admitted-msg', chatStream: '', chatStreamStartedAt: 100, chatThinkingText: '',
+    sessionKey: 'fixture', chatRunId: 'admitted-msg', chatStream: '', chatStreamStartedAt: 100,
     chatMessageProjection: null, chatRuntimePhase: null, chatMessages: [{ role: 'user', content: 'hello' }],
     chatQueue: [], chatSending: true, settings: { lastActiveSessionKey: '' }, applySettings() {},
     refreshSessionsAfterChat: new Set(), client: { request: requestSpy }, connected: true,

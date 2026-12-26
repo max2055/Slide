@@ -52,11 +52,12 @@ describe('MAX-134 independent conversations', () => {
       },
     } as any);
     await handleSendChat(s1, '/new'); s1.chatMessage = 'B draft'; await settle();
-    expect([s1.chatMessage, s1.chatStream, s1.chatThinkingText, s1.chatQueue, s1.chatRecoveryNotice]).toEqual(['B draft', null, '', [], null]);
+    expect([s1.chatMessage, s1.chatStream, s1.chatMessageProjection, s1.chatQueue, s1.chatRecoveryNotice]).toEqual(['B draft', null, null, [], null]);
     handleDirectAdapterEvent(s1, { type: 'run.started', sessionKey: 'A', runId: 'run-A', messageId: 'old' });
     expect(s1.sessionKey).toBe('');
     switchChatSession(s1, 'A');
-    expect([s1.chatMessage, s1.chatAttachments, s1.chatQueue[0].text, s1.chatThinkingText, s1.chatStream, s1.chatRecoveryNotice])
+    const aThinking = (s1.chatMessageProjection as any)?.parts?.filter((p: any) => p.part.type === 'reasoning').map((p: any) => p.part.text).join('');
+    expect([s1.chatMessage, s1.chatAttachments, s1.chatQueue[0].text, aThinking, s1.chatStream, s1.chatRecoveryNotice])
       .toEqual(['A draft', [{ id: 'image-A' }], 'A follow-up', 'A thinking', 'A still running', null]);
 
     // Late admission of unallocated A does not steal independently admitted B

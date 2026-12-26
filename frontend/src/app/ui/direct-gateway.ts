@@ -1021,7 +1021,7 @@ export function clearExpiredChatState(host: Record<string, unknown>, opts?: { pr
   Object.assign(host, {
     connected: false, connectionError: null, chatRecoveryNotice: null, lastError: null,
     chatLoading: false, chatSending: false, chatRunId: null, chatStream: null, chatStreamStartedAt: null,
-    chatRuntimePhase: null, chatThinkingText: "", chatThinkingComplete: false, chatQueue: [],
+    chatRuntimePhase: null, chatQueue: [],
   });
   (host.refreshSessionsAfterChat as Set<string> | undefined)?.clear();
 }

@@ -7,7 +7,7 @@ import baseline from '../../../../tests/fixtures/tool-stream-baseline.json' with
 
 const host = () => ({
   chatRunId: 'run', sessionKey: 'session', chatStream: '', chatStreamStartedAt: null,
-  chatMessages: [], chatQueue: [], chatSending: true, lastError: null, chatThinkingText: '',
+  chatMessages: [], chatQueue: [], chatSending: true, lastError: null,
   chatMessageProjection: null as any,
   settings: { lastActiveSessionKey: '' }, applySettings() {}, refreshSessionsAfterChat: new Set(),
 });

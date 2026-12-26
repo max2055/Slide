@@ -33,7 +33,7 @@ it('real authenticated Adapter WS → Gateway → MessageProjection preserves id
   for (const key of ['window', 'document', 'HTMLElement', 'customElements', 'localStorage', 'location', 'navigator']) vi.stubGlobal(key, dom.window[key]);
   const { handleDirectAdapterEvent, DirectGatewayClient, flushDirectStreamUpdates } = await import(new URL('../../../../../frontend/src/app/ui/direct-gateway.ts', import.meta.url).pathname);
   const { getChatProjection } = await import(new URL('../../../../../frontend/src/app/ui/chat/message-projection.ts', import.meta.url).pathname);
-  const host: any = { chatRunId: null, sessionKey: 'stream-fixture', connected: false, client: null, chatStream: '', chatStreamStartedAt: null, chatThinkingText: '', chatMessageProjection: null, chatMessages: [], chatQueue: [], chatSending: true, lastError: null, settings: { lastActiveSessionKey: '' }, applySettings() {}, refreshSessionsAfterChat: new Set() };
+  const host: any = { chatRunId: null, sessionKey: 'stream-fixture', connected: false, client: null, chatStream: '', chatStreamStartedAt: null, chatMessageProjection: null, chatMessages: [], chatQueue: [], chatSending: true, lastError: null, settings: { lastActiveSessionKey: '' }, applySettings() {}, refreshSessionsAfterChat: new Set() };
   const gateway = new DirectGatewayClient({ onEvent: (e: any) => handleDirectAdapterEvent(host, e), onStateChange: () => {} });
   const tools = new ToolRegistry();
   let releaseSlow!: () => void, requests = 0;
@@ -101,7 +101,7 @@ it('real authenticated Adapter WS → Gateway → MessageProjection preserves id
                 const snap = JSON.parse(rawSnap.toString());
                 if (snap.type === 'auth_ok') { watcher!.send(JSON.stringify({ type: 'chat.watch', sessionKey: 'stream-fixture', subscriptionId: 'watch-sub' })); return; }
                 if (snap.type !== 'stream.snapshot' || snap.stream?.runId === 'cold' || snapshotObserved) return;
-                const fresh = { ...host, chatRunId: null, chatStream: '', chatThinkingText: '', chatMessageProjection: null };
+                const fresh = { ...host, chatRunId: null, chatStream: '', chatMessageProjection: null };
                 handleDirectAdapterEvent(fresh, snap);
                 expect([textParts(fresh, observedRunId), toolOrder(fresh, observedRunId), toolPart(fresh, observedRunId, 'slow'), toolPart(fresh, observedRunId, 'fast')]).toEqual([
                   ['before'], ['slow', 'fast'],

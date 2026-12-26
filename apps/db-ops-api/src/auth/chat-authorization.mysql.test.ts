@@ -211,7 +211,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
       const state: any = {
         sessionKey: hidden, chatMessages: [{ content: 'MF_I2_HIDDEN_PRIVATE' }], chatMessage: 'A draft', chatAttachments: [], chatQueue: [],
         chatLoading: false, chatSending: false, chatRunId: null, chatStream: null, chatStreamStartedAt: null,
-        chatThinkingText: '', chatMessageProjection: null,
+        chatMessageProjection: null,
         refreshSessionsAfterChat: new Set(), settings: {}, applySettings() {},
       };
       const retiredA = chatSessionHost(state); activateChatSession(state, other);
@@ -467,7 +467,7 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
       const { loadChatHistory } = await import(new URL('../../../../frontend/src/app/ui/controllers/chat.ts', import.meta.url).href);
       const state: any = {
         client: null, connected: false, sessionKey: session, chatMessages: [], chatMessage: '', chatAttachments: [], chatLoading: false, chatSending: false,
-        chatThinkingLevel: null, chatRunId: null, chatStream: null, chatStreamStartedAt: null, chatThinkingText: '',
+        chatThinkingLevel: null, chatRunId: null, chatStream: null, chatStreamStartedAt: null,
         chatMessageProjection: null, chatQueue: [], lastError: null,
         settings: {}, applySettings() {}, refreshSessionsAfterChat: new Set(),
       };

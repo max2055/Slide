@@ -406,7 +406,8 @@ describe('109-04: DirectGatewayClient', () => {
     directGateway.handleDirectAdapterEvent(h1, delta('session-1', 'run-1', 2, 1, 2, [{ type: 'part.append', partId: 'r1', text: 'the target' }]) as any);
     directGateway.handleDirectAdapterEvent(h1, delta('session-1', 'run-1', 3, 1, 3, [{ type: 'part.end', partId: 'r1' }, { type: 'part.start', messageId: 'm1', part: { id: 't1', type: 'text', text: 'Done.', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
     await wait();
-    expect(h1).toMatchObject({ chatThinkingText: 'inspect the target', chatThinkingComplete: true, chatStream: 'Done.', chatMessages: [] });
+    expect(h1).toMatchObject({ chatStream: 'Done.', chatMessages: [] });
+    expect((h1.chatMessageProjection as any)?.parts?.find((p: any) => p.part.type === 'reasoning')?.part).toMatchObject({ text: 'inspect the target', generation: 'ended' });
 
     // Reset + late attempt & post-final isolation
     const h2 = makeChatHost({ chatRunId: 'run-1', chatStream: '', chatSending: true });
@@ -424,7 +425,7 @@ describe('109-04: DirectGatewayClient', () => {
     // Duplicate seq is ignored without altering projection
     directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 5, 1, 99, [{ type: 'part.start', messageId: 'm1', part: { id: 'r-late', type: 'reasoning', text: 'late thinking', format: 'reasoning_content', source: 'fact', status: 'partial', generation: 'open' } }]) as any);
     await wait();
-    expect(h2.chatThinkingText).toBe('durable reasoning fresh thinking');
+    expect((h2.chatMessageProjection as any)?.parts?.filter((p: any) => p.part.type === 'reasoning').map((p: any) => p.part.text).join('')).toBe('durable reasoning fresh thinking');
     expect(h2.chatStream).toBe('durable prefix fresh answer');
     directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 6, 2, 6, [{ type: 'run.terminal', outcome: 'completed', durable: { kind: 'mysql', reference: 'saved' } }]) as any);
     directGateway.handleDirectAdapterEvent(h2, delta('session-1', 'run-1', 7, 2, 7, [{ type: 'part.append', partId: 't2', text: 'late final mutation' }]) as any);

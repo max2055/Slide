@@ -165,15 +165,13 @@ export function handleUpdated(host: LifecycleHost, changed: Map<PropertyKey, unk
     return;
   }
   const hasProjection = Boolean((host as { chatMessageProjection?: unknown }).chatMessageProjection);
-  const hasThinking = Boolean((host as { chatThinkingText?: string }).chatThinkingText);
-  if (!host.chatMessages.length && !host.chatStream && !hasProjection && !hasThinking) {
+  if (!host.chatMessages.length && !host.chatStream && !hasProjection) {
     return;
   }
   if (
     host.tab === "chat" &&
     (changed.has("chatMessages") ||
       changed.has("chatStream") ||
-      changed.has("chatThinkingText") ||
       changed.has("chatMessageProjection") ||
       changed.has("chatLoading") ||
       changed.has("tab"))

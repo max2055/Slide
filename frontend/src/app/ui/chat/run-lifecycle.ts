@@ -1,4 +1,3 @@
-import { resetChatProjection } from "./message-projection.ts";
 import type { SessionRunStatus, SessionsListResult } from "../types.ts";
 
 export const CHAT_RUN_STATUS_TOAST_DURATION_MS = 5_000;
@@ -27,7 +26,6 @@ type ReconcileOptions = {
   sessionKeys?: readonly (string | null | undefined)[];
   clearLocalRun?: boolean;
   clearChatStream?: boolean;
-  clearToolStream?: boolean;
   clearSideResultTerminalRuns?: boolean;
   clearRunStatus?: boolean;
 };
@@ -80,7 +78,6 @@ export function reconcileChatRunLifecycle(host: RunLifecycleHost, options: Recon
   if (options.clearChatStream) { host.chatStream = null; host.chatStreamStartedAt = null; }
   if (options.clearLocalRun) host.chatRunId = null;
   if (options.clearSideResultTerminalRuns) host.chatSideResultTerminalRuns?.clear();
-  if (options.clearToolStream) resetChatProjection(host as unknown as Record<string, unknown>);
   if (options.outcome) {
     const status: ChatRunUiStatus = { phase: options.outcome, runId, sessionKey, occurredAt };
     reconcileSessionRows(host, options, occurredAt);

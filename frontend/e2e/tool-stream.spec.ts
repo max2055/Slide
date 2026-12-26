@@ -8,7 +8,7 @@ test('MAX-127 snapshot replaces full projection and hidden-page reset/terminal c
     const { getChatProjection } = await import('/src/app/ui/chat/message-projection.ts');
     window.requestAnimationFrame = () => 0;
     const f = (window as any).historyFixture;
-    const host: any = { chatRunId: 'run', sessionKey: f.props.sessionKey, chatStream: '', chatMessages: [], chatSending: true, chatQueue: [], chatThinkingText: '', chatMessageProjection: null, settings: {}, applySettings() {}, client: null };
+    const host: any = { chatRunId: 'run', sessionKey: f.props.sessionKey, chatStream: '', chatMessages: [], chatSending: true, chatQueue: [], chatMessageProjection: null, settings: {}, applySettings() {}, client: null };
     const sends: any[] = [], gateway: any = new DirectGatewayClient({ onEvent: (e: any) => handleDirectAdapterEvent(host, e), onStateChange() {} });
     gateway.ws = { readyState: WebSocket.OPEN, send: (s: string) => sends.push(JSON.parse(s)) };
     gateway.streamSubscriptions.set(host.sessionKey, 'sub');
@@ -46,7 +46,7 @@ test('MAX-125 tool lifecycle and explicit text boundaries render in actual chat 
   await page.evaluate(async () => {
     const { handleDirectAdapterEvent } = await import('/src/app/ui/direct-gateway.ts');
     const f = (window as any).historyFixture;
-    const host: any = { chatRunId: 'run', sessionKey: f.props.sessionKey, chatStream: '', chatStreamStartedAt: null, chatMessages: [], chatSending: true, chatQueue: [], chatThinkingText: '', chatMessageProjection: null, settings: {}, applySettings() {} };
+    const host: any = { chatRunId: 'run', sessionKey: f.props.sessionKey, chatStream: '', chatStreamStartedAt: null, chatMessages: [], chatSending: true, chatQueue: [], chatMessageProjection: null, settings: {}, applySettings() {} };
     let seq = 0;
     const meta = (s: number) => ({ version: 1, streamEpoch: 'epoch', runId: 'run', turnId: 'turn', subscriptionId: 'sub', fromSeq: s, toSeq: s });
     handleDirectAdapterEvent(host, {
@@ -96,7 +96,7 @@ test('MAX-126 native parts reset atomically and hydrate the same durable history
     const { handleDirectAdapterEvent } = await import('/src/app/ui/direct-gateway.ts');
     const { getChatProjection } = await import('/src/app/ui/chat/message-projection.ts');
     const f = (window as any).historyFixture;
-    const host: any = { chatRunId: 'native-run', sessionKey: f.props.sessionKey, chatStream: '', chatStreamStartedAt: 1, chatMessages: [], chatSending: true, chatQueue: [], chatThinkingText: '', chatMessageProjection: null, settings: {}, applySettings() {} };
+    const host: any = { chatRunId: 'native-run', sessionKey: f.props.sessionKey, chatStream: '', chatStreamStartedAt: 1, chatMessages: [], chatSending: true, chatQueue: [], chatMessageProjection: null, settings: {}, applySettings() {} };
     let sequence = 0;
     const meta = (s: number) => ({ version: 1, streamEpoch: 'epoch', runId: 'native-run', turnId: 'turn', subscriptionId: 'sub', fromSeq: s, toSeq: s });
     handleDirectAdapterEvent(host, {
@@ -124,9 +124,9 @@ test('MAX-126 native parts reset atomically and hydrate the same durable history
     const { getChatProjection } = await import('/src/app/ui/chat/message-projection.ts');
     const f = (window as any).nativeFixture;
     f.send([{ type: 'stream.reset', anchor: f.anchor }], 2); f.send([{ type: 'stream.reset', anchor: f.anchor }], 2); f.update();
-    return { thinking: f.host.chatThinkingText, parts: getChatProjection(f.host).parts.map((p: any) => p.part.id) };
+    return { parts: getChatProjection(f.host).parts.map((p: any) => p.part.id) };
   });
-  expect(reset).toEqual({ thinking: '', parts: ['first', 'tool-part'] });
+  expect(reset).toEqual({ parts: ['first', 'tool-part'] });
   await expect(page.getByText('待撤回正文', { exact: true })).toHaveCount(0); await expect(page.getByText('正在生成参数', { exact: false })).toHaveCount(0);
   await expect(page.locator('.chat-tool-msg-collapse')).toHaveCount(1); await expect(page.getByText('已确认前文', { exact: true })).toBeVisible();
   const eq = await page.evaluate(async () => {

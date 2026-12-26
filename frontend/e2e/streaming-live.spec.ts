@@ -145,7 +145,7 @@ test('MAX-129 real MySQL → Adapter → WS → Gateway → reducer → UI, refr
         const f = (window as any).historyFixture;
         f.props.messages = []; f.props.sessionKey = sessionKey; f.props.showToolCalls = true;
         const update = (t: any) => { Object.assign(f.props, { messageProjection: t.chatMessageProjection, runtimePhase: t.chatRuntimePhase, runId: t.chatRunId, messages: t.chatMessages, sending: t.chatSending, stream: t.chatStream }); f.update(); };
-        const host: any = new Proxy({ sessionKey, connected: true, chatRunId: null, chatStream: '', chatThinkingText: '',
+        const host: any = new Proxy({ sessionKey, connected: true, chatRunId: null, chatStream: '',
           chatMessageProjection: null, chatMessages: [], chatQueue: [], chatSending: false, settings: {}, applySettings() {}, refreshSessionsAfterChat: new Set() },
         { set(t, k, v) { Reflect.set(t, k, v); update(t); return true; } });
         (window as any).__apiClient = { getToken: () => token };

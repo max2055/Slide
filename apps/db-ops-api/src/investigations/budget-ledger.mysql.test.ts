@@ -452,7 +452,7 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
     });
   }, 120_000);
 
-  it('pre-175 legacy domain, historical costs, and in-flight receipts upgrade cleanly without domain rotation', async () => {
+  it('rejects retired pre-175 currency domain snapshots fail-closed after migration 175', async () => {
     await withPreMigrationUpgrade(schema.admin, schema.options, 'budget_pre175', id => id < '175_', async ({ pool: upgraded, priorDir }) => {
       await new MigrationRunner(upgraded, priorDir).run();
       await upgraded.execute("INSERT IGNORE INTO users (id, username, password_hash, email) VALUES (1, 'legacy-fixture', 'not-a-login-hash', 'legacy@example.invalid')");
@@ -461,53 +461,14 @@ describe('durable investigation budget, real MySQL and formal migrations', () =>
       const legacySnap = { currency: 'USD', ...upgradedPolicy, maxCostMicrosPerDay: 1_000_000 };
       await upgraded.execute('INSERT INTO investigation_budget_domains (domain_key, policy_hash, policy_snapshot) VALUES (?, ?, ?)', [legacyDomain, sha(legacySnap), JSON.stringify(legacySnap)]);
 
-      const seed = async (rid: number) => ({ ...(await seedRequestRow(upgraded, [rid])), resourceKey: `instance:${rid}` });
-      const settledReq = await seed(1), unknownReq = await seed(2), inflightReq = await seed(3);
-      const [[clock]] = await upgraded.query<RowDataPacket[]>("SELECT DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%d') AS day, DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%d %H:00:00') AS hour");
-      const insertLegacy = async (req: Awaited<ReturnType<typeof seed>>, mode: 'automatic' | 'manual', state: 'settled' | 'unknown' | 'sent', chargedTokens: number, chargedCost: number, costStatus: string, extraSnap: object, usage?: object) => {
-        const id = randomUUID(), snap = { requestId: req.requestId, operationId: `request:${req.requestId}`, domain: legacyDomain, mode, profile: req.profile, reserveTokens: 1_000, reserveCostMicros: 2_000, ...extraSnap };
-        const cmdHash = sha(snap), reqHash = sha({ domain: legacyDomain, mode, profile: req.profile, resourceKeys: [req.resourceKey] });
-        await upgraded.execute(
-          `INSERT INTO investigation_budget_ledger (id, request_id, operation_id, domain_key, mode, command_hash, request_budget_hash, reservation_snapshot, reserved_tokens, reserved_cost_micros, charged_tokens, charged_cost_micros, cost_status, usage_snapshot, settlement_hash, state, budget_day, budget_hour, sent_at, settled_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1000, 2000, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3), ${state === 'settled' ? 'UTC_TIMESTAMP(3)' : 'NULL'})`,
-          [id, req.requestId, snap.operationId, legacyDomain, mode, cmdHash, reqHash, JSON.stringify(snap), chargedTokens, chargedCost, costStatus, usage ? JSON.stringify(usage) : null, usage ? sha(usage) : null, state, clock.day, clock.hour],
-        );
-        if (state !== 'settled') await upgraded.execute('INSERT INTO investigation_budget_resources (reservation_id, resource_key) VALUES (?, ?)', [id, req.resourceKey]);
-        return { id, snap, cmdHash };
-      };
-      const prices = { input: 1_000_000, cachedInput: 500_000, output: 2_000_000 };
-      const settledRow = await insertLegacy(settledReq, 'automatic', 'settled', 1200, 1800, 'known', { prices }, { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 200 });
-      const unknownRow = await insertLegacy(unknownReq, 'automatic', 'unknown', 1000, 2000, 'unknown', {});
-      const inflightRow = await insertLegacy(inflightReq, 'manual', 'sent', 1000, 2000, 'reserved', { prices });
-      await upgraded.execute('UPDATE investigation_requests SET request_snapshot = ? WHERE id = ?', [JSON.stringify({
-        ...inflightReq.snapshot,
-        budgetReceipt: { schemaVersion: 1, requestId: inflightReq.requestId, reservationId: inflightRow.id, operationId: inflightRow.snap.operationId, domain: legacyDomain, mode: 'manual', commandHash: inflightRow.cmdHash },
-      }), inflightReq.requestId]);
-
       await new MigrationRunner(upgraded).run();
       await new MigrationRunner(upgraded).run();
       expect((await upgraded.query<RowDataPacket[]>("SELECT status FROM app_schema_migrations WHERE migration_id = '175_investigation_budget_cost_nullable.sql'"))[0]).toMatchObject([{ status: 'completed' }]);
-      expect(await costCols(settledRow.id, upgraded)).toEqual({ reserved_cost_micros: '2000', charged_cost_micros: '1800', cost_status: 'known' });
-      expect(await costCols(unknownRow.id, upgraded)).toEqual({ reserved_cost_micros: '2000', charged_cost_micros: '2000', cost_status: 'unknown' });
 
       const service = new MysqlInvestigationBudgetLedger(() => upgraded, upgradedPolicy);
-      const overAuto = await seed(4);
-      expect(await service.reserve({ requestId: overAuto.requestId, operationId: 'initial', domain: legacyDomain, mode: 'automatic', profile: overAuto.profile, reserveTokens: 400 })).toEqual({ accepted: false, reason: 'AUTOMATIC_DAILY_TOKENS' });
-      const withinAuto = await seed(5);
-      const admitted = accepted(await service.reserve({ requestId: withinAuto.requestId, operationId: 'initial', domain: legacyDomain, mode: 'automatic', profile: withinAuto.profile, reserveTokens: 200 }));
-      expect(await costCols(admitted.id, upgraded)).toEqual({ reserved_cost_micros: null, charged_cost_micros: null, cost_status: 'not_applicable' });
-
-      expect(await reuseInTx(upgraded, service, inflightReq.requestId, { domain: legacyDomain, mode: 'manual', profile: inflightReq.profile }))
-        .toMatchObject({ id: inflightRow.id, state: 'sent', reservedTokens: 1_000, chargedTokens: 1_000 });
-      expect(await service.settle(inflightRow.id, { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 })).toMatchObject({ id: inflightRow.id, state: 'settled', chargedTokens: 120 });
-      expect(await costCols(inflightRow.id, upgraded)).toEqual({ reserved_cost_micros: '2000', charged_cost_micros: '2000', cost_status: 'reserved' });
-      await service.settle(unknownRow.id, null);
-      expect(await costCols(unknownRow.id, upgraded)).toEqual({ reserved_cost_micros: '2000', charged_cost_micros: '2000', cost_status: 'unknown' });
-
-      const mutated = new MysqlInvestigationBudgetLedger(() => upgraded, { ...upgradedPolicy, maxAutomaticTokensPerDay: 3_000 });
-      await expect(mutated.reserve({ requestId: (await seed(6)).requestId, operationId: 'initial', domain: legacyDomain, mode: 'manual', profile: INVESTIGATION_PROFILES.ops, reserveTokens: 10 })).rejects.toMatchObject({ code: 'BUDGET_POLICY_CONFLICT' });
-      await upgraded.execute('UPDATE investigation_budget_domains SET policy_hash = ? WHERE domain_key = ?', ['0'.repeat(64), legacyDomain]);
-      await expect(service.reserve({ requestId: (await seed(7)).requestId, operationId: 'initial', domain: legacyDomain, mode: 'manual', profile: INVESTIGATION_PROFILES.ops, reserveTokens: 10 })).rejects.toMatchObject({ code: 'BUDGET_POLICY_CONFLICT' });
+      const req = await seedRequestRow(upgraded, [1]);
+      await expect(service.reserve({ requestId: req.requestId, operationId: 'initial', domain: legacyDomain, mode: 'manual', profile: req.profile, reserveTokens: 200 }))
+        .rejects.toMatchObject({ code: 'BUDGET_POLICY_CONFLICT' });
     });
   }, 120_000);
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { MemoryRetriever, memoryReferenceTokens, DEFAULT_RETRIEVAL_LIMITS, legacyMemoryRecords, projectMemory } from '../memory-retrieval.js';
+import { MemoryRetriever, memoryReferenceTokens, DEFAULT_RETRIEVAL_LIMITS, projectMemory } from '../memory-retrieval.js';
 import { memoryHash, type MemoryRecord, type MemoryScope } from '../memory-record.js';
 
 const scope: MemoryScope = { workspaceId: 'w', actorId: 'A', sessionId: 's' };
@@ -74,17 +74,8 @@ describe('source-valid bounded memory retrieval', () => {
     expect(await sErr.retriever.retrieve(scope, { text: 'x'.repeat(4097) })).toMatchObject({ status: 'degraded', errorCode: 'MEMORY_QUERY_INVALID' });
     await expect(sErr.retriever.retrieve({ ...scope, actorId: '' }, { text: 'backup' })).rejects.toThrow('SCOPE_INVALID');
 
-    const legRecs = legacyMemoryRecords('# Notes\nMySQL backup retention: 14 days.\nRedis cache is disposable.\n' + 'pass' + 'word=fixture', scope);
-    const legSel = projectMemory(legRecs, { text: 'MySQL backup' }, DEFAULT_RETRIEVAL_LIMITS);
-    expect([legSel.count, legSel.items[0], projectMemory(legRecs, { text: 'llama' }, DEFAULT_RETRIEVAL_LIMITS).count]).toEqual([1, expect.objectContaining({ status: 'uncertain', evidence: 'legacy/unknown', sources: [expect.objectContaining({ id: 'MEMORY.md:L2' })] }), 0]);
-
-    const bigLeg = record('import', 'Unrelated manual context.\n'.repeat(300) + 'MySQL backup retention: 14 days.', { evidence: 'legacy/unknown', status: 'uncertain', sources: [] });
-    const sBig = setup([bigLeg], { maxTokens: 1400, maxCount: 1 });
-    const bigSel = await sBig.retriever.retrieve(scope, { text: 'MySQL backup' });
-    expect([bigSel.count, bigSel.items[0].content, bigSel.items[0].sources.map(s => s.id).includes(bigLeg.id), bigSel.items[0].status, bigSel.tokens <= 1400, sBig.reader.mock.calls.length, (await sBig.retriever.retrieve({ ...scope, actorId: 'B' }, { text: 'MySQL backup' })).count]).toEqual([1, 'MySQL backup retention: 14 days.', true, 'uncertain', true, 0, 0]);
-
-    const ovf = record('import-overflow', 'MySQL backup line.\n'.repeat(30), { evidence: 'legacy/unknown', status: 'uncertain', sources: [] });
-    expect(await setup([ovf], { maxRecords: 20 }).retriever.retrieve(scope, { text: 'backup' })).toMatchObject({ status: 'degraded', errorCode: 'MEMORY_SCAN_LIMIT', count: 0 });
-    expect(legacyMemoryRecords(ovf.content, scope, 20)).toHaveLength(21);
+    const retiredLegacy = record('import', 'MySQL backup retention: 14 days.', { evidence: 'legacy/unknown' as any, status: 'uncertain', sources: [] });
+    expect((await setup([retiredLegacy]).retriever.retrieve(scope, { text: 'MySQL backup' })).count).toBe(0);
+    expect(projectMemory([record('one')], { text: 'llama' }, DEFAULT_RETRIEVAL_LIMITS).count).toBe(0);
   });
 });
