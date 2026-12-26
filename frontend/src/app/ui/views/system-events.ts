@@ -10,15 +10,14 @@ import '../components/app-data-table.ts';
 import '../components/app-dialog.ts';
 
 class SystemEventAccessError extends Error {}
-
 type CollectionState = 'enabled' | 'disabled' | 'inactive' | 'unknown';
-const componentLabels: Record<string, string> = {
-  api: 'API 服务', agent: 'Agent 运行时', queue: '任务队列', collector: '采集器',
+
+const componentLabels: Record<string, string> = { api: 'API 服务', agent: 'Agent 运行时', queue: '任务队列', collector: '采集器' };
+const collectionNotes: Record<CollectionState, string> = {
+  enabled: '', disabled: '记录采集已关闭，仍可查看历史。', inactive: '此实例的记录采集尚未生效，仍可查看历史。', unknown: '暂无法确认记录采集状态。',
 };
-const componentLabel = (component: string) =>
-  Object.hasOwn(componentLabels, component) ? componentLabels[component] : component || '—';
-const formatTime = (time: string) => Number.isFinite(Date.parse(time))
-  ? new Date(time).toLocaleString('zh-CN', { hour12: false }) : '—';
+const componentLabel = (c: string) => (Object.hasOwn(componentLabels, c) ? componentLabels[c] : c || '—');
+const formatTime = (t: string) => (Number.isFinite(Date.parse(t)) ? new Date(t).toLocaleString('zh-CN', { hour12: false }) : '—');
 
 @customElement('system-events-page')
 export class SystemEventsPageElement extends LitElement {
@@ -33,6 +32,7 @@ export class SystemEventsPageElement extends LitElement {
   @state() private collectionLoading = true;
   private generation = 0;
   private collectionRequest = 0;
+
   static styles = [sharedBtnStyles, css`
     :host { display: block; min-width: 0; max-width: 1200px; }
     header { display: flex; justify-content: space-between; align-items: center; gap: var(--space-sm); margin-bottom: var(--space-lg); }
@@ -52,86 +52,70 @@ export class SystemEventsPageElement extends LitElement {
     details summary { cursor: pointer; }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   `];
-  private invalidate = () => {
-    this.generation++;
-    this.collectionRequest++;
-    this.items = [];
-    this.detail = null;
-    this.loading = false;
-    this.error = '权限或会话已变化，请刷新核对。';
-    this.listLoaded = false;
-    this.truncated = false;
-    this.collectionState = 'unknown';
-    this.collectionLoading = false;
-  };
-  override connectedCallback() { super.connectedCallback(); window.addEventListener('slide-session-expired', this.invalidate); window.addEventListener('slide-permissions-loaded', this.invalidate); void this.load(); }
 
-  override disconnectedCallback() { this.invalidate(); window.removeEventListener('slide-session-expired', this.invalidate); window.removeEventListener('slide-permissions-loaded', this.invalidate); super.disconnectedCallback(); }
+  private invalidate = () => {
+    this.generation++; this.collectionRequest++; this.items = []; this.detail = null;
+    this.loading = this.listLoaded = this.truncated = this.collectionLoading = false;
+    this.error = '权限或会话已变化，请刷新核对。'; this.collectionState = 'unknown';
+  };
+
+  override connectedCallback() {
+    super.connectedCallback();
+    window.addEventListener('slide-session-expired', this.invalidate);
+    window.addEventListener('slide-permissions-loaded', this.invalidate);
+    void this.load();
+  }
+  override disconnectedCallback() {
+    this.invalidate();
+    window.removeEventListener('slide-session-expired', this.invalidate);
+    window.removeEventListener('slide-permissions-loaded', this.invalidate);
+    super.disconnectedCallback();
+  }
+
   private async request<T>(path: string): Promise<T> {
-    const response = await authFetch(`/api/platform/system-events${path}`, { cache: 'no-store' });
-    if ([401, 403, 404].includes(response.status)) throw new SystemEventAccessError('无访问权限或登录已失效。');
-    if (!response.ok) throw new Error('异常记录暂不可读，请刷新重试。');
-    return response.json();
+    const res = await authFetch(`/api/platform/system-events${path}`, { cache: 'no-store' });
+    if ([401, 403, 404].includes(res.status)) throw new SystemEventAccessError('无访问权限或登录已失效。');
+    if (!res.ok) throw new Error('异常记录暂不可读，请刷新重试。');
+    return res.json();
   }
-  private async readCollectionState(): Promise<CollectionState> {
-    try {
-      const response = await authFetch('/api/platform/observations', { cache: 'no-store' });
-      if (response.status === 401 || response.status === 403)
-        throw new SystemEventAccessError('无访问权限或登录已失效。');
-      if (!response.ok) return 'unknown';
-      const collection = (await response.json())?.system?.collection;
-      if (collection?.effective === true) return 'enabled';
-      if (collection?.configured === false) return 'disabled';
-      if (collection?.configured === true && collection?.effective === false) return 'inactive';
-      return 'unknown';
-    } catch (error) {
-      if (error instanceof SystemEventAccessError) throw error;
-      return 'unknown';
-    }
-  }
+
   private async loadCollectionState() {
     const request = ++this.collectionRequest;
-    this.collectionState = 'unknown';
-    this.collectionLoading = true;
+    this.collectionState = 'unknown'; this.collectionLoading = true;
     try {
-      const state = await this.readCollectionState();
+      const res = await authFetch('/api/platform/observations', { cache: 'no-store' });
+      if (res.status === 401 || res.status === 403) throw new SystemEventAccessError('无访问权限或登录已失效。');
+      let state: CollectionState = 'unknown';
+      if (res.ok) {
+        const col = (await res.json())?.system?.collection;
+        state = col?.effective === true ? 'enabled' : col?.configured === false ? 'disabled' : col?.configured === true && col?.effective === false ? 'inactive' : 'unknown';
+      }
+      if (request === this.collectionRequest) { this.collectionState = state; this.collectionLoading = false; }
+    } catch (err) {
       if (request !== this.collectionRequest) return;
-      this.collectionState = state;
-      this.collectionLoading = false;
-    } catch {
-      if (request !== this.collectionRequest) return;
-      this.invalidate();
-      this.error = '无访问权限或登录已失效。';
+      if (err instanceof SystemEventAccessError) { this.invalidate(); this.error = '无访问权限或登录已失效。'; }
+      else { this.collectionState = 'unknown'; this.collectionLoading = false; }
     }
   }
+
   private clearLinkedEvent() {
     if (!this.eventId) return;
     const url = new URL(location.href);
-    if (url.searchParams.get('event') === this.eventId) {
-      url.searchParams.delete('event');
-      history.replaceState(history.state, '', url);
-    }
+    if (url.searchParams.get('event') === this.eventId) { url.searchParams.delete('event'); history.replaceState(history.state, '', url); }
     this.eventId = '';
   }
 
   private closeDetail() {
     const wasLinked = this.detail?.eventId === this.eventId;
     if (wasLinked) this.clearLinkedEvent();
-    this.generation++;
-    this.detail = null;
-    this.error = '';
-    this.loading = false;
+    this.generation++; this.detail = null; this.error = ''; this.loading = false;
     if (wasLinked) void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLButtonElement>('.btn-refresh')?.focus());
   }
+
   private async load(id?: string) {
     const generation = ++this.generation;
     this.loading = true; this.error = ''; this.detail = null;
-    if (!id) {
-      this.items = [];
-      this.listLoaded = false;
-      this.truncated = false;
-      void this.loadCollectionState();
-    }
+    if (!id) { this.items = []; this.listLoaded = this.truncated = false; void this.loadCollectionState(); }
     try {
       if (id) {
         const detail = await this.request<SystemEventDetail>(`/${encodeURIComponent(id)}`);
@@ -141,103 +125,73 @@ export class SystemEventsPageElement extends LitElement {
         const page = await this.request<SystemEventsPage>('');
         if (generation === this.generation) {
           if (!Array.isArray(page?.items) || typeof page.truncated !== 'boolean') throw new Error('异常记录暂不可读，请刷新重试。');
-          this.items = page.items;
-          this.truncated = page.truncated;
-          this.listLoaded = true;
+          this.items = page.items; this.truncated = page.truncated; this.listLoaded = true;
           if (/^[a-f0-9-]{36}$/.test(this.eventId)) void this.load(this.eventId);
         }
       }
     } catch (error) {
       if (generation === this.generation) {
         if (error instanceof SystemEventAccessError) this.invalidate();
-        this.error = error instanceof Error && !(error instanceof SyntaxError || error instanceof TypeError)
-          ? error.message : '异常记录暂不可读，请刷新重试。';
+        this.error = error instanceof Error && !(error instanceof SyntaxError || error instanceof TypeError) ? error.message : '异常记录暂不可读，请刷新重试。';
       }
     } finally { if (generation === this.generation) this.loading = false; }
   }
+
   private async openDraft(eventId: string) {
     const g = ++this.generation; this.loading = true; this.error = '';
     try {
-      const response = await authFetch(`/api/platform/system-events/${encodeURIComponent(eventId)}/investigation`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      if ([401, 403, 404].includes(response.status)) throw new SystemEventAccessError('原异常或已有调查无访问权限，请联系管理员授权。');
-      const data = response.ok ? await response.json().catch(() => null) : null;
-      if (data?.eventId !== eventId || data.modelInvoked !== false || typeof data.id !== 'string'
-        || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(data.id)) throw new Error('调查保存回执未确认，请从同一异常重试。');
+      const res = await authFetch(`/api/platform/system-events/${encodeURIComponent(eventId)}/investigation`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if ([401, 403, 404].includes(res.status)) throw new SystemEventAccessError('原异常或已有调查无访问权限，请联系管理员授权。');
+      const data = res.ok ? await res.json().catch(() => null) : null;
+      if (data?.eventId !== eventId || data.modelInvoked !== false || typeof data.id !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(data.id)) {
+        throw new Error('调查保存回执未确认，请从同一异常重试。');
+      }
       if (g === this.generation) location.assign(`/workbench?investigation=${encodeURIComponent(data.id)}`);
     } catch (error) {
       if (g === this.generation) {
         if (error instanceof SystemEventAccessError) this.invalidate();
         this.error = error instanceof Error ? error.message : '调查入口暂不可用。';
       }
-    }
-    finally { if (g === this.generation) this.loading = false; }
-  }
-  private renderInvestigationState(event: SystemEventSummary) {
-    if (event.investigationId) return html`<app-badge variant="info">已关联</app-badge>`;
-    if (event.disposition === 'suppressed') return '未自动派发';
-    return '暂无可打开的调查';
+    } finally { if (g === this.generation) this.loading = false; }
   }
 
-  private renderDetail() {
-    const event = this.detail;
-    if (!event) return nothing;
-    return html`<app-dialog .open=${true} .closable=${!this.loading} size="lg" title="异常详情" @app-dialog-close=${this.closeDetail}>
-      <strong class="event-title">${event.summary}</strong>
-      <dl class="fields">
-        <div><dt>发生时间</dt><dd>${formatTime(event.occurredAt)}</dd></div>
-        <div><dt>组件</dt><dd>${componentLabel(event.component)}</dd></div>
-        <div><dt>错误码</dt><dd><code>${event.stableErrorCode || '—'}</code></dd></div>
-        <div><dt>调查</dt><dd>${this.renderInvestigationState(event)}</dd></div>
-      </dl>
-      <details><summary>原始错误事实</summary><pre>${JSON.stringify(event.fact, null, 2)}</pre></details>
-      ${this.error ? html`<p role="alert" class="error">${this.error}</p>` : nothing}
-      <button slot="footer" type="button" class="btn" ?disabled=${this.loading} @click=${this.closeDetail}>关闭</button>
-      ${event.investigationId
-        ? html`<a slot="footer" class="btn btn-primary" href=${`/workbench?investigation=${encodeURIComponent(event.investigationId)}`}>打开调查</a>`
-        : html`<button slot="footer" type="button" class="btn btn-primary" ?disabled=${this.loading} @click=${() => void this.openDraft(event.eventId)}>
-            ${this.loading ? '保存中…' : '创建调查草稿'}
-          </button>`}
-    </app-dialog>`;
+  private renderInvestigationState(e: SystemEventSummary) {
+    return e.investigationId ? html`<app-badge variant="info">已关联</app-badge>` : e.disposition === 'suppressed' ? '未自动派发' : '暂无可打开的调查';
   }
 
   override render() {
-    const rows = this.items.map(event => ({
-      summary: html`<span class="event-title" data-event-id=${event.eventId}>${event.summary}</span>
-        ${event.stableErrorCode ? html`<small class="caption event-code">${event.stableErrorCode}</small>` : nothing}`,
-      occurredAt: html`<span class="nowrap">${formatTime(event.occurredAt)}</span>`,
-      component: componentLabel(event.component),
-      investigation: this.renderInvestigationState(event),
-      action: html`<button type="button" class="btn btn-ghost"
-        aria-label=${`详情 · ${event.summary}`} @click=${() => void this.load(event.eventId)}>详情</button>`,
+    const rows = this.items.map((e) => ({
+      summary: html`<span class="event-title" data-event-id=${e.eventId}>${e.summary}</span>${e.stableErrorCode ? html`<small class="caption event-code">${e.stableErrorCode}</small>` : nothing}`,
+      occurredAt: html`<span class="nowrap">${formatTime(e.occurredAt)}</span>`, component: componentLabel(e.component),
+      investigation: this.renderInvestigationState(e),
+      action: html`<button type="button" class="btn btn-ghost" aria-label=${`详情 · ${e.summary}`} @click=${() => void this.load(e.eventId)}>详情</button>`,
     }));
-    const collectionNotes = {
-      enabled: '', disabled: '记录采集已关闭，仍可查看历史。',
-      inactive: '此实例的记录采集尚未生效，仍可查看历史。', unknown: '暂无法确认记录采集状态。',
-    };
-    const collectionNote = this.collectionLoading ? '' : collectionNotes[this.collectionState];
+    const note = this.collectionLoading ? '' : collectionNotes[this.collectionState], event = this.detail;
     return html`
-      <header>
-        <h1>内部异常记录</h1>
-        <button type="button" aria-busy=${this.loading} class="btn btn-refresh" ?disabled=${this.loading}
-          @click=${() => void this.load()}>刷新</button>
-      </header>
+      <header><h1>内部异常记录</h1><button type="button" aria-busy=${this.loading} class="btn btn-refresh" ?disabled=${this.loading} @click=${() => void this.load()}>刷新</button></header>
       <app-card class="event-card">
-        ${collectionNote ? html`<p class="meta caption">${collectionNote}</p>` : nothing}
-        ${this.error && !this.detail ? html`<div class="meta error" role="alert">${this.error}
-          ${this.eventId ? html`<button type="button" class="btn btn-ghost"
-            @click=${() => { this.clearLinkedEvent(); void this.load(); }}>返回异常列表</button>` : nothing}
-        </div>` : nothing}
-        ${this.loading && !this.detail ? html`<p class="meta caption" role="status">正在读取异常记录…</p>` : nothing}
+        ${note ? html`<p class="meta caption">${note}</p>` : nothing}
+        ${this.error && !event ? html`<div class="meta error" role="alert">${this.error}${this.eventId ? html`<button type="button" class="btn btn-ghost" @click=${() => { this.clearLinkedEvent(); void this.load(); }}>返回异常列表</button>` : nothing}</div>` : nothing}
+        ${this.loading && !event ? html`<p class="meta caption" role="status">正在读取异常记录…</p>` : nothing}
         ${rows.length ? html`<div class="table-scroll" tabindex="0" role="region" aria-label="异常记录">
-          <app-data-table .striped=${false} .columns=${[
-            { key: 'summary', label: '异常' }, { key: 'component', label: '组件' },
-            { key: 'occurredAt', label: '发生时间' }, { key: 'investigation', label: '调查' },
-            { key: 'action', label: '操作' },
-          ]} .rows=${rows}></app-data-table>
-        </div>` : this.listLoaded && !this.loading && !this.detail ? html`<app-empty-state title="暂无异常记录"></app-empty-state>` : nothing}
+          <app-data-table .striped=${false} .columns=${[{ key: 'summary', label: '异常' }, { key: 'component', label: '组件' }, { key: 'occurredAt', label: '发生时间' }, { key: 'investigation', label: '调查' }, { key: 'action', label: '操作' }]} .rows=${rows}></app-data-table>
+        </div>` : this.listLoaded && !this.loading && !event ? html`<app-empty-state title="暂无异常记录"></app-empty-state>` : nothing}
         ${this.truncated && rows.length ? html`<p class="meta caption">仅显示最近 100 条记录。</p>` : nothing}
       </app-card>
-      ${this.renderDetail()}
+      ${event ? html`<app-dialog .open=${true} .closable=${!this.loading} size="lg" title="异常详情" @app-dialog-close=${this.closeDetail}>
+        <strong class="event-title">${event.summary}</strong>
+        <dl class="fields">
+          <div><dt>发生时间</dt><dd>${formatTime(event.occurredAt)}</dd></div>
+          <div><dt>组件</dt><dd>${componentLabel(event.component)}</dd></div>
+          <div><dt>错误码</dt><dd><code>${event.stableErrorCode || '—'}</code></dd></div>
+          <div><dt>调查</dt><dd>${this.renderInvestigationState(event)}</dd></div>
+        </dl>
+        <details><summary>原始错误事实</summary><pre>${JSON.stringify(event.fact, null, 2)}</pre></details>
+        ${this.error ? html`<p role="alert" class="error">${this.error}</p>` : nothing}
+        <button slot="footer" type="button" class="btn" ?disabled=${this.loading} @click=${this.closeDetail}>关闭</button>
+        ${event.investigationId ? html`<a slot="footer" class="btn btn-primary" href=${`/workbench?investigation=${encodeURIComponent(event.investigationId)}`}>打开调查</a>`
+          : html`<button slot="footer" type="button" class="btn btn-primary" ?disabled=${this.loading} @click=${() => void this.openDraft(event.eventId)}>${this.loading ? '保存中…' : '创建调查草稿'}</button>`}
+      </app-dialog>` : nothing}
     `;
   }
 }
