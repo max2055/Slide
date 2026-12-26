@@ -88,8 +88,6 @@ export class SlideApp extends LitElement {
   @state() chatRuntimePhase: RunPhase | null = null;
   @state() chatCancelRequested = false;
   @state() chatMessageProjection: MessageProjection | null = null;
-  @state() chatThinkingText = "";
-  @state() chatThinkingComplete = false;
   @state() refreshSessionsAfterChat: Set<string> = new Set();
   @state() chatSideResult: ChatSideResult | null = null;
   @state() chatAvatarUrl: string | null = null;

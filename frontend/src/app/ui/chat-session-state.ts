@@ -3,7 +3,7 @@ const defaults = () => ({
   sessionKey: '', chatMessage: '', chatAttachments: [], chatDraftRevision: 0, chatReceiptNotice: null, chatQueue: [],
   chatMessages: [], chatLoading: false, chatSending: false, chatRunId: null,
   chatStream: null, chatStreamStartedAt: null, chatCancelRequested: false, chatRuntimePhase: null,
-  chatMessageProjection: null, chatStreamRecovery: undefined, chatThinkingText: '', chatThinkingComplete: false, chatThinkingLevel: null,
+  chatMessageProjection: null, chatStreamRecovery: undefined, chatThinkingLevel: null,
   chatSideResult: null, chatSideResultTerminalRuns: new Set(), chatRecoveryNotice: null, lastError: null, chatAvatarUrl: null,
   sidebarOpen: false, sidebarContent: null, sidebarError: null,
   chatAccessDenied: false, chatRunStatus: null, chatRunStatusClearTimer: null,

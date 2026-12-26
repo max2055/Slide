@@ -14,7 +14,6 @@ function host(): any {
     chatMessage: 'private draft',
     chatQueue: [{ id: 'queued', text: 'queued', createdAt: 0 }],
     chatSending: true, chatRunId: 'old-run', chatStream: 'private stream', chatStreamStartedAt: 1,
-    chatThinkingText: 'private reasoning', chatThinkingComplete: true,
     chatMessageProjection: { parts: ['private projection'] }, chatSideResult: { text: 'private result' },
     sidebarOpen: true, sidebarContent: 'private detail',
     refreshSessionsAfterChat: new Set(['old-run']), settings: {},
@@ -32,7 +31,7 @@ function appHost(overrides: Record<string, unknown> = {}): any {
 
 function expectCleared(state: ReturnType<typeof host>) {
   expect(state).toMatchObject({
-    chatMessages: [], chatStream: null, chatRunId: null, chatThinkingText: '',
+    chatMessages: [], chatStream: null, chatRunId: null,
     chatMessageProjection: null,
     chatSideResult: null, sidebarContent: null, chatQueue: [], chatSending: false, chatLoading: false,
   });

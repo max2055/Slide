@@ -56,8 +56,8 @@ export function projectMemory(records: MemoryRecord[], query: MemoryQuery, limit
   for (const { record: r } of ranked) {
     const item: MemoryReference = {
       id: r.id, kind: r.kind, subject: r.subject, content: r.content, evidence: r.evidence,
-      status: r.evidence === 'legacy/unknown' ? 'uncertain' : 'active',
-      sources: r.sources.length ? r.sources.map(s => ({ id: s.id, hash: s.hash })) : [{ id: 'MEMORY.md:legacy', hash: memoryHash(r.content) }],
+      status: 'active',
+      sources: r.sources.map(s => ({ id: s.id, hash: s.hash })),
     };
     if (memoryReferenceTokens([...items, item]) <= limits.maxTokens) items.push(item);
     if (items.length === limits.maxCount) break;
@@ -78,20 +78,15 @@ export class MemoryRetriever {
       if (accessible.length > this.limits.maxRecords) return emptyRetrieval(this.limits, 'degraded', 'MEMORY_SCAN_LIMIT');
       const topics = new Map<string, Set<string>>();
       for (const r of accessible.filter(x => x.status !== 'superseded')) { const k = recordKey(r); (topics.get(k) ?? topics.set(k, new Set()).get(k)!).add(r.content); }
-      const eligible = accessible.filter(r => r.schemaVersion === 1 && /^(?:mem|legacy)_[a-f0-9]{64}$/.test(r.id)
+      const eligible = accessible.filter(r => r.schemaVersion === 1 && /^mem_[a-f0-9]{64}$/.test(r.id)
         && r.sources.every(s => /^[a-zA-Z0-9_-]{1,256}$/.test(s.id) && !unsafeMemoryText(s.id) && /^[a-f0-9]{64}$/.test(s.hash))
         && !r.invalidSourceIds.length && !unsafeMemoryText(`${r.subject}\n${r.content}`) && r.content.length <= 16000 && r.subject.length <= 200
-        && (r.evidence === 'legacy/unknown' ? r.status === 'uncertain' && r.operation === 'new' : r.status === 'active' && r.sources.length > 0 && !['conflict', 'negate'].includes(r.operation))
+        && r.evidence === 'user_statement' && r.status === 'active' && r.sources.length > 0 && !['conflict', 'negate'].includes(r.operation)
         && topics.get(recordKey(r))!.size === 1);
       const valid: MemoryRecord[] = [];
-      for (const r of eligible.filter(x => x.evidence === 'legacy/unknown')) {
-        const fragments = legacyMemoryRecords(r.content, r.scope, this.limits.maxRecords - valid.length);
-        if (fragments.length + valid.length > this.limits.maxRecords) return emptyRetrieval(this.limits, 'degraded', 'MEMORY_SCAN_LIMIT');
-        valid.push(...fragments.map(f => ({ ...f, kind: r.kind, subject: r.subject, createdAt: r.createdAt, updatedAt: r.updatedAt, sources: [...f.sources, { id: r.id, hash: memoryHash(r.content), quote: f.content }] })));
-      }
-      const owners = new Map(eligible.filter(r => r.evidence === 'user_statement').map(r => [scopeKey(r.scope), r.scope]));
+      const owners = new Map(eligible.map(r => [scopeKey(r.scope), r.scope]));
       for (const owner of owners.values()) {
-        const owned = eligible.filter(r => r.evidence === 'user_statement' && scopeKey(r.scope) === scopeKey(owner));
+        const owned = eligible.filter(r => scopeKey(r.scope) === scopeKey(owner));
         const ids = [...new Set(owned.flatMap(r => r.sources.map(s => s.id)))];
         if (ids.length > this.limits.maxRecords * 10) return emptyRetrieval(this.limits, 'degraded', 'MEMORY_SCAN_LIMIT');
         const live = new Map<string, { hash: string; content: string }>();
@@ -101,24 +96,8 @@ export class MemoryRetriever {
       if (valid.length > this.limits.maxRecords) return emptyRetrieval(this.limits, 'degraded', 'MEMORY_SCAN_LIMIT');
       const topic = (r: MemoryRecord) => memoryHash([r.kind, r.subject.normalize('NFKC').trim().toLowerCase()]);
       const statements = new Map<string, Set<string>>();
-      for (const r of valid.filter(x => x.evidence === 'user_statement')) { const k = topic(r); (statements.get(k) ?? statements.set(k, new Set()).get(k)!).add(r.content); }
-      return projectMemory(valid.filter(r => r.evidence === 'legacy/unknown' || statements.get(topic(r))!.size === 1), query, this.limits);
+      for (const r of valid) { const k = topic(r); (statements.get(k) ?? statements.set(k, new Set()).get(k)!).add(r.content); }
+      return projectMemory(valid.filter(r => statements.get(topic(r))!.size === 1), query, this.limits);
     } catch { return emptyRetrieval(this.limits, 'degraded', 'MEMORY_RETRIEVAL_FAILED'); }
   }
-}
-
-export function legacyMemoryRecords(text: string, scope: MemoryScope, maxRecords = DEFAULT_RETRIEVAL_LIMITS.maxRecords): MemoryRecord[] {
-  assertMemoryScope(scope);
-  const hash = memoryHash(text), result: MemoryRecord[] = [];
-  for (const [index, line] of text.split('\n').entries()) {
-    const content = line.trim();
-    if (!content || content.startsWith('#') || content.length > 4000 || unsafeMemoryText(content)) continue;
-    result.push({
-      id: `legacy_${memoryHash([scopeKey(scope), hash, index])}`, schemaVersion: 1, scope, kind: 'fact', subject: 'legacy MEMORY.md', content,
-      sources: [{ id: `MEMORY.md:L${index + 1}`, hash, quote: content }], confidence: 0, operation: 'new', evidence: 'legacy/unknown',
-      status: 'uncertain', createdAt: '1970-01-01T00:00:00.000Z', updatedAt: '1970-01-01T00:00:00.000Z', jobIds: [], supersedes: [], sharedWith: [], invalidSourceIds: [],
-    });
-    if (result.length > maxRecords) break;
-  }
-  return result;
 }

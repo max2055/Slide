@@ -158,8 +158,8 @@ describe('initChatClient', () => {
     // 4001 auth failure clears busy state & token
     const h3: Record<string, unknown> = {
       client: null, connected: false, lastError: null, chatLoading: true, chatSending: true,
-      chatRunId: 'run-1', chatStream: 'partial', chatStreamStartedAt: Date.now(), chatThinkingText: 'thinking',
-      chatThinkingComplete: false, chatQueue: [{ id: 'queued' }], refreshSessionsAfterChat: new Set(['run-1']),
+      chatRunId: 'run-1', chatStream: 'partial', chatStreamStartedAt: Date.now(),
+      chatQueue: [{ id: 'queued' }], refreshSessionsAfterChat: new Set(['run-1']),
       chatMessageProjection: null,
     };
     initChatClient(h3); await vi.waitFor(() => expect(AutoWs.latest?.frames.length).toBeGreaterThan(0));

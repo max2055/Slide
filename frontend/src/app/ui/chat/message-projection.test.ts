@@ -6,7 +6,7 @@ import { migrateMessageParts } from '../../../../../packages/agent-core/src/mess
 function host() {
   return {
     sessionKey: 'session', chatRunId: 'run', chatStream: '', chatStreamStartedAt: 1,
-    chatThinkingText: '', chatThinkingComplete: false, chatMessageProjection: null,
+    chatMessageProjection: null,
     chatMessages: [], chatQueue: [], chatSending: false, lastError: null,
   };
 }
@@ -34,7 +34,6 @@ it('consumes display stream frames once and atomically resets speculative state 
 
   delta(2, 2, [{ type: 'stream.reset', anchor: { id: 'empty', parts: [] } }]);
   expect(state.chatStream).toBe('');
-  expect(state.chatThinkingText).toBe('');
   expect(getChatProjection(state)?.parts.map(p => p.part.id)).toEqual(['call-part']);
 
   delta(2, 2, [{ type: 'part.start', messageId: 'm', part: { ...part, id: 'duplicate' } }]);

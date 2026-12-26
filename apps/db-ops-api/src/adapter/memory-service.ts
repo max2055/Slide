@@ -85,12 +85,9 @@ export class BusinessMemoryService {
         await store.share(scope, String(payload.recordId ?? ''), actors.map(String)); return { shared: true };
       }
       case 'memory.import': {
-        if (payload.export !== undefined) {
-          await store.importVersioned(scope, payload.export); await this.pipeline.reconcile(scope);
-          return { imported: true, schemaVersion: 1 };
-        }
-        if (typeof payload.text !== 'string') throw new Error('MEMORY_LEGACY_UNSAFE');
-        await store.importLegacy(scope, payload.text); return { imported: true, sourceHash: memoryHash(payload.text) };
+        if (payload.export === undefined) throw new Error('MEMORY_EXPORT_INVALID');
+        await store.importVersioned(scope, payload.export); await this.pipeline.reconcile(scope);
+        return { imported: true, schemaVersion: 1 };
       }
       case 'memory.stop': {
         if (typeof payload.runId !== 'string') throw new Error('MEMORY_RUN_INVALID');

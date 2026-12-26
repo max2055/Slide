@@ -18,7 +18,7 @@ const unavailable = () => new GovernanceReadError('GOVERNANCE_UNAVAILABLE');
 const number = (v: unknown): number => { const r = Number(v); if (!Number.isSafeInteger(r) || r < 0) throw unavailable(); return r; };
 const bigint = (v: unknown): bigint => { try { const r = BigInt(typeof v === 'bigint' ? v : String(v ?? 0)); if (r < 0n) throw 0; return r; } catch { throw unavailable(); } };
 const json = (v: any) => typeof v === 'string' ? JSON.parse(v) : v;
-const policy = (v: unknown): BudgetPolicy => { const p = parseStoredDomainPolicy(v); if (!p) throw unavailable(); return p.policy; };
+const policy = (v: unknown): BudgetPolicy => { const p = parseStoredDomainPolicy(v); if (!p) throw unavailable(); return p; };
 const rows = async (c: PoolConnection, sql: string, values: unknown[] = []) => (await c.execute<RowDataPacket[]>(sql, values as never))[0];
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/, ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/, REASON_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;

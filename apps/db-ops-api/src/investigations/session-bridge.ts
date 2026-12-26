@@ -9,7 +9,7 @@ import { CanonicalStore } from '../adapter/canonical-store.js';
 import type { TransactionConnection, OutboxInput } from '../workflows/outbox-service.js';
 import { InvestigationAuthorization, freezeInvestigationCaller, type InvestigationAuthoritySnapshot } from './authorization.js';
 import { investigationBudgetConfiguration, type InvestigationBudgetConfiguration } from './budget-configuration.js';
-import { loadVerifiedLegacyDomainPolicy, MysqlInvestigationBudgetLedger, type BudgetPolicy } from './budget-ledger.js';
+import { MysqlInvestigationBudgetLedger, type BudgetPolicy } from './budget-ledger.js';
 import { assertContinuationDeadline } from './continuation.js';
 import { InvestigationEffectiveBudgetService, resolveAdmissionConfiguration, type InvestigationAdmissionConfiguration } from './effective-budget.js';
 import { InvestigationEvidenceStore } from './evidence-store.js';
@@ -135,8 +135,8 @@ export class InvestigationSessionBridge {
       const req = reqs[0];
       if (this.taskExecution?.id === 'MAX-222/task-v1' || req.execution_domain != null) {
         try {
-          const snap = decode(req.request_snapshot), legacy = await loadVerifiedLegacyDomainPolicy(c, this.budgetDomain, this.budgetPolicy);
-          readExecutionAllocation(snap.executionAllocation, { requestId: acceptance.requestId, investigationId: acceptance.investigationId, domain: this.budgetDomain, mode: snap.actor.kind === 'service' ? 'automatic' : 'manual', profile: resolveInvestigationProfile(snap.profileId, snap.profileVersion), executionDomain: req.execution_domain?.toString() ?? null }, this.budgetPolicy, this.taskExecution, legacy);
+          const snap = decode(req.request_snapshot);
+          readExecutionAllocation(snap.executionAllocation, { requestId: acceptance.requestId, investigationId: acceptance.investigationId, domain: this.budgetDomain, mode: snap.actor.kind === 'service' ? 'automatic' : 'manual', profile: resolveInvestigationProfile(snap.profileId, snap.profileVersion), executionDomain: req.execution_domain?.toString() ?? null }, this.budgetPolicy, this.taskExecution);
         } catch { throw new InvestigationStoreError('INVESTIGATION_OPERATION_FORBIDDEN'); }
       }
       return acceptance;

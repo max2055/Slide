@@ -10,7 +10,6 @@ export interface BudgetPolicy {
   maxConcurrent: number; manualReserved: number; maxPerResourceConcurrent: number;
   maxAutomaticRequestsPerHour: number; maxAutomaticTokensPerDay: number; maxTotalTokensPerDay: number;
 }
-export interface LegacyBudgetPolicy extends BudgetPolicy { currency: string; maxCostMicrosPerDay: number; }
 export const AUTOMATIC_ALERT_RESERVE_TOKENS = 32_000;
 export interface BudgetUsage { inputTokens: number; cachedInputTokens: number; outputTokens: number; }
 export interface BudgetReservationInput {
@@ -39,8 +38,6 @@ const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const json = <T>(v: T | string): T => typeof v === 'string' ? JSON.parse(v) : v;
 const exactNumber = (v: unknown): number => { const n = Number(v); if (!integer(n)) throw new BudgetLedgerError('BUDGET_STORE_UNAVAILABLE'); return n; };
 const POLICY_KEYS = ['maxConcurrent', 'manualReserved', 'maxPerResourceConcurrent', 'maxAutomaticRequestsPerHour', 'maxAutomaticTokensPerDay', 'maxTotalTokensPerDay'] as const;
-const LEGACY_POLICY_KEYS = ['currency', ...POLICY_KEYS, 'maxCostMicrosPerDay'] as const;
-const LEGACY_RESERVATION_KEYS = new Set(['requestId', 'operationId', 'domain', 'mode', 'profile', 'reserveTokens', 'reserveCostMicros', 'prices', 'executionAllocation']);
 const select = async (c: Pick<TransactionConnection, 'execute'>, sql: string, values: unknown[] = []) => (await c.execute(sql, values) as [RowDataPacket[], unknown])[0];
 
 export function budgetUsage(u: BudgetUsage): BudgetUsage {
@@ -58,32 +55,16 @@ function policySnapshot(p: BudgetPolicy): BudgetPolicy {
   };
 }
 
-export function parseStoredDomainPolicy(value: unknown): { policy: BudgetPolicy; legacy: LegacyBudgetPolicy | null } | null {
+export function parseStoredDomainPolicy(value: unknown): BudgetPolicy | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const r = value as Record<string, unknown>, keys = Object.keys(r);
-  const isCurr = keys.length === POLICY_KEYS.length && POLICY_KEYS.every(f => Object.hasOwn(r, f));
-  const isLeg = keys.length === LEGACY_POLICY_KEYS.length && LEGACY_POLICY_KEYS.every(f => Object.hasOwn(r, f));
-  if (!isCurr && !isLeg) return null;
-  let tokenPolicy: BudgetPolicy;
-  try { tokenPolicy = policySnapshot(r as unknown as BudgetPolicy); } catch { return null; }
-  if (!isLeg) return { policy: tokenPolicy, legacy: null };
-  if (typeof r.currency !== 'string' || !/^[A-Z]{3}$/.test(r.currency) || !integer(r.maxCostMicrosPerDay, 1)) return null;
-  return { policy: tokenPolicy, legacy: { currency: r.currency, ...tokenPolicy, maxCostMicrosPerDay: r.maxCostMicrosPerDay } };
+  if (keys.length !== POLICY_KEYS.length || !POLICY_KEYS.every(f => Object.hasOwn(r, f))) return null;
+  try { return policySnapshot(r as unknown as BudgetPolicy); } catch { return null; }
 }
 
 export function domainPolicyMatches(row: { policy_hash: string; policy_snapshot: unknown }, expected: BudgetPolicy): boolean {
   const p = parseStoredDomainPolicy(json(row.policy_snapshot));
-  return Boolean(p && isDeepStrictEqual(p.policy, expected) && row.policy_hash === hash(p.legacy ?? p.policy));
-}
-export function verifiedLegacyDomainPolicy(row: { policy_hash: string; policy_snapshot: unknown } | undefined, expected: BudgetPolicy): LegacyBudgetPolicy | undefined {
-  if (!row) return undefined;
-  const p = parseStoredDomainPolicy(json(row.policy_snapshot));
-  return p?.legacy && isDeepStrictEqual(p.policy, expected) && row.policy_hash === hash(p.legacy) ? p.legacy : undefined;
-}
-export async function loadVerifiedLegacyDomainPolicy(c: Pick<TransactionConnection, 'execute'>, domain: string, expected: BudgetPolicy): Promise<LegacyBudgetPolicy | undefined> {
-  if (!key(domain)) return undefined;
-  const [row] = await select(c, 'SELECT policy_hash, policy_snapshot FROM investigation_budget_domains WHERE domain_key = ?', [domain]);
-  return verifiedLegacyDomainPolicy(row as { policy_hash: string; policy_snapshot: unknown } | undefined, expected);
+  return Boolean(p && isDeepStrictEqual(p, expected) && row.policy_hash === hash(p));
 }
 
 function reservationInput(input: BudgetReservationInput, limit?: number): BudgetReservationInput {
@@ -99,26 +80,8 @@ function reservationInput(input: BudgetReservationInput, limit?: number): Budget
 
 function verifyExistingCommandHash(existing: RowDataPacket, input: BudgetReservationInput): string {
   const curHash = hash(input);
-  if (existing.command_hash === curHash) return curHash;
-  const stored = json<Record<string, unknown>>(existing.reservation_snapshot);
-  if (!stored || typeof stored !== 'object' || Array.isArray(stored) || !Object.hasOwn(stored, 'reserveCostMicros')
-    || Object.keys(stored).some(f => !LEGACY_RESERVATION_KEYS.has(f)) || !integer(stored.reserveCostMicros, 1)
-    || stored.requestId !== input.requestId || stored.operationId !== input.operationId || stored.domain !== input.domain || stored.mode !== input.mode
-    || !isDeepStrictEqual(stored.profile, input.profile) || stored.reserveTokens !== input.reserveTokens
-    || !isDeepStrictEqual(stored.executionAllocation ?? undefined, input.executionAllocation ?? undefined)) throw new BudgetLedgerError('BUDGET_CONFLICT');
-  let prices: { input: number; cachedInput: number; output: number } | undefined;
-  if (stored.prices !== undefined) {
-    const rp = stored.prices as Record<string, unknown>;
-    if (!rp || typeof rp !== 'object' || Array.isArray(rp) || Object.keys(rp).length !== 3 || !integer(rp.input) || !integer(rp.cachedInput) || !integer(rp.output)) throw new BudgetLedgerError('BUDGET_CONFLICT');
-    prices = { input: rp.input, cachedInput: rp.cachedInput, output: rp.output };
-  }
-  const legacyHash = hash({
-    requestId: input.requestId, operationId: input.operationId, domain: input.domain, mode: input.mode, profile: input.profile,
-    reserveTokens: input.reserveTokens, reserveCostMicros: stored.reserveCostMicros, ...(prices ? { prices } : {}),
-    ...(input.executionAllocation ? { executionAllocation: input.executionAllocation } : {}),
-  });
-  if (existing.command_hash !== legacyHash) throw new BudgetLedgerError('BUDGET_CONFLICT');
-  return legacyHash;
+  if (existing.command_hash !== curHash) throw new BudgetLedgerError('BUDGET_CONFLICT');
+  return curHash;
 }
 
 const record = (row: RowDataPacket): BudgetReservation => ({
@@ -137,8 +100,8 @@ export class MysqlInvestigationBudgetLedger {
     this.taskExecution = taskExecution && taskExecutionConfiguration(taskExecution, taskExecution.authority?.domain ?? 'qualification.max222.ledger', this.policy);
   }
 
-  private input(v: BudgetReservationInput, limit = this.executionTokenLimit, legacy?: LegacyBudgetPolicy): BudgetReservationInput {
-    const alloc = v.executionAllocation && readExecutionAllocation(v.executionAllocation, { requestId: v.requestId, investigationId: v.executionAllocation.investigationId, domain: v.domain, mode: v.mode, profile: v.profile }, this.policy, this.taskExecution, legacy);
+  private input(v: BudgetReservationInput, limit = this.executionTokenLimit): BudgetReservationInput {
+    const alloc = v.executionAllocation && readExecutionAllocation(v.executionAllocation, { requestId: v.requestId, investigationId: v.executionAllocation.investigationId, domain: v.domain, mode: v.mode, profile: v.profile }, this.policy, this.taskExecution);
     if (alloc && v.reserveTokens !== alloc.configuration.maxTotalTokens) throw invalid();
     return reservationInput({ ...v, ...(alloc ? { executionAllocation: alloc } : {}) }, alloc?.configuration.maxTotalTokens ?? limit);
   }
@@ -150,14 +113,9 @@ export class MysqlInvestigationBudgetLedger {
   }
 
   async reserveExecutionInTransaction(c: TransactionConnection, v: Omit<BudgetReservationInput, 'operationId'>, limit = this.executionTokenLimit): Promise<BudgetAdmission> {
-    return this._reserveExecutionInTransaction(c, v, limit);
-  }
-
-  private async _reserveExecutionInTransaction(c: TransactionConnection, v: Omit<BudgetReservationInput, 'operationId'>, limit = this.executionTokenLimit, legacyDomainPolicy?: LegacyBudgetPolicy): Promise<BudgetAdmission> {
-    const legacy = legacyDomainPolicy ?? (v.executionAllocation ? await loadVerifiedLegacyDomainPolicy(c, v.domain, this.policy) : undefined);
-    const input = this.input({ ...v, operationId: `request:${v.requestId}` }, limit, legacy);
+    const input = this.input({ ...v, operationId: `request:${v.requestId}` }, limit);
     await select(c, 'SELECT id FROM investigation_requests WHERE id = ? FOR UPDATE', [input.requestId]);
-    const out = await this._reserveInTransaction(c, input, limit, legacy);
+    const out = await this._reserveInTransaction(c, input, limit);
     if (!out.admission.accepted) return out.admission;
     const [req] = await select(c, 'SELECT request_snapshot FROM investigation_requests WHERE id = ? FOR UPDATE', [input.requestId]);
     const snap = json<Record<string, unknown>>(req.request_snapshot);
@@ -184,32 +142,31 @@ export class MysqlInvestigationBudgetLedger {
     const snap = req && json<{ budgetReceipt?: { reservationId: string; operationId: string; domain: string; mode: string; commandHash: string } }>(req.request_snapshot);
     if (!snap?.budgetReceipt) throw new BudgetLedgerError('BUDGET_REQUEST_INVALID');
     if (snap.budgetReceipt.domain !== ceiling.domain || snap.budgetReceipt.mode !== ceiling.mode) throw new BudgetLedgerError('BUDGET_CONFLICT');
-    const legacy = verifiedLegacyDomainPolicy(await this.lockDomain(c, ceiling.domain) as { policy_hash: string; policy_snapshot: unknown }, this.policy);
+    await this.lockDomain(c, ceiling.domain);
     const [row] = await select(c, 'SELECT * FROM investigation_budget_ledger WHERE id = ? AND request_id = ? FOR UPDATE', [snap.budgetReceipt.reservationId, requestId]);
     if (!row) throw new BudgetLedgerError('BUDGET_REQUEST_INVALID');
     const stored = json<Record<string, unknown>>(row.reservation_snapshot);
     if (!stored || stored.domain !== ceiling.domain || stored.mode !== ceiling.mode || !isDeepStrictEqual(stored.profile, ceiling.profile)
       || stored.operationId !== `request:${requestId}` || stored.requestId !== requestId || !integer(stored.reserveTokens, 1)) throw new BudgetLedgerError('BUDGET_CONFLICT');
-    const res = await this._reserveExecutionInTransaction(c, {
+    const res = await this.reserveExecutionInTransaction(c, {
       requestId, domain: ceiling.domain, mode: ceiling.mode, profile: ceiling.profile, reserveTokens: stored.reserveTokens,
       ...(stored.executionAllocation !== undefined ? { executionAllocation: stored.executionAllocation as FrozenExecutionAllocation } : {}),
-    }, Math.max(limit ?? 0, stored.reserveTokens), legacy);
+    }, Math.max(limit ?? 0, stored.reserveTokens));
     if (res.accepted === false || !res.reused || res.reservation.id !== row.id) throw new BudgetLedgerError('BUDGET_CONFLICT');
     return res.reservation;
   }
 
   async reserveInTransaction(c: TransactionConnection, v: BudgetReservationInput, limit = this.executionTokenLimit): Promise<BudgetAdmission> {
-    const legacy = v.executionAllocation ? await loadVerifiedLegacyDomainPolicy(c, v.domain, this.policy) : undefined;
-    return (await this._reserveInTransaction(c, v, limit, legacy)).admission;
+    return (await this._reserveInTransaction(c, v, limit)).admission;
   }
 
-  private async _reserveInTransaction(c: TransactionConnection, v: BudgetReservationInput, limit = this.executionTokenLimit, legacy?: LegacyBudgetPolicy): Promise<{ admission: BudgetAdmission; commandHash: string }> {
-    const input = this.input(v, limit, legacy);
+  private async _reserveInTransaction(c: TransactionConnection, v: BudgetReservationInput, limit = this.executionTokenLimit): Promise<{ admission: BudgetAdmission; commandHash: string }> {
+    const input = this.input(v, limit);
     const [req] = await select(c, 'SELECT investigation_id, request_snapshot, execution_domain FROM investigation_requests WHERE id = ? FOR SHARE', [input.requestId]);
     if (!req) throw new BudgetLedgerError('BUDGET_REQUEST_INVALID');
     const snap = json<{ executionAllocation?: FrozenExecutionAllocation; profileId?: string; profileVersion?: number; authority?: { profileHash?: string }; context?: { subject?: { component?: string } } }>(req.request_snapshot);
     if (snap.profileId !== input.profile.id || snap.profileVersion !== input.profile.version || snap.authority?.profileHash !== investigationProfileHash(input.profile)) throw new BudgetLedgerError('BUDGET_REQUEST_INVALID');
-    const alloc = readExecutionAllocation(snap.executionAllocation, { requestId: input.requestId, investigationId: req.investigation_id, domain: input.domain, executionDomain: req.execution_domain?.toString() ?? null, mode: input.mode, profile: input.profile }, this.policy, this.taskExecution, legacy);
+    const alloc = readExecutionAllocation(snap.executionAllocation, { requestId: input.requestId, investigationId: req.investigation_id, domain: input.domain, executionDomain: req.execution_domain?.toString() ?? null, mode: input.mode, profile: input.profile }, this.policy, this.taskExecution);
     if (!isDeepStrictEqual(alloc, input.executionAllocation)) throw new BudgetLedgerError('BUDGET_CONFLICT');
     const resources = await select(c, `SELECT resource_type, resource_id FROM investigation_resources WHERE investigation_id = ? ORDER BY resource_type, resource_id FOR SHARE`, [req.investigation_id]);
     if ((input.profile.id === 'ops' && !resources.length) || (input.profile.id === 'system' && resources.length)) throw new BudgetLedgerError('BUDGET_REQUEST_INVALID');

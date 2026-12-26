@@ -88,8 +88,3 @@ export function triggerIdentity(event: ReturnType<typeof normalizeEvent>, bindin
   const fingerprint = stableHash({ policy: [p.id, p.version], scopeHash, subject: event.subject, code: event.stableErrorCode, callsite: event.callsite, release: event.releaseId ?? null, commit: event.commitSha ?? null });
   return { scopeHash, fingerprint, policyHash: stableHash({ ...p, actor: actorHashFields(p.actor) }) };
 }
-
-export function legacyTriggerPolicyHash(binding: TriggerBinding, legacy: { reserveCostMicros: number; prices?: { input: number; cachedInput: number; output: number } }): string {
-  const p = binding.policy;
-  return stableHash({ ...p, reserveCostMicros: legacy.reserveCostMicros, ...(legacy.prices ? { prices: legacy.prices } : {}), actor: actorHashFields(p.actor) });
-}

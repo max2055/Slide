@@ -12,7 +12,7 @@ import { validateOperationalEvent } from './contracts.js';
 import { MysqlOperationalEventIngest } from './event-ingest.js';
 import { INVESTIGATION_PROFILES } from './profiles.js';
 import { InvestigationSessionBridge } from './session-bridge.js';
-import { legacyTriggerPolicyHash, type EventInput, type TriggerBinding } from './trigger-policy.js';
+import type { EventInput, TriggerBinding } from './trigger-policy.js';
 
 const CLEAR_TABLES = [
   'investigation_event_links', 'operational_events', 'investigation_trigger_keys', 'investigation_trigger_cooldowns',
@@ -284,56 +284,12 @@ describe('T07-B durable event/admission concurrency, real MySQL', () => {
     for (const name of ALLOCATIONS) expect(await count(name)).toBe(0);
   });
 
-  it('pre-MAX-741 legacy trigger keys accept same-fingerprint events without TRIGGER_POLICY_CONFLICT while rejecting real mutations', async () => {
+  it('rejects trigger policy hash mismatches fail-closed without legacy monetary hash fallback', async () => {
     const port = ingest(), firstDelivery = event({ sourceEventId: 'legacy-delivery-1' }), first = await port.ingest(firstDelivery);
     expect(first.disposition).toBe('accepted');
-    const legacyPrices = { input: 1_000_000, cachedInput: 500_000, output: 2_000_000 };
-    const legacyHash = legacyTriggerPolicyHash(binding(), { reserveCostMicros: 100, prices: legacyPrices });
-    const [ledgerRow] = await all('investigation_budget_ledger');
-    const prevSnap = typeof ledgerRow.reservation_snapshot === 'string' ? JSON.parse(ledgerRow.reservation_snapshot) : ledgerRow.reservation_snapshot;
-    await pool.execute('UPDATE investigation_budget_ledger SET reservation_snapshot = ?, reserved_cost_micros = 100, charged_cost_micros = 100, cost_status = ? WHERE id = ?', [JSON.stringify({ ...prevSnap, reserveCostMicros: 100, prices: legacyPrices }), 'reserved', ledgerRow.id]);
-    await pool.execute('UPDATE investigation_trigger_keys SET policy_hash = ?', [legacyHash]);
-
-    expect(await port.ingest(firstDelivery)).toMatchObject({ duplicate: true, investigationId: first.investigationId });
-    expect(await port.ingest(event())).toMatchObject({ disposition: 'linked', investigationId: first.investigationId });
+    await pool.execute('UPDATE investigation_trigger_keys SET policy_hash = ?', ['0'.repeat(64)]);
+    await expect(port.ingest(event())).rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
     expect(await count('workflow_jobs')).toBe(1);
-    await expect(ingest({ reserveTokens: 90 }).ingest(event())).rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
-
-    await pool.execute("UPDATE investigations SET active_request_id = NULL, lifecycle = 'closed' WHERE id = ?", [first.investigationId]);
-    expect((await port.ingest(event())).suppressionReason).toBe('COOLDOWN');
-    await expireCooldown();
-    const successor = await port.ingest(event());
-    expect(successor).toMatchObject({ disposition: 'accepted', previousInvestigationId: first.investigationId });
-    expect(await count('investigations')).toBe(2);
-    expect(await port.ingest(event())).toMatchObject({ disposition: 'linked', investigationId: successor.investigationId });
-    expect(await count('workflow_jobs')).toBe(2);
-    expect((await all('investigation_trigger_keys'))[0]).toMatchObject({ policy_hash: legacyHash, token_policy_hash: expect.any(String) });
-    await expect(ingest({ reserveTokens: 90 }).ingest(event())).rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
-  });
-
-  it.each([1_000_000, 847_000])('upgrades a legacy below-threshold key without an admission receipt (old reserve %i)', async reserveCostMicros => {
-    const port = ingest();
-    expect((await port.ingest(event({ severity: 'error' }))).suppressionReason).toBe('BELOW_THRESHOLD');
-    expect((await port.ingest(event({ severity: 'error' }))).suppressionReason).toBe('BELOW_THRESHOLD');
-    const legacyHash = legacyTriggerPolicyHash(binding(), { reserveCostMicros });
-    await pool.execute('UPDATE investigation_trigger_keys SET policy_hash = ?', [legacyHash]);
-    expect((await all('investigation_trigger_keys'))[0]).toMatchObject({ first_request_id: null, token_policy_hash: null });
-    const third = event({ severity: 'error' });
-    vi.stubEnv('INVESTIGATION_RESERVED_COST_MICROS', undefined);
-    try {
-      if (reserveCostMicros !== 1_000_000) {
-        await expect(port.ingest(third)).rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
-        expect(await count('operational_events')).toBe(2);
-        vi.stubEnv('INVESTIGATION_RESERVED_COST_MICROS', String(reserveCostMicros));
-      }
-      const admitted = await port.ingest(third);
-      expect(admitted.disposition).toBe('accepted');
-      expect((await all('investigation_trigger_keys'))[0]).toMatchObject({ policy_hash: legacyHash, token_policy_hash: expect.any(String) });
-      vi.stubEnv('INVESTIGATION_RESERVED_COST_MICROS', undefined);
-      expect(await ingest().ingest(event({ severity: 'error' }))).toMatchObject({ disposition: 'linked', investigationId: admitted.investigationId });
-      await expect(ingest({ reserveTokens: 90 }).ingest(event({ severity: 'error' }))).rejects.toMatchObject({ code: 'TRIGGER_POLICY_CONFLICT' });
-      expect(await count('workflow_jobs')).toBe(1);
-    } finally { vi.unstubAllEnvs(); }
   });
 
   it('formal fresh/repeat/pre116 upgrade and retained application rollback preserve events and unknown receipts', async () => {

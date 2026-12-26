@@ -43,8 +43,6 @@ export type ChatHost = {
   sessionsResult?: SessionsListResult | null;
   updateComplete?: Promise<unknown>;
   refreshSessionsAfterChat: Set<string>;
-  chatThinkingText?: string;
-  chatThinkingComplete?: boolean;
   onSlashAction?: (action: string) => void;
 };
 
@@ -127,8 +125,6 @@ async function sendChatMessageNow(
 ) {
   resetChatProjection(host as unknown as Record<string, unknown>);
   resetChatScroll(host as unknown as Parameters<typeof resetChatScroll>[0]);
-  host.chatThinkingText = "";
-  host.chatThinkingComplete = false;
   const draftRevision = host.chatDraftRevision;
   const result = await sendChatMessage(host as unknown as ChatState, message, opts?.attachments);
   if (!isCurrentChatSession(host)) return null;

@@ -353,26 +353,18 @@ describe.skipIf(!port)('T07-C real migration/ledger/JWT/TCP governance facts', (
     expect(await snapshot()).toEqual(before);
 
     currentConfig = investigationBudgetConfiguration();
-    const legacyPolicy = { currency: 'USD', ...currentConfig.policy, maxCostMicrosPerDay: 10_000_000 };
-    await pool.execute('UPDATE investigation_budget_domains SET policy_hash = ?, policy_snapshot = ? WHERE domain_key = ?', [sha(legacyPolicy), JSON.stringify(legacyPolicy), currentConfig.domain]);
-    const legacyBudget = await (await read('budget')).json();
-    expect(Value.Check(InvestigationGovernanceSchemas.InvestigationBudgetResponse, legacyBudget)).toBe(true);
-    expect(legacyBudget).toMatchObject({ policy: currentConfig.policy, persistedPolicy: currentConfig.policy, admissionStatus: 'matching' });
-    expect(legacyBudget).not.toHaveProperty('persistedPolicy.currency');
-    expect(legacyBudget).not.toHaveProperty('persistedPolicy.maxCostMicrosPerDay');
+    const retiredPolicy = { currency: 'USD', ...currentConfig.policy, maxCostMicrosPerDay: 10_000_000 };
+    await pool.execute('UPDATE investigation_budget_domains SET policy_hash = ?, policy_snapshot = ? WHERE domain_key = ?', [sha(retiredPolicy), JSON.stringify(retiredPolicy), currentConfig.domain]);
+    expect((await read('budget')).status).toBe(503);
   });
 
-  it('returns durable five-state token facts across legacy currencies and single-request reconciliation, with no read-side writes', async () => {
+  it('returns durable five-state token facts across domains and single-request reconciliation, with no read-side writes', async () => {
     const settledOne = await reserve('settled', undefined, 'manual', 9181, { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 });
     await reserve('cancelled');
     const settledZero = await reserve('settled', 'fixture-EUR', 'manual', 9181, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
     const unknownRow = await reserve('unknown');
     const sentRow = await reserve('sent');
     await reserve('reserved', 'fixture-EUR');
-    const legacyEurPolicy = { currency: 'EUR', ...currentConfig.policy, maxCostMicrosPerDay: 10_000_000 };
-    await pool.execute('UPDATE investigation_budget_domains SET policy_hash = ?, policy_snapshot = ? WHERE domain_key = ?', [sha(legacyEurPolicy), JSON.stringify(legacyEurPolicy), 'fixture-EUR']);
-    await pool.execute("UPDATE investigation_budget_ledger SET reserved_cost_micros = 2000, charged_cost_micros = 164, cost_status = 'known' WHERE id = ?", [settledOne.reservationId]);
-    await pool.execute("UPDATE investigation_budget_ledger SET reserved_cost_micros = 2000, charged_cost_micros = 2000, cost_status = 'unknown' WHERE id = ?", [unknownRow.reservationId]);
 
     const before = await snapshot(), res = await read();
     expect(res.status).toBe(200);

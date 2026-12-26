@@ -1,6 +1,6 @@
 import type { Pool } from 'mysql2/promise';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { memoryHash, MemoryPipeline, type MemoryInput } from '@slide/agent-core';
+import { memoryHash, MemoryPipeline, subjectKey, type MemoryInput } from '@slide/agent-core';
 import { MySqlMemoryStore } from '../mysql-memory-store.js';
 import { createMysqlTestSchema, type MysqlTestSchema } from '../../../tests/helpers/mysql-test-harness.js';
 
@@ -82,7 +82,18 @@ describe.skipIf(!port)('MySqlMemoryStore real MySQL integration (migration 184)'
     const scopeA = { workspaceId: 'ws-alpha', actorId: '101', sessionId: 'sess-a' };
     const scopeB = { workspaceId: 'ws-beta', actorId: '202', sessionId: 'sess-b' };
 
-    await storeA.importLegacy(scopeA, 'Alpha workspace preference');
+    const content = 'Alpha workspace preference';
+    const id = `mem_${memoryHash([subjectKey(scopeA, 'fact', 'workspace pref'), content, 'new'])}`;
+    const now = new Date().toISOString();
+    await storeA.importVersioned(scopeA, {
+      schemaVersion: 1,
+      records: [{
+        schemaVersion: 1, id, scope: scopeA, kind: 'fact', subject: 'workspace pref', content,
+        sources: [{ id: 'run_alpha_user', hash: memoryHash(content), quote: content }],
+        confidence: 0.9, operation: 'new', evidence: 'user_statement', status: 'active',
+        createdAt: now, updatedAt: now, jobIds: [], supersedes: [], sharedWith: [], invalidSourceIds: [],
+      }],
+    });
     const recordsA = await storeA.list(scopeA);
     expect(recordsA).toHaveLength(1);
 

@@ -7,7 +7,7 @@ import { InvestigationStoreError, type AdmissionInvestigation } from './store.js
 import { MysqlInvestigationBudgetLedger, type BudgetSuppression } from './budget-ledger.js';
 import { validateOperationalEvent, type OperationalEvent } from './contracts.js';
 import { resolveInvestigationProfile } from './profiles.js';
-import { EventIngestError, freezeTriggerBinding, legacyTriggerPolicyHash, normalizeEvent, policyExclusion,
+import { EventIngestError, freezeTriggerBinding, normalizeEvent, policyExclusion,
   scopeSupported, stableHash, triggerIdentity, type EventInput, type TriggerBinding, type TriggerSuppression } from './trigger-policy.js';
 
 export interface EventReceipt {
@@ -72,10 +72,7 @@ export class MysqlOperationalEventIngest {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE trigger_key = trigger_key`,
             [triggerKey, p.id, p.version, scopeHash, fingerprint, policyHash, sqlTime(now), sqlTime(now)]);
           const [agg] = await rows(c, `SELECT *, DATE_FORMAT(window_started_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS window_time FROM investigation_trigger_keys WHERE trigger_key = ? FOR UPDATE`, [triggerKey]);
-          if ((agg.token_policy_hash ?? agg.policy_hash) !== policyHash) {
-            if (agg.token_policy_hash != null || !(await this.matchesLegacyTriggerPolicy(c, agg))) throw new EventIngestError('TRIGGER_POLICY_CONFLICT');
-            await c.execute('UPDATE investigation_trigger_keys SET token_policy_hash = ? WHERE trigger_key = ?', [policyHash, triggerKey]);
-          }
+          if ((agg.token_policy_hash ?? agg.policy_hash) !== policyHash) throw new EventIngestError('TRIGGER_POLICY_CONFLICT');
           const exclusion = policyExclusion(event, this.binding);
           const reset = Date.parse(now) - Date.parse(agg.window_time) >= p.windowMs;
           const windowCount = (reset ? 0 : Number(agg.window_count)) + (exclusion ? 0 : 1);
@@ -141,29 +138,6 @@ export class MysqlOperationalEventIngest {
         throw error;
       }
     }
-  }
-
-  private async matchesLegacyTriggerPolicy(c: TransactionConnection, agg: RowDataPacket): Promise<boolean> {
-    const pos = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) > 0;
-    const nonNeg = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0;
-    if (agg.first_request_id) {
-      const [ledger] = await rows(c, 'SELECT reservation_snapshot FROM investigation_budget_ledger WHERE request_id = ? AND operation_id = ? LIMIT 1', [agg.first_request_id, `request:${agg.first_request_id}`]);
-      const snap = ledger?.reservation_snapshot ? parse<Record<string, unknown>>(ledger.reservation_snapshot) : undefined;
-      if (snap && Object.hasOwn(snap, 'reserveCostMicros')) {
-        if (!pos(snap.reserveCostMicros)) return false;
-        let prices: { input: number; cachedInput: number; output: number } | undefined;
-        if (snap.prices !== undefined) {
-          const raw = snap.prices as Record<string, unknown>;
-          if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length !== 3 || !nonNeg(raw.input) || !nonNeg(raw.cachedInput) || !nonNeg(raw.output)) return false;
-          prices = { input: raw.input, cachedInput: raw.cachedInput, output: raw.output };
-        }
-        return agg.policy_hash === legacyTriggerPolicyHash(this.binding, { reserveCostMicros: snap.reserveCostMicros, ...(prices ? { prices } : {}) });
-      }
-    }
-    const candidates = new Set<number>([1_000_000]);
-    const envReserve = Number(process.env.INVESTIGATION_RESERVED_COST_MICROS);
-    if (pos(envReserve)) candidates.add(envReserve);
-    return [...candidates].some(reserveCostMicros => agg.policy_hash === legacyTriggerPolicyHash(this.binding, { reserveCostMicros }));
   }
 
   private async authorizeSubject(c: TransactionConnection, event: ReturnType<typeof normalizeEvent>) {

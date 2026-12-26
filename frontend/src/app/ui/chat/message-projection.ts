@@ -59,9 +59,6 @@ export function renderChatProjection(host: Host, runId = String(host.chatRunId ?
   if (!state.terminal && !host.chatStreamStartedAt) host.chatStreamStartedAt = Date.now();
   host.chatRuntimePhase = state.phase; host.chatMessageProjection = state;
   const rows = state.parts.filter(p => p.part.status !== 'discarded');
-  const thinking = rows.filter(p => p.part.type === 'reasoning');
-  host.chatThinkingText = thinking.map(p => p.part.type === 'reasoning' ? p.part.text ?? '' : '').join('');
-  host.chatThinkingComplete = thinking.length === 0 ? true : thinking.every(p => p.part.generation !== 'open');
   const text = rows.filter(p => p.part.type === 'text' || p.part.type === 'runtime_notice');
   const lastTool = rows.reduce((last, p, i) => p.part.type === 'tool_call' ? i : last, -1);
   const tail = text.filter(p => rows.indexOf(p) > lastTool);
