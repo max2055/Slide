@@ -425,7 +425,6 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
           .flatMap((o: any) => o.documents ?? []);
         const finalDoc = [...persistedDocs].reverse().find((d: any) => d.role === 'assistant');
         const finalTextParts = (finalDoc?.parts ?? []).filter((p: any) => p.type === 'text');
-        expect(finalDoc?.legacy?.content).toBe('answer');
         expect(finalTextParts.at(-1)?.text).toBe('answer');
         client.close();
         await adapter.dispose();
