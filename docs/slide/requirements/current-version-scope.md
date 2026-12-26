@@ -46,7 +46,7 @@
 ## 4. 监控与运维的确定方向
 
 - 监控组件定位与边界：HertzBeat 作为 Slide 的独立监控组件配套部署，承担数据库、服务器、网络设备的无 Agent 持续指标采集、时序存储、告警规则评估及生产环境邮件（SMTP）通知；这里的采集 Agent 指目标侧监控采集代理，不影响 Slide 的 AI Agent 运行时。
-- Slide 不再提供自建持续采集调度、监控模板库管理（监控项保留期/周期配置、批量模板绑定）及本地告警评估/升级循环；旧原生监控与归档接口已退役（不删除历史表数据）。采集调度策略（`intervals` / `scheduleType` / `cronExpression`）与采集器高级参数（如 `timeout`、`enableSshTunnel`、`sshShareConnection`、`reuseConnection`、`useProxy` 及自定义 JDBC `url` 参数）在监控任务绑定后统一归 HertzBeat 侧维护：Slide 仅在首次创建或重建监控任务时写入默认初始周期（如 `60s`）与基础参数；后续编辑已绑定资产时，Slide 仅同步资产凭据与可选采集主机/端口覆盖，不覆盖 HertzBeat 侧既有调度策略与自定义采集器参数（详情页只读展示实时周期/Cron 并引导跳转 HertzBeat 调整）。
+- Slide 不再提供自建持续采集调度、独立监控模板库 UI（监控项保留期/周期配置、批量模板绑定）及本地告警评估/升级循环；旧原生监控与归档接口已退役（不删除历史表数据）。采集调度策略（`intervals` / `scheduleType` / `cronExpression`）与采集器高级参数（如 `timeout`、`enableSshTunnel`、`sshShareConnection`、`reuseConnection`、`useProxy` 及自定义 JDBC `url` 参数）在监控任务绑定后统一归 HertzBeat 侧维护：Slide 仅在首次创建或重建监控任务时写入默认初始周期（如 `60s`）与基础参数；后续编辑已绑定资产时，Slide 仅同步资产凭据与可选采集主机/端口覆盖，不覆盖 HertzBeat 侧既有调度策略与自定义采集器参数（详情页只读展示实时周期/Cron 并引导跳转 HertzBeat 调整）。**2026-12-24 确认扩展**：允许 AI Agent 通过受控代理工具读取、校验预览、强制单次审批热更新与自动快照回滚 HertzBeat 官方监控模板（`GET /api/apps/:app/define/yml` 与 `PUT /api/apps/define/yml`），写入前强制执行 Slide 核心指标/凭据占位符契约守卫，严禁暴露模板删除接口，仍不在 Slide 侧重建独立模板库页面。
 - **SQL 工作台与按需直连**：Slide 保留并恢复人工 SQL 工作台（按需短连接，取消常驻连接池），覆盖人工只读查询、低风险策略授权写入、高风险单次确认写入（以确定性规则为风险下限，模型不得降危）、EXPLAIN、当前 Schema 浏览、索引按需诊断、SQL 审核与未知回执对账；取消持续 Schema 快照历史对比。
 - Slide 通过进程内 `HertzBeatClient` / `HertzBeatReader` 消费 HertzBeat 的实时/历史监控数据与告警事件，并作为单一写入入口管理三类资源的同步、导入认领、惰性核对与重建，同时保留平台状态对监控组件的探活与展示。
 - 资源管理保留资源概览、网络设备、服务器、数据库及更多监控（Tier 2 只读透传）五菜单，概览保留四子标签；Tier 1 资源列表展示来自 HertzBeat 的统一监控状态，详情页「监控数据」页签展示原生核心 KPI 摘要与实时指标组，Tier 2「更多监控」页提供非 9 类通用监控只读列表、实时指标组详情及免登跳转 HertzBeat 原生 UI 管理入口。

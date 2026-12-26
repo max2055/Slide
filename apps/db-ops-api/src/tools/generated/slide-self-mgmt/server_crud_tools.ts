@@ -1,6 +1,7 @@
 /** Tier 1 Server CRUD Agent Tools */
 import { inventoryMutations } from '../../../monitoring/hertzbeat/inventory-mutations.js';
 import { managedInventoryService } from '../../../monitoring/hertzbeat/inventory-service.js';
+import { bootstrapServerReadonlyUser, validateBootstrapUsername, validateReadonlyUsername } from '../../../server-bootstrap-service.js';
 import { SERVER_ADDRESS_ALREADY_MANAGED, SERVER_HAS_HISTORICAL_REPORTS, SERVER_HISTORICAL_REPORT_DELETE_ERROR, serverDatabaseService } from '../../../server-database-service.js';
 import { toolCatalog } from '../../catalog.js';
 import type { AnyAgentTool, ToolParameterProperty, ToolResult } from '../../types.js';
@@ -48,7 +49,7 @@ function validateCommonServerArgs(args: Record<string, unknown>, requireNonEmpty
 const SERVER_COMMON_PROPS: Record<string, ToolParameterProperty> = {
   label: { type: 'string', description: '可选：显示名称 / 标签' },
   environment: { type: 'string', description: '可选：所属环境', enum: ['development', 'testing', 'staging', 'production'] },
-  credential_ref: { type: 'string', description: '可选：通过 POST /api/agent/credentials 签发的一次性 SSH 密码或私钥引用' },
+  credential_ref: { type: 'string', description: '可选：通过 Chat 输入框锁形按钮安全弹窗（POST /api/agent/credentials）签发的一次性 SSH 密码或私钥引用；严禁传明文' },
   host_key_fingerprint: { type: 'string', description: '可选：SHA256:... SSH 主机公钥指纹' },
   ssh_trust_mode: { type: 'string', description: '可选：SSH 主机密钥信任模式', enum: ['pinned', 'insecure', 'pending'] },
   ...MONITOR_OVERRIDE_SCHEMA_PROPS,
@@ -240,5 +241,100 @@ export const deleteServerTool: AnyAgentTool = createDeleteResourceTool({
   },
 });
 
-export const serverCrudTools = [addServerTool, updateServerTool, deleteServerTool];
+export const bootstrapServerReadonlyUserTool: AnyAgentTool = {
+  name: 'slide_bootstrap_server_readonly_user',
+  description: '通过强制单次审批与临时一次性高权 credential_ref（如 root）登录目标 Linux 主机，按固定可审计脚本自动识别 OS（kylin/rhel/centos）、创建无 sudo 权限的只读 OS 用户、通过 stdin 生成并写入高熵随机强密码、验证只读账号 SSH 登录后自动纳管服务器并同步 HertzBeat；临时高权凭据用完即焚绝不入库，严禁传明文密码或自由命令',
+  parameters: {
+    type: 'object',
+    properties: {
+      host: { type: 'string', description: '目标 Linux 服务器 IP 地址或主机名' },
+      port: { type: 'number', description: 'SSH 端口，默认 22', default: 22 },
+      bootstrap_username: { type: 'string', description: '临时高权 SSH 用户名，默认 root（仅本次引导使用，绝不入库）', default: 'root' },
+      bootstrap_auth_type: { type: 'string', description: '临时高权 SSH 认证方式，默认 password', enum: ['password', 'key'], default: 'password' },
+      credential_ref: { type: 'string', description: '必填：通过 Chat 输入框锁形按钮安全弹窗（POST /api/agent/credentials）签发的一次性临时高权凭据引用，用完即焚绝不入库' },
+      readonly_username: { type: 'string', description: '要创建并纳管的只读 OS 用户名，默认 slide_ro（禁止 root 及系统特权名）', default: 'slide_ro' },
+      os_type: { type: 'string', description: '可选：显式指定操作系统类型（kylin、rhel、centos）；省略时自动检测 /etc/os-release' },
+      label: { type: 'string', description: '可选：服务器显示名称 / 标签' },
+      environment: { type: 'string', description: '可选：所属环境', enum: ['development', 'testing', 'staging', 'production'] },
+      host_key_fingerprint: { type: 'string', description: '可选：SHA256:... SSH 主机公钥指纹' },
+      ssh_trust_mode: { type: 'string', description: '可选：SSH 主机密钥信任模式', enum: ['pinned', 'insecure', 'pending'] },
+      ...MONITOR_OVERRIDE_SCHEMA_PROPS,
+    },
+    required: ['host', 'credential_ref'],
+  },
+  group: 'db_ops', requiresApproval: true, dangerLevel: 4, requiredPermissions: ['servers:manage'],
+  handler: async (args, context): Promise<ToolResult> => {
+    const guarded = guardCrudActor(args, context, {
+      allowCredentialRef: true,
+      serviceDeniedMessage: '服务主体禁止执行服务器只读账号引导',
+      boundaryDeniedMessage: '受限委派会话禁止引导新服务器',
+    });
+    if ('error' in guarded) return guarded.error;
+    const { actor } = guarded;
+    const host = typeof args.host === 'string' ? args.host.trim() : '';
+    const port = args.port === undefined ? 22 : args.port;
+    const bootstrapUsername = args.bootstrap_username === undefined ? 'root' : args.bootstrap_username;
+    const bootstrapAuthType = args.bootstrap_auth_type === undefined ? 'password' : args.bootstrap_auth_type;
+    const readonlyUsername = args.readonly_username === undefined ? 'slide_ro' : args.readonly_username;
+    const credentialRefValue = optionalNonEmptyString(args.credential_ref);
+    if (!host) return invalidArg('host 不能为空');
+    if (!isIntInRange(port, 1, 65535)) return invalidArg('port 必须为 1-65535 的整数');
+    if (!validateBootstrapUsername(bootstrapUsername)) return invalidArg('bootstrap_username 格式无效');
+    if (bootstrapAuthType !== 'password' && bootstrapAuthType !== 'key') return invalidArg('bootstrap_auth_type 必须为 password 或 key');
+    if (!credentialRefValue) return invalidArg('必须通过 Chat 安全弹窗签发一次性 credential_ref');
+    if (!validateReadonlyUsername(readonlyUsername)) return invalidArg('readonly_username 必须为 2-32 位小写用户名，且禁止使用 root 或系统特权名');
+    if (args.os_type !== undefined && (typeof args.os_type !== 'string' || !args.os_type.trim())) return invalidArg('os_type 不能为空');
+    const commonErr = validateCommonServerArgs(args);
+    if (commonErr) return invalidArg(commonErr);
+
+    const result = await bootstrapServerReadonlyUser({
+      host, port, bootstrapUsername: bootstrapUsername.trim(), bootstrapAuthType, credentialRef: credentialRefValue,
+      readonlyUsername: readonlyUsername.trim(),
+      ...(typeof args.os_type === 'string' ? { osType: args.os_type.trim() } : {}),
+      ...(typeof args.label === 'string' && args.label.trim() ? { label: args.label.trim() } : {}),
+      ...(args.environment !== undefined ? { environment: args.environment as 'development' | 'testing' | 'staging' | 'production' } : {}),
+      ...(typeof args.host_key_fingerprint === 'string' ? { hostKeyFingerprint: args.host_key_fingerprint } : {}),
+      ...(args.ssh_trust_mode !== undefined ? { sshTrustMode: args.ssh_trust_mode as 'pinned' | 'insecure' | 'pending' } : {}),
+      ...(args.hertzbeat_collection_interval !== undefined ? { hertzbeatCollectionInterval: args.hertzbeat_collection_interval as number } : {}),
+      ...(args.hertzbeat_monitor_host !== undefined ? { hertzbeatMonitorHost: args.hertzbeat_monitor_host as string } : {}),
+      ...(args.hertzbeat_monitor_port !== undefined ? { hertzbeatMonitorPort: args.hertzbeat_monitor_port as number } : {}),
+      actorUserId: actor.userId, toolName: bootstrapServerReadonlyUserTool.name,
+    });
+
+    if (!result.success) {
+      return toolError(result.error ?? '服务器只读账号引导失败', result.errorCode ?? 'BOOTSTRAP_SERVER_FAILED', {
+        data: {
+          host: result.host, port: result.port, ...(result.osType ? { osType: result.osType } : {}),
+          readonlyUsername: result.readonlyUsername,
+          ...(result.existingServerId ? { existingServerId: result.existingServerId } : {}),
+          ...(result.userCreated !== undefined ? { userCreated: result.userCreated } : {}),
+          ...(result.sshVerified !== undefined ? { sshVerified: result.sshVerified } : {}),
+        },
+        details: { credentialConsumed: result.credentialConsumed ?? 'unknown', retryable: result.credentialConsumed === false },
+        next_actions: result.errorCode === 'SERVER_EXISTS'
+          ? ['该服务器已在资产库中，请核对现有服务器配置']
+          : result.credentialConsumed === false
+            ? ['修正参数或主机地址策略后可使用原 credential_ref 重试']
+            : ['原临时 credential_ref 已消费，排查失败原因后请重新签发一次性 credential_ref'],
+      });
+    }
+
+    return {
+      success: true, status: 'success',
+      data: {
+        serverId: result.serverId, host: result.host, port: result.port, os_type: result.osType,
+        readonlyUsername: result.readonlyUsername, userCreated: result.userCreated, sshVerified: result.sshVerified, hertzbeat: result.hertzbeat,
+      },
+      artifacts: result.serverId ? { serverId: result.serverId } : undefined,
+      summary: `✅ 已在 ${result.host}:${result.port}（${result.osType}）完成只读用户 ${result.readonlyUsername} 初始化与 SSH 验证，并自动纳管服务器 (ID: ${result.serverId})，HertzBeat 同步状态：${result.hertzbeat?.syncStatus ?? 'none'}`,
+      details: {
+        serverId: result.serverId, osType: result.osType, readonlyUsername: result.readonlyUsername,
+        userCreated: result.userCreated, sshVerified: result.sshVerified, credentialConsumed: true,
+      },
+      next_actions: ['现在可直接对该服务器调用 execute_ssh_readonly、collect_server_diagnostics 或 slide_discover_host_databases'],
+    };
+  },
+};
+
+export const serverCrudTools = [addServerTool, updateServerTool, deleteServerTool, bootstrapServerReadonlyUserTool];
 toolCatalog.registerAll(serverCrudTools);

@@ -25,7 +25,7 @@ interface SshPoolConfig {
   maxSessionsPerServer: number; readyTimeoutMs: number; keepaliveIntervalMs: number;
   keepaliveCountMax: number; commandTimeoutMs: number;
 }
-interface ExecCommandOptions { timeoutMs?: number; maxOutputBytes?: number; }
+interface ExecCommandOptions { timeoutMs?: number; maxOutputBytes?: number; stdin?: string; }
 interface ExecCommandResult { stdout: string; stderr: string; exitCode: number | null; signal: string | null; truncated: boolean; }
 
 const DEFAULT_CONFIG: SshPoolConfig = {
@@ -289,6 +289,9 @@ class SshSessionPool {
             });
           });
           channel.on('error', () => finishReject('SSH_COMMAND_PROTOCOL_ERROR'));
+          if (options.stdin !== undefined) {
+            try { channel.end(options.stdin); } catch { finishReject('SSH_COMMAND_FAILED', true); }
+          }
         });
       } catch { finishReject('SSH_COMMAND_FAILED'); }
     });
