@@ -5,94 +5,43 @@ import { showToast } from './app-toast-container.js';
 
 export type HertzBeatResourceKind = 'instance' | 'server' | 'network-device';
 export type EditCredentialState = 'saved' | 'unusable' | 'unsaved';
-
-export interface HertzBeatCapabilitiesState {
-  ok: boolean;
-  configured: boolean;
-  managedInventory: boolean;
-  uiOrigin: string | null;
-}
-
-export interface HertzBeatUnclaimedKindCount {
-  total: number;
-  paused: number;
-}
-
+export interface HertzBeatCapabilitiesState { ok: boolean; configured: boolean; managedInventory: boolean; uiOrigin: string | null; }
+export interface HertzBeatUnclaimedKindCount { total: number; paused: number; }
 export type HertzBeatUnclaimedCounts = Partial<Record<HertzBeatResourceKind, HertzBeatUnclaimedKindCount>>;
+export interface HertzBeatSyncOutcomeDto { synced?: boolean; syncStatus?: string; monitorId?: number | null; warning?: string; bindingKeyRotated?: boolean; lastError?: string | null; }
 
-export interface HertzBeatSyncOutcomeDto {
-  synced?: boolean;
-  syncStatus?: string;
-  monitorId?: number | null;
-  warning?: string;
-  bindingKeyRotated?: boolean;
-  lastError?: string | null;
-}
-
-export const EMPTY_HERTZBEAT_CAPABILITIES: HertzBeatCapabilitiesState = {
-  ok: false,
-  configured: false,
-  managedInventory: false,
-  uiOrigin: null,
-};
+export const EMPTY_HERTZBEAT_CAPABILITIES: HertzBeatCapabilitiesState = { ok: false, configured: false, managedInventory: false, uiOrigin: null };
 
 const utf8Encoder = new TextEncoder();
+export const utf8ByteLength = (value: string) => utf8Encoder.encode(value).length;
 
-export function utf8ByteLength(value: string): number {
-  return utf8Encoder.encode(value).length;
-}
-
-export function resolveEditCredentialState(
-  resource: { hasCredential?: boolean; credentialUsable?: boolean } | null | undefined,
-): EditCredentialState {
+export function resolveEditCredentialState(resource: { hasCredential?: boolean; credentialUsable?: boolean } | null | undefined): EditCredentialState {
   if (resource?.hasCredential === false) return 'unsaved';
-  if (resource?.hasCredential === true && resource?.credentialUsable === false) return 'unusable';
-  return 'saved';
+  return resource?.hasCredential === true && resource?.credentialUsable === false ? 'unusable' : 'saved';
 }
 
 export function safeHttpOrigin(raw: unknown): string | null {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   try {
     const parsed = new URL(raw.trim());
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.origin === 'null') {
-      return null;
-    }
-    return parsed.origin;
-  } catch {
-    return null;
-  }
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password && parsed.origin !== 'null' ? parsed.origin : null;
+  } catch { return null; }
 }
 
-export function normalizeDetailTab(tab: string | null | undefined): string {
-  return !tab || ['live', 'history', 'collection', 'overview'].includes(tab) ? 'metrics' : tab;
-}
-
-export function isHertzBeatBound(summary?: HertzBeatResourceSummary | null): boolean {
-  return Boolean(summary && summary.syncStatus !== 'none');
-}
-
-const defaultSignal = (signal?: AbortSignal) =>
-  signal ?? (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(5000) : undefined);
+export const normalizeDetailTab = (tab: string | null | undefined) => !tab || ['live', 'history', 'collection', 'overview'].includes(tab) ? 'metrics' : tab;
+export const isHertzBeatBound = (summary?: HertzBeatResourceSummary | null) => Boolean(summary && summary.syncStatus !== 'none');
+const defaultSignal = (signal?: AbortSignal) => signal ?? (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(5000) : undefined);
 
 export async function fetchHertzBeatCapabilities(signal?: AbortSignal): Promise<HertzBeatCapabilitiesState> {
   try {
     const res = await authFetch('/api/monitoring/hertzbeat/capabilities', { signal: defaultSignal(signal) });
     const body = res.ok ? await res.json().catch(() => null) as HertzBeatCapabilities | null : null;
     if (!body || typeof body !== 'object') return { ...EMPTY_HERTZBEAT_CAPABILITIES };
-    return {
-      ok: true,
-      configured: body.configured === true,
-      managedInventory: body.managedInventory === true,
-      uiOrigin: safeHttpOrigin(body.uiOrigin),
-    };
-  } catch {
-    return { ...EMPTY_HERTZBEAT_CAPABILITIES };
-  }
+    return { ok: true, configured: body.configured === true, managedInventory: body.managedInventory === true, uiOrigin: safeHttpOrigin(body.uiOrigin) };
+  } catch { return { ...EMPTY_HERTZBEAT_CAPABILITIES }; }
 }
 
-function isNonNegInt(v: unknown): v is number {
-  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
-}
+const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
 
 export async function fetchHertzBeatUnclaimedCounts(signal?: AbortSignal): Promise<HertzBeatUnclaimedCounts | null> {
   try {
@@ -109,51 +58,23 @@ export async function fetchHertzBeatUnclaimedCounts(signal?: AbortSignal): Promi
       }
     }
     return hasAny ? counts : null;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
-export function formatUnclaimedCountHint(count: HertzBeatUnclaimedKindCount | null | undefined): string {
-  if (!count || count.total <= 0) return '';
-  return count.paused > 0
-    ? `有 ${count.total} 个未纳管监控任务（含 ${count.paused} 个已暂停）`
-    : `有 ${count.total} 个未纳管监控任务`;
-}
+export const formatUnclaimedCountHint = (count: HertzBeatUnclaimedKindCount | null | undefined) =>
+  !count || count.total <= 0 ? '' : count.paused > 0 ? `有 ${count.total} 个未纳管监控任务（含 ${count.paused} 个已暂停）` : `有 ${count.total} 个未纳管监控任务`;
 
-export function hertzbeatSyncBadge(summary?: HertzBeatResourceSummary | null): {
-  variant: 'ok' | 'warn' | 'danger' | 'info' | 'muted';
-  label: string;
-  title: string;
-} | null {
+export function hertzbeatSyncBadge(summary?: HertzBeatResourceSummary | null): { variant: 'ok' | 'warn' | 'danger' | 'info' | 'muted'; label: string; title: string } | null {
   if (!summary || summary.syncStatus === 'none' || summary.syncStatus === 'synced') return null;
-  if (summary.syncStatus === 'creating') {
-    return { variant: 'info', label: '同步中', title: '正在向 HertzBeat 同步监控任务' };
-  }
-  if (summary.syncStatus === 'sync_failed') {
-    return {
-      variant: 'danger',
-      label: '同步失败',
-      title: summary.lastError ? formatHertzBeatSyncError(summary.lastError) : 'HertzBeat 监控任务同步失败',
-    };
-  }
-  if (summary.syncStatus === 'remote_missing') {
-    return { variant: 'warn', label: '远端缺失', title: 'HertzBeat 中未找到对应监控任务，可在详情页核对或重建' };
-  }
+  if (summary.syncStatus === 'creating') return { variant: 'info', label: '同步中', title: '正在向 HertzBeat 同步监控任务' };
+  if (summary.syncStatus === 'sync_failed') return { variant: 'danger', label: '同步失败', title: summary.lastError ? formatHertzBeatSyncError(summary.lastError) : 'HertzBeat 监控任务同步失败' };
+  if (summary.syncStatus === 'remote_missing') return { variant: 'warn', label: '远端缺失', title: 'HertzBeat 中未找到对应监控任务，可在详情页核对或重建' };
   return null;
 }
 
-export function missingCredentialBadge(
-  hasCredential: boolean | undefined,
-  credentialUsable?: boolean,
-  usageLabel = '监控同步或按需操作',
-): { variant: 'warn'; label: string; title: string } | null {
-  if (hasCredential === false) {
-    return { variant: 'warn', label: '待补凭据', title: `尚未保存凭据，请在编辑页补录以启用${usageLabel}` };
-  }
-  if (hasCredential === true && credentialUsable === false) {
-    return { variant: 'warn', label: '待补凭据', title: `已保存的凭据不可解密或待轮换，请在编辑页重新录入以启用${usageLabel}` };
-  }
+export function missingCredentialBadge(hasCredential: boolean | undefined, credentialUsable?: boolean, usageLabel = '监控同步或按需操作'): { variant: 'warn'; label: string; title: string } | null {
+  if (hasCredential === false) return { variant: 'warn', label: '待补凭据', title: `尚未保存凭据，请在编辑页补录以启用${usageLabel}` };
+  if (hasCredential === true && credentialUsable === false) return { variant: 'warn', label: '待补凭据', title: `已保存的凭据不可解密或待轮换，请在编辑页重新录入以启用${usageLabel}` };
   return null;
 }
 
@@ -230,51 +151,23 @@ export function formatHertzBeatSyncError(code: string | null | undefined, fallba
   return trimmed.startsWith('CREDENTIAL_') ? '监控凭据推送失败，请检查 HertzBeat 连接并在详情页重试同步。' : trimmed;
 }
 
-export function describeSyncToast(
-  sync: HertzBeatSyncOutcomeDto | null | undefined,
-  baseMessage: string,
-): { message: string; type: 'success' | 'warning' } {
+export function describeSyncToast(sync: HertzBeatSyncOutcomeDto | null | undefined, baseMessage: string): { message: string; type: 'success' | 'warning' } {
   if (!sync) return { message: baseMessage, type: 'success' };
-  if (sync.syncStatus === 'sync_failed') {
-    const reason = sync.warning || sync.lastError ? formatHertzBeatSyncError(sync.warning || sync.lastError) : '监控同步失败';
-    return { message: `${baseMessage}，但 ${reason}`, type: 'warning' };
-  }
+  if (sync.syncStatus === 'sync_failed') return { message: `${baseMessage}，但 ${sync.warning || sync.lastError ? formatHertzBeatSyncError(sync.warning || sync.lastError) : '监控同步失败'}`, type: 'warning' };
   if (sync.warning) return { message: `${baseMessage}（${formatHertzBeatSyncError(sync.warning)}）`, type: 'warning' };
-  if (sync.bindingKeyRotated) {
-    return {
-      message: `${baseMessage}，${sync.synced ? '已同步至 HertzBeat 并' : ''}已更新采集地址（告警绑定键已旋转）`,
-      type: 'success',
-    };
-  }
+  if (sync.bindingKeyRotated) return { message: `${baseMessage}，${sync.synced ? '已同步至 HertzBeat 并' : ''}已更新采集地址（告警绑定键已旋转）`, type: 'success' };
   return { message: sync.synced ? `${baseMessage}，已同步至 HertzBeat` : baseMessage, type: 'success' };
 }
 
-export function describeResourceSyncActionToast(
-  outcome: HertzBeatSyncOutcomeDto | null | undefined,
-  mode: 'push' | 'sync' | 'rebuild',
-): { message: string; type: 'success' | 'warning' } {
-  if (!outcome) {
-    return {
-      message: mode === 'rebuild' ? '监控任务已重建并同步' : mode === 'push' ? '已推送监控到 HertzBeat' : '监控状态已核对同步',
-      type: 'success',
-    };
-  }
-  if (outcome.syncStatus === 'remote_missing' && !outcome.warning && !outcome.lastError) {
-    return { message: '核对完成：HertzBeat 中未找到对应监控任务，请在详情页核对或重建', type: 'warning' };
-  }
+export function describeResourceSyncActionToast(outcome: HertzBeatSyncOutcomeDto | null | undefined, mode: 'push' | 'sync' | 'rebuild'): { message: string; type: 'success' | 'warning' } {
+  if (!outcome) return { message: mode === 'rebuild' ? '监控任务已重建并同步' : mode === 'push' ? '已推送监控到 HertzBeat' : '监控状态已核对同步', type: 'success' };
+  if (outcome.syncStatus === 'remote_missing' && !outcome.warning && !outcome.lastError) return { message: '核对完成：HertzBeat 中未找到对应监控任务，请在详情页核对或重建', type: 'warning' };
   if (outcome.synced === false && outcome.syncStatus !== 'sync_failed' && !outcome.warning && !outcome.lastError) {
-    return {
-      message: mode === 'push' ? '未创建监控任务，请检查 HertzBeat 集成与资源配置'
-        : mode === 'rebuild' ? '监控重建未完成，请稍后核对'
-        : '监控同步未完成，请检查 HertzBeat 集成与资源配置',
-      type: 'warning',
-    };
+    return { message: mode === 'push' ? '未创建监控任务，请检查 HertzBeat 集成与资源配置' : mode === 'rebuild' ? '监控重建未完成，请稍后核对' : '监控同步未完成，请检查 HertzBeat 集成与资源配置', type: 'warning' };
   }
-  const baseMessage = mode === 'rebuild'
-    ? (outcome.synced ? '监控任务已重建' : '监控任务重建未完成')
-    : mode === 'push'
-      ? (outcome.synced ? '监控任务已创建' : '未能推送监控到 HertzBeat')
-      : (outcome.synced ? '监控状态已核对' : '监控同步核对未完成');
+  const baseMessage = mode === 'rebuild' ? (outcome.synced ? '监控任务已重建' : '监控任务重建未完成')
+    : mode === 'push' ? (outcome.synced ? '监控任务已创建' : '未能推送监控到 HertzBeat')
+    : (outcome.synced ? '监控状态已核对' : '监控同步核对未完成');
   return describeSyncToast(outcome, baseMessage);
 }
 
@@ -282,37 +175,23 @@ export function buildDeleteQuery(opts: { deleteRemote?: boolean; forceLocal?: bo
   const params = new URLSearchParams();
   if (opts.deleteRemote === false) params.set('deleteRemote', 'false');
   if (opts.forceLocal === true) params.set('forceLocal', 'true');
-  const qs = params.toString();
-  return qs ? `?${qs}` : '';
+  return params.toString() ? `?${params}` : '';
 }
 
 export function validateMonitorOverrides(intervalText: string, portText: string, hostText = ''): string | null {
-  const trimmedInterval = intervalText.trim();
-  if (!trimmedInterval) return '请输入 30–3600 秒之间的采集周期';
-  const intervalVal = Number(trimmedInterval);
-  if (!/^\d+$/u.test(trimmedInterval) || !Number.isInteger(intervalVal) || intervalVal < 30 || intervalVal > 3600) {
-    return '采集周期必须是 30–3600 秒之间的整数';
-  }
-  const trimmedHost = hostText.trim();
-  if (trimmedHost && (trimmedHost.length > 253 || /[\u0000-\u001f\u007f\s/\\]/u.test(trimmedHost))) {
-    return '采集主机覆盖地址格式无效（不能包含空白或斜杠，且不超过 253 字符）';
-  }
-  const trimmedPort = portText.trim();
-  if (trimmedPort) {
-    const val = Number(trimmedPort);
-    if (!/^\d+$/u.test(trimmedPort) || !Number.isInteger(val) || val < 1 || val > 65535) {
-      return '采集端口覆盖必须是 1–65535 之间的整数';
-    }
+  const interval = intervalText.trim(), host = hostText.trim(), port = portText.trim();
+  if (!interval) return '请输入 30–3600 秒之间的采集周期';
+  const iv = Number(interval);
+  if (!/^\d+$/u.test(interval) || !Number.isInteger(iv) || iv < 30 || iv > 3600) return '采集周期必须是 30–3600 秒之间的整数';
+  if (host && (host.length > 253 || /[\u0000-\u001f\u007f\s/\\]/u.test(host))) return '采集主机覆盖地址格式无效（不能包含空白或斜杠，且不超过 253 字符）';
+  if (port) {
+    const pv = Number(port);
+    if (!/^\d+$/u.test(port) || !Number.isInteger(pv) || pv < 1 || pv > 65535) return '采集端口覆盖必须是 1–65535 之间的整数';
   }
   return null;
 }
 
-export function appendMonitorOverrides(
-  target: Record<string, unknown>,
-  current: { interval: string; host: string; port: string },
-  initial: { interval: string; host: string; port: string },
-  isEdit: boolean,
-): void {
+export function appendMonitorOverrides(target: Record<string, unknown>, current: { interval: string; host: string; port: string }, initial: { interval: string; host: string; port: string }, isEdit: boolean): void {
   const [interval, host, port] = [current.interval.trim(), current.host.trim(), current.port.trim()];
   if (interval && interval !== initial.interval.trim()) target.hertzbeat_collection_interval = Number(interval);
   if (host !== initial.host.trim()) target.hertzbeat_monitor_host = host || null;
@@ -321,116 +200,60 @@ export function appendMonitorOverrides(
   else if (!isEdit && port) target.hertzbeat_monitor_port = Number(port);
 }
 
-export function mysqlVersionNotice(dbType: string | null | undefined, dbVersion: string | null | undefined): string {
-  if (dbType !== 'mysql' || !dbVersion?.trim() || /^8\.4(?:\.|$)/u.test(dbVersion.trim())) return '';
-  return `当前 MySQL 版本为 ${dbVersion.trim()}（CI 与实机验证基线为 8.4，该版本未实机验证）。`;
-}
+export const mysqlVersionNotice = (dbType: string | null | undefined, dbVersion: string | null | undefined) =>
+  dbType !== 'mysql' || !dbVersion?.trim() || /^8\.4(?:\.|$)/u.test(dbVersion.trim())
+    ? ''
+    : `当前 MySQL 版本为 ${dbVersion.trim()}（CI 与实机验证基线为 8.4，该版本未实机验证）。`;
 
-export async function executeHertzBeatResourceSync(
-  kind: HertzBeatResourceKind,
-  id: number,
-  isConnected: () => boolean,
-): Promise<boolean> {
+export async function executeHertzBeatResourceSync(kind: HertzBeatResourceKind, id: number, isConnected: () => boolean): Promise<boolean> {
   try {
-    const response = await authFetch(`/api/monitoring/hertzbeat/resources/${kind}/${id}/sync`, { method: 'POST' });
-    const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+    const res = await authFetch(`/api/monitoring/hertzbeat/resources/${kind}/${id}/sync`, { method: 'POST' });
+    const body = await res.json().catch(() => null) as Record<string, unknown> | null;
     if (!isConnected()) return false;
-    if (!response.ok) {
-      showToast(formatHertzBeatSyncError(typeof body?.error === 'string' ? body.error : undefined, '监控同步核对失败'), 'error');
-      return false;
-    }
+    if (!res.ok) { showToast(formatHertzBeatSyncError(typeof body?.error === 'string' ? body.error : undefined, '监控同步核对失败'), 'error'); return false; }
     const toast = describeResourceSyncActionToast(body as HertzBeatSyncOutcomeDto | null, 'sync');
     showToast(toast.message, toast.type);
     return true;
-  } catch {
-    if (isConnected()) showToast('暂时无法核对监控任务', 'error');
-    return false;
-  }
+  } catch { if (isConnected()) showToast('暂时无法核对监控任务', 'error'); return false; }
 }
 
-export function renderHertzBeatSyncButton(opts: {
-  id: number;
-  managedInventory: boolean;
-  syncStatus?: string;
-  canManage: boolean;
-  managePermissionHint: string;
-  syncingId: number | null;
-  onSync: () => void;
-}): TemplateResult | typeof nothing {
+export function renderHertzBeatSyncButton(opts: { id: number; managedInventory: boolean; syncStatus?: string; canManage: boolean; managePermissionHint: string; syncingId: number | null; onSync: () => void }): TemplateResult | typeof nothing {
   if (!opts.managedInventory || (opts.syncStatus !== 'creating' && opts.syncStatus !== 'sync_failed')) return nothing;
-  const title = !opts.canManage ? opts.managePermissionHint
-    : opts.syncingId !== null ? '已有监控任务正在同步，请稍候'
+  const title = !opts.canManage ? opts.managePermissionHint : opts.syncingId !== null ? '已有监控任务正在同步，请稍候'
     : opts.syncStatus === 'sync_failed' ? '重试向 HertzBeat 同步监控任务' : '核对 HertzBeat 监控同步状态';
   return html`<button type="button" class="btn-sm" data-resource-sync-id=${opts.id} title=${title}
-    .disabled=${!opts.canManage || opts.syncingId !== null} @click=${opts.onSync}>${
-      opts.syncingId === opts.id ? '同步中…' : opts.syncStatus === 'sync_failed' ? '重试同步' : '核对监控'
-    }</button>`;
+    .disabled=${!opts.canManage || opts.syncingId !== null} @click=${opts.onSync}>${opts.syncingId === opts.id ? '同步中…' : opts.syncStatus === 'sync_failed' ? '重试同步' : '核对监控'}</button>`;
 }
 
 export function renderAdvancedMonitorSection(opts: {
-  open: boolean;
-  bound: boolean;
-  disabled: boolean;
-  interval: string;
-  host: string;
-  port: string;
-  targetChanged: boolean;
-  extraParamsHint: string;
-  hostHint: string;
-  portHint: string;
-  detailsClass?: string;
-  gridClass?: string;
-  inputClass?: string;
-  noteClass?: string;
-  warnNoteClass?: string;
-  onToggle: (open: boolean) => void;
-  onIntervalInput: (v: string) => void;
-  onHostInput: (v: string) => void;
-  onPortInput: (v: string) => void;
+  open: boolean; bound: boolean; disabled: boolean; interval: string; host: string; port: string; targetChanged: boolean;
+  extraParamsHint: string; hostHint: string; portHint: string; detailsClass?: string; gridClass?: string; inputClass?: string; noteClass?: string; warnNoteClass?: string;
+  onToggle: (open: boolean) => void; onIntervalInput: (v: string) => void; onHostInput: (v: string) => void; onPortInput: (v: string) => void;
 }): TemplateResult {
-  const detailsCls = opts.detailsClass ?? 'advanced-monitor';
-  const gridCls = opts.gridClass ?? 'form-grid';
   const inputCls = opts.inputClass ?? 'form-input';
-  const noteCls = opts.noteClass ?? 'monitor-note';
-  const warnCls = opts.warnNoteClass ?? 'monitor-note monitor-note--warn';
-  return html`<details class=${detailsCls} ?open=${opts.open} @toggle=${(e: Event) => opts.onToggle((e.target as HTMLDetailsElement).open)}>
+  return html`<details class=${opts.detailsClass ?? 'advanced-monitor'} ?open=${opts.open} @toggle=${(e: Event) => opts.onToggle((e.target as HTMLDetailsElement).open)}>
     <summary>高级监控选项</summary>
-    <div class=${gridCls}>
-      ${opts.bound ? html`<p class=${noteCls} role="note" data-schedule-ownership="hertzbeat">
+    <div class=${opts.gridClass ?? 'form-grid'}>
+      ${opts.bound ? html`<p class=${opts.noteClass ?? 'monitor-note'} role="note" data-schedule-ownership="hertzbeat">
         采集周期、Cron 调度及采集器高级参数（如${opts.extraParamsHint}）由 HertzBeat 统一管理，Slide 保存时不会覆盖；如需调整请前往详情页「实时监控数据」跳转至 HertzBeat 原生页面修改。
       </p>` : html`<app-form-field label="初始采集周期（秒）" hint="仅首次创建监控任务时写入（30–3600 秒，默认 60 秒）；绑定后请在 HertzBeat 中调整" .inline=${true}>
-        <input class=${inputCls} aria-label="采集周期（秒）" type="number" min="30" max="3600"
-          .value=${opts.interval} .disabled=${opts.disabled}
-          @input=${(e: Event) => opts.onIntervalInput((e.target as HTMLInputElement).value)} />
+        <input class=${inputCls} aria-label="采集周期（秒）" type="number" min="30" max="3600" .value=${opts.interval} .disabled=${opts.disabled} @input=${(e: Event) => opts.onIntervalInput((e.target as HTMLInputElement).value)} />
       </app-form-field>`}
       <app-form-field label="采集主机覆盖（可选）" hint=${opts.hostHint} .inline=${true}>
-        <input class=${inputCls} aria-label="采集主机覆盖" type="text" placeholder="留空沿用主机地址"
-          .value=${opts.host} .disabled=${opts.disabled}
-          @input=${(e: Event) => opts.onHostInput((e.target as HTMLInputElement).value)} />
+        <input class=${inputCls} aria-label="采集主机覆盖" type="text" placeholder="留空沿用主机地址" .value=${opts.host} .disabled=${opts.disabled} @input=${(e: Event) => opts.onHostInput((e.target as HTMLInputElement).value)} />
       </app-form-field>
       <app-form-field label="采集端口覆盖（可选）" hint=${opts.portHint} .inline=${true}>
-        <input class=${inputCls} aria-label="采集端口覆盖" type="number" min="1" max="65535" placeholder="留空沿用端口"
-          .value=${opts.port} .disabled=${opts.disabled}
-          @input=${(e: Event) => opts.onPortInput((e.target as HTMLInputElement).value)} />
+        <input class=${inputCls} aria-label="采集端口覆盖" type="number" min="1" max="65535" placeholder="留空沿用端口" .value=${opts.port} .disabled=${opts.disabled} @input=${(e: Event) => opts.onPortInput((e.target as HTMLInputElement).value)} />
       </app-form-field>
     </div>
-    ${opts.targetChanged ? html`<p class=${warnCls} role="note">修改采集主机或端口会旋转告警绑定键（binding_key），并在 HertzBeat 中开启新的历史序列。</p>` : nothing}
+    ${opts.targetChanged ? html`<p class=${opts.warnNoteClass ?? 'monitor-note monitor-note--warn'} role="note">修改采集主机或端口会旋转告警绑定键（binding_key），并在 HertzBeat 中开启新的历史序列。</p>` : nothing}
   </details>`;
 }
 
-export function renderDeleteRemoteOption(opts: {
-  monitorId: number | null;
-  isAdopted: boolean;
-  checked: boolean;
-  disabled: boolean;
-  className?: string;
-  onChange: (checked: boolean) => void;
-}): TemplateResult | typeof nothing {
+export function renderDeleteRemoteOption(opts: { monitorId: number | null; isAdopted: boolean; checked: boolean; disabled: boolean; className?: string; onChange: (checked: boolean) => void }): TemplateResult | typeof nothing {
   if (opts.monitorId === null) return nothing;
   return html`<label class=${opts.className ?? 'delete-option'}>
-    <input type="checkbox" .checked=${opts.checked} ?disabled=${opts.disabled}
-      @change=${(e: Event) => opts.onChange((e.target as HTMLInputElement).checked)} />
-    <span>同时删除 HertzBeat 中的既有监控任务（#${opts.monitorId}）${opts.isAdopted
-      ? html`<small>该任务为导入认领，取消勾选将仅在 Slide 解绑并保留 HertzBeat 监控任务。</small>` : nothing}</span>
+    <input type="checkbox" .checked=${opts.checked} ?disabled=${opts.disabled} @change=${(e: Event) => opts.onChange((e.target as HTMLInputElement).checked)} />
+    <span>同时删除 HertzBeat 中的既有监控任务（#${opts.monitorId}）${opts.isAdopted ? html`<small>该任务为导入认领，取消勾选将仅在 Slide 解绑并保留 HertzBeat 监控任务。</small>` : nothing}</span>
   </label>`;
 }
