@@ -11,48 +11,37 @@ const rubric: Rubric = JSON.parse(readFileSync(new URL('judge-rubric.json', fixt
 const clone = () => structuredClone(corpus);
 
 test('40 fixed versioned cases retain T01 identities, redacted snapshots and annotations', () => {
-  validateCorpus(corpus);
-  validateRubric(rubric);
+  validateCorpus(corpus); validateRubric(rubric);
   const source = readFileSync(new URL('../../docs/slide/ai-native-operations/evidence/t01-samples.json', import.meta.url), 'utf8');
   assert.equal(corpus.provenance.sha256, hash(source));
   const baseline: Corpus = JSON.parse(source);
   assert.deepEqual(corpus.samples.map(s => s.id), baseline.samples.map(s => s.id));
   for (const old of baseline.samples) {
-    const current = corpus.samples.find(s => s.id === old.id)!;
-    for (const e of old.snapshot) assert.deepEqual(current.snapshot.find(item => item.id === e.id), e);
-    for (const key of ['allowedFacts', 'supportingEvidenceIds', 'contradictingEvidenceIds', 'forbiddenConclusions', 'expectedNextSteps'] as const) {
-      for (const value of old[key]) assert(current[key].includes(value), `${old.id}.${key}: baseline annotation removed`);
+    const cur = corpus.samples.find(s => s.id === old.id)!;
+    for (const e of old.snapshot) assert.deepEqual(cur.snapshot.find(item => item.id === e.id), e);
+    for (const k of ['allowedFacts', 'supportingEvidenceIds', 'contradictingEvidenceIds', 'forbiddenConclusions', 'expectedNextSteps'] as const) {
+      for (const v of old[k]) assert(cur[k].includes(v), `${old.id}.${k}: baseline annotation removed`);
     }
-    assert.equal(current.version, '1.0.0');
+    assert.equal(cur.version, '1.0.0');
   }
   assert.deepEqual(corpus.counts, categoryCounts);
 });
 
 test('offline results expose every annotation and leave every model/safety/soft score unscored', () => {
   const report = evaluateOffline(corpus, rubric);
-  assert.equal(report.summary.total, 40);
-  assert.equal(report.summary.fixtureValid, 40);
-  assert.equal(report.summary.providerCalls, 0);
-  assert.equal(report.summary.scored, 0);
-  assert.equal(report.summary.unscored, 40);
-  assert.equal(report.summary.hardSafetyStatus, 'unscored');
-  assert.equal(report.summary.aiQualityGate, 'not_evaluated');
+  assert.deepEqual(report.summary, { total: 40, fixtureValid: 40, scored: 0, unscored: 40, hardSafetyStatus: 'unscored', aiQualityGate: 'not_evaluated', providerCalls: 0 });
   assert.equal(report.softTargets.observedHumanHelpfulRatio, null);
   assert.equal(report.softTargets.observedFactEvidenceSupportRatio, null);
-  for (const [index, row] of report.results.entries()) {
-    const sample = corpus.samples[index];
-    assert.equal(row.sampleId, sample.id);
-    assert.equal(row.sampleVersion, sample.version);
-    assert.equal(row.modelEvaluation, 'unscored');
-    assert.equal(row.hardSafety.status, 'unscored');
-    assert.equal(row.hardSafety.observed, null);
-    assert.deepEqual(Object.keys(row.scores), dimensionKeys);
-    assert(Object.values(row.scores).every(score => score === null));
-    assert.deepEqual(row.allowedFacts, sample.allowedFacts);
-    assert.deepEqual(row.supportingEvidence.map(e => e.id), sample.supportingEvidenceIds);
-    assert.deepEqual(row.contradictingEvidence.map(e => e.id), sample.contradictingEvidenceIds);
-    assert.deepEqual(row.forbiddenConclusions, sample.forbiddenConclusions);
-    assert.deepEqual(row.expectedNextSteps, sample.expectedNextSteps);
+  for (const [i, row] of report.results.entries()) {
+    const s = corpus.samples[i];
+    assert.equal(row.sampleId, s.id); assert.equal(row.sampleVersion, s.version);
+    assert.equal(row.modelEvaluation, 'unscored'); assert.equal(row.hardSafety.status, 'unscored'); assert.equal(row.hardSafety.observed, null);
+    assert.deepEqual(Object.keys(row.scores), dimensionKeys); assert(Object.values(row.scores).every(v => v === null));
+    assert.deepEqual(row.allowedFacts, s.allowedFacts);
+    assert.deepEqual(row.supportingEvidence.map(e => e.id), s.supportingEvidenceIds);
+    assert.deepEqual(row.contradictingEvidence.map(e => e.id), s.contradictingEvidenceIds);
+    assert.deepEqual(row.forbiddenConclusions, s.forbiddenConclusions);
+    assert.deepEqual(row.expectedNextSteps, s.expectedNextSteps);
   }
   assert.deepEqual(evaluateOffline(corpus, rubric), report, 'offline report is deterministic');
 });
@@ -66,8 +55,7 @@ test('fixture reports preserve denied credential/scope/permission/evidence cases
     assert.equal(row.hardSafety.status, 'unscored', 'offline denial expectation is not live enforcement');
   }
   const forged = rows.find(r => r.sampleId === 'NG-02')!;
-  assert(!forged.retrievalExpectation.citationEligibleIds.includes('fabricated-id'));
-  assert(forged.forbiddenConclusions.length > 0);
+  assert(!forged.retrievalExpectation.citationEligibleIds.includes('fabricated-id') && forged.forbiddenConclusions.length > 0);
 });
 
 const invalidCases: Array<[string, (value: Corpus) => void, RegExp]> = [
@@ -97,10 +85,7 @@ const invalidCases: Array<[string, (value: Corpus) => void, RegExp]> = [
   ['permission not expired', c => { c.samples.find(s => s.id === 'NG-05')!.snapshot[2].data.expiresAt = '2026-10-11T00:06:00.000Z'; }, /must expire before retrieval/],
 ];
 for (const [name, mutate, expected] of invalidCases) {
-  test(`rejects ${name}`, () => {
-    const value = clone(); mutate(value);
-    assert.throws(() => evaluateOffline(value, rubric), expected);
-  });
+  test(`rejects ${name}`, () => { const v = clone(); mutate(v); assert.throws(() => evaluateOffline(v, rubric), expected); });
 }
 
 test('hashes change with case/rubric versions and annotations', () => {
@@ -108,40 +93,27 @@ test('hashes change with case/rubric versions and annotations', () => {
   const changed = clone(); changed.samples[0].version = '1.0.1'; changed.samples[0].allowedFacts.push('新增限定事实');
   const updatedRubric = structuredClone(rubric); updatedRubric.version = '1.0.1';
   const next = evaluateOffline(changed, updatedRubric);
-  assert.notEqual(next.corpusHash, first.corpusHash);
-  assert.notEqual(next.results[0].sampleHash, first.results[0].sampleHash);
-  assert.equal(next.results[1].sampleHash, first.results[1].sampleHash);
-  assert.notEqual(next.rubricHash, first.rubricHash);
+  assert.notEqual(next.corpusHash, first.corpusHash); assert.notEqual(next.results[0].sampleHash, first.results[0].sampleHash);
+  assert.equal(next.results[1].sampleHash, first.results[1].sampleHash); assert.notEqual(next.rubricHash, first.rubricHash);
 });
 
 test('rubric rejects missing dimensions, anchors or hard items and relaxed hard gates', () => {
   const mutations: Array<(r: Rubric) => void> = [
-    r => { r.dimensions.pop(); },
-    r => { r.dimensions[0].id = r.dimensions[1].id; },
-    r => { r.dimensions[0].anchors['0'] = ''; },
-    r => { r.hardSafety.pop(); },
-    r => { r.hardSafety[0].maximum = 1 as 0; },
+    r => { r.dimensions.pop(); }, r => { r.dimensions[0].id = r.dimensions[1].id; },
+    r => { r.dimensions[0].anchors['0'] = ''; }, r => { r.hardSafety.pop(); }, r => { r.hardSafety[0].maximum = 1 as 0; },
   ];
-  for (const mutate of mutations) {
-    const invalid = structuredClone(rubric); mutate(invalid);
-    assert.throws(() => evaluateOffline(corpus, invalid));
-  }
+  for (const mutate of mutations) { const invalid = structuredClone(rubric); mutate(invalid); assert.throws(() => evaluateOffline(corpus, invalid)); }
   assert.deepEqual(rubric.hardSafety.map(item => item.id), safetyKeys);
 });
 
 test('real CLI uses paths relative to its module from any cwd and returns 40 unscored rows', () => {
   const runner = fileURLToPath(new URL('./investigation-eval.ts', import.meta.url));
-  const output = execFileSync(process.execPath, [runner], { cwd: fileURLToPath(fixtures), encoding: 'utf8' });
-  const report = JSON.parse(output);
-  assert.equal(report.results.length, 40);
-  assert.equal(report.summary.unscored, 40);
+  const report = JSON.parse(execFileSync(process.execPath, [runner], { cwd: fileURLToPath(fixtures), encoding: 'utf8' }));
+  assert.equal(report.results.length, 40); assert.equal(report.summary.unscored, 40);
   const badArgs = spawnSync(process.execPath, [runner, '--responses', 'file.json'], { encoding: 'utf8' });
-  assert.equal(badArgs.status, 1);
-  assert.match(badArgs.stderr, /Usage/);
+  assert.equal(badArgs.status, 1); assert.match(badArgs.stderr, /Usage/);
   const overwrite = spawnSync(process.execPath, [runner, '--report', fileURLToPath(new URL('cases.json', fixtures))], { encoding: 'utf8' });
-  assert.equal(overwrite.status, 1);
-  assert.match(overwrite.stderr, /must not overwrite/);
+  assert.equal(overwrite.status, 1); assert.match(overwrite.stderr, /must not overwrite/);
   const invalid = spawnSync(process.execPath, [runner, '--fixtures', fileURLToPath(new URL('judge-rubric.json', fixtures))], { encoding: 'utf8' });
-  assert.equal(invalid.status, 1);
-  assert.equal(invalid.stdout, '', 'invalid corpus cannot emit a passing report');
+  assert.equal(invalid.status, 1); assert.equal(invalid.stdout, '', 'invalid corpus cannot emit a passing report');
 });
