@@ -1,39 +1,38 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { cleanupMounted, jsonResponse, mountLit } from '../../../testing/test-harness.ts';
+
 const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
 vi.mock('../../../api/index.js', () => ({ authFetch }));
 import './platform-observations.js';
 
 const initialLocation = location.pathname + location.search + location.hash;
-const from = '2026-12-10T02:00:00Z';
-const to = '2026-12-10T02:05:00Z';
-const healthy = { component: 'agent', eventType: 'runtime.turn', count: 4, failures: 0, lastObservedAt: to };
-const failure = { component: 'api', eventType: 'request.completed', errorCode: 'HTTP_503',
-  count: 3, failures: 2, lastObservedAt: from, correlationIds: ['fixture-correlation'] };
+const from = '2026-12-10T02:00:00Z', to = '2026-12-10T02:05:00Z';
 const snapshot = {
   schemaVersion: 1, releaseId: 'fixture-release', commitSha: 'f'.repeat(40),
-  logs: { from, to, persistence: 'process-local', groups: [healthy, failure], gaps: ['LOG_EVIDENCE_STALE'] },
+  logs: {
+    from, to, persistence: 'process-local', gaps: ['LOG_EVIDENCE_STALE'],
+    groups: [
+      { component: 'agent', eventType: 'runtime.turn', count: 4, failures: 0, lastObservedAt: to },
+      { component: 'api', eventType: 'request.completed', errorCode: 'HTTP_503', count: 3, failures: 2, lastObservedAt: from, correlationIds: ['fixture-correlation'] },
+    ],
+  },
 };
 
 async function mount(data: unknown = snapshot) {
-  authFetch.mockImplementation(async () => Response.json(data));
-  const view = document.createElement('platform-observations-page');
-  document.body.append(view);
-  await vi.waitFor(() => expect(view.shadowRoot?.querySelector<HTMLButtonElement>('.btn-refresh')?.disabled).toBe(false));
-  return view.shadowRoot!;
+  authFetch.mockImplementation(async () => jsonResponse(data));
+  const { el } = await mountLit('platform-observations-page');
+  await vi.waitFor(() => expect(el.shadowRoot?.querySelector<HTMLButtonElement>('.btn-refresh')?.disabled).toBe(false));
+  return el.shadowRoot!;
 }
 
-afterEach(() => {
-  document.body.replaceChildren();
-  history.replaceState(null, '', initialLocation);
-  authFetch.mockReset();
-});
+afterEach(() => { cleanupMounted(); history.replaceState(null, '', initialLocation); authFetch.mockReset(); });
 
 it('forwards historical scope, keeps failures first and shows limits of the current window', async () => {
   const scope = { from, to, component: 'api' };
-  history.replaceState(null, '', '/health?' + new URLSearchParams({ view: 'observations', ...scope, unrelated: 'omit' }));
+  history.replaceState(null, '', `/health?${new URLSearchParams({ view: 'observations', ...scope, unrelated: 'omit' })}`);
   const root = await mount();
-  expect(authFetch).toHaveBeenCalledWith('/api/platform/observations?' + new URLSearchParams(scope));
-  expect([...root.querySelectorAll('select')].map(select => select.value)).toEqual(['custom', 'api']);
+  expect(authFetch).toHaveBeenCalledWith(`/api/platform/observations?${new URLSearchParams(scope)}`);
+  expect([...root.querySelectorAll('select')].map((s) => s.value)).toEqual(['custom', 'api']);
   expect(root.textContent).toContain('最新日志已超过 5 分钟');
   expect(root.textContent).toContain('重启后清空');
   expect(root.querySelector('tbody tr')?.textContent).toContain('HTTP_503');
@@ -46,47 +45,42 @@ it('uses rolling time windows and forwards the selected server-side component', 
   const root = await mount();
   const [range, component] = root.querySelectorAll('select');
   expect(authFetch).toHaveBeenLastCalledWith('/api/platform/observations');
-  range.value = '30';
-  range.dispatchEvent(new Event('change'));
+  range.value = '30'; range.dispatchEvent(new Event('change'));
   await vi.waitFor(() => expect(authFetch.mock.lastCall?.[0]).toContain('?from='));
   const selected = new URL(authFetch.mock.lastCall![0], location.origin);
   expect(Date.now() - Date.parse(selected.searchParams.get('from')!)).toBeGreaterThanOrEqual(30 * 60_000);
   expect(selected.searchParams.get('to')).toBeNull();
-  component.value = 'ws';
-  component.dispatchEvent(new Event('change'));
+  component.value = 'ws'; component.dispatchEvent(new Event('change'));
   await vi.waitFor(() => expect(authFetch.mock.lastCall?.[0]).toContain('component=ws'));
   expect(location.search).toContain('unrelated=preserve');
 });
 
 it('shows only failures when filtered and retains correlation and real version details on demand', async () => {
   const root = await mount();
-  const toggle = root.querySelector('input[type=checkbox]') as HTMLInputElement;
-  toggle.checked = true;
-  toggle.dispatchEvent(new Event('change'));
+  const toggle = root.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  toggle.checked = true; toggle.dispatchEvent(new Event('change'));
   await vi.waitFor(() => expect(root.querySelectorAll('tbody tr')).toHaveLength(1));
   root.querySelector<HTMLButtonElement>('tbody button')!.click();
   await vi.waitFor(() => expect(root.querySelector('app-dialog pre')?.textContent).toContain('fixture-correlation'));
   expect(root.querySelector('.version')?.textContent).toContain('fixture-release');
 });
 
-it('provides a recovery action for expired or invalid links', async () => {
+it('provides a recovery action for expired or invalid links and reloads on URL popstate', async () => {
   history.replaceState(null, '', '/health?view=observations&from=bad&component=api');
-  authFetch.mockResolvedValueOnce(new Response(null, { status: 400 })).mockResolvedValueOnce(Response.json(snapshot));
-  const view = document.createElement('platform-observations-page');
-  document.body.append(view);
-  const root = view.shadowRoot!;
+  authFetch.mockResolvedValueOnce(new Response(null, { status: 400 })).mockResolvedValueOnce(jsonResponse(snapshot));
+  const { el } = await mountLit('platform-observations-page');
+  const root = el.shadowRoot!;
   await vi.waitFor(() => expect(root.querySelector('[role=alert]')?.textContent).toContain('恢复默认范围'));
   root.querySelector<HTMLButtonElement>('[role=alert] button')!.click();
   await vi.waitFor(() => expect(authFetch).toHaveBeenLastCalledWith('/api/platform/observations'));
   expect(location.search).toBe('?view=observations');
-});
 
-it('reloads the scope when the URL changes within running logs', async () => {
+  cleanupMounted(); authFetch.mockReset();
   history.replaceState(null, '', '/health?view=observations&component=collector');
-  const root = await mount();
-  expect(root.querySelectorAll('select')[1].value).toBe('collector');
+  const root2 = await mount();
+  expect(root2.querySelectorAll('select')[1].value).toBe('collector');
   history.replaceState(null, '', '/health?view=observations&component=metrics');
   window.dispatchEvent(new PopStateEvent('popstate'));
   await vi.waitFor(() => expect(authFetch).toHaveBeenLastCalledWith('/api/platform/observations?component=metrics'));
-  await vi.waitFor(() => expect(root.querySelectorAll('select')[1].value).toBe('metrics'));
+  await vi.waitFor(() => expect(root2.querySelectorAll('select')[1].value).toBe('metrics'));
 });
