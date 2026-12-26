@@ -87,4 +87,83 @@ describe('API authentication response handling', () => {
     held.resolve(jsonResponse(tokPair('obsolete'), status)); await pending;
     expect([apiClient.getToken(), apiClient.getRefreshToken(), apiClient.getSessionContext()]).toEqual(['different-login', 'different-refresh', session]);
   });
+
+  it('proactively refreshes an expired JWT once across parallel boot requests and guards against clock-skew refresh loops', async () => {
+    const makeJwt = (expOffsetSec: number) => {
+      const b64url = (obj: Record<string, unknown>) =>
+        btoa(JSON.stringify(obj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({ userId: 1, exp: Math.floor(Date.now() / 1000) + expOffsetSec })}.sig`;
+    };
+
+    const expiredJwt = makeJwt(-60);
+    const freshJwt = makeJwt(3600);
+    apiClient.setToken(expiredJwt);
+    apiClient.setRefreshToken('boot-refresh');
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) return jsonResponse({ [tokKey]: freshJwt, refreshToken: 'boot-refresh-2' });
+      expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${freshJwt}`);
+      return jsonResponse({ ok: true, url });
+    });
+
+    const results = await Promise.all([
+      authFetch('/api/branding/config'),
+      authFetch('/api/platform/frontend-events', { method: 'POST', body: JSON.stringify({ eventType: 'boot.completed', buildId: 'unknown' }) }),
+      authFetch('/api/user/preferences'),
+    ]);
+    expect(results.map(r => r.status)).toEqual([200, 200, 200]);
+    expect(fetchSpy.mock.calls.filter(([u]) => String(u).endsWith('/auth/refresh'))).toHaveLength(1);
+    expect(fetchSpy.mock.calls).toHaveLength(4);
+    fetchSpy.mockRestore();
+
+    // Clock-skew loop guard persisted across tabs/reloads: newly minted skewed JWT does not re-trigger refresh
+    const skewedExpiredJwt = makeJwt(-30);
+    apiClient.setToken(expiredJwt);
+    apiClient.setRefreshToken('skew-refresh');
+    const skewFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/auth/refresh')) return jsonResponse({ [tokKey]: skewedExpiredJwt, refreshToken: 'skew-refresh-2' });
+      return jsonResponse({ ok: true });
+    });
+    expect((await authFetch('/api/branding/config')).status).toBe(200);
+    expect(localStorage.getItem('slide_login_clock_guard_fp')).toBeTruthy();
+    expect((await authFetch('/api/user/preferences')).status).toBe(200);
+    expect(skewFetch.mock.calls.filter(([u]) => String(u).endsWith('/auth/refresh'))).toHaveLength(1);
+    skewFetch.mockRestore();
+
+    // New login session detaches superseded session's in-flight refreshPromise instead of inheriting null/401
+    const oldRefreshStarted = deferred<void>(), oldRefreshGate = deferred<Response>();
+    apiClient.setToken(expiredJwt);
+    apiClient.setRefreshToken('old-session-refresh');
+    const switchFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        if (body.refreshToken === 'old-session-refresh') { oldRefreshStarted.resolve(); return oldRefreshGate.promise; }
+        return jsonResponse({ [tokKey]: freshJwt, refreshToken: 'new-session-refresh-2' });
+      }
+      return jsonResponse({ ok: true });
+    });
+    const oldPending = authFetch('/api/branding/config');
+    await oldRefreshStarted.promise;
+    apiClient.setToken(makeJwt(-120));
+    apiClient.setRefreshToken('new-session-refresh');
+    expect((await authFetch('/api/user/preferences')).status).toBe(200);
+    oldRefreshGate.resolve(jsonResponse({ [tokKey]: makeJwt(60), refreshToken: 'obsolete-r' }));
+    expect((await oldPending).status).toBe(401);
+    expect(apiClient.getToken()).toBe(freshJwt);
+    switchFetch.mockRestore();
+
+    // Rejected proactive refresh emits session expiry without hitting protected endpoints
+    const expiredEv = vi.fn();
+    window.addEventListener(SESSION_EXPIRED_EVENT, expiredEv);
+    try {
+      apiClient.setToken(expiredJwt);
+      apiClient.setRefreshToken('revoked-refresh');
+      const rejectFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ error: 'invalid' }, 401));
+      const [r1, r2] = await Promise.all([authFetch('/api/branding/config'), authFetch('/api/user/preferences')]);
+      expect([r1.status, r2.status, expiredEv.mock.calls.length]).toEqual([401, 401, 1]);
+      expect(rejectFetch.mock.calls.map(([u]) => String(u))).toEqual(['/api/auth/refresh']);
+    } finally { window.removeEventListener(SESSION_EXPIRED_EVENT, expiredEv); }
+  });
 });

@@ -179,6 +179,7 @@ export function saveSettings(next: UiSettings) {
 
 async function syncPreferencesToServer(settings: UiSettings) {
   try {
+    if (!getSafeLocalStorage()?.getItem('token')) return;
     const { preferencesAPI } = await import('../../api/preferences.ts');
     await preferencesAPI.savePreferences(buildServerPrefsPayload(settings));
   } catch { /* local storage is authoritative for immediate use */ }
@@ -186,6 +187,7 @@ async function syncPreferencesToServer(settings: UiSettings) {
 
 export async function syncPreferencesFromServer(currentSettings: UiSettings): Promise<UiSettings> {
   try {
+    if (!getSafeLocalStorage()?.getItem('token')) return currentSettings;
     const { preferencesAPI } = await import('../../api/preferences.ts');
     const data = await preferencesAPI.getPreferences();
     if (data?.preferences && typeof data.preferences === 'object') {

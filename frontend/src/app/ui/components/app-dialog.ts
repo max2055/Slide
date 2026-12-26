@@ -97,11 +97,13 @@ export class AppDialog extends LitElement {
         .dialog-footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-sm); padding: 13px 20px; background: #f8fafc; border-top: 1px solid var(--border); flex-shrink: 0; }
         .dialog-footer.empty { display: none; }
       </style>
-      <dialog class="dialog-overlay ${this.placement === "end" ? "end" : ""}" aria-label=${this.title || nothing}
+      <dialog class="dialog-overlay ${this.placement === "end" ? "end" : ""}"
+        role="dialog" aria-modal="true"
+        aria-labelledby=${this.title.trim() ? "app-dialog-title" : nothing}
         @click=${this._onOverlayClick} @cancel=${this._onCancel} @keydown=${this._onKeyDown}>
         <div class="dialog" style="max-width: ${width}">
           <div class="dialog-header">
-            <span class="dialog-title">${this.title}</span>
+            <span id="app-dialog-title" class="dialog-title">${this.title}</span>
             ${this.closable ? html`<button class="dialog-close" @click=${this._close} aria-label="Close dialog" type="button">×</button>` : nothing}
           </div>
           <div class="dialog-body"><slot></slot></div>

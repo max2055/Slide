@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { persistedMessageParts, recordMessageParts } from '../message-parts.js';
+import { createMessageProjection, projectionDocuments, projectionMessageParts, reduceMessageProjection } from '@slide/agent-core/message-projection';
 import type { PartStatus, SessionEntry } from '@slide/agent-core';
 
 it.each<PartStatus>(['partial', 'completed', 'failed', 'discarded'])('MAX-471 preserves validated %s history without writing or changing part boundaries', status => {
@@ -22,4 +23,22 @@ it('MAX-471 validates documents before trusting status and retains old text for 
   const doc = { ...entry.messageParts!, parts: [{ id: 'bad', type: 'text', text: 42 }] };
   expect(recordMessageParts({ message_id: 'history', role: 'assistant', content: 'stored text', metadata: { messageParts: doc } }).messageParts)
     .toMatchObject({ status: 'completed', legacy: { content: 'stored text' } });
+});
+
+it('reconstructs exact tool_result content after double displayPart projection on large redacted/edge-case JSON payloads', () => {
+  const cases = [
+    { app: 'mysql', yaml: `${'a: 1\n'.repeat(120)}password: synthetic-pass\nprivateKey: key\n${'b: 2\n'.repeat(600)}` },
+    { label: 'password:', pad: 'x'.repeat(5000) },
+  ];
+  for (const [idx, payload] of cases.entries()) {
+    const raw = JSON.stringify(payload);
+    const id = `cp_tool_${idx}`;
+    const initial = persistedMessageParts({ id, runId: 'run-1', turnId: 'turn-1', role: 'tool', tool_call_id: `call-${idx}`, name: 'slide_get_hertzbeat_template', content: raw } as SessionEntry, 'checkpoint', 'completed');
+    const docs = projectionDocuments([initial.messageParts!]);
+    const state = reduceMessageProjection(createMessageProjection('run-1'), { version: 1, runId: 'run-1', attempt: 1, sequence: 1, operations: [{ type: 'parts.persisted', documents: docs }] });
+    const legacy = { id, runId: 'run-1', turnId: 'turn-1', role: 'tool' as const, tool_call_id: `call-${idx}`, name: 'slide_get_hertzbeat_template', content: raw, source: 'fact' as const };
+    const projectedDoc = projectionMessageParts(state, id, legacy);
+    const rePersisted = persistedMessageParts({ ...legacy, messageParts: projectedDoc }, 'checkpoint', 'completed');
+    expect(rePersisted.messageParts?.parts[0]).toMatchObject({ type: 'tool_result', content: raw });
+  }
 });

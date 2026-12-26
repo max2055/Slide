@@ -110,4 +110,52 @@ describe('HertzBeat template Agent tools (Phase 4)', () => {
       { actor: { ...adminActor, resourceBoundary: { instanceIds: [1], serverIds: [], networkDeviceIds: [] } } },
     )).toMatchObject({ success: false, errorCode: 'RESOURCE_BOUNDARY_DENIED' });
   });
+
+  it('supports incremental edits for preview and apply while rejecting ambiguous or malformed inputs', async () => {
+    const previewEditsSpy = vi.spyOn(hertzBeatTemplateService, 'previewTemplateEdits').mockResolvedValueOnce({
+      app: 'mysql',
+      valid: true,
+      errors: [],
+      warnings: [],
+      currentHash: 'a'.repeat(64),
+      proposedHash: 'c'.repeat(64),
+      affectedMonitorCount: 2,
+      diff: { changed: true, addedLines: 1, removedLines: 0, preview: '+1: # slide-preview-check', truncated: false },
+      metricGroupsCount: 11,
+    });
+    expect(await previewHertzBeatTemplateChangeTool.handler(
+      { app: 'mysql', edits: [{ target: 'app: mysql', replacement: '# slide-preview-check\napp: mysql' }], expected_current_hash: 'a'.repeat(64) },
+      { actor: adminActor },
+    )).toMatchObject({ success: true, status: 'success', details: { proposedHash: 'c'.repeat(64), affectedMonitorCount: 2 } });
+    expect(previewEditsSpy).toHaveBeenCalledWith('mysql', [{ target: 'app: mysql', replacement: '# slide-preview-check\napp: mysql' }], 'a'.repeat(64));
+
+    const previewYamlSpy = vi.spyOn(hertzBeatTemplateService, 'previewTemplateChange').mockResolvedValueOnce({
+      app: 'mysql',
+      valid: true,
+      errors: [],
+      warnings: [],
+      currentHash: 'a'.repeat(64),
+      proposedHash: 'd'.repeat(64),
+      affectedMonitorCount: 2,
+      diff: { changed: true, addedLines: 1, removedLines: 0, preview: '+1: # comment', truncated: false },
+      metricGroupsCount: 11,
+    });
+    expect(await previewHertzBeatTemplateChangeTool.handler(
+      { app: 'mysql', yaml: 'app: mysql', expected_current_hash: 'a'.repeat(64) },
+      { actor: adminActor },
+    )).toMatchObject({ success: true, details: { proposedHash: 'd'.repeat(64) } });
+    expect(previewYamlSpy).toHaveBeenCalledWith('mysql', 'app: mysql', 'a'.repeat(64));
+
+    // Reject missing both or providing both yaml and edits
+    expect(await previewHertzBeatTemplateChangeTool.handler({ app: 'mysql' }, { actor: adminActor }))
+      .toMatchObject({ success: false, errorCode: 'INVALID_ARGUMENTS' });
+    expect(await previewHertzBeatTemplateChangeTool.handler(
+      { app: 'mysql', yaml: 'app: mysql', edits: [{ target: 'a', replacement: 'b' }] },
+      { actor: adminActor },
+    )).toMatchObject({ success: false, errorCode: 'INVALID_ARGUMENTS' });
+    expect(await applyHertzBeatTemplateTool.handler(
+      { app: 'mysql', edits: [{ target: 'a', replacement: 'b', extra: 1 }], expected_yaml_hash: 'c'.repeat(64) },
+      { actor: adminActor },
+    )).toMatchObject({ success: false, errorCode: 'INVALID_ARGUMENTS' });
+  });
 });

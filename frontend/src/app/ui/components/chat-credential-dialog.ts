@@ -215,7 +215,7 @@ export class ChatCredentialDialog extends LitElement {
 
   override render() {
     const tools = this.effectiveTools();
-    return html`<app-dialog .open=${this.open} size="md" title="安全签发一次性凭据引用" .closable=${!this.submitting} @app-dialog-close=${this.handleClose}>
+    return html`<app-dialog data-chat-credential-dialog .open=${this.open} size="md" title="安全签发一次性凭据引用" .closable=${!this.submitting} @app-dialog-close=${this.handleClose}>
       ${this.issued ? html`<div class="cred-result" role="status" aria-live="polite">
         <div class="cred-result__title">${icons["check-circle"]}<span>一次性凭据引用已签发</span></div>
         <dl class="cred-result__meta">

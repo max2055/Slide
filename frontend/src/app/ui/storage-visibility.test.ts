@@ -3,9 +3,18 @@ const api = vi.hoisted(() => ({ getPreferences: vi.fn(), savePreferences: vi.fn(
 vi.mock('../../api/preferences.ts', () => ({ preferencesAPI: api }));
 import { loadSettings, saveSettings, syncPreferencesFromServer, UI_SETTINGS_STORAGE_KEY } from './storage.ts';
 
-beforeEach(() => { vi.stubGlobal('localStorage', window.localStorage); localStorage.clear(); vi.clearAllMocks(); });
+beforeEach(() => { vi.stubGlobal('localStorage', window.localStorage); localStorage.clear(); localStorage.setItem('token', 'test-session'); vi.clearAllMocks(); });
 afterEach(() => vi.unstubAllGlobals());
 describe('MAX-661 sidebar selection persistence', () => {
+  it('skips server preference requests when no auth token is present', async () => {
+    localStorage.removeItem('token');
+    const settings = loadSettings();
+    saveSettings(settings);
+    const synced = await syncPreferencesFromServer(settings);
+    expect(synced).toBe(settings);
+    expect(api.getPreferences).not.toHaveBeenCalled();
+    expect(api.savePreferences).not.toHaveBeenCalled();
+  });
   it.each([{}, { visibleTabs: [] }, { visibleTabs: ['chat'] }, { visibleTabs: [], visibleTabsConfigured: true }])('round-trips legacy and explicit records: %j', async record => {
     localStorage.setItem(UI_SETTINGS_STORAGE_KEY, JSON.stringify(record));
     const settings = loadSettings(); saveSettings(settings);

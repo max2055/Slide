@@ -92,7 +92,7 @@ export function redactJsonSensitiveValues(text: string, keys = sensitiveKey): st
 const redactText = (text: string) => redactJsonSensitiveValues(text)
   .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]')
   .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
-  .replace(/((?:password|passwd|secret|token|api[_-]?key|authorization)\s*[=:]\s*)[^\s,;]+/gi, '$1[REDACTED]');
+  .replace(/((?:password|passwd|secret|token|api[_-]?key|authorization)\s*[=:]\s*)(?!\[REDACTED\](?:$|[\s,;]|(?:["}\]]{1,8}|\\[nrt])(?:$|[\s,;])))[^\s,;]+/gi, '$1[REDACTED]');
 
 export function boundedToolValue(value: unknown, redact = redactText): unknown {
   let entries = 160, chars = TOOL_PREVIEW_LIMIT;

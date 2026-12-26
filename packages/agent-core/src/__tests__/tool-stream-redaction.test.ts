@@ -32,4 +32,36 @@ describe('JSON string tool preview redaction (MAX-321 / #693)', () => {
     expect(boundedToolValue(input)).toBe(input);
     expect(boundedToolValue({ token: 'synthetic', nested: { password: 'synthetic', status: 'ok' } })).toEqual({ token: '[REDACTED]', nested: { password: '[REDACTED]', status: 'ok' } });
   });
+
+  it('is idempotent on truncated JSON previews containing redacted YAML lines without weakening suffix redaction', () => {
+    const payload = {
+      success: true,
+      data: {
+        app: 'mysql',
+        yamlSlice: `${'line: ok\n'.repeat(150)}      password: ^_^sshPassword^_^\n      privateKey: ^_^sshPrivateKey^_^\n${'tail: x\n'.repeat(600)}`,
+      },
+    };
+    const first = buildToolPreview(payload, 'tpl-call').text;
+    const second = buildToolPreview(first, 'tpl-call').text;
+    expect(first).toContain('password: [REDACTED]\\n');
+    expect(second).toBe(first);
+    expect(buildToolPreview('{"msg":"password=[REDACTED]"}', 'json-end').text).toBe('{"msg":"password=[REDACTED]"}');
+
+    // Adversarial smuggling attempts after [REDACTED] must still be fully redacted
+    for (const smuggled of [
+      'password=[REDACTED]leakedSuffix next=ok',
+      'password=[REDACTED]"ProdDbPass2026! next=ok',
+      "password=[REDACTED]'my-jwt-secret next=ok",
+      'api_key=[REDACTED]}AKIAIOSFODNN7EXAMPLE next=ok',
+      'token=[REDACTED]]ghp_realSecret123456 next=ok',
+      'token=[REDACTED]\\nREAL_SECRET_123 next=ok',
+      'token=[REDACTED]\\\\REAL_SECRET_123 next=ok',
+    ]) {
+      const out = buildToolPreview(smuggled, 'smuggle-check').text;
+      expect(out).toMatch(/^(?:password|api_key|token)=\[REDACTED\] next=ok$/);
+    }
+    const wrapped = buildToolPreview({ error: 'connect failed: password=[REDACTED]"ProdPass!' }, 'wrap-check').text;
+    expect(wrapped).not.toContain('ProdPass');
+    expect(wrapped).toContain('password=[REDACTED]');
+  });
 });

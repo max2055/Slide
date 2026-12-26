@@ -208,6 +208,44 @@ export interface HertzBeatTemplateServiceDeps {
   now?: () => number;
 }
 
+export interface TemplateYamlEdit {
+  target: string;
+  replacement: string;
+}
+
+const MAX_TEMPLATE_EDITS = 20;
+const MAX_TEMPLATE_EDIT_CHARS = 32_768;
+
+export function applyTemplateEdits(currentYaml: string, edits: readonly TemplateYamlEdit[]): string {
+  if (!Array.isArray(edits) || edits.length === 0 || edits.length > MAX_TEMPLATE_EDITS) {
+    throw new InventoryActionError(400, 'TEMPLATE_EDITS_INVALID');
+  }
+  let yaml = currentYaml.replace(/\r\n/g, '\n');
+  for (let i = 0; i < edits.length; i++) {
+    const item = edits[i];
+    if (!item || typeof item.target !== 'string' || typeof item.replacement !== 'string') {
+      throw new InventoryActionError(400, 'TEMPLATE_EDITS_INVALID', { editIndex: i });
+    }
+    if (item.target.length === 0 || item.target.length > MAX_TEMPLATE_EDIT_CHARS || item.replacement.length > MAX_TEMPLATE_EDIT_CHARS) {
+      throw new InventoryActionError(400, 'TEMPLATE_EDITS_INVALID', { editIndex: i });
+    }
+    const target = item.target.replace(/\r\n/g, '\n');
+    const replacement = item.replacement.replace(/\r\n/g, '\n');
+    const firstIdx = yaml.indexOf(target);
+    if (firstIdx < 0) {
+      throw new InventoryActionError(400, 'TEMPLATE_EDIT_NOT_FOUND', { editIndex: i });
+    }
+    if (yaml.indexOf(target, firstIdx + 1) >= 0) {
+      throw new InventoryActionError(400, 'TEMPLATE_EDIT_AMBIGUOUS', { editIndex: i });
+    }
+    yaml = `${yaml.slice(0, firstIdx)}${replacement}${yaml.slice(firstIdx + target.length)}`;
+    if (Buffer.byteLength(yaml, 'utf8') > MAX_TEMPLATE_YAML_BYTES) {
+      throw new InventoryActionError(400, 'TEMPLATE_YAML_TOO_LARGE', { editIndex: i });
+    }
+  }
+  return yaml;
+}
+
 export function hashTemplateYaml(yamlText: string): string {
   return createHash('sha256').update(yamlText.replace(/\r\n/g, '\n'), 'utf8').digest('hex');
 }
@@ -793,28 +831,20 @@ export class HertzBeatTemplateService {
     };
   }
 
-  async previewTemplateChange(app: string, proposedYaml: string) {
-    if (!isSafeHertzBeatAppName(app)) {
-      throw new InventoryActionError(400, 'INVALID_APP_NAME');
-    }
+  private buildPreviewResult(
+    app: string,
+    currentYaml: string,
+    proposedYaml: string,
+    monitorsRes: Awaited<ReturnType<HertzBeatClient['listMonitorsByApp']>>,
+  ) {
     const validation = validateHertzBeatTemplateContract(app, proposedYaml);
     const unsafeForDiff = validation.errors.some((e) =>
       e.startsWith('TEMPLATE_LITERAL_SECRET_DENIED') || e === 'TEMPLATE_YAML_TOO_LARGE' || e.startsWith('TEMPLATE_YAML_'),
     );
-    const { client } = await this.resolveClient();
-    const [currentRes, monitorsRes] = await Promise.all([
-      client.getAppDefineYml(app),
-      client.listMonitorsByApp(app),
-    ]);
-    if (currentRes.kind !== 'found') {
-      if (currentRes.kind === 'auth_failed') throw new InventoryActionError(502, 'HERTZBEAT_AUTH_FAILED');
-      if (currentRes.kind === 'not_found') throw new InventoryActionError(404, 'TEMPLATE_NOT_FOUND');
-      throw new InventoryActionError(503, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
-    }
-    const currentHash = hashTemplateYaml(currentRes.data);
+    const currentHash = hashTemplateYaml(currentYaml);
     const diff: TemplateDiffSummary = unsafeForDiff
       ? { changed: false, addedLines: 0, removedLines: 0, preview: '', truncated: false }
-      : computeBoundedTemplateDiff(redactTemplateYamlLines(currentRes.data), redactTemplateYamlLines(proposedYaml));
+      : computeBoundedTemplateDiff(redactTemplateYamlLines(currentYaml), redactTemplateYamlLines(proposedYaml));
     const affectedMonitorCount = monitorsRes.kind === 'found' ? monitorsRes.data.length : null;
     return {
       app,
@@ -829,22 +859,76 @@ export class HertzBeatTemplateService {
     };
   }
 
+  async previewTemplateChange(app: string, proposedYaml: string, expectedCurrentHash?: string) {
+    if (!isSafeHertzBeatAppName(app)) {
+      throw new InventoryActionError(400, 'INVALID_APP_NAME');
+    }
+    const { client } = await this.resolveClient();
+    const [currentRes, monitorsRes] = await Promise.all([
+      client.getAppDefineYml(app),
+      client.listMonitorsByApp(app),
+    ]);
+    if (currentRes.kind !== 'found') {
+      if (currentRes.kind === 'auth_failed') throw new InventoryActionError(502, 'HERTZBEAT_AUTH_FAILED');
+      if (currentRes.kind === 'not_found') throw new InventoryActionError(404, 'TEMPLATE_NOT_FOUND');
+      throw new InventoryActionError(503, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+    }
+    const currentHash = hashTemplateYaml(currentRes.data);
+    if (expectedCurrentHash && expectedCurrentHash.trim().toLowerCase() !== currentHash) {
+      throw new InventoryActionError(409, 'TEMPLATE_CONCURRENT_MODIFICATION', { currentHash });
+    }
+    return this.buildPreviewResult(app, currentRes.data, proposedYaml, monitorsRes);
+  }
+
+  async previewTemplateEdits(app: string, edits: readonly TemplateYamlEdit[], expectedCurrentHash?: string) {
+    if (!isSafeHertzBeatAppName(app)) {
+      throw new InventoryActionError(400, 'INVALID_APP_NAME');
+    }
+    const { client } = await this.resolveClient();
+    const [currentRes, monitorsRes] = await Promise.all([
+      client.getAppDefineYml(app),
+      client.listMonitorsByApp(app),
+    ]);
+    if (currentRes.kind !== 'found') {
+      if (currentRes.kind === 'auth_failed') throw new InventoryActionError(502, 'HERTZBEAT_AUTH_FAILED');
+      if (currentRes.kind === 'not_found') throw new InventoryActionError(404, 'TEMPLATE_NOT_FOUND');
+      throw new InventoryActionError(503, 'HERTZBEAT_UPSTREAM_UNAVAILABLE');
+    }
+    const currentHash = hashTemplateYaml(currentRes.data);
+    if (expectedCurrentHash && expectedCurrentHash.trim().toLowerCase() !== currentHash) {
+      throw new InventoryActionError(409, 'TEMPLATE_CONCURRENT_MODIFICATION', { currentHash });
+    }
+    const proposedYaml = applyTemplateEdits(currentRes.data, edits);
+    return this.buildPreviewResult(app, currentRes.data, proposedYaml, monitorsRes);
+  }
+
   async applyTemplate(
     actor: ActorContext,
     input: {
       app: string;
-      yaml: string;
+      yaml?: string;
+      edits?: readonly TemplateYamlEdit[];
       expectedYamlHash: string;
       expectedCurrentHash?: string;
       note?: string;
     },
   ) {
-    const validation = validateHertzBeatTemplateContract(input.app, input.yaml);
-    if (!validation.valid) {
-      throw new InventoryActionError(400, 'TEMPLATE_CONTRACT_VIOLATION', { errors: validation.errors });
+    const hasYaml = input.yaml !== undefined;
+    const hasEdits = input.edits !== undefined;
+    if (hasYaml === hasEdits || (hasYaml && typeof input.yaml !== 'string') || (hasEdits && !Array.isArray(input.edits))) {
+      throw new InventoryActionError(400, 'TEMPLATE_INPUT_AMBIGUOUS');
     }
-    if (validation.yamlHash !== input.expectedYamlHash.trim().toLowerCase()) {
-      throw new InventoryActionError(409, 'TEMPLATE_HASH_MISMATCH');
+    let preValidation: ReturnType<typeof validateHertzBeatTemplateContract> | null = null;
+    if (hasYaml) {
+      preValidation = validateHertzBeatTemplateContract(input.app, input.yaml!);
+      if (!preValidation.valid) {
+        throw new InventoryActionError(400, 'TEMPLATE_CONTRACT_VIOLATION', { errors: preValidation.errors });
+      }
+      if (preValidation.yamlHash !== input.expectedYamlHash.trim().toLowerCase()) {
+        throw new InventoryActionError(409, 'TEMPLATE_HASH_MISMATCH');
+      }
+    } else if (!isSafeHertzBeatAppName(input.app)) {
+      throw new InventoryActionError(400, 'INVALID_APP_NAME');
     }
 
     const { runtime, client } = await this.resolveClient();
@@ -862,8 +946,17 @@ export class HertzBeatTemplateService {
       throw new InventoryActionError(409, 'TEMPLATE_CONCURRENT_MODIFICATION', { currentHash });
     }
 
+    const resolvedYaml = hasYaml ? input.yaml! : applyTemplateEdits(currentRes.data, input.edits!);
+    const validation = preValidation ?? validateHertzBeatTemplateContract(input.app, resolvedYaml);
+    if (!validation.valid) {
+      throw new InventoryActionError(400, 'TEMPLATE_CONTRACT_VIOLATION', { errors: validation.errors });
+    }
+    if (validation.yamlHash !== input.expectedYamlHash.trim().toLowerCase()) {
+      throw new InventoryActionError(409, 'TEMPLATE_HASH_MISMATCH');
+    }
+
     const snapshot = await this.saveSnapshot(input.app, currentRes.data, actor, input.note?.trim() || 'pre-apply auto backup');
-    const applied = await client.applyAppDefineYml(input.yaml);
+    const applied = await client.applyAppDefineYml(resolvedYaml);
     const logConfig = this.deps.logConfigChange ?? auditLogManager.logConfigChange.bind(auditLogManager);
 
     if (applied.kind !== 'found') {
