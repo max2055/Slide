@@ -16,7 +16,8 @@ export interface AttachmentSource { reference: string; kind: 'image' | 'file'; m
 export interface MessageParts extends PartBoundary {
   version: 1; id: string; role: Message['role']; runId?: string; turnId?: string; source: Message['source'];
   projectionMessageId?: string; runTerminal?: 'completed' | 'partial' | 'cancelled' | 'timed_out' | 'failed';
-  parts: MessagePart[]; legacy: Omit<Message, 'messageParts'> & Record<string, unknown>;
+  contentHash?: string;
+  parts: MessagePart[];
 }
 export type LegacyPartMessage = Message & { attachments?: AttachmentSource[] };
 
@@ -38,7 +39,8 @@ export function readMessageParts(value: unknown): MessageParts {
   if (!doc || doc.version !== 1) throw new Error('UNSUPPORTED_MESSAGE_PARTS_VERSION');
   validateBoundary(doc);
   if (doc.runTerminal !== undefined && (!doc.durable || !['completed', 'partial', 'cancelled', 'timed_out', 'failed'].includes(doc.runTerminal))) throw new Error('INVALID_MESSAGE_PARTS');
-  if (!doc.id || !['system', 'user', 'assistant', 'tool'].includes(doc.role) || !Array.isArray(doc.parts) || !doc.legacy) throw new Error('INVALID_MESSAGE_PARTS');
+  if (!doc.id || !['system', 'user', 'assistant', 'tool'].includes(doc.role) || !Array.isArray(doc.parts)) throw new Error('INVALID_MESSAGE_PARTS');
+  if (doc.contentHash !== undefined && (typeof doc.contentHash !== 'string' || !/^[a-f0-9]{64}$/.test(doc.contentHash))) throw new Error('INVALID_MESSAGE_PARTS');
   const ids = new Set<string>();
   for (const p of doc.parts) {
     validateBoundary(p);
@@ -63,7 +65,7 @@ export function migrateMessageParts<T extends Message>(message: T, boundary: Par
   }
   validateBoundary(boundary);
   if (!message.id) throw new Error('MESSAGE_PARTS_ID_REQUIRED');
-  const legacy = structuredClone(message) as MessageParts['legacy'], source = message.source ?? 'fact', parts: MessagePart[] = [];
+  const source = message.source ?? 'fact', parts: MessagePart[] = [];
   type Payload<U> = U extends unknown ? Omit<U, keyof PartBase> : never;
   const add = (part: Payload<MessagePart>) => parts.push({ ...part, ...structuredClone(boundary), source, id: `${message.id}/part/${parts.length}` } as MessagePart);
   const text = (value: string) => {
@@ -90,12 +92,10 @@ export function migrateMessageParts<T extends Message>(message: T, boundary: Par
   for (const block of message.thinking_blocks ?? extra?.thinking_blocks ?? []) add({ type: 'reasoning', block: structuredClone(block), format: 'thinking_block' });
   for (const call of message.tool_calls ?? []) add({ type: 'tool_call', call: structuredClone(call) });
   for (const attachment of (message as LegacyPartMessage).attachments ?? []) add({ type: 'attachment', attachment: structuredClone(attachment) });
-  const messageParts: MessageParts = { version: 1, id: message.id, role: message.role, runId: message.runId, turnId: message.turnId, source, ...structuredClone(boundary), parts, legacy };
+  const messageParts: MessageParts = { version: 1, id: message.id, role: message.role, runId: message.runId, turnId: message.turnId, source, ...structuredClone(boundary), parts };
   readMessageParts(messageParts);
   return { ...structuredClone(message), messageParts };
 }
-
-export const restoreLegacyMessage = (document: MessageParts): Message => structuredClone(readMessageParts(document).legacy);
 
 export function acknowledgeMessageParts<T extends Message>(message: T, boundary: PartBoundary): T & { messageParts: MessageParts } {
   validateBoundary(boundary);
@@ -123,7 +123,11 @@ export function projectProviderMessages(messages: Message[], policy: ProviderPar
     const doc = readMessageParts(migrateMessageParts({ ...original, id: original.id ?? `projection_${index}` }).messageParts);
     const projected = structuredClone(original);
     delete projected.messageParts;
-    const derivedText = original.source === 'derived' && JSON.stringify(original.content) !== JSON.stringify(doc.legacy.content);
+    const factText = doc.parts.map(p => (p.status !== 'discarded' && (p.type === 'text' || p.type === 'runtime_notice') ? p.text : '')).join('');
+    const plainContent = typeof original.content === 'string' && doc.role === 'assistant'
+      ? original.content.replace(/<think>[\s\S]*?<\/think>/g, '')
+      : original.content;
+    const derivedText = original.source === 'derived' && typeof original.content === 'string' && original.content !== factText && plainContent !== factText;
     const blocks: ContentBlock[] = [];
     let hasAttachment = false;
     for (const part of doc.parts) {
@@ -152,7 +156,7 @@ export function projectProviderMessages(messages: Message[], policy: ProviderPar
       }
     }
     if (derivedText && typeof original.content === 'string') blocks.unshift({ type: 'text', text: original.content });
-    if (doc.role !== 'tool') projected.content = hasAttachment ? blocks : doc.legacy.content === null && blocks.length === 0 ? null : blocks.map(b => (b.type === 'text' ? b.text : '')).join('');
+    if (doc.role !== 'tool') projected.content = hasAttachment ? blocks : original.content === null && blocks.length === 0 ? null : blocks.map(b => (b.type === 'text' ? b.text : '')).join('');
     const replay = policy.reasoning === 'tool-turn' && index > lastUser && original.role === 'assistant' && !!original.tool_calls?.length;
     if (!replay) {
       delete projected.reasoning_content; delete projected.thinking_blocks;

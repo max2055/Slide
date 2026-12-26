@@ -67,15 +67,14 @@ function renderDetail(controller: any, opts: Record<string, unknown> = {}, conta
   } as any), container);
 }
 
-function makePartDoc(opts: { id: string; role: 'assistant' | 'tool'; runId: string; part: Record<string, unknown>; legacy: Record<string, unknown> }) {
+function makePartDoc(opts: { id: string; role: 'assistant' | 'tool'; runId: string; part: Record<string, unknown>; fields?: Record<string, unknown> }) {
   const durable = { kind: 'checkpoint' as const, reference: opts.id };
   const doc = {
     version: 1 as const, id: opts.id, role: opts.role, runId: opts.runId, source: 'fact' as const,
     status: 'completed' as const, durable, projectionMessageId: opts.id,
     parts: [{ source: 'fact' as const, status: 'completed' as const, durable, generation: 'ended' as const, ...opts.part }],
-    legacy: { id: opts.id, role: opts.role, runId: opts.runId, ...opts.legacy },
   };
-  return { ...doc.legacy, messageParts: doc };
+  return { id: opts.id, role: opts.role, runId: opts.runId, ...opts.fields, messageParts: doc };
 }
 
 function makeSnapshot(runs: unknown[], projRuns: Record<string, unknown> = {}) {
@@ -595,7 +594,7 @@ describe('investigation-detail audit fixes', () => {
       results: { items: [makeResult({}, { id: 'res-1258', runId })], nextBefore: null },
       history: [
         makePartDoc({
-          id: 'msg-call-1', role: 'assistant', runId, legacy: { content: '' },
+          id: 'msg-call-1', role: 'assistant', runId, fields: { content: '' },
           part: { id: 'msg-call-1/part/0', type: 'tool_call', call: {
             id: 'call_summary_1', type: 'function',
             function: { name: 'get_instance_summary', arguments: JSON.stringify({ instance_id: 1, [sensitiveKey]: syntheticSensitiveValue }) },
@@ -603,7 +602,7 @@ describe('investigation-detail audit fixes', () => {
         }),
         makePartDoc({
           id: 'msg-result-1', role: 'tool', runId,
-          legacy: { name: 'query_metrics', tool_call_id: 'call_metrics_1', content: resultPayload },
+          fields: { name: 'query_metrics', tool_call_id: 'call_metrics_1', content: resultPayload },
           part: { id: 'msg-result-1/part/0', type: 'tool_result', toolCallId: 'call_metrics_1', name: 'query_metrics', content: resultPayload },
         }),
         {
@@ -669,11 +668,11 @@ describe('investigation-detail audit fixes', () => {
       results: { items: [makeResult({ summary: '完成' }, { id: 'res-empty-1258', runId })], nextBefore: null },
       history: [
         makePartDoc({
-          id: 'msg-empty-call', role: 'assistant', runId, legacy: { content: '' },
+          id: 'msg-empty-call', role: 'assistant', runId, fields: { content: '' },
           part: { id: 'msg-empty-call/part/0', type: 'tool_call', call: { id: 'call_empty_args', type: 'function', function: { name: 'list_active_alerts', arguments: '' } } },
         }),
         makePartDoc({
-          id: 'msg-empty-result', role: 'tool', runId, legacy: { name: 'query_metrics', tool_call_id: 'call_empty_result', content: '   ' },
+          id: 'msg-empty-result', role: 'tool', runId, fields: { name: 'query_metrics', tool_call_id: 'call_empty_result', content: '   ' },
           part: { id: 'msg-empty-result/part/0', type: 'tool_result', toolCallId: 'call_empty_result', name: 'query_metrics', content: '   ' },
         }),
       ],
@@ -700,7 +699,7 @@ describe('investigation-detail audit fixes', () => {
       results: { items: [makeResult({ summary: `summary-${invId}` }, { id: `res-${invId}`, runId: 'shared-run-id' })], nextBefore: null },
       history: [makePartDoc({
         id: 'shared-msg-id', role: 'tool', runId: 'shared-run-id',
-        legacy: { name: 'get_instance_summary', tool_call_id: 'shared-call-id', content: outputText },
+        fields: { name: 'get_instance_summary', tool_call_id: 'shared-call-id', content: outputText },
         part: { id: 'shared-part-id', type: 'tool_result', toolCallId: 'shared-call-id', name: 'get_instance_summary', content: outputText },
       })],
     }, { id: invId }), { detailTab: 'process' }, container);

@@ -22,12 +22,26 @@ export type ProjectionOperation =
   | { type: 'stream.snapshot'; snapshot: MessageProjection }
   | { type: 'run.terminal'; outcome: RunTerminal; durable?: PartBoundary['durable']; error?: string };
 export interface ProjectionFrame { version: 1; runId: string; attempt: number; sequence: number; operations: ProjectionOperation[]; }
-export type ProjectionDocument = Omit<MessageParts, 'legacy'>;
+export type ProjectionDocument = Omit<MessageParts, 'contentHash'>;
 
 export function projectionDocuments(documents: MessageParts[]): ProjectionDocument[] {
   return documents.map(value => {
-    const { legacy: _legacy, ...doc } = readMessageParts(value);
-    return { ...structuredClone(doc), parts: doc.parts.map(displayPart) };
+    const doc = readMessageParts(value);
+    return {
+      version: doc.version,
+      id: doc.id,
+      role: doc.role,
+      source: doc.source,
+      status: doc.status,
+      ...(doc.runId !== undefined ? { runId: doc.runId } : {}),
+      ...(doc.turnId !== undefined ? { turnId: doc.turnId } : {}),
+      ...(doc.projectionMessageId !== undefined ? { projectionMessageId: doc.projectionMessageId } : {}),
+      ...(doc.runTerminal !== undefined ? { runTerminal: doc.runTerminal } : {}),
+      ...(doc.durable !== undefined ? { durable: structuredClone(doc.durable) } : {}),
+      ...(doc.attempt !== undefined ? { attempt: doc.attempt } : {}),
+      ...(doc.sourceRequestId !== undefined ? { sourceRequestId: doc.sourceRequestId } : {}),
+      parts: doc.parts.map(displayPart),
+    };
   });
 }
 
@@ -67,7 +81,7 @@ export function createMessageProjection(runId: string): MessageProjection {
 
 function validatePart(entry: ProjectedPart): void {
   if (!identity(entry?.messageId)) throw new Error('INVALID_PROJECTION_PART');
-  readMessageParts({ version: 1, id: entry.messageId, role: 'assistant', source: 'fact', status: 'partial', parts: [entry.part], legacy: {} });
+  readMessageParts({ version: 1, id: entry.messageId, role: 'assistant', source: 'fact', status: 'partial', parts: [entry.part] });
   if (entry.part.tool && !validToolEvent(entry.part.tool, entry.part.durable)) throw new Error('INVALID_PROJECTION_TOOL');
 }
 
@@ -103,7 +117,7 @@ function validateOperation(op: ProjectionOperation, runId: string): void {
     case 'stream.reset': if (!identity(op.anchor?.id)) throw new Error('INVALID_PROJECTION_ANCHOR'); validateParts(op.anchor.parts); break;
     case 'parts.persisted':
       if (!Array.isArray(op.documents)) throw new Error('INVALID_PROJECTION_FACTS');
-      for (const doc of op.documents) { readMessageParts({ ...doc, legacy: {} }); if (doc.runId !== runId || !evidence(doc.durable)) throw new Error('INVALID_PROJECTION_FACTS'); }
+      for (const doc of op.documents) { readMessageParts(doc); if (doc.runId !== runId || !evidence(doc.durable)) throw new Error('INVALID_PROJECTION_FACTS'); }
       break;
     case 'stream.snapshot': if (!validMessageProjection(op.snapshot, runId)) throw new Error('INVALID_PROJECTION_RUN'); break;
     case 'run.terminal': if (!terminal.includes(op.outcome) || (op.outcome === 'completed' && !evidence(op.durable))) throw new Error('INVALID_PROJECTION_TERMINAL'); break;
@@ -220,10 +234,14 @@ export function hydrateMessageProjection(runId: string, documents: MessageParts[
   return state;
 }
 
-export function projectionMessageParts(state: MessageProjection, messageId: string, legacy: MessageParts['legacy']): MessageParts {
+export function projectionMessageParts(
+  state: MessageProjection,
+  messageId: string,
+  meta: { id?: string; role: MessageParts['role']; turnId?: string; source?: MessageParts['source'] },
+): MessageParts {
   return {
-    version: 1, id: String(legacy.id ?? messageId), projectionMessageId: messageId, role: legacy.role,
-    runId: state.runId, turnId: legacy.turnId, source: legacy.source ?? 'fact', status: 'partial',
-    parts: structuredClone(state.parts.filter(p => p.messageId === messageId).map(p => ({ ...p.part, sourceMessageId: p.messageId }))), legacy: structuredClone(legacy),
+    version: 1, id: String(meta.id ?? messageId), projectionMessageId: messageId, role: meta.role,
+    runId: state.runId, turnId: meta.turnId, source: meta.source ?? 'fact', status: 'partial',
+    parts: structuredClone(state.parts.filter(p => p.messageId === messageId).map(p => ({ ...p.part, sourceMessageId: p.messageId }))),
   };
 }

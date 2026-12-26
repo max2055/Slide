@@ -199,10 +199,10 @@ test('ordinary Chat sends directly; conversion preserves Session and message IDs
     await expect(process).not.toContainText(chatPrompt); await expect(process).not.toContainText(chatReply);
     const res = await page.request.get(`${env.url}/api/investigations/${id}/facts`, { headers: authHeaders() });
     expect(res.status()).toBe(200);
-    const facts = (await res.json()).documents as Array<{ id: string; legacy: { content: string } }>;
+    const facts = (await res.json()).documents as Array<{ id: string; parts: Array<{ type: string; text?: string }> }>;
     const originalFacts = facts.filter((f) => messages.some((r: any) => r.message_id === f.id));
     expect(originalFacts.map((f) => f.id)).toEqual(messages.map((r: any) => r.message_id));
-    expect(originalFacts.map((f) => f.legacy.content)).toEqual(expect.arrayContaining([chatPrompt, chatReply]));
+    expect(originalFacts.map((f) => f.parts.map((p) => p.text ?? '').join(''))).toEqual(expect.arrayContaining([chatPrompt, chatReply]));
   };
   await page.reload(); await openProcess(page); await verifyScopedProcess(); await observed(page);
   const counts = env.counts();

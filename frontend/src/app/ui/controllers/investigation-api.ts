@@ -62,7 +62,10 @@ export interface InvestigationSnapshot {
 }
 export interface FactPage { documents: MessageParts[]; nextBefore: string | null; }
 export type InvestigationMessage = Record<string, unknown> & { id: string; messageParts?: MessageParts };
-export const factMessages = (page: FactPage): InvestigationMessage[] => page.documents.map(doc => ({ ...doc.legacy, id: doc.id, role: doc.role, runId: doc.runId, messageParts: doc }));
+export const documentTextContent = (doc: MessageParts): string =>
+  doc.parts.map(p => (p.status !== 'discarded' && (p.type === 'text' || p.type === 'runtime_notice') ? p.text : '')).join('');
+export const factMessages = (page: FactPage): InvestigationMessage[] =>
+  page.documents.map(doc => ({ id: doc.id, role: doc.role, content: documentTextContent(doc), runId: doc.runId, messageParts: doc }));
 export class InvestigationApiError extends Error {
   constructor(readonly status: number, readonly code: string, readonly detail?: string) { super(code); }
 }

@@ -4,7 +4,7 @@ import { createMessageProjection, reduceMessageProjection, projectionMessagePart
 import type { InvestigationStreamEvent, InvestigationResult, InvestigationRequest } from '../../../api/generated/public-api.ts';
 import type { DirectGatewayClient } from '../direct-gateway.ts';
 import {
-  investigationApi, InvestigationApiError, investigationErrorText, factMessages, type InvestigationMessage,
+  investigationApi, InvestigationApiError, investigationErrorText, documentTextContent, factMessages, type InvestigationMessage,
   type InvestigationRecord, type InvestigationList, type InvestigationSnapshot, type FactPage,
   type InvestigationAccepted, type InvestigationCreateRequest, type InvestigationEvidence, type InvestigationResultPage,
 } from './investigation-api.ts';
@@ -49,8 +49,7 @@ export function applyInvestigationEvent(snapshot: InvestigationSnapshot, event: 
         if (op.type !== 'parts.persisted') return op;
         for (const doc of op.documents) {
           const index = next.documents.findIndex(d => d.id === doc.id);
-          const fact = { ...doc, legacy: { id: doc.id, role: doc.role, content: '' } };
-          if (index < 0) next.documents.push(fact); else next.documents[index] = fact;
+          if (index < 0) next.documents.push(doc); else next.documents[index] = doc;
         }
         return { ...op, documents: op.documents.filter(d => d.role !== 'user' && d.role !== 'system') };
       });
@@ -77,12 +76,12 @@ export function applyInvestigationEvent(snapshot: InvestigationSnapshot, event: 
 
 export function investigationMessages(snapshot: InvestigationSnapshot | null, history: InvestigationMessage[] = []): InvestigationMessage[] {
   const messages = new Map(history.map(m => [m.id, m]));
-  for (const doc of snapshot?.documents ?? []) messages.set(doc.id, { ...doc.legacy, id: doc.id, role: doc.role, runId: doc.runId, messageParts: doc });
+  for (const doc of snapshot?.documents ?? []) messages.set(doc.id, { id: doc.id, role: doc.role, content: documentTextContent(doc), runId: doc.runId, messageParts: doc });
   for (const projection of Object.values(snapshot?.projection.runs ?? {})) {
     for (const id of new Set(projection.parts.map(row => row.messageId))) {
       const factId = projection.parts.find(row => row.messageId === id)?.factMessageId ?? id;
       const saved = messages.get(factId);
-      const doc = projectionMessageParts(projection, id, { id: factId, role: 'assistant', content: '', turnId: saved?.runId === projection.runId ? saved?.messageParts?.turnId : undefined });
+      const doc = projectionMessageParts(projection, id, { id: factId, role: 'assistant', turnId: saved?.runId === projection.runId ? saved?.messageParts?.turnId : undefined });
       messages.set(factId, { ...saved, id: doc.id, role: doc.role, runId: doc.runId, messageParts: doc });
     }
   }

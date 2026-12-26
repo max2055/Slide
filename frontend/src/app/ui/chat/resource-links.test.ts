@@ -23,7 +23,7 @@ function makePartsMsg(id: string, parts: unknown[]) {
     id, role: "assistant", content: "",
     messageParts: {
       version: 1, id, role: "assistant", source: "fact", status: "completed",
-      durable: { kind: "mysql", reference: id }, legacy: { id, role: "assistant", content: "" }, parts,
+      durable: { kind: "mysql", reference: id }, parts,
     },
   };
 }

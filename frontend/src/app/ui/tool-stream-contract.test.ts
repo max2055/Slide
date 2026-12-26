@@ -64,7 +64,7 @@ it('display stream preserves separate same-name tool cards and text -> tools -> 
 
   const rows = messagePartsRenderRows({
     id: 'm1', role: 'assistant',
-    messageParts: { version: 1, id: 'm1', role: 'assistant', runId: 'run', source: 'fact', status: 'partial', parts: [toolPart('slow')], legacy: { id: 'm1', role: 'assistant', content: '' } },
+    messageParts: { version: 1, id: 'm1', role: 'assistant', runId: 'run', source: 'fact', status: 'partial', parts: [toolPart('slow')] },
   })!;
   const card = extractToolCards(rows[0].message)[0];
   expect(toolLifecycleLabel(card)).toContain('结算未知');

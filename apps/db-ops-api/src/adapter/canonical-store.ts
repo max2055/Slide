@@ -5,7 +5,7 @@ import type { TransactionConnection } from '../workflows/outbox-service.js';
 import { InvestigationAuthorization, type InvestigationAuthoritySnapshot } from '../investigations/authorization.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { memoryHash, readMessageParts, type MemoryInput, type SessionEntry, type MessagePart } from '@slide/agent-core';
-import { persistedMessageParts, recordMessageParts } from './message-parts.js';
+import { messageContentHash, persistedMessageParts, recordMessageParts } from './message-parts.js';
 
 interface Executor { query<T = any>(sql: string, values?: unknown[]): Promise<[T, unknown?]>; }
 interface Connection extends Executor { beginTransaction(): Promise<void>; commit(): Promise<void>; rollback(): Promise<void>; release(): void; }
@@ -139,7 +139,9 @@ export class CanonicalStore {
       const supplied = entries[index].messageParts;
       const badBoundary = (b: { status: string; durable?: { kind: string; reference: string } }) =>
         b.status === 'failed' || b.status === 'discarded' || (b.durable && (b.durable.kind !== 'checkpoint' || b.durable.reference !== entries[index].id));
-      if (supplied && (badBoundary(supplied) || supplied.runTerminal !== undefined || supplied.parts?.some(badBoundary))) throw new Error('CANONICAL_ID_CONFLICT');
+      if (supplied && (badBoundary(supplied) || supplied.runTerminal !== undefined
+        || (supplied.contentHash !== undefined && supplied.contentHash !== messageContentHash(entries[index].content))
+        || supplied.parts?.some(badBoundary))) throw new Error('CANONICAL_ID_CONFLICT');
       const pending = entries[index].tool_calls?.some(call => !entries.some(r => r.role === 'tool' && r.tool_call_id === call.id));
       const entry = persistedMessageParts(entries[index], 'checkpoint', pending ? 'partial' : 'completed');
       if (!entry.id || (entry.source && entry.source !== 'fact') || !(entry.role === 'tool' || (entry.role === 'assistant' && entry.tool_calls?.length))) throw new Error('INVALID_CANONICAL_FACT');

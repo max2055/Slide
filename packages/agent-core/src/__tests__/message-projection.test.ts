@@ -57,7 +57,7 @@ describe('one message projection for live, history and recovery', () => {
     let live = apply(projection.createMessageProjection('run'), [start(reasoning('r', 'inspect')), { type: 'part.end', partId: 'r' }, start(text('a', 'answer')), { type: 'part.end', partId: 'a' }, tool('running'), tool('settled', 'ok')]);
     const snap = structuredClone(live), doc = migrateMessageParts({ id: 'message', runId: 'run', role: 'assistant', content: 'answer' }).messageParts;
     doc.parts = live.parts.map(p => p.part);
-    const ack = acknowledgeMessageParts({ ...doc.legacy, id: 'message', role: 'assistant', content: 'answer', messageParts: doc } as any, { status: 'completed', durable }).messageParts;
+    const ack = acknowledgeMessageParts({ id: 'message', role: 'assistant', runId: 'run', content: 'answer', messageParts: doc } as any, { status: 'completed', durable }).messageParts;
     const ops: projection.ProjectionOperation[] = [{ type: 'parts.persisted', documents: [ack] }, { type: 'run.terminal', outcome: 'completed', durable }];
     live = apply(live, ops);
     expect([apply(projection.restoreMessageProjection(snap), ops), projection.hydrateMessageProjection('run', [ack]).parts, live.parts.every(p => p.part.status === 'completed' && p.part.durable)]).toEqual([live, live.parts, true]);
@@ -75,8 +75,12 @@ describe('one message projection for live, history and recovery', () => {
     let delayed = apply(projection.createMessageProjection('run'), [tool('running')]);
     const dDoc = migrateMessageParts({ id: 'message', runId: 'run', role: 'assistant', content: '' }).messageParts;
     dDoc.parts = structuredClone(delayed.parts.map(p => p.part));
-    const dSaved = acknowledgeMessageParts({ ...dDoc.legacy, messageParts: dDoc } as any, { status: 'partial', durable }).messageParts;
+    const dSaved = acknowledgeMessageParts({ id: 'message', role: 'assistant', runId: 'run', content: '', messageParts: dDoc } as any, { status: 'partial', durable }).messageParts;
     delayed = apply(apply(delayed, [tool('settled', 'unknown')]), [{ type: 'parts.persisted', documents: [dSaved] }]);
     expect(delayed.parts[0].part.tool).toMatchObject({ phase: 'settled', outcome: 'unknown' });
+
+    const withInternal = { ...cDoc, contentHash: 'a'.repeat(64), legacy: { reasoning_content: 'hidden' }, extraInternal: 'drop' } as any;
+    const wire = projection.projectionDocuments([withInternal])[0] as Record<string, unknown>;
+    expect(['contentHash' in wire, 'legacy' in wire, 'extraInternal' in wire, wire.id]).toEqual([false, false, false, 'm']);
   });
 });
