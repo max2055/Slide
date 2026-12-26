@@ -1,167 +1,58 @@
-/* ===========================================
-   Slide Design Tokens
-   Single source of truth for all design tokens.
-   =========================================== */
-
+/* Slide Design Tokens — single source of truth for all design tokens. */
 :root {
   /* Background */
-  --bg: #f4f6f9;
-  --bg-accent: #eef2f6;
-  --bg-elevated: #ffffff;
-  --bg-hover: #e8eef5;
-  --bg-muted: #f1f5f9;
-  --bg-content: #eef2f6;
-
-  /* Card / Surface */
-  --card: #ffffff;
-  --card-foreground: #0f172a;
-  --card-highlight: rgba(15, 23, 42, 0.02);
-  --popover: #ffffff;
-  --popover-foreground: #0f172a;
-
-  /* Panel */
-  --panel: #ffffff;
-  --panel-strong: #f8fafc;
-  --panel-hover: #e8eef5;
-  --chrome: rgba(255, 255, 255, 0.94);
-  --chrome-strong: rgba(255, 255, 255, 0.98);
-
+  --bg: #f4f6f9; --bg-accent: #eef2f6; --bg-elevated: #ffffff; --bg-hover: #e8eef5; --bg-muted: #f1f5f9; --bg-content: #eef2f6;
+  /* Card / Surface & Panel */
+  --card: #ffffff; --card-foreground: #0f172a; --card-highlight: rgba(15, 23, 42, 0.02);
+  --popover: #ffffff; --popover-foreground: #0f172a;
+  --panel: #ffffff; --panel-strong: #f8fafc; --panel-hover: #e8eef5;
+  --chrome: rgba(255, 255, 255, 0.94); --chrome-strong: rgba(255, 255, 255, 0.98);
   /* Text */
-  --text: #334155;
-  --text-strong: #0f172a;
-  --chat-text: #334155;
-  --muted: #566478;
-  --muted-strong: #475569;
-  --muted-foreground: var(--muted);
-
-  /* Border */
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
-  --border-hover: #94a3b8;
-  --input: #cbd5e1;
-  /* Input surface is separate from the legacy input border token. */
-  --input-bg: #ffffff;
-  --ring: var(--accent);
-
+  --text: #334155; --text-strong: #0f172a; --chat-text: #334155;
+  --muted: #566478; --muted-strong: #475569; --muted-foreground: var(--muted);
+  /* Border & Input */
+  --border: #e2e8f0; --border-strong: #cbd5e1; --border-hover: #94a3b8;
+  --input: #cbd5e1; --input-bg: #ffffff; --ring: var(--accent);
   /* Accent - Database blue (D-01) */
-  --accent: #265f99;
-  /* The default is already the approved text blue; do not darken it twice. */
-  --accent-text: var(--accent-text-light, var(--accent));
-  --accent-hover: color-mix(in srgb, var(--accent) 90%, black);
-  --accent-muted: var(--accent);
-  --accent-subtle: color-mix(in srgb, var(--accent) 8%, transparent);
-  --accent-foreground: #ffffff;
+  --accent: #265f99; --accent-text: var(--accent-text-light, var(--accent));
+  --accent-hover: color-mix(in srgb, var(--accent) 90%, black); --accent-muted: var(--accent);
+  --accent-subtle: color-mix(in srgb, var(--accent) 8%, transparent); --accent-foreground: #ffffff;
   --accent-glow: color-mix(in srgb, var(--accent) 15%, transparent);
-  --primary: var(--accent);
-  --primary-foreground: var(--accent-foreground);
-
+  --primary: var(--accent); --primary-foreground: var(--accent-foreground);
   /* Secondary */
-  --secondary: #f1f3f5;
-  --secondary-foreground: #3c3c43;
-  --accent-2: #0d9488;
-  --accent-2-muted: rgba(13, 148, 136, 0.75);
-  --accent-2-subtle: rgba(13, 148, 136, 0.08);
-
+  --secondary: #f1f3f5; --secondary-foreground: #3c3c43;
+  --accent-2: #0d9488; --accent-2-muted: rgba(13, 148, 136, 0.75); --accent-2-subtle: rgba(13, 148, 136, 0.08);
   /* Semantic */
-  --ok: #15803d;
-  --ok-foreground: #ffffff;
-  --ok-muted: rgba(21, 128, 61, 0.75);
-  --ok-subtle: #ecfdf3;
-  --warn: #b45309;
-  --warn-muted: rgba(180, 83, 9, 0.75);
-  --warn-subtle: #fffbeb;
-  --danger: #b91c1c;
-  --danger-foreground: #ffffff;
-  --danger-muted: rgba(185, 28, 28, 0.75);
-  --danger-subtle: #fef2f2;
-  --info: #1d4ed8;
-  --info-subtle: #eff6ff;
-
-  /* Focus */
+  --ok: #15803d; --ok-foreground: #ffffff; --ok-muted: rgba(21, 128, 61, 0.75); --ok-subtle: #ecfdf3;
+  --warn: #b45309; --warn-muted: rgba(180, 83, 9, 0.75); --warn-subtle: #fffbeb;
+  --danger: #b91c1c; --danger-foreground: #ffffff; --danger-muted: rgba(185, 28, 28, 0.75); --danger-subtle: #fef2f2;
+  --info: #1d4ed8; --info-subtle: #eff6ff;
+  /* Focus, Grid & Shadows */
   --focus: color-mix(in srgb, var(--accent) 15%, transparent);
   --focus-ring: 0 0 0 2px var(--bg), 0 0 0 3px color-mix(in srgb, var(--ring) 70%, transparent);
   --focus-glow: 0 0 0 2px var(--bg), 0 0 0 3px var(--ring), 0 0 12px var(--accent-glow);
-
-  /* Grid */
   --grid-line: rgba(15, 23, 42, 0.04);
-
-  /* Shadows */
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.03);
   --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
   --shadow-lg: 0 12px 28px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
   --shadow-xl: 0 22px 48px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.06);
   --shadow-glow: 0 0 20px var(--accent-glow);
-
-  /* Design Tokens - Spacing */
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-base: 13px;
-  --text-md: 14px;
-  --text-lg: 16px;
-  --text-xl: 18px;
-  --text-2xl: 22px;
-
-  --space-xs: 4px;
-  --space-sm: 8px;
-  --space-md: 12px;
-  --space-lg: 16px;
-  --space-xl: 24px;
-
-  /* Typography */
+  /* Typography & Spacing */
+  --text-xs: 11px; --text-sm: 12px; --text-base: 13px; --text-md: 14px; --text-lg: 16px; --text-xl: 18px; --text-2xl: 22px;
+  --space-xs: 4px; --space-sm: 8px; --space-md: 12px; --space-lg: 16px; --space-xl: 24px;
   --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
-  --font-mono: var(--mono);
-  --font-body: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-display: var(--font-body);
-
-  /* Radii */
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-  --radius-xl: 20px;
-  --radius-full: 9999px;
-  --radius: 10px;
-
-  /* Motion - Duration (D-07) */
-  --duration-fast: 100ms;
-  --duration-normal: 180ms;
-  --duration-slow: 300ms;
-
-  /* Motion - Easing (D-07) */
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
-  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-
-  /* z-index Layers (D-22) */
-  --z-sidebar: 10;
-  --z-dropdown: 100;
-  --z-modal: 1000;
-  --z-toast: 1100;
-
-  /* Disabled State (D-14) */
-  --disabled-opacity: 0.45;
-
-  /* Layout */
-  --shell-nav-width: 258px;
-
-  --control-height: 40px;
-  --control-height-sm: 28px;
-
-  /* Button tokens — driven by appearance settings */
-  --accent-solid: #265f99;
-  --accent-solid-foreground: #fff;
-  --accent-solid-hover: color-mix(in srgb, var(--accent-solid) 92%, black);
-  --btn-primary-bg: var(--accent-solid);
-  --btn-primary-color: #fff;
-  --btn-primary-border: var(--accent-solid);
-  --btn-secondary-bg: var(--secondary);
-  --btn-secondary-color: var(--text);
-  --btn-secondary-border: var(--border);
-  --btn-ghost-color: var(--text);
-  --btn-ghost-hover-color: var(--accent-text);
-  --btn-ghost-hover-bg: var(--bg-hover);
-  --btn-danger-bg: var(--danger);
-  --btn-danger-color: var(--danger-foreground);
-  --btn-danger-border: var(--danger);
-
+  --font-mono: var(--mono); --font-body: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; --font-display: var(--font-body);
+  /* Radii, Motion, Z-index & Layout */
+  --radius-sm: 6px; --radius-md: 10px; --radius-lg: 14px; --radius-xl: 20px; --radius-full: 9999px; --radius: 10px;
+  --duration-fast: 100ms; --duration-normal: 180ms; --duration-slow: 300ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1); --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --z-sidebar: 10; --z-dropdown: 100; --z-modal: 1000; --z-toast: 1100;
+  --disabled-opacity: 0.45; --shell-nav-width: 258px; --control-height: 40px; --control-height-sm: 28px;
+  /* Button tokens */
+  --accent-solid: #265f99; --accent-solid-foreground: #fff; --accent-solid-hover: color-mix(in srgb, var(--accent-solid) 92%, black);
+  --btn-primary-bg: var(--accent-solid); --btn-primary-color: #fff; --btn-primary-border: var(--accent-solid);
+  --btn-secondary-bg: var(--secondary); --btn-secondary-color: var(--text); --btn-secondary-border: var(--border);
+  --btn-ghost-color: var(--text); --btn-ghost-hover-color: var(--accent-text); --btn-ghost-hover-bg: var(--bg-hover);
+  --btn-danger-bg: var(--danger); --btn-danger-color: var(--danger-foreground); --btn-danger-border: var(--danger);
   color-scheme: light;
 }

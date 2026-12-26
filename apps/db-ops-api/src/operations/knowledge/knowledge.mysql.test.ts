@@ -1,5 +1,4 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { AgentRunner, ToolRegistry } from '@slide/agent-core';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentRunService } from '../../adapter/agent-run-service.js';
@@ -66,7 +65,6 @@ describe.skipIf(!port)('P03 B01-B03 real MySQL and HTTP (synthetic cohort)', () 
       : process.env[['AGENT_RUN_TEST_MYSQL', 'PASSWORD'].join('_')] ?? '';
     try { f = await startFeedbackFixture(port, { reuseSchema: process.env.CI_API_WORKER_STRATEGY === 'optimized' }); }
     finally { if (oldPwd === undefined) delete process.env[t11Key]; else process.env[t11Key] = oldPwd; }
-    for (const stmt of readFileSync(new URL('../schema/operations-v1.sql', import.meta.url), 'utf8').split(';').filter(s => s.trim())) await f.pool.query(stmt);
     for (const code of ['operations:cases:view', 'operations:cases:manage', 'operations:cases:review', 'instance:manage', 'servers:view', 'servers:manage', 'network_devices:view', 'network_devices:manage'])
       await f.rows('INSERT IGNORE INTO permissions(code,description) VALUES(?,?)', [code, 'P03 synthetic']);
     for (const [role, name] of [[201, 'p03-author'], [202, 'p03-reviewer'], [203, 'p03-reader']] as const) {
