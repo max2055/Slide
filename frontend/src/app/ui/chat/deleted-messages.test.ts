@@ -5,74 +5,59 @@ beforeEach(() => {
   const data = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     get length() { return data.size; },
-    key: (index: number) => [...data.keys()][index] ?? null,
-    getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => data.set(key, value),
-    removeItem: (key: string) => data.delete(key),
+    key: (i: number) => [...data.keys()][i] ?? null,
+    getItem: (k: string) => data.get(k) ?? null,
+    setItem: (k: string, v: string) => data.set(k, v),
+    removeItem: (k: string) => data.delete(k),
     clear: () => data.clear(),
   });
 });
 afterEach(() => vi.unstubAllGlobals());
 
 describe('MAX-638 / #642 cross-tab deletion', () => {
-  it('retains distinct deletions made from stale copies before storage events arrive', () => {
-    const a = new DeletedMessages('one');
-    const b = new DeletedMessages('one');
+  it('merges distinct deletions, restores without erasing others, and converges on competing ops', () => {
+    const a = new DeletedMessages('one'), b = new DeletedMessages('one');
     a.delete('a'); b.delete('b');
     const refreshed = new DeletedMessages('one');
-    expect(refreshed.has('a')).toBe(true);
-    expect(refreshed.has('b')).toBe(true);
+    expect([refreshed.has('a'), refreshed.has('b')]).toEqual([true, true]);
     a.refresh(); b.refresh();
-    expect(a.has('b')).toBe(true); expect(b.has('a')).toBe(true);
+    expect([a.has('b'), b.has('a')]).toEqual([true, true]);
+
+    b.restore('a'); a.delete('c');
+    expect([new DeletedMessages('one').has('a'), new DeletedMessages('one').has('b'), new DeletedMessages('one').has('c')]).toEqual([false, true, true]);
+    a.refresh(); expect([a.has('a'), a.has('c')]).toEqual([false, true]);
+
+    a.delete('d'); b.restore('d'); a.refresh(); expect(a.has('d')).toBe(false);
+    b.delete('d'); a.refresh(); expect(a.has('d')).toBe(true);
   });
-  it('restores one message without erasing another deletion from a stale tab', () => {
-    const a = new DeletedMessages('one');
-    a.delete('a');
-    const b = new DeletedMessages('one');
-    a.delete('b'); b.restore('a');
-    const refreshed = new DeletedMessages('one');
-    expect(refreshed.has('a')).toBe(false); expect(refreshed.has('b')).toBe(true);
-    b.delete('c');
-    a.refresh(); expect(a.has('a')).toBe(false); expect(a.has('c')).toBe(true);
-  });
-  it('reads legacy arrays and keeps restores across reloads and later writes', () => {
+
+  it('reads legacy arrays, ignores malformed legacy JSON, and clears cleanly', () => {
     localStorage.setItem('slide:deleted:one', JSON.stringify(['a', 'b', 42]));
-    const a = new DeletedMessages('one'); const b = new DeletedMessages('one');
-    expect(a.has('a')).toBe(true); expect(a.has('42')).toBe(false);
+    const a = new DeletedMessages('one'), b = new DeletedMessages('one');
+    expect([a.has('a'), a.has('42')]).toEqual([true, false]);
     a.restore('a'); b.delete('c');
     const refreshed = new DeletedMessages('one');
-    expect(refreshed.has('a')).toBe(false); expect(refreshed.has('b')).toBe(true); expect(refreshed.has('c')).toBe(true);
+    expect([refreshed.has('a'), refreshed.has('b'), refreshed.has('c')]).toEqual([false, true, true]);
     refreshed.clear();
     const cleared = new DeletedMessages('one');
-    for (const key of ['a', 'b', 'c']) expect(cleared.has(key)).toBe(false);
-  });
-  it('isolates session names including separators and only handles matching events', () => {
-    const a = new DeletedMessages('a'); const b = new DeletedMessages('a:b');
-    a.delete('b:c'); b.delete('c'); a.restore('b:c');
-    expect(new DeletedMessages('a:b').has('c')).toBe(true);
-    expect(a.handlesStorageKey('slide:deleted-message:a%3Ab:c')).toBe(false);
-    expect(b.handlesStorageKey('slide:deleted-message:a%3Ab:c')).toBe(true);
-    expect(a.handlesStorageKey('slide:deleted:a')).toBe(true);
-    expect(a.handlesStorageKey(null)).toBe(true);
-  });
-  it('ignores malformed legacy data while reading per-message state', () => {
-    localStorage.setItem('slide:deleted:one', '{');
-    new DeletedMessages('one').delete('a');
-    expect(new DeletedMessages('one').has('a')).toBe(true);
-  });
-  it('converges for competing delete/restore operations on the same message', () => {
-    const a = new DeletedMessages('one'); const b = new DeletedMessages('one');
-    a.delete('a'); b.restore('a'); a.refresh();
-    expect(a.has('a')).toBe(false);
-    b.delete('a'); a.refresh(); expect(a.has('a')).toBe(true);
-  });
-});
+    for (const k of ['a', 'b', 'c']) expect(cleared.has(k)).toBe(false);
 
-it('retains local state on quota failure and can persist a later operation', () => {
-  const a = new DeletedMessages('one');
-  const set = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
-  a.delete('a'); a.refresh(); expect(a.has('a')).toBe(true);
-  a.restore('a'); a.refresh(); expect(a.has('a')).toBe(false);
-  set.mockRestore();
-  a.delete('a'); a.refresh(); expect(new DeletedMessages('one').has('a')).toBe(true);
+    localStorage.setItem('slide:deleted:two', '{');
+    new DeletedMessages('two').delete('a');
+    expect(new DeletedMessages('two').has('a')).toBe(true);
+  });
+
+  it('isolates session names with separators and retains local state on quota failure', () => {
+    const a = new DeletedMessages('a'), b = new DeletedMessages('a:b');
+    a.delete('b:c'); b.delete('c'); a.restore('b:c');
+    expect([new DeletedMessages('a:b').has('c'), a.handlesStorageKey('slide:deleted-message:a%3Ab:c'), b.handlesStorageKey('slide:deleted-message:a%3Ab:c'), a.handlesStorageKey('slide:deleted:a'), a.handlesStorageKey(null)])
+      .toEqual([true, false, true, true, true]);
+
+    const c = new DeletedMessages('quota');
+    const set = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+    c.delete('a'); c.refresh(); expect(c.has('a')).toBe(true);
+    c.restore('a'); c.refresh(); expect(c.has('a')).toBe(false);
+    set.mockRestore();
+    c.delete('a'); c.refresh(); expect(new DeletedMessages('quota').has('a')).toBe(true);
+  });
 });

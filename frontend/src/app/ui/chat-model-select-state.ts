@@ -1,58 +1,29 @@
 import type { AppViewState } from "./app-view-state.ts";
 import {
-  buildCatalogDisplayLookup,
-  buildChatModelOptionFromLookup,
-  buildQualifiedChatModelValue,
-  formatCatalogChatModelDisplayFromLookup,
-  normalizeChatModelOverrideValue,
-  resolvePreferredServerChatModelValue,
+  buildCatalogDisplayLookup, buildChatModelOptionFromLookup, buildQualifiedChatModelValue,
+  formatCatalogChatModelDisplayFromLookup, normalizeChatModelOverrideValue, resolvePreferredServerChatModelValue,
 } from "./chat-model-ref.ts";
 import { normalizeLowercaseStringOrEmpty } from "./string-coerce.ts";
 import type { ModelCatalogEntry } from "./types.ts";
 
-type ChatModelSelectStateInput = Pick<
-  AppViewState,
-  "sessionKey" | "chatModelOverrides" | "chatModelCatalog" | "sessionsResult"
->;
-
-export type ChatModelSelectOption = {
-  value: string;
-  label: string;
-};
-
+type ChatModelSelectStateInput = Pick<AppViewState, "sessionKey" | "chatModelOverrides" | "chatModelCatalog" | "sessionsResult">;
+export type ChatModelSelectOption = { value: string; label: string };
 export type ChatModelSelectState = {
-  currentOverride: string;
-  defaultModel: string;
-  defaultDisplay: string;
-  defaultLabel: string;
-  options: ChatModelSelectOption[];
+  currentOverride: string; defaultModel: string; defaultDisplay: string; defaultLabel: string; options: ChatModelSelectOption[];
 };
-
-function resolveActiveSessionRow(state: ChatModelSelectStateInput) {
-  return state.sessionsResult?.sessions?.find((row) => row.key === state.sessionKey);
-}
 
 export function resolveChatModelOverrideValue(state: ChatModelSelectStateInput): string {
   const catalog = state.chatModelCatalog ?? [];
-
-  // Prefer the local cache — it reflects in-flight patches before sessionsResult refreshes.
   const cached = state.chatModelOverrides[state.sessionKey];
-  if (cached) {
-    return normalizeChatModelOverrideValue(cached, catalog);
-  }
-  if (cached === null) {
-    return "";
-  }
-
-  const activeRow = resolveActiveSessionRow(state);
+  if (cached) return normalizeChatModelOverrideValue(cached, catalog);
+  if (cached === null) return "";
+  const activeRow = state.sessionsResult?.sessions?.find((row) => row.key === state.sessionKey);
   return resolvePreferredServerChatModelValue(activeRow?.model, activeRow?.modelProvider, catalog);
 }
 
 function resolveDefaultModelValue(state: ChatModelSelectStateInput): string {
   const { model, modelProvider } = state.sessionsResult?.defaults ?? {};
-  if (model && modelProvider?.trim()) {
-    return buildQualifiedChatModelValue(model, modelProvider);
-  }
+  if (model && modelProvider?.trim()) return buildQualifiedChatModelValue(model, modelProvider);
   return resolvePreferredServerChatModelValue(model, modelProvider, state.chatModelCatalog ?? []);
 }
 
@@ -64,50 +35,31 @@ function buildChatModelOptions(
 ): ChatModelSelectOption[] {
   const seen = new Set<string>();
   const options: ChatModelSelectOption[] = [];
-
   const addOption = (value: string, label?: string) => {
     const trimmed = value.trim();
-    if (!trimmed) {
-      return;
-    }
+    if (!trimmed) return;
     const key = normalizeLowercaseStringOrEmpty(trimmed);
-    if (seen.has(key)) {
-      return;
-    }
+    if (seen.has(key)) return;
     seen.add(key);
     options.push({ value: trimmed, label: label ?? trimmed });
   };
-
   for (const entry of catalog) {
     const option = buildChatModelOptionFromLookup(entry, displayLookup);
     addOption(option.value, option.label);
   }
-
-  if (currentOverride) {
-    addOption(
-      currentOverride,
-      formatCatalogChatModelDisplayFromLookup(currentOverride, displayLookup),
-    );
-  }
-  if (defaultModel) {
-    addOption(defaultModel, formatCatalogChatModelDisplayFromLookup(defaultModel, displayLookup));
-  }
+  if (currentOverride) addOption(currentOverride, formatCatalogChatModelDisplayFromLookup(currentOverride, displayLookup));
+  if (defaultModel) addOption(defaultModel, formatCatalogChatModelDisplayFromLookup(defaultModel, displayLookup));
   return options;
 }
 
-export function resolveChatModelSelectState(
-  state: ChatModelSelectStateInput,
-): ChatModelSelectState {
+export function resolveChatModelSelectState(state: ChatModelSelectStateInput): ChatModelSelectState {
   const catalog = state.chatModelCatalog ?? [];
   const displayLookup = buildCatalogDisplayLookup(catalog);
   const currentOverride = resolveChatModelOverrideValue(state);
   const defaultModel = resolveDefaultModelValue(state);
   const defaultDisplay = formatCatalogChatModelDisplayFromLookup(defaultModel, displayLookup);
-
   return {
-    currentOverride,
-    defaultModel,
-    defaultDisplay,
+    currentOverride, defaultModel, defaultDisplay,
     defaultLabel: defaultModel ? `默认模型（${defaultDisplay}）` : "默认模型",
     options: buildChatModelOptions(catalog, displayLookup, currentOverride, defaultModel),
   };

@@ -1,183 +1,91 @@
-/**
- * Deep Test Kit — multi-variant testing, type assertions, workflow validation.
- *
- * Usage:
- *   import { multiTest, assertShape, workflow, smoke } from './test-kit.js';
- */
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
 export interface MultiVariant {
-  /** Variant name for reporting */
   name: string;
-  /** Override base config for this variant */
   body?: Record<string, unknown>;
   query?: Record<string, string>;
-  /** Assertions to run on the response */
   assert?: (res: Response, body: unknown) => VariantResult;
 }
-
-export interface VariantResult {
-  passed: boolean;
-  details: string[];
-}
-
+export interface VariantResult { passed: boolean; details: string[]; }
 export interface WorkflowStep {
   name: string;
-  method: "GET" | "POST" | "PUT" | "DELETE";
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   path: string;
   body?: Record<string, unknown>;
-  /**
-   * Copy this response field into later steps as ${{key}}.
-   * Supported substitution: every ${{key}} token in path, and a top-level body
-   * value that is exactly "${{key}}". Nested body templates are rejected
-   * before the request so an unresolved id cannot select another object.
-   */
   extract?: string;
   assert?: (res: Response, body: unknown, vars: Record<string, unknown>) => boolean | string;
 }
-
 export interface WorkflowResult {
   passed: boolean;
   stepResults: Array<{ name: string; passed: boolean; status: number; error?: string }>;
   errors: string[];
 }
-
 export interface TypeAssertion {
   field: string;
-  type: "string" | "number" | "boolean" | "object" | "array" | "null";
+  type: 'string' | 'number' | 'boolean' | 'object' | 'array' | 'null';
   nullable?: boolean;
 }
+export interface SmokeCase {
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  path: string;
+  name: string;
+  body?: Record<string, unknown>;
+  variants?: { param: string; values: Array<{ label: string; value: unknown }> };
+  expect?: number[];
+}
 
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
-let BASE_URL = "http://localhost:3000";
-let token: string | null = null;
+let BASE_URL = 'http://localhost:3000';
+let authToken: string | null = null;
 const failures: string[] = [];
 const warnings: string[] = [];
 
-export function setBaseUrl(url: string) { BASE_URL = url; }
-export function setToken(t: string) { token = t; }
-export function getToken() { return token; }
-export function getBaseUrl() { return BASE_URL; }
-export function getFailures() { return failures; }
-export function getWarnings() { return warnings; }
-export function resetState() { failures.length = 0; warnings.length = 0; }
+export const setBaseUrl = (url: string) => { BASE_URL = url; };
+export const setToken = (t: string) => { authToken = t; };
+export const getToken = () => authToken;
+export const getBaseUrl = () => BASE_URL;
+export const getFailures = () => failures;
+export const getWarnings = () => warnings;
+export const resetState = () => { failures.length = 0; warnings.length = 0; };
 
-// ---------------------------------------------------------------------------
-// Http helper
-// ---------------------------------------------------------------------------
-
-export async function readResponseBody(
-  res: Response,
-): Promise<{ isJson: true; raw: unknown } | { isJson: false; raw: string }> {
+export async function readResponseBody(res: Response): Promise<{ isJson: true; raw: unknown } | { isJson: false; raw: string }> {
   const text = await res.text();
-  try {
-    return { isJson: true, raw: JSON.parse(text) };
-  } catch {
-    return { isJson: false, raw: text };
-  }
+  try { return { isJson: true, raw: JSON.parse(text) }; } catch { return { isJson: false, raw: text }; }
 }
 
-async function request(
-  method: string,
-  path: string,
-  body?: Record<string, unknown>,
-  query?: Record<string, string>,
-): Promise<{ res: Response; raw: unknown }> {
+async function request(method: string, path: string, body?: Record<string, unknown>, query?: Record<string, string>) {
   const url = new URL(path, BASE_URL);
-  if (query) {
-    Object.entries(query).forEach(([k, v]) => url.searchParams.set(k, v));
-  }
-
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-
-  const res = await fetch(url.toString(), {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-
-  const { raw } = await readResponseBody(res);
-  return { res, raw };
+  if (query) Object.entries(query).forEach(([k, v]) => url.searchParams.set(k, v));
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+  const res = await fetch(url.toString(), { method, headers, body: body ? JSON.stringify(body) : undefined });
+  return { res, raw: (await readResponseBody(res)).raw };
 }
 
-// ---------------------------------------------------------------------------
-// Type assertion engine
-// ---------------------------------------------------------------------------
-
-export function assertShape(
-  label: string,
-  body: unknown,
-  assertions: TypeAssertion[],
-): string[] {
-  const errors: string[] = [];
-  if (!body || typeof body !== "object") {
-    errors.push(`[${label}] body is not an object: ${typeof body}`);
-    return errors;
-  }
-
-  const obj = body as Record<string, unknown>;
+export function assertShape(label: string, body: unknown, assertions: TypeAssertion[]): string[] {
+  if (!body || typeof body !== 'object') return [`[${label}] body is not an object: ${typeof body}`];
+  const obj = body as Record<string, unknown>, errors: string[] = [];
   for (const a of assertions) {
     const val = obj[a.field];
-    if (val === undefined || val === null) {
-      if (!a.nullable) {
-        errors.push(`[${label}] ${a.field}: expected ${a.type}, got null/undefined`);
-      }
-      continue;
-    }
-    const actual = Array.isArray(val) ? "array" : typeof val;
-    if (actual !== a.type) {
-      errors.push(`[${label}] ${a.field}: expected ${a.type}, got ${actual}`);
-    }
+    if (val === undefined || val === null) { if (!a.nullable) errors.push(`[${label}] ${a.field}: expected ${a.type}, got null/undefined`); continue; }
+    const actual = Array.isArray(val) ? 'array' : typeof val;
+    if (actual !== a.type) errors.push(`[${label}] ${a.field}: expected ${a.type}, got ${actual}`);
   }
   return errors;
 }
 
-// ---------------------------------------------------------------------------
-// Multi-variant tester
-// ---------------------------------------------------------------------------
-
-export async function multiTest(
-  label: string,
-  method: string,
-  path: string,
-  variants: MultiVariant[],
-  base?: { body?: Record<string, unknown>; query?: Record<string, string> },
-): Promise<{ passed: number; failed: number; errors: string[] }> {
+export async function multiTest(label: string, method: string, path: string, variants: MultiVariant[], base?: { body?: Record<string, unknown>; query?: Record<string, string> }) {
   const errors: string[] = [];
-  let passed = 0;
-  let failed = 0;
-
+  let passed = 0, failed = 0;
   for (const v of variants) {
-    const body = { ...(base?.body || {}), ...(v.body || {}) };
-    const query = { ...(base?.query || {}), ...(v.query || {}) };
-
+    const body = { ...(base?.body || {}), ...(v.body || {}) }, query = { ...(base?.query || {}), ...(v.query || {}) };
     try {
-      const { res, raw } = await request(method, path, Object.keys(body).length > 0 ? body : undefined, Object.keys(query).length > 0 ? query : undefined);
-
+      const { res, raw } = await request(method, path, Object.keys(body).length ? body : undefined, Object.keys(query).length ? query : undefined);
       if (v.assert) {
         const result = v.assert(res, raw);
-        if (result.passed) {
-          passed++;
-          console.log(`  ✅ ${v.name}`);
-        } else {
-          failed++;
-          const detail = result.details.join("; ");
-          console.log(`  ❌ ${v.name} — ${detail}`);
-          errors.push(`[${label}] ${v.name}: ${detail}`);
-        }
-      } else if (res.ok) {
-        passed++;
-        console.log(`  ✅ ${v.name}`);
-      } else {
+        if (result.passed) { passed++; console.log(`  ✅ ${v.name}`); }
+        else { failed++; const detail = result.details.join('; '); console.log(`  ❌ ${v.name} — ${detail}`); errors.push(`[${label}] ${v.name}: ${detail}`); }
+      } else if (res.ok) { passed++; console.log(`  ✅ ${v.name}`); }
+      else {
         failed++;
-        const preview = typeof raw === "string" ? raw.slice(0, 80) : JSON.stringify(raw).slice(0, 80);
+        const preview = (typeof raw === 'string' ? raw : JSON.stringify(raw)).slice(0, 80);
         console.log(`  ❌ ${v.name} — HTTP ${res.status}: ${preview}`);
         errors.push(`[${label}] ${v.name}: HTTP ${res.status}`);
       }
@@ -188,48 +96,26 @@ export async function multiTest(
       errors.push(`[${label}] ${v.name}: ${msg}`);
     }
   }
-
   return { passed, failed, errors };
 }
 
-// ---------------------------------------------------------------------------
-// Workflow validator
-// ---------------------------------------------------------------------------
-
-export async function workflow(
-  label: string,
-  steps: WorkflowStep[],
-): Promise<WorkflowResult> {
-  const vars: Record<string, unknown> = {};
-  const stepResults: WorkflowResult["stepResults"] = [];
-  const errors: string[] = [];
-
+export async function workflow(label: string, steps: WorkflowStep[]): Promise<WorkflowResult> {
+  const vars: Record<string, unknown> = {}, stepResults: WorkflowResult['stepResults'] = [], errors: string[] = [];
   for (const step of steps) {
     try {
-      const resolvedPath = resolvePathTemplates(step.path, vars);
-      const resolvedBody = resolveBodyTemplates(step.body, vars);
-      const { res, raw } = await request(step.method, resolvedPath, resolvedBody);
-
-      if (step.extract && raw && typeof raw === "object") {
+      const { res, raw } = await request(step.method, resolvePathTemplates(step.path, vars), resolveBodyTemplates(step.body, vars));
+      if (step.extract && raw && typeof raw === 'object') {
         const val = (raw as Record<string, unknown>)[step.extract];
         if (val !== undefined) vars[step.extract] = val;
       }
-
-      let passed = res.ok;
-      let assertErr = "";
+      let passed = res.ok, assertErr = '';
       if (step.assert) {
         const result = step.assert(res, raw, vars);
-        if (typeof result === "string") { passed = false; assertErr = result; }
-        else passed = result;
+        if (typeof result === 'string') { passed = false; assertErr = result; } else passed = result;
       }
-
       stepResults.push({ name: step.name, passed, status: res.status, error: assertErr || undefined });
-      if (passed) {
-        console.log(`  ✅ ${step.name}`);
-      } else {
-        console.log(`  ❌ ${step.name} — ${assertErr || `HTTP ${res.status}`}`);
-        errors.push(`[${label}] ${step.name}: ${assertErr || `HTTP ${res.status}`}`);
-      }
+      if (passed) console.log(`  ✅ ${step.name}`);
+      else { console.log(`  ❌ ${step.name} — ${assertErr || `HTTP ${res.status}`}`); errors.push(`[${label}] ${step.name}: ${assertErr || `HTTP ${res.status}`}`); }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       stepResults.push({ name: step.name, passed: false, status: 0, error: msg });
@@ -237,100 +123,52 @@ export async function workflow(
       errors.push(`[${label}] ${step.name}: ${msg}`);
     }
   }
-
   return { passed: errors.length === 0, stepResults, errors };
 }
 
 function templateValue(key: string, vars: Record<string, unknown>, where: string): unknown {
-  if (key.length === 0 || !Object.prototype.hasOwnProperty.call(vars, key) || vars[key] === undefined) {
-    throw new Error(`unresolved ${where} template \${{${key}}}`);
-  }
+  if (!key || !Object.prototype.hasOwnProperty.call(vars, key) || vars[key] === undefined) throw new Error(`unresolved ${where} template \${{${key}}}`);
   return vars[key];
 }
 
-/** Replace path tokens before the request. Non-scalars cannot be encoded into a URL. */
 function resolvePathTemplates(path: string, vars: Record<string, unknown>): string {
-  const resolved = path.replace(/\$\{\{(.*?)\}\}/g, (_match, key: string) => {
-    const value = templateValue(key, vars, "path");
-    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
-      throw new Error(`path template \${{${key}}} is not a scalar`);
-    }
+  const resolved = path.replace(/\$\{\{(.*?)\}\}/g, (_m, key: string) => {
+    const value = templateValue(key, vars, 'path');
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') throw new Error(`path template \${{${key}}} is not a scalar`);
     return encodeURIComponent(String(value));
   });
-  if (resolved.includes("${{")) {
-    throw new Error(`unresolved path template: ${path}`);
-  }
+  if (resolved.includes('${{')) throw new Error(`unresolved path template: ${path}`);
   return resolved;
 }
 
 function rejectNestedTemplates(value: unknown, at: string): void {
-  if (Array.isArray(value)) {
-    value.forEach((item, index) => rejectNestedTemplates(item, `${at}[${index}]`));
-    return;
-  }
-  if (value && typeof value === "object") {
-    for (const [key, child] of Object.entries(value)) {
-      rejectNestedTemplates(child, `${at}.${key}`);
-    }
-    return;
-  }
-  if (typeof value === "string" && value.includes("${{")) {
-    throw new Error(`nested template is outside the supported contract at ${at}`);
-  }
+  if (Array.isArray(value)) { value.forEach((item, i) => rejectNestedTemplates(item, `${at}[${i}]`)); return; }
+  if (value && typeof value === 'object') { for (const [k, v] of Object.entries(value)) rejectNestedTemplates(v, `${at}.${k}`); return; }
+  if (typeof value === 'string' && value.includes('${{')) throw new Error(`nested template is outside the supported contract at ${at}`);
 }
 
-function resolveBodyTemplates(
-  body: Record<string, unknown> | undefined,
-  vars: Record<string, unknown>,
-): Record<string, unknown> | undefined {
+function resolveBodyTemplates(body: Record<string, unknown> | undefined, vars: Record<string, unknown>): Record<string, unknown> | undefined {
   if (!body) return undefined;
   const resolved: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(body)) {
-    if (typeof value === "string" && value.startsWith("${{") && value.endsWith("}}") && value.indexOf("${{", 1) === -1) {
-      resolved[key] = templateValue(value.slice(3, -2), vars, "body");
-      continue;
-    }
-    rejectNestedTemplates(value, key);
-    resolved[key] = value;
+  for (const [k, v] of Object.entries(body)) {
+    if (typeof v === 'string' && v.startsWith('${{') && v.endsWith('}}') && v.indexOf('${{', 1) === -1) { resolved[k] = templateValue(v.slice(3, -2), vars, 'body'); continue; }
+    rejectNestedTemplates(v, k);
+    resolved[k] = v;
   }
   return resolved;
 }
 
-// ---------------------------------------------------------------------------
-// Quick smoke (backward compatible)
-// ---------------------------------------------------------------------------
-
-export interface SmokeCase {
-  method: "GET" | "POST" | "PUT" | "DELETE";
-  path: string;
-  name: string;
-  body?: Record<string, unknown>;
-  /** If true, also test all variants of a parameter */
-  variants?: { param: string; values: Array<{ label: string; value: unknown }> };
-  expect?: number[];
-}
-
 export async function smoke(cases: SmokeCase[]) {
-  let passed = 0; let failed = 0;
-  for (const tc of cases) {
-    if (tc.variants) {
-      const variants: MultiVariant[] = tc.variants.values.map((v) => ({
-        name: `${tc.name} (${tc.variants!.param}=${v.label})`,
-        body: { ...(tc.body || {}), [tc.variants!.param]: v.value },
-      }));
-      const result = await multiTest(tc.name, tc.method, tc.path, variants);
-      passed += result.passed;
-      failed += result.failed;
+  let passed = 0, failed = 0;
+  for (const item of cases) {
+    if (item.variants) {
+      const variants: MultiVariant[] = item.variants.values.map((v) => ({ name: `${item.name} (${item.variants!.param}=${v.label})`, body: { ...(item.body || {}), [item.variants!.param]: v.value } }));
+      const r = await multiTest(item.name, item.method, item.path, variants);
+      passed += r.passed; failed += r.failed;
     } else {
-      const { res, raw } = await request(tc.method, tc.path, tc.body);
-      const expected = tc.expect || [200];
-      if (expected.includes(res.status)) {
-        passed++; console.log(`  ✅ ${tc.name}`);
-      } else {
-        failed++;
-        const preview = typeof raw === "string" ? (raw as string).slice(0, 80) : JSON.stringify(raw).slice(0, 80);
-        console.log(`  ❌ ${tc.name} — HTTP ${res.status}: ${preview}`);
-      }
+      const { res, raw } = await request(item.method, item.path, item.body);
+      if ((item.expect || [200]).includes(res.status)) { passed++; console.log(`  ✅ ${item.name}`); }
+      else { failed++; console.log(`  ❌ ${item.name} — HTTP ${res.status}: ${(typeof raw === 'string' ? raw : JSON.stringify(raw)).slice(0, 80)}`); }
     }
   }
   return { passed, failed };

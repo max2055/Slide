@@ -6,13 +6,6 @@ import { icons } from "../../../icons.js";
 import { toSanitizedMarkdownHtml } from "../markdown.ts";
 import type { SidebarContent } from "../sidebar-content.ts";
 
-function resolveSidebarCanvasSandbox(
-  content: SidebarContent,
-  embedSandboxMode: EmbedSandboxMode,
-): string {
-  return content.kind === "canvas" ? resolveEmbedSandbox(embedSandboxMode) : "allow-scripts";
-}
-
 export type MarkdownSidebarProps = {
   content: SidebarContent | null;
   error: string | null;
@@ -24,58 +17,29 @@ export type MarkdownSidebarProps = {
 };
 
 export function renderMarkdownSidebar(props: MarkdownSidebarProps) {
-  const content = props.content;
+  const { content } = props;
+  const sandbox = content?.kind === "canvas" ? resolveEmbedSandbox(props.embedSandboxMode ?? "scripts") : "allow-scripts";
   return html`
     <div class="sidebar-panel">
       <div class="sidebar-header">
-        <div class="sidebar-title">
-          ${content?.kind === "canvas" ? content.title?.trim() || "Render Preview" : "Tool Details"}
-        </div>
+        <div class="sidebar-title">${content?.kind === "canvas" ? content.title?.trim() || "Render Preview" : "Tool Details"}</div>
         <button @click=${props.onClose} class="btn" title="Close sidebar">${icons['x']}</button>
       </div>
       <div class="sidebar-content">
         ${props.error
-          ? html`
-              <div class="callout danger">${props.error}</div>
-              <button @click=${props.onViewRawText} class="btn" style="margin-top: 12px;">
-                View Raw Text
-              </button>
-            `
+          ? html`<div class="callout danger">${props.error}</div><button @click=${props.onViewRawText} class="btn" style="margin-top: 12px;">View Raw Text</button>`
           : content
             ? content.kind === "canvas"
-              ? html`
-                  <div class="chat-tool-card__preview" data-kind="canvas">
-                    <div class="chat-tool-card__preview-panel" data-side="front">
-                      <iframe
-                        class="chat-tool-card__preview-frame"
-                        title=${content.title?.trim() || "Render preview"}
-                        sandbox=${resolveSidebarCanvasSandbox(
-                          content,
-                          props.embedSandboxMode ?? "scripts",
-                        )}
-                        src=${resolveCanvasIframeUrl(
-                          content.entryUrl,
-                          props.canvasHostUrl,
-                          props.allowExternalEmbedUrls ?? false,
-                        ) ?? nothing}
-                        style=${content.preferredHeight
-                          ? `height:${content.preferredHeight}px`
-                          : ""}
-                      ></iframe>
-                    </div>
-                    ${content.rawText?.trim()
-                      ? html`
-                          <div style="margin-top: 12px;">
-                            <button @click=${props.onViewRawText} class="btn">View Raw Text</button>
-                          </div>
-                        `
-                      : nothing}
+              ? html`<div class="chat-tool-card__preview" data-kind="canvas">
+                  <div class="chat-tool-card__preview-panel" data-side="front">
+                    <iframe class="chat-tool-card__preview-frame" title=${content.title?.trim() || "Render preview"} sandbox=${sandbox}
+                      src=${resolveCanvasIframeUrl(content.entryUrl, props.canvasHostUrl, props.allowExternalEmbedUrls ?? false) ?? nothing}
+                      style=${content.preferredHeight ? `height:${content.preferredHeight}px` : ""}></iframe>
                   </div>
-                `
-              : html`<div class="sidebar-markdown">
-                  ${unsafeHTML(toSanitizedMarkdownHtml(content.content))}
+                  ${content.rawText?.trim() ? html`<div style="margin-top: 12px;"><button @click=${props.onViewRawText} class="btn">View Raw Text</button></div>` : nothing}
                 </div>`
-            : html` <div class="muted">No content available</div> `}
+              : html`<div class="sidebar-markdown">${unsafeHTML(toSanitizedMarkdownHtml(content.content))}</div>`
+            : html`<div class="muted">No content available</div>`}
       </div>
     </div>
   `;

@@ -1,90 +1,46 @@
-import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalLowercaseString,
-  normalizeOptionalString,
-} from "./string-coerce.ts";
+import { normalizeLowercaseStringOrEmpty, normalizeOptionalLowercaseString, normalizeOptionalString } from "./string-coerce.ts";
 
-export type ParsedAgentSessionKey = {
-  agentId: string;
-  rest: string;
-};
-
+export type ParsedAgentSessionKey = { agentId: string; rest: string };
 export const DEFAULT_AGENT_ID = "main";
 export const DEFAULT_MAIN_KEY = "main";
 
-/** Legacy UI bootstrap keys are not persisted server-side chat sessions. */
+const VALID_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const INVALID_CHARS_RE = /[^a-z0-9_-]+/g;
+
 export function isLegacyMainSessionKey(value: string | undefined | null): boolean {
   const key = normalizeOptionalString(value) ?? "";
   return key === DEFAULT_MAIN_KEY || key === `agent:${DEFAULT_AGENT_ID}:${DEFAULT_MAIN_KEY}`;
 }
 
-const VALID_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
-const INVALID_CHARS_RE = /[^a-z0-9_-]+/g;
-const LEADING_DASH_RE = /^-+/;
-const TRAILING_DASH_RE = /-+$/;
-
-export function parseAgentSessionKey(
-  sessionKey: string | undefined | null,
-): ParsedAgentSessionKey | null {
+export function parseAgentSessionKey(sessionKey: string | undefined | null): ParsedAgentSessionKey | null {
   const raw = normalizeLowercaseStringOrEmpty(sessionKey);
-  if (!raw) {
-    return null;
-  }
+  if (!raw) return null;
   const parts = raw.split(":").filter(Boolean);
-  if (parts.length < 3 || parts[0] !== "agent") {
-    return null;
-  }
+  if (parts.length < 3 || parts[0] !== "agent") return null;
   const agentId = normalizeOptionalString(parts[1]);
   const rest = parts.slice(2).join(":");
-  if (!agentId || !rest) {
-    return null;
-  }
-  return { agentId, rest };
+  return agentId && rest ? { agentId, rest } : null;
 }
 
-export function normalizeMainKey(value: string | undefined | null): string {
-  return normalizeOptionalLowercaseString(value) ?? DEFAULT_MAIN_KEY;
-}
+export const normalizeMainKey = (value: string | undefined | null): string =>
+  normalizeOptionalLowercaseString(value) ?? DEFAULT_MAIN_KEY;
 
 export function normalizeAgentId(value: string | undefined | null): string {
   const trimmed = normalizeOptionalString(value) ?? "";
-  if (!trimmed) {
-    return DEFAULT_AGENT_ID;
-  }
-  if (VALID_ID_RE.test(trimmed)) {
-    return normalizeLowercaseStringOrEmpty(trimmed);
-  }
-  return (
-    normalizeLowercaseStringOrEmpty(trimmed)
-      .replace(INVALID_CHARS_RE, "-")
-      .replace(LEADING_DASH_RE, "")
-      .replace(TRAILING_DASH_RE, "")
-      .slice(0, 64) || DEFAULT_AGENT_ID
-  );
+  if (!trimmed) return DEFAULT_AGENT_ID;
+  if (VALID_ID_RE.test(trimmed)) return normalizeLowercaseStringOrEmpty(trimmed);
+  return normalizeLowercaseStringOrEmpty(trimmed).replace(INVALID_CHARS_RE, "-").replace(/^-+|-+$/g, "").slice(0, 64) || DEFAULT_AGENT_ID;
 }
 
-export function buildAgentMainSessionKey(params: {
-  agentId: string;
-  mainKey?: string | undefined;
-}): string {
-  const agentId = normalizeAgentId(params.agentId);
-  const mainKey = normalizeMainKey(params.mainKey);
-  return `agent:${agentId}:${mainKey}`;
-}
+export const buildAgentMainSessionKey = (params: { agentId: string; mainKey?: string | undefined }): string =>
+  `agent:${normalizeAgentId(params.agentId)}:${normalizeMainKey(params.mainKey)}`;
 
-export function resolveAgentIdFromSessionKey(sessionKey: string | undefined | null): string {
-  const parsed = parseAgentSessionKey(sessionKey);
-  return normalizeAgentId(parsed?.agentId ?? DEFAULT_AGENT_ID);
-}
+export const resolveAgentIdFromSessionKey = (sessionKey: string | undefined | null): string =>
+  normalizeAgentId(parseAgentSessionKey(sessionKey)?.agentId ?? DEFAULT_AGENT_ID);
 
 export function isSubagentSessionKey(sessionKey: string | undefined | null): boolean {
   const raw = normalizeOptionalString(sessionKey) ?? "";
-  if (!raw) {
-    return false;
-  }
-  if (normalizeLowercaseStringOrEmpty(raw).startsWith("subagent:")) {
-    return true;
-  }
-  const parsed = parseAgentSessionKey(raw);
-  return normalizeLowercaseStringOrEmpty(parsed?.rest).startsWith("subagent:");
+  if (!raw) return false;
+  return normalizeLowercaseStringOrEmpty(raw).startsWith("subagent:")
+    || normalizeLowercaseStringOrEmpty(parseAgentSessionKey(raw)?.rest).startsWith("subagent:");
 }

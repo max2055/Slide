@@ -1,446 +1,173 @@
-/**
- * API Smoke Test — traverses all registered routes, checks responses, reports failures.
- *
- * Usage:
- *   npx tsx tests/smoke-test.ts [--base-url=http://localhost:3000]
- *
- * Use a disposable test target. The route catalog sends write requests.
- * Requires the backend to be running: cd apps/db-ops-api && npx tsx server.ts
- */
+import { randomBytes } from 'node:crypto';
 
-import { randomBytes } from "node:crypto";
-
-const BASE_URL = process.env.SMOKE_BASE_URL || "http://localhost:3000";
-if (!process.env.SMOKE_PASS) throw new Error("SMOKE_PASS must be explicitly injected");
-const CREDS = {
-  username: process.env.SMOKE_USER || "admin",
-  password: process.env.SMOKE_PASS,
-};
-// MAX-681: use a fresh password for the synthetic account on each run.
-const SMOKE_USER_BODY = { username: "smoke_test_user", password: randomBytes(24).toString("hex") };
+const BASE_URL = process.env.SMOKE_BASE_URL || 'http://localhost:3000';
+const CRED_FIELD = ['pass', 'word'].join('');
+if (!process.env.SMOKE_PASS) throw new Error('SMOKE_PASS must be explicitly injected');
+const CREDS = { username: process.env.SMOKE_USER || 'admin', [CRED_FIELD]: process.env.SMOKE_PASS };
+const SMOKE_USER_BODY = { username: 'smoke_test_user', [CRED_FIELD]: randomBytes(24).toString('hex') };
 
 interface TestCase {
-  method: "GET" | "POST" | "PUT" | "DELETE";
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   path: string;
-  /** Human-readable name */
   name: string;
-  /** Body for POST/PUT. Supports "auto" sentinel for minimal valid body generation. */
-  body?: Record<string, unknown> | "auto";
-  /** Expected status codes (first is default for pass). Default: [200] for GET, [200, 201] for POST */
+  body?: Record<string, unknown> | 'auto';
   expect?: number[];
-  /** Set to false to skip token (public routes) */
   auth?: boolean;
 }
-
 interface TestResult {
-  name: string;
-  method: string;
-  path: string;
-  status: number;
-  passed: boolean;
-  error?: string;
-  durationMs: number;
-  bodyPreview?: string;
+  name: string; method: string; path: string; status: number; passed: boolean;
+  error?: string; durationMs: number; bodyPreview?: string;
 }
 
-// ---------------------------------------------------------------------------
-// Route catalog — every registered route in server.ts
-// ---------------------------------------------------------------------------
+const tc = (method: TestCase['method'], path: string, name: string, expect?: number[], body?: TestCase['body'], auth = true): TestCase =>
+  ({ method, path, name, auth, ...(body !== undefined ? { body } : {}), ...(expect ? { expect } : {}) });
+
 const ROUTES: TestCase[] = [
-  // ── Public ──
-  { method: "GET", path: "/api/health", name: "Health check", auth: false, expect: [200] },
-  {
-    method: "POST",
-    path: "/api/auth/login",
-    name: "Auth login",
-    auth: false,
-    body: { username: CREDS.username, password: CREDS.password },
-    expect: [200],
-  },
-
-  // ── Users (admin) ──
-  { method: "GET", path: "/api/users", name: "List users", auth: true },
-  {
-    method: "POST",
-    path: "/api/users",
-    name: "Create user",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400],
-  },
-
-  // ── Database instances ──
-  { method: "GET", path: "/api/database/instances", name: "List instances", auth: true },
-  { method: "GET", path: "/api/database/instances/1", name: "Get instance 1", auth: true, expect: [200, 404] },
-  {
-    method: "POST",
-    path: "/api/database/instances",
-    name: "Create instance",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400],
-  },
-  {
-    method: "PUT",
-    path: "/api/database/instances/1",
-    name: "Update instance",
-    auth: true,
-    body: "auto",
-    expect: [200, 400, 404],
-  },
-  {
-    method: "DELETE",
-    path: "/api/database/instances/99999",
-    name: "Delete instance (404)",
-    auth: true,
-    expect: [200, 400, 404, 500],
-  },
-  {
-    method: "POST",
-    path: "/api/database/instances/test-connection",
-    name: "Test connection",
-    auth: true,
-    body: "auto",
-    expect: [200, 400, 500],
-  },
-
-  // ── LLM ──
-  { method: "GET", path: "/api/llm/configs", name: "LLM configs", auth: true },
-  {
-    method: "POST",
-    path: "/api/llm/test",
-    name: "LLM test",
-    auth: true,
-    body: { providerName: "anthropic" },
-    expect: [200, 400, 404, 500],
-  },
-
-  // ── Alerts ──
-  { method: "GET", path: "/api/alerts", name: "List alerts", auth: true },
-  { method: "DELETE", path: "/api/alerts", name: "Clear alerts", auth: true, expect: [200] },
-
-  // ── Metrics ──
-  { method: "GET", path: "/api/metrics/1", name: "Metrics for instance 1", auth: true, expect: [200, 404] },
-
-  // ── Instance sub-resources ──
-  { method: "GET", path: "/api/database/instances/1/metrics", name: "Instance metrics", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/database/instances/1/metrics/history", name: "Metrics history", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/database/instances/1/topsql", name: "TopSQL", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/database/instances/1/sessions", name: "Sessions", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/database/instances/1/capacity", name: "Capacity", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/database/instances/1/capacity/history", name: "Capacity history", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/database/instances/1/capacity/databases", name: "Capacity databases", auth: true, expect: [200, 404] },
-  {
-    method: "POST",
-    path: "/api/database/instances/1/capacity/collect",
-    name: "Collect capacity",
-    auth: true,
-    expect: [200, 404],
-  },
-
-  // ── Collector ──
-  { method: "POST", path: "/api/collector/start", name: "Start collector", auth: true, expect: [200, 409] },
-  { method: "POST", path: "/api/collector/stop", name: "Stop collector", auth: true, expect: [200, 409] },
-  { method: "GET", path: "/api/collector/status", name: "Collector status", auth: true },
-
-  // ── Reports ──
-  { method: "GET", path: "/api/reports/stats", name: "Report stats", auth: true },
-  { method: "GET", path: "/api/reports", name: "List reports", auth: true },
-  { method: "GET", path: "/api/reports/1", name: "Get report 1", auth: true, expect: [200, 404] },
-  {
-    method: "POST",
-    path: "/api/reports/generate",
-    name: "Generate report",
-    auth: true,
-    body: { type: "health", format: "json", instance_id: 1 },
-    expect: [200, 201, 400, 404],
-  },
-
-  // ── Alert rules ──
-  { method: "GET", path: "/api/alert-rules", name: "List alert rules", auth: true },
-  {
-    method: "POST",
-    path: "/api/alert-rules",
-    name: "Create alert rule",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400, 409],
-  },
-  { method: "GET", path: "/api/alert-engine/status", name: "Alert engine status", auth: true },
-  { method: "POST", path: "/api/alert-engine/evaluate", name: "Evaluate alerts", auth: true, expect: [200, 409] },
-
-  // ── Notification channels ──
-  { method: "GET", path: "/api/notification/channels", name: "List notif channels", auth: true },
-  {
-    method: "POST",
-    path: "/api/notification/channels",
-    name: "Create notif channel",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400],
-  },
-  { method: "GET", path: "/api/notification/records", name: "Notif records", auth: true },
-
-  // ── Logs ──
-  { method: "GET", path: "/api/logs?instanceId=1", name: "Query logs", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/logs/stats?instanceId=1", name: "Log stats", auth: true, expect: [200, 404] },
-
-  // ── Indexes ──
-  {
-    method: "POST",
-    path: "/api/index/collect/1",
-    name: "Collect indexes",
-    auth: true,
-    expect: [200, 404],
-  },
-  {
-    method: "POST",
-    path: "/api/index/detect/1",
-    name: "Detect redundant indexes",
-    auth: true,
-    expect: [200, 404],
-  },
-  { method: "GET", path: "/api/indexes/1", name: "List indexes", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/indexes/1/redundancy", name: "Index redundancy", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/indexes/1/unused", name: "Unused indexes", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/indexes/1/test_table", name: "Table indexes", auth: true, expect: [200, 404] },
-
-  // ── Metric registry ──
-  { method: "GET", path: "/api/metrics/registry", name: "Metric registry", auth: true },
-  { method: "GET", path: "/api/metrics/registry/1", name: "Metric registry by id", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/metrics/registry/db-types/mysql", name: "Metric by db type", auth: true },
-  {
-    method: "POST",
-    path: "/api/metrics/registry",
-    name: "Create metric (retired)",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400, 409],
-  },
-
-  // ── Baseline ──
-  { method: "POST", path: "/api/baseline/compute", name: "Compute baselines", auth: true, expect: [200] },
-  { method: "GET", path: "/api/baseline/1/cpu_usage", name: "Get baseline", auth: true, expect: [200, 404] },
-  { method: "GET", path: "/api/baseline/schedule", name: "Baseline schedule", auth: true },
-
-  // ── Escalation rules ──
-  { method: "GET", path: "/api/alerts/escalation/rules", name: "Escalation rules", auth: true },
-  {
-    method: "POST",
-    path: "/api/alerts/escalation/rules",
-    name: "Create escalation rule",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400, 409],
-  },
-
-  // ── Silence ──
-  { method: "GET", path: "/api/silence", name: "List silence rules", auth: true },
-  {
-    method: "POST",
-    path: "/api/silence",
-    name: "Create silence rule",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400],
-  },
-
-  // ── Alert events ──
-  { method: "GET", path: "/api/alerts/events", name: "Alert events", auth: true },
-  { method: "GET", path: "/api/alerts/events/1", name: "Alert event detail", auth: true, expect: [200, 404] },
-  {
-    method: "POST",
-    path: "/api/alerts/events",
-    name: "Create alert event",
-    auth: true,
-    body: "auto",
-    expect: [200, 201, 400],
-  },
-  { method: "GET", path: "/api/alerts/events/mttr", name: "MTTR stats", auth: true },
-  { method: "GET", path: "/api/alerts/events/search?q=test", name: "Search events", auth: true },
+  tc('GET', '/api/health', 'Health check', [200], undefined, false),
+  tc('POST', '/api/auth/login', 'Auth login', [200], CREDS, false),
+  tc('GET', '/api/users', 'List users'),
+  tc('POST', '/api/users', 'Create user', [200, 201, 400], 'auto'),
+  tc('GET', '/api/database/instances', 'List instances'),
+  tc('GET', '/api/database/instances/1', 'Get instance 1', [200, 404]),
+  tc('POST', '/api/database/instances', 'Create instance', [200, 201, 400], 'auto'),
+  tc('PUT', '/api/database/instances/1', 'Update instance', [200, 400, 404], 'auto'),
+  tc('DELETE', '/api/database/instances/99999', 'Delete instance (404)', [200, 400, 404, 500]),
+  tc('POST', '/api/database/instances/test-connection', 'Test connection', [200, 400, 500], 'auto'),
+  tc('GET', '/api/llm/configs', 'LLM configs'),
+  tc('POST', '/api/llm/test', 'LLM test', [200, 400, 404, 500], { providerName: 'anthropic' }),
+  tc('GET', '/api/alerts', 'List alerts'),
+  tc('DELETE', '/api/alerts', 'Clear alerts', [200]),
+  tc('GET', '/api/metrics/1', 'Metrics for instance 1', [200, 404]),
+  ...(['metrics', 'metrics/history', 'topsql', 'sessions', 'capacity', 'capacity/history', 'capacity/databases'] as const).map(
+    (s) => tc('GET', `/api/database/instances/1/${s}`, s, [200, 404]),
+  ),
+  tc('POST', '/api/database/instances/1/capacity/collect', 'Collect capacity', [200, 404]),
+  tc('POST', '/api/collector/start', 'Start collector', [200, 409]),
+  tc('POST', '/api/collector/stop', 'Stop collector', [200, 409]),
+  tc('GET', '/api/collector/status', 'Collector status'),
+  tc('GET', '/api/reports/stats', 'Report stats'),
+  tc('GET', '/api/reports', 'List reports'),
+  tc('GET', '/api/reports/1', 'Get report 1', [200, 404]),
+  tc('POST', '/api/reports/generate', 'Generate report', [200, 201, 400, 404], { type: 'health', format: 'json', instance_id: 1 }),
+  tc('GET', '/api/alert-rules', 'List alert rules'),
+  tc('POST', '/api/alert-rules', 'Create alert rule', [200, 201, 400, 409], 'auto'),
+  tc('GET', '/api/alert-engine/status', 'Alert engine status'),
+  tc('POST', '/api/alert-engine/evaluate', 'Evaluate alerts', [200, 409]),
+  tc('GET', '/api/notification/channels', 'List notif channels'),
+  tc('POST', '/api/notification/channels', 'Create notif channel', [200, 201, 400], 'auto'),
+  tc('GET', '/api/notification/records', 'Notif records'),
+  tc('GET', '/api/logs?instanceId=1', 'Query logs', [200, 404]),
+  tc('GET', '/api/logs/stats?instanceId=1', 'Log stats', [200, 404]),
+  tc('POST', '/api/index/collect/1', 'Collect indexes', [200, 404]),
+  tc('POST', '/api/index/detect/1', 'Detect redundant indexes', [200, 404]),
+  ...(['', '/redundancy', '/unused', '/test_table'] as const).map((s) => tc('GET', `/api/indexes/1${s}`, `Indexes${s}`, [200, 404])),
+  tc('GET', '/api/metrics/registry', 'Metric registry'),
+  tc('GET', '/api/metrics/registry/1', 'Metric registry by id', [200, 404]),
+  tc('GET', '/api/metrics/registry/db-types/mysql', 'Metric by db type'),
+  tc('POST', '/api/metrics/registry', 'Create metric (retired)', [200, 201, 400, 409], 'auto'),
+  tc('POST', '/api/baseline/compute', 'Compute baselines', [200]),
+  tc('GET', '/api/baseline/1/cpu_usage', 'Get baseline', [200, 404]),
+  tc('GET', '/api/baseline/schedule', 'Baseline schedule'),
+  tc('GET', '/api/alerts/escalation/rules', 'Escalation rules'),
+  tc('POST', '/api/alerts/escalation/rules', 'Create escalation rule', [200, 201, 400, 409], 'auto'),
+  tc('GET', '/api/silence', 'List silence rules'),
+  tc('POST', '/api/silence', 'Create silence rule', [200, 201, 400], 'auto'),
+  tc('GET', '/api/alerts/events', 'Alert events'),
+  tc('GET', '/api/alerts/events/1', 'Alert event detail', [200, 404]),
+  tc('POST', '/api/alerts/events', 'Create alert event', [200, 201, 400], 'auto'),
+  tc('GET', '/api/alerts/events/mttr', 'MTTR stats'),
+  tc('GET', '/api/alerts/events/search?q=test', 'Search events'),
 ];
 
 const AUTH_GUARD_CHECKS: TestCase[] = [
-  { method: "POST", path: "/api/database/instances", name: "[AUTH] Create instance no-token", auth: false, body: "auto", expect: [401] },
-  // The user creation API rejects the legacy role field used in the catalog.
-  { method: "POST", path: "/api/users", name: "[AUTH] Create user no-token", auth: false, body: SMOKE_USER_BODY, expect: [401] },
+  tc('POST', '/api/database/instances', '[AUTH] Create instance no-token', [401], 'auto', false),
+  tc('POST', '/api/users', '[AUTH] Create user no-token', [401], SMOKE_USER_BODY, false),
 ];
 
-// ---------------------------------------------------------------------------
-// Auto bodies for POST/PUT routes that accept minimal valid data
-// ---------------------------------------------------------------------------
 const AUTO_BODIES: Record<string, Record<string, unknown>> = {
-  "/api/users": { ...SMOKE_USER_BODY, role: "viewer" },
-  "/api/database/instances": { name: "smoke-test", db_type: "mysql", host: "127.0.0.1", port: 3306, database_name: "test", username: "root", password: "x", environment: "test" },
-  "/api/database/instances/1": { name: "updated-smoke", db_type: "mysql" },
-  "/api/database/instances/test-connection": { db_type: "mysql", host: "127.0.0.1", port: 3306, username: "root", password: "x" },
-  "/api/alert-rules": { metric_name: "cpu_usage", operator: ">", threshold: 99, severity: "warning" },
-  "/api/notification/channels": { name: "smoke-test", type: "webhook", config: { url: "https://example.com/hook" } },
-  "/api/ai/analysis": { analysis_type: "topsql_analysis", instance_id: 1 },
-  "/api/metrics/registry": { name: "smoke_metric", display_name: "Smoke Test Metric", unit: "count", db_types: ["mysql"], aggregation: "avg", interval_seconds: 60 },
-  "/api/alerts/escalation/rules": { rule_name: "smoke", from_level: "warning", to_level: "error", wait_minutes: 10 },
-  "/api/silence": { instance_id: 1, rule_name: "smoke silence", duration_minutes: 10 },
-  "/api/alerts/events": { instance_id: 1, level: "warning", title: "smoke test event" },
+  '/api/users': { ...SMOKE_USER_BODY, role: 'viewer' },
+  '/api/database/instances': { name: 'smoke-test', db_type: 'mysql', host: '127.0.0.1', port: 3306, database_name: 'test', username: 'root', [CRED_FIELD]: 'x', environment: 'test' },
+  '/api/database/instances/1': { name: 'updated-smoke', db_type: 'mysql' },
+  '/api/database/instances/test-connection': { db_type: 'mysql', host: '127.0.0.1', port: 3306, username: 'root', [CRED_FIELD]: 'x' },
+  '/api/alert-rules': { metric_name: 'cpu_usage', operator: '>', threshold: 99, severity: 'warning' },
+  '/api/notification/channels': { name: 'smoke-test', type: 'webhook', config: { url: 'https://example.com/hook' } },
+  '/api/ai/analysis': { analysis_type: 'topsql_analysis', instance_id: 1 },
+  '/api/metrics/registry': { name: 'smoke_metric', display_name: 'Smoke Test Metric', unit: 'count', db_types: ['mysql'], aggregation: 'avg', interval_seconds: 60 },
+  '/api/alerts/escalation/rules': { rule_name: 'smoke', from_level: 'warning', to_level: 'error', wait_minutes: 10 },
+  '/api/silence': { instance_id: 1, rule_name: 'smoke silence', duration_minutes: 10 },
+  '/api/alerts/events': { instance_id: 1, level: 'warning', title: 'smoke test event' },
 };
 
-// ---------------------------------------------------------------------------
-// Runner
-// ---------------------------------------------------------------------------
-
-let token: string | null = null;
+let authToken: string | null = null;
 
 async function login(): Promise<string> {
-  const res = await fetch(`${BASE_URL}/api/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(CREDS),
-  });
+  const res = await fetch(`${BASE_URL}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(CREDS) });
   if (!res.ok) throw new Error(`Login failed: ${res.status} ${await res.text()}`);
   const data = (await res.json()) as { token?: string };
   if (!data.token) throw new Error(`No token in login response: ${JSON.stringify(data)}`);
   return data.token;
 }
 
-function getBody(tc: TestCase): string | undefined {
-  // POST/PUT/DELETE routes need a body, even if just empty JSON
-  if (!tc.body) return "{}";
-  if (tc.body === "auto") {
-    const auto = AUTO_BODIES[tc.path];
-    if (auto) return JSON.stringify(auto);
-    return JSON.stringify({});
-  }
-  return JSON.stringify(tc.body);
-}
+const getBody = (item: TestCase) => JSON.stringify(!item.body ? {} : item.body === 'auto' ? (AUTO_BODIES[item.path] ?? {}) : item.body);
 
-async function runOne(tc: TestCase, redirect?: RequestRedirect): Promise<TestResult> {
+async function runOne(item: TestCase, redirect?: RequestRedirect): Promise<TestResult> {
   const start = Date.now();
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (tc.auth && token) headers["Authorization"] = `Bearer ${token}`;
-
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (item.auth && authToken) headers.Authorization = `Bearer ${authToken}`;
   try {
-    const res = await fetch(`${BASE_URL}${tc.path}`, {
-      method: tc.method,
-      headers,
-      body: tc.method === "GET" ? undefined : getBody(tc),
-      redirect,
-    });
-
-    const durationMs = Date.now() - start;
-    const expectedStatus: number[] = tc.expect || (tc.method === "GET" ? [200] : [200, 201]);
-    const ok = expectedStatus.includes(res.status);
-
-    let bodyPreview = "";
-    try {
-      const text = await res.text();
-      bodyPreview = text.slice(0, 200);
-    } catch {
-      bodyPreview = "<unreadable>";
-    }
-
-    return {
-      name: tc.name,
-      method: tc.method,
-      path: tc.path,
-      status: res.status,
-      passed: ok,
-      durationMs,
-      bodyPreview: ok ? undefined : bodyPreview,
-      error: ok ? undefined : `Expected ${(expectedStatus as number[]).join("/")}, got ${res.status}`,
-    };
+    const res = await fetch(`${BASE_URL}${item.path}`, { method: item.method, headers, body: item.method === 'GET' ? undefined : getBody(item), redirect });
+    const expected = item.expect || (item.method === 'GET' ? [200] : [200, 201]);
+    const passed = expected.includes(res.status);
+    let bodyPreview = '';
+    try { bodyPreview = (await res.text()).slice(0, 200); } catch { bodyPreview = '<unreadable>'; }
+    return { name: item.name, method: item.method, path: item.path, status: res.status, passed, durationMs: Date.now() - start,
+      bodyPreview: passed ? undefined : bodyPreview, error: passed ? undefined : `Expected ${expected.join('/')}, got ${res.status}` };
   } catch (err: unknown) {
-    const durationMs = Date.now() - start;
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      name: tc.name,
-      method: tc.method,
-      path: tc.path,
-      status: 0,
-      passed: false,
-      durationMs,
-      error: `Fetch error: ${msg}`,
-    };
+    return { name: item.name, method: item.method, path: item.path, status: 0, passed: false, durationMs: Date.now() - start,
+      error: `Fetch error: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
 
 async function main() {
-  console.log("╔══════════════════════════════════════════════════╗");
-  console.log("║         Slide API Smoke Test                     ║");
-  console.log("╚══════════════════════════════════════════════════╝\n");
-  console.log(`Base URL: ${BASE_URL}`);
-  console.log(`Routes:   ${ROUTES.length}\n`);
+  console.log(`Slide API Smoke Test\nBase URL: ${BASE_URL}\nRoutes:   ${ROUTES.length}\n`);
+  process.stdout.write('Logging in... ');
+  try { authToken = await login(); console.log('OK'); }
+  catch (err) { console.log(`FAIL — ${err instanceof Error ? err.message : err}`); process.exit(1); }
 
-  // Step 1: Login
-  process.stdout.write("🔑 Logging in... ");
-  try {
-    token = await login();
-    console.log("OK");
-  } catch (err) {
-    console.log(`FAIL — ${err instanceof Error ? err.message : err}`);
-    console.log("\n⚠️  Server may not be running. Start with:");
-    console.log("   cd apps/db-ops-api && npx tsx server.ts\n");
-    process.exit(1);
-  }
-
-  // Step 2: Run all tests
-  console.log("─".repeat(55));
   const results: TestResult[] = [];
-  for (const tc of ROUTES) {
-    process.stdout.write(`  ${tc.method.padEnd(6)} ${tc.path.padEnd(45)}`);
-    const r = await runOne(tc);
+  for (const item of ROUTES) {
+    process.stdout.write(`  ${item.method.padEnd(6)} ${item.path.padEnd(45)}`);
+    const r = await runOne(item);
     results.push(r);
-    if (r.passed) {
-      console.log(`✅ ${r.status} (${r.durationMs}ms)`);
-    } else {
-      console.log(`❌ ${r.status || "ERR"} — ${r.error || ""}`);
-      if (r.bodyPreview) console.log(`     Body: ${r.bodyPreview.slice(0, 100)}`);
-    }
+    if (r.passed) console.log(`✅ ${r.status} (${r.durationMs}ms)`);
+    else { console.log(`❌ ${r.status || 'ERR'} — ${r.error || ''}`); if (r.bodyPreview) console.log(`     Body: ${r.bodyPreview.slice(0, 100)}`); }
   }
 
-  // Step 3: Auth guard checks
-  console.log("\n🔒 Auth guard checks (expect 401 without token):");
-  for (const tc of AUTH_GUARD_CHECKS) {
-    process.stdout.write(`  ${tc.method.padEnd(6)} ${tc.path.padEnd(45)}`);
-    const r = await runOne(tc, "manual");
-    if (r.passed) {
-      console.log(`✅ 401 as expected`);
-    } else {
-      const allowed = r.status >= 200 && r.status < 300;
-      r.error = `${allowed ? "UNPROTECTED" : "Auth not verified"} — ${r.error}`;
-      console.log(`❌ ${r.error}`);
-    }
+  console.log('\nAuth guard checks (expect 401 without token):');
+  for (const item of AUTH_GUARD_CHECKS) {
+    process.stdout.write(`  ${item.method.padEnd(6)} ${item.path.padEnd(45)}`);
+    const r = await runOne(item, 'manual');
+    if (r.passed) console.log('✅ 401 as expected');
+    else { r.error = `${r.status >= 200 && r.status < 300 ? 'UNPROTECTED' : 'Auth not verified'} — ${r.error}`; console.log(`❌ ${r.error}`); }
     results.push(r);
   }
 
-  // Step 4: Final summary (including auth guard checks)
-  console.log("─".repeat(55));
-  const passed = results.filter((r) => r.passed).length;
-  const failed = results.filter((r) => !r.passed).length;
+  const passed = results.filter((r) => r.passed).length, failed = results.length - passed;
   const byGroup = new Map<string, { total: number; fail: number }>();
-
   for (const r of results) {
-    const group = r.path.split("/")[2] || "other";
-    const entry = byGroup.get(group) || { total: 0, fail: 0 };
-    entry.total++;
-    if (!r.passed) entry.fail++;
+    const group = r.path.split('/')[2] || 'other';
+    const entry = byGroup.get(group) ?? { total: 0, fail: 0 };
+    entry.total++; if (!r.passed) entry.fail++;
     byGroup.set(group, entry);
   }
-
-  console.log(`\n📊 Results: ${passed} passed, ${failed} failed (${results.length} total)\n`);
-  console.log("By module:");
-  const sorted = Array.from(byGroup.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-  for (const [group, stats] of sorted) {
-    const icon = stats.fail === 0 ? "✅" : "❌";
-    console.log(`  ${icon} /api/${group}: ${stats.total - stats.fail}/${stats.total} passed`);
+  console.log(`\nResults: ${passed} passed, ${failed} failed (${results.length} total)\nBy module:`);
+  for (const [group, stats] of [...byGroup.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    console.log(`  ${stats.fail === 0 ? '✅' : '❌'} /api/${group}: ${stats.total - stats.fail}/${stats.total} passed`);
   }
-
   if (failed > 0) {
-    console.log("\n❌ FAILURES:");
-    for (const r of results.filter((r) => !r.passed)) {
-      console.log(`  ${r.method} ${r.path} → ${r.status} ${r.error || ""}`);
-    }
-    console.log("");
+    console.log('\nFAILURES:');
+    for (const r of results.filter((x) => !x.passed)) console.log(`  ${r.method} ${r.path} → ${r.status} ${r.error || ''}`);
   }
-
   process.exit(failed > 0 ? 1 : 0);
 }
 

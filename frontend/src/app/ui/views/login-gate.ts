@@ -11,21 +11,15 @@ import "../components/app-notice.ts";
 const pendingLogins = new WeakSet<AppViewState>();
 
 export function renderLoginGate(state: AppViewState) {
-  const basePath = normalizeBasePath(state.basePath ?? "");
-  const faviconSrc = agentLogoUrl(basePath);
+  const faviconSrc = agentLogoUrl(normalizeBasePath(state.basePath ?? ""));
   const pending = pendingLogins.has(state);
   const requestUpdate = () => (state as AppViewState & { requestUpdate?: () => void }).requestUpdate?.();
 
-  // Shared login handler — validates credentials via REST API before connecting.
-  // Used by both the Login button and the Enter key to prevent bypass.
   const doLogin = async () => {
     if (pendingLogins.has(state)) return;
     const u = state.settings.username?.trim();
     const p = state.password;
-    if (!u || !p) {
-      state.lastError = t("login.requiredCredentials");
-      return;
-    }
+    if (!u || !p) { state.lastError = t("login.requiredCredentials"); return; }
     pendingLogins.add(state);
     state.lastError = null;
     requestUpdate();
@@ -33,26 +27,20 @@ export function renderLoginGate(state: AppViewState) {
     try {
       token = await apiClient.directLogin(u, p);
     } catch {
-      // Network or server error — backend unreachable, not a credential issue
-      state.lastError = t("login.serverUnavailable", {
-        address: new URL('/api/auth/login', window.location.origin).href,
-      });
+      state.lastError = t("login.serverUnavailable", { address: new URL('/api/auth/login', window.location.origin).href });
       return;
     } finally {
       pendingLogins.delete(state);
       requestUpdate();
     }
-    if (!token) {
-      state.lastError = t("login.invalidCredentials");
-      return;
-    }
+    if (!token) { state.lastError = t("login.invalidCredentials"); return; }
     void refreshBrandingCache();
-    fetch('/api/auth/permissions', {
-      headers: { 'Authorization': `Bearer ${token}` }
-    }).then(r => r.json()).then((perms: string[]) => {
-      localStorage.setItem('permissions', JSON.stringify(perms));
-      window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: perms } }));
-    }).catch(() => {});
+    fetch('/api/auth/permissions', { headers: { 'Authorization': `Bearer ${token}` } })
+      .then((r) => r.json())
+      .then((perms: string[]) => {
+        localStorage.setItem('permissions', JSON.stringify(perms));
+        window.dispatchEvent(new CustomEvent('slide-permissions-loaded', { detail: { permissions: perms } }));
+      }).catch(() => {});
     state.connect();
   };
 
@@ -64,59 +52,31 @@ export function renderLoginGate(state: AppViewState) {
           <div class="login-gate__title">Slide</div>
           <div class="login-gate__sub">${t("login.subtitle")}</div>
         </div>
-        <form class="login-gate__form" novalidate aria-busy=${pending}
-          @submit=${(e: SubmitEvent) => { e.preventDefault(); void doLogin(); }}>
+        <form class="login-gate__form" novalidate aria-busy=${pending} @submit=${(e: SubmitEvent) => { e.preventDefault(); void doLogin(); }}>
           <label class="field">
             <span>${t("login.username")}</span>
-            <input
-              type="text"
-              autocomplete="username"
-              required
-              spellcheck="false"
-              .value=${state.settings.username}
-              @input=${(e: Event) => {
-                const v = (e.target as HTMLInputElement).value;
-                state.applySettings({ ...state.settings, username: v });
-              }}
-              placeholder="${t("login.usernamePlaceholder")}"
-            />
+            <input type="text" autocomplete="username" required spellcheck="false" .value=${state.settings.username}
+              @input=${(e: Event) => state.applySettings({ ...state.settings, username: (e.target as HTMLInputElement).value })}
+              placeholder="${t("login.usernamePlaceholder")}" />
           </label>
           <label class="field">
             <span>${t("login.password")}</span>
             <div class="login-gate__secret-row">
-              <input
-                type=${state.loginShowGatewayPassword ? "text" : "password"}
-                autocomplete="current-password"
-                required
-                spellcheck="false"
-                .value=${state.password}
-                @input=${(e: Event) => {
-                  const v = (e.target as HTMLInputElement).value;
-                  state.setPassword?.(v);
-                }}
-                placeholder="${t("login.passwordPlaceholder")}"
-              />
-              <button
-                type="button"
-                class="btn btn--icon ${state.loginShowGatewayPassword ? "active" : ""}"
+              <input type=${state.loginShowGatewayPassword ? "text" : "password"} autocomplete="current-password" required spellcheck="false"
+                .value=${state.password} @input=${(e: Event) => state.setPassword?.((e.target as HTMLInputElement).value)}
+                placeholder="${t("login.passwordPlaceholder")}" />
+              <button type="button" class="btn btn--icon ${state.loginShowGatewayPassword ? "active" : ""}"
                 title=${t(state.loginShowGatewayPassword ? "login.hidePassword" : "login.showPassword")}
                 aria-label=${t(state.loginShowGatewayPassword ? "login.hidePassword" : "login.showPassword")}
                 aria-pressed=${state.loginShowGatewayPassword}
-                @click=${() => {
-                  state.loginShowGatewayPassword = !state.loginShowGatewayPassword;
-                }}
-              >
+                @click=${() => { state.loginShowGatewayPassword = !state.loginShowGatewayPassword; }}>
                 ${state.loginShowGatewayPassword ? icons['eye'] : icons['eye-off']}
               </button>
             </div>
           </label>
-          <button type="submit" class="btn-primary login-gate__connect" ?disabled=${pending}>
-            ${t(pending ? "login.submitting" : "login.submit")}
-          </button>
+          <button type="submit" class="btn-primary login-gate__connect" ?disabled=${pending}>${t(pending ? "login.submitting" : "login.submit")}</button>
         </form>
-        ${state.lastError
-          ? html`<app-notice severity="error" role="alert">${state.lastError}</app-notice>`
-          : ""}
+        ${state.lastError ? html`<app-notice severity="error" role="alert">${state.lastError}</app-notice>` : ""}
       </div>
     </div>
   `;

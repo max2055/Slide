@@ -1,11 +1,7 @@
 import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { authFetch } from '../../../api/index.js';
-import type {
-  DatabaseInstance,
-  HertzBeatResourceSummary,
-  NetworkDevice,
-} from '../../../api/generated/public-api.js';
+import type { DatabaseInstance, HertzBeatResourceSummary, NetworkDevice } from '../../../api/generated/public-api.js';
 import { icons } from '../../../icons.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import { sharedSettingsPanelStyles } from '../../styles/shared-view-styles.ts';
@@ -15,74 +11,28 @@ import '../components/app-card.js';
 import '../components/hertzbeat-adopt-dialog.js';
 import type { AdoptExistingResource } from '../components/hertzbeat-adopt-dialog.js';
 import {
-  fetchHertzBeatUnclaimedCounts,
-  formatUnclaimedCountHint,
-  isHertzBeatBound,
-  type HertzBeatResourceKind,
-  type HertzBeatUnclaimedCounts,
+  fetchHertzBeatUnclaimedCounts, formatUnclaimedCountHint, isHertzBeatBound,
+  type HertzBeatResourceKind, type HertzBeatUnclaimedCounts,
 } from '../components/hertzbeat-resource-helpers.js';
 
-interface ImportKindMeta {
-  kind: HertzBeatResourceKind;
-  label: string;
-  appsHint: string;
-  listUrl: string;
-  viewPermission: string;
-}
-
-interface RawServerSummary {
-  id: number;
-  host: string;
-  port?: number;
-  label?: string | null;
-  hertzbeat?: HertzBeatResourceSummary;
-}
+interface ImportKindMeta { kind: HertzBeatResourceKind; label: string; appsHint: string; listUrl: string; viewPermission: string; }
+interface RawServerSummary { id: number; host: string; port?: number; label?: string | null; hertzbeat?: HertzBeatResourceSummary; }
 
 const IMPORT_KINDS: readonly ImportKindMeta[] = [
-  {
-    kind: 'instance',
-    label: '数据库实例',
-    appsHint: 'MySQL、PostgreSQL、Oracle、达梦',
-    listUrl: '/api/database/instances',
-    viewPermission: 'instance:view',
-  },
-  {
-    kind: 'server',
-    label: '服务器',
-    appsHint: 'Linux、Ubuntu、CentOS',
-    listUrl: '/api/servers',
-    viewPermission: 'servers:view',
-  },
-  {
-    kind: 'network-device',
-    label: '网络设备',
-    appsHint: 'Huawei 交换机、SNMP IF-MIB',
-    listUrl: '/api/network-devices',
-    viewPermission: 'network_devices:view',
-  },
+  { kind: 'instance', label: '数据库实例', appsHint: 'MySQL、PostgreSQL、Oracle、达梦', listUrl: '/api/database/instances', viewPermission: 'instance:view' },
+  { kind: 'server', label: '服务器', appsHint: 'Linux、Ubuntu、CentOS', listUrl: '/api/servers', viewPermission: 'servers:view' },
+  { kind: 'network-device', label: '网络设备', appsHint: 'Huawei 交换机、SNMP IF-MIB', listUrl: '/api/network-devices', viewPermission: 'network_devices:view' },
 ] as const;
 
-function hasAdmin(perms: Set<string> | null): boolean {
-  return Boolean(perms && (perms.has('*') || perms.has('admin:*')));
-}
-
-function canManageKind(perms: Set<string> | null, kind: HertzBeatResourceKind): boolean {
+const hasAdmin = (perms: Set<string> | null) => Boolean(perms && (perms.has('*') || perms.has('admin:*')));
+const canManageKind = (perms: Set<string> | null, kind: HertzBeatResourceKind) => {
   if (!perms) return false;
   if (hasAdmin(perms)) return true;
-  if (kind === 'instance') {
-    return permissionMatches(perms, 'instance:create') && permissionMatches(perms, 'instance:manage');
-  }
-  if (kind === 'server') {
-    return permissionMatches(perms, 'servers:manage');
-  }
-  return permissionMatches(perms, 'network_devices:manage');
-}
-
-function canViewKind(perms: Set<string> | null, viewPermission: string): boolean {
-  if (!perms) return false;
-  if (hasAdmin(perms) || perms.has('*:view')) return true;
-  return permissionMatches(perms, viewPermission);
-}
+  if (kind === 'instance') return permissionMatches(perms, 'instance:create') && permissionMatches(perms, 'instance:manage');
+  return permissionMatches(perms, kind === 'server' ? 'servers:manage' : 'network_devices:manage');
+};
+const canViewKind = (perms: Set<string> | null, perm: string) =>
+  Boolean(perms && (hasAdmin(perms) || perms.has('*:view') || permissionMatches(perms, perm)));
 
 @customElement('hertzbeat-unclaimed-import')
 export class HertzbeatUnclaimedImport extends LitElement {
@@ -117,97 +67,54 @@ export class HertzbeatUnclaimedImport extends LitElement {
     .count-badge { font-variant-numeric: tabular-nums; }
   `];
 
-  private get manageableKinds(): ImportKindMeta[] {
-    return IMPORT_KINDS.filter((meta) => canManageKind(this.permissions, meta.kind));
-  }
-
-  private get loadKey(): string {
-    const kinds = this.manageableKinds.map((m) => m.kind).join(',');
-    return `${this.enabled ? '1' : '0'}:${kinds}`;
-  }
+  private get manageableKinds(): ImportKindMeta[] { return IMPORT_KINDS.filter((m) => canManageKind(this.permissions, m.kind)); }
+  private get loadKey(): string { return `${this.enabled ? '1' : '0'}:${this.manageableKinds.map((m) => m.kind).join(',')}`; }
 
   override disconnectedCallback(): void {
-    this.countsSeq += 1;
-    this.openSeq += 1;
-    this.countsAbort?.abort();
-    this.countsAbort = null;
-    this.openAbort?.abort();
-    this.openAbort = null;
+    this.countsSeq++; this.openSeq++;
+    this.countsAbort?.abort(); this.countsAbort = null;
+    this.openAbort?.abort(); this.openAbort = null;
     super.disconnectedCallback();
   }
 
   override updated(changed: PropertyValues): void {
-    if (changed.has('enabled') || changed.has('permissions')) {
-      const nextKey = this.loadKey;
-      if (nextKey !== this.lastLoadKey) {
-        this.lastLoadKey = nextKey;
-        void this.reload();
-      }
+    if ((changed.has('enabled') || changed.has('permissions')) && this.loadKey !== this.lastLoadKey) {
+      this.lastLoadKey = this.loadKey;
+      void this.reload();
     }
   }
 
   async reload(): Promise<void> {
-    this.countsAbort?.abort();
-    this.countsAbort = null;
+    this.countsAbort?.abort(); this.countsAbort = null;
     const seq = ++this.countsSeq;
-    const kinds = this.manageableKinds;
-    if (!this.enabled || kinds.length === 0) {
-      this.counts = null;
-      this.loadingCounts = false;
-      this.countsUnavailable = false;
+    if (!this.enabled || this.manageableKinds.length === 0) {
+      this.counts = null; this.loadingCounts = false; this.countsUnavailable = false;
       return;
     }
     const controller = new AbortController();
-    this.countsAbort = controller;
-    this.loadingCounts = true;
-    this.countsUnavailable = false;
+    this.countsAbort = controller; this.loadingCounts = true; this.countsUnavailable = false;
     try {
       const counts = await fetchHertzBeatUnclaimedCounts(controller.signal);
       if (seq !== this.countsSeq || !this.isConnected) return;
       this.counts = counts;
       this.countsUnavailable = counts === null;
-    } finally {
-      if (seq === this.countsSeq) this.loadingCounts = false;
-    }
+    } finally { if (seq === this.countsSeq) this.loadingCounts = false; }
   }
 
   private async fetchExistingResources(meta: ImportKindMeta, signal: AbortSignal): Promise<AdoptExistingResource[]> {
     if (!canViewKind(this.permissions, meta.viewPermission)) return [];
     try {
       const response = await authFetch(meta.listUrl, { signal });
-      if (!response.ok) return [];
-      const data = await response.json().catch(() => null);
+      const data = response.ok ? await response.json().catch(() => null) : null;
       if (!Array.isArray(data)) return [];
       if (meta.kind === 'instance') {
-        return (data as DatabaseInstance[]).map((inst) => ({
-          id: inst.id,
-          name: inst.name,
-          host: inst.host,
-          port: inst.port,
-          dbType: inst.db_type,
-          bound: isHertzBeatBound(inst.hertzbeat as HertzBeatResourceSummary | undefined),
-        }));
+        return (data as DatabaseInstance[]).map((i) => ({ id: i.id, name: i.name, host: i.host, port: i.port, dbType: i.db_type, bound: isHertzBeatBound(i.hertzbeat as HertzBeatResourceSummary | undefined) }));
       }
       if (meta.kind === 'server') {
-        return (data as RawServerSummary[]).map((srv) => ({
-          id: srv.id,
-          name: srv.label?.trim() || srv.host,
-          host: srv.host,
-          port: srv.port ?? 22,
-          bound: isHertzBeatBound(srv.hertzbeat),
-        }));
+        return (data as RawServerSummary[]).map((s) => ({ id: s.id, name: s.label?.trim() || s.host, host: s.host, port: s.port ?? 22, bound: isHertzBeatBound(s.hertzbeat) }));
       }
-      return (data as NetworkDevice[]).map((device) => ({
-        id: device.id,
-        name: device.label || device.name,
-        host: device.host,
-        port: device.snmp_port,
-        vendor: device.vendor,
-        bound: isHertzBeatBound(device.hertzbeat),
-      }));
-    } catch {
-      return [];
-    }
+      return (data as NetworkDevice[]).map((d) => ({ id: d.id, name: d.label || d.name, host: d.host, port: d.snmp_port, vendor: d.vendor, bound: isHertzBeatBound(d.hertzbeat) }));
+    } catch { return []; }
   }
 
   private async openImportDialog(meta: ImportKindMeta): Promise<void> {
@@ -220,12 +127,8 @@ export class HertzbeatUnclaimedImport extends LitElement {
     try {
       const existing = await this.fetchExistingResources(meta, controller.signal);
       if (seq !== this.openSeq || !this.isConnected) return;
-      this.dialogKind = meta.kind;
-      this.existingResources = existing;
-      this.dialogOpen = true;
-    } finally {
-      if (seq === this.openSeq) this.openingKind = null;
-    }
+      this.dialogKind = meta.kind; this.existingResources = existing; this.dialogOpen = true;
+    } finally { if (seq === this.openSeq) this.openingKind = null; }
   }
 
   private handleAdopted(): void {
@@ -236,77 +139,36 @@ export class HertzbeatUnclaimedImport extends LitElement {
   override render() {
     const kinds = this.manageableKinds;
     const totalUnclaimed = kinds.reduce((sum, meta) => sum + (this.counts?.[meta.kind]?.total ?? 0), 0);
-
     return html`
       <app-card>
         <div slot="header" class="card-head">
           <div class="card-head__left">
             <span>未纳管监控导入</span>
-            ${this.enabled && totalUnclaimed > 0
-              ? html`<app-badge class="count-badge" variant="info">${totalUnclaimed} 项待认领</app-badge>`
-              : nothing}
+            ${this.enabled && totalUnclaimed > 0 ? html`<app-badge class="count-badge" variant="info">${totalUnclaimed} 项待认领</app-badge>` : nothing}
           </div>
         </div>
-
-        <p class="intro">
-          将在 HertzBeat 中已存在但尚未绑定 Slide 资源的监控任务认领为 Slide 资产（新建或关联已有资源），或直接清理无用的远端残留任务。
-        </p>
-
-        ${!this.enabled ? html`
-          <p class="note" role="note">启用并保存上方 HertzBeat 集成配置后，可在此查看并导入未纳管监控任务。</p>
-        ` : kinds.length === 0 ? html`
-          <p class="note" role="note">当前账号缺少数据库、服务器或网络设备的管理权限，无法导入未纳管监控任务。</p>
-        ` : html`
-          <div class="kind-list">
-            ${kinds.map((meta) => {
-              const count = this.counts?.[meta.kind] ?? null;
-              const hint = formatUnclaimedCountHint(count);
-              const busy = this.openingKind === meta.kind;
-              return html`
-                <div class="kind-row" data-import-kind=${meta.kind}>
-                  <div class="kind-info">
-                    <div class="kind-title">
-                      <span>${meta.label}</span>
-                      ${count && count.total > 0
-                        ? html`<app-badge class="count-badge" variant="info" title=${hint}>${count.total}</app-badge>`
-                        : nothing}
-                    </div>
-                    <span class="kind-hint">
-                      支持 ${meta.appsHint}${hint ? ` · ${hint}` : this.countsUnavailable ? ' · 暂未获取未认领统计' : ''}
-                    </span>
-                  </div>
-                  <div class="kind-actions">
-                    <button
-                      type="button"
-                      class="btn"
-                      data-action="open-import"
-                      data-kind=${meta.kind}
-                      title=${hint || `从 HertzBeat 导入${meta.label}`}
-                      ?disabled=${this.openingKind !== null}
-                      @click=${() => void this.openImportDialog(meta)}
-                    >
-                      ${icons.download} ${busy ? '准备中…' : `导入${meta.label}`}
-                    </button>
-                  </div>
-                </div>
-              `;
-            })}
-          </div>
-        `}
+        <p class="intro">将在 HertzBeat 中已存在但尚未绑定 Slide 资源的监控任务认领为 Slide 资产（新建或关联已有资源），或直接清理无用的远端残留任务。</p>
+        ${!this.enabled ? html`<p class="note" role="note">启用并保存上方 HertzBeat 集成配置后，可在此查看并导入未纳管监控任务。</p>`
+          : kinds.length === 0 ? html`<p class="note" role="note">当前账号缺少数据库、服务器或网络设备的管理权限，无法导入未纳管监控任务。</p>`
+          : html`<div class="kind-list">${kinds.map((meta) => {
+            const count = this.counts?.[meta.kind] ?? null, hint = formatUnclaimedCountHint(count), busy = this.openingKind === meta.kind;
+            return html`<div class="kind-row" data-import-kind=${meta.kind}>
+              <div class="kind-info">
+                <div class="kind-title"><span>${meta.label}</span>${count && count.total > 0 ? html`<app-badge class="count-badge" variant="info" title=${hint}>${count.total}</app-badge>` : nothing}</div>
+                <span class="kind-hint">支持 ${meta.appsHint}${hint ? ` · ${hint}` : this.countsUnavailable ? ' · 暂未获取未认领统计' : ''}</span>
+              </div>
+              <div class="kind-actions">
+                <button type="button" class="btn" data-action="open-import" data-kind=${meta.kind} title=${hint || `从 HertzBeat 导入${meta.label}`} ?disabled=${this.openingKind !== null} @click=${() => void this.openImportDialog(meta)}>
+                  ${icons.download} ${busy ? '准备中…' : `导入${meta.label}`}
+                </button>
+              </div>
+            </div>`;
+          })}</div>`}
       </app-card>
-
-      <hertzbeat-adopt-dialog
-        .open=${this.dialogOpen}
-        .resourceKind=${this.dialogKind}
-        .existingResources=${this.existingResources}
-        @close=${() => { this.dialogOpen = false; }}
-        @adopted=${() => this.handleAdopted()}
-        @unclaimed-deleted=${() => void this.reload()}
-      ></hertzbeat-adopt-dialog>
+      <hertzbeat-adopt-dialog .open=${this.dialogOpen} .resourceKind=${this.dialogKind} .existingResources=${this.existingResources}
+        @close=${() => { this.dialogOpen = false; }} @adopted=${() => this.handleAdopted()} @unclaimed-deleted=${() => void this.reload()}></hertzbeat-adopt-dialog>
     `;
   }
 }
 
-if (!customElements.get('hertzbeat-unclaimed-import')) {
-  customElements.define('hertzbeat-unclaimed-import', HertzbeatUnclaimedImport);
-}
+if (!customElements.get('hertzbeat-unclaimed-import')) customElements.define('hertzbeat-unclaimed-import', HertzbeatUnclaimedImport);
