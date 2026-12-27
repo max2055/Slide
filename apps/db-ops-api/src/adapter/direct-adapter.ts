@@ -22,6 +22,7 @@ import { investigationWatchFailure, type InvestigationWatchFailure, Investigatio
 import { InvestigationWatchSchema, InvestigationUnwatchSchema } from '../investigations/observation-contracts.js';
 import { persistedMessageParts } from './message-parts.js';
 import { redactSensitiveText } from '../security/log-redaction.js';
+import { redactSensitiveData } from '../security/sensitive-data.js';
 import { BoundedSocketWriter, type SocketWriteLimits } from './bounded-socket-writer.js';
 import { orderedChatConsumer } from './chat-event-consumer.js';
 import { BusinessMemoryService } from './memory-service.js';
@@ -135,7 +136,7 @@ function mapHookEventToChatEvent(
         for (const call of ctx.toolCalls) {
           operations.push({
             type: 'tool.state', messageId: projection.currentMessageId, partId: `${projection.currentMessageId}/tool/${call.id}`,
-            event: { toolCallId: call.id, name: call.name, phase: 'planned', occurredAt: Date.now(), args: boundedToolValue(call.arguments, redactSensitiveText) as Record<string, unknown> },
+            event: { toolCallId: call.id, name: call.name, phase: 'planned', occurredAt: Date.now(), args: boundedToolValue(redactSensitiveData(call.arguments), redactSensitiveText) as Record<string, unknown> },
           });
         }
       }
@@ -168,7 +169,7 @@ export interface DirectAdapterOptions {
   investigationExecutor?: import('../investigations/executor.js').InvestigationExecutor;
   concurrentTools?: boolean;
   tools: ToolRegistry;
-  toolsForActor?: (actor: ActorContext) => ToolRegistry;
+  toolsForActor?: (actor: ActorContext) => ToolRegistry | Promise<ToolRegistry>;
   authorizeToolCatalog?: (actor: ActorContext, names: readonly string[]) => Promise<void>;
   recordToolDiscovery?: (actor: ActorContext, names: readonly string[]) => Promise<void>;
   llmProvider: import('@slide/agent-core').LLMProvider;
@@ -207,7 +208,7 @@ export class DirectAdapter implements IAgentEngine {
   private readonly retiredMemoryCloses = new Set<Promise<void>>();
   private providerForPurpose?: DirectAdapterOptions['providerForPurpose'];
   private registry: ToolRegistry;
-  private toolsForActor?: (actor: ActorContext) => ToolRegistry;
+  private toolsForActor?: (actor: ActorContext) => ToolRegistry | Promise<ToolRegistry>;
   private readonly authorizeToolCatalog?: DirectAdapterOptions['authorizeToolCatalog'];
   private readonly recordToolDiscovery?: DirectAdapterOptions['recordToolDiscovery'];
   private provider: import('@slide/agent-core').LLMProvider;
@@ -1206,7 +1207,7 @@ export class DirectAdapter implements IAgentEngine {
 
       const result = await runner.run({
         initialMessages: contextMessages as Message[],
-        tools: guardedChatTools(_actor && this.toolsForActor ? this.toolsForActor(_actor) : new ToolRegistry(), this.runtimeLimits.maxToolResultChars),
+        tools: guardedChatTools(_actor && this.toolsForActor ? await this.toolsForActor(_actor) : new ToolRegistry(), this.runtimeLimits.maxToolResultChars),
         model: provider.getDefaultModel(), ...runtimeSpec(policy), streamingLimits: this.streamingLimits, runtimeRunId: runId,
         injectionCallback: _actor ? async (limit = 3) => {
           const active = this.activeRuns.get(runId);
@@ -1232,7 +1233,7 @@ export class DirectAdapter implements IAgentEngine {
         sessionKey, signal, idempotencyKey,
         onToolEvent: async event => {
           const base = { toolCallId: event.toolCallId, toolName: event.toolName, occurredAt: event.occurredAt, outcome: event.outcome };
-          const args = event.args ? boundedToolValue(event.args, redactSensitiveText) as Record<string, unknown> : undefined;
+          const args = event.args ? boundedToolValue(redactSensitiveData(event.args), redactSensitiveText) as Record<string, unknown> : undefined;
           if (event.progress) await deliver({ ...base, type: 'tool_progress', progress: boundedToolValue(event.progress, redactSensitiveText) as Record<string, unknown> });
           else if (event.phase === 'running') await deliver({ ...base, type: 'tool_start', args: args ?? {} });
           else if (event.phase === 'settled') {

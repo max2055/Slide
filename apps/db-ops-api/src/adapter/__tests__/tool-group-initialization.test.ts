@@ -8,7 +8,7 @@ import type { ActorContext } from '../../auth/actor-context.js';
 const REQUIRED_EXPORTS = [
   'slide_oracle_ash_report', 'slide_oracle_awr_report', 'slide_oracle_tablespace_detail',
   'slide_add_database', 'slide_batch_add_databases', 'slide_delete_database', 'slide_probe_database',
-  'slide_add_server', 'slide_update_server', 'slide_delete_server', 'slide_bootstrap_server_readonly_user',
+  'slide_add_server', 'slide_update_server', 'slide_delete_server', 'slide_bootstrap_server_readonly_user', 'slide_batch_bootstrap_servers_readonly_user',
   'slide_update_network_device', 'slide_delete_network_device',
   'slide_list_unclaimed_monitors', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor',
   'slide_sync_monitor', 'slide_rebuild_monitor', 'slide_get_hertzbeat_config',
@@ -21,7 +21,7 @@ const REQUIRED_EXPORTS = [
 const OPS_DIAG_TOOLS = ['execute_sql_readonly', 'slide_explain_sql', 'slide_get_schema_objects', 'slide_get_db_snapshots'];
 const NON_CONCURRENT = [
   'execute_code', 'slide_add_database', 'slide_batch_add_databases', 'slide_update_db_config', 'slide_delete_database', 'slide_probe_database',
-  'slide_add_server', 'slide_update_server', 'slide_delete_server', 'slide_bootstrap_server_readonly_user', 'slide_add_network_device',
+  'slide_add_server', 'slide_update_server', 'slide_delete_server', 'slide_bootstrap_server_readonly_user', 'slide_batch_bootstrap_servers_readonly_user', 'slide_add_network_device',
   'slide_update_network_device', 'slide_delete_network_device', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor',
   'slide_sync_monitor', 'slide_rebuild_monitor', 'slide_update_alert_rule_bindings',
   'slide_apply_hertzbeat_template', 'slide_rollback_hertzbeat_template', 'execute_sql_readonly',
@@ -53,6 +53,12 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
   expect(createActorBoundToolRegistry(viewer).toolNames).not.toContain(protectedTool.name);
   const adminRegistry = createActorBoundToolRegistry(admin);
   expect(adminRegistry.toolNames).toContain(protectedTool.name);
+  expect(adminRegistry.get('slide_add_database')?.parameters.properties).not.toHaveProperty('password');
+  const directCredRegistry = createActorBoundToolRegistry(admin, undefined, { allowPlaintextCredentials: true });
+  expect(directCredRegistry.get('slide_add_database')?.parameters.properties).toHaveProperty('password');
+  expect(directCredRegistry.get('slide_add_server')?.parameters.properties).toHaveProperty('private_key');
+  expect(directCredRegistry.get('slide_bootstrap_server_readonly_user')?.parameters.required).not.toContain('credential_ref');
+  expect(directCredRegistry.get('slide_delete_database')?.parameters.properties).not.toHaveProperty('password');
   expect(decideToolPolicy(viewer, protectedTool, {}).reasonCode).toBe('MISSING_PERMISSION');
   expect(decideToolPolicy(undefined, protectedTool, {}).reasonCode).toBe('MISSING_ACTOR');
   await expect(registry.get(protectedTool.name)!.execute({})).rejects.toThrow('ACTOR_CONTEXT_REQUIRED');

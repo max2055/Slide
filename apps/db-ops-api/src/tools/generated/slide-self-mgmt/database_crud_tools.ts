@@ -11,8 +11,8 @@ import { credentialReferenceService } from '../../../security/credential-referen
 import { toolCatalog } from '../../catalog.js';
 import type { AnyAgentTool, ToolResult } from '../../types.js';
 import {
-  MONITOR_OVERRIDE_SCHEMA_PROPS, STANDARD_ENVIRONMENTS, createDeleteResourceTool, guardCrudActor,
-  invalidArg, isIntInRange, isPositiveInt, mapCredentialRefOutcome, optionalNonEmptyString, toolError, validateMonitorOverrideArgs,
+  MONITOR_OVERRIDE_SCHEMA_PROPS, STANDARD_ENVIRONMENTS, createDeleteResourceTool, extractCredentialInput, guardCrudActor,
+  invalidArg, isIntInRange, isPositiveInt, mapCredentialRefOutcome, toolError, validateMonitorOverrideArgs,
 } from './crud-tool-helpers.js';
 
 const CREATABLE_DB_TYPES = new Set(['mysql', 'postgresql', 'oracle', 'dameng']);
@@ -57,16 +57,26 @@ export const addDatabaseTool: AnyAgentTool = {
     if (!isIntInRange(port, 1, 65535)) return invalidArg('port 必须为 1-65535 的整数');
     if (typeof environment !== 'string' || !STANDARD_ENVIRONMENTS.has(environment)) return invalidArg('environment 必须为 development、testing、staging 或 production');
     for (const k of ['username', 'database_name', 'description'] as const) if (args[k] !== undefined && typeof args[k] !== 'string') return invalidArg(`${k} 必须为字符串`);
-    if (args.credential_ref !== undefined && (typeof args.credential_ref !== 'string' || !args.credential_ref.trim())) return invalidArg('credential_ref 不能为空');
     if (args.max_connections !== undefined && !isIntInRange(args.max_connections, 1, 10000)) return invalidArg('max_connections 必须为 1-10000 的整数');
     if (args.connection_timeout_ms !== undefined && !isIntInRange(args.connection_timeout_ms, 1000, 300000)) return invalidArg('connection_timeout_ms 必须为 1000-300000 的整数');
     const overrideErr = validateMonitorOverrideArgs(args);
     if (overrideErr) return invalidArg(overrideErr);
-    const credentialRefValue = optionalNonEmptyString(args.credential_ref), username = typeof args.username === 'string' ? args.username.trim() : '';
-    if (credentialRefValue && !username) return invalidArg('通过 credential_ref 写入密码时必须提供非空 username');
+    const cred = extractCredentialInput(args, context, { allowPrivateKey: false });
+    if ('error' in cred) return cred.error;
+    const credentialRefValue = cred.kind === 'ref' ? cred.ref : undefined;
+    const plaintextPassword = cred.kind === 'plaintext' ? cred.secret : undefined;
+    const username = typeof args.username === 'string' ? args.username.trim() : '';
+    if ((credentialRefValue || plaintextPassword) && !username) return invalidArg('写入数据库密码时必须提供非空 username');
+    if (plaintextPassword !== undefined && !isDatabasePasswordWithinLimit(plaintextPassword)) {
+      return toolError(`新增数据库实例失败：${DATABASE_PASSWORD_TOO_LONG}`, DATABASE_PASSWORD_TOO_LONG, {
+        details: { retryable: false },
+        next_actions: ['请使用不超过 90 字节的数据库密码后重试'],
+      });
+    }
 
     const body: Record<string, unknown> = {
       name, db_type: dbType, host, port, environment, username,
+      ...(plaintextPassword !== undefined ? { password: plaintextPassword } : {}),
       ...(typeof args.database_name === 'string' ? { database_name: args.database_name.trim() } : {}),
       ...Object.fromEntries((['description', 'max_connections', 'connection_timeout_ms', 'hertzbeat_collection_interval', 'hertzbeat_monitor_host', 'hertzbeat_monitor_port'] as const)
         .filter((k) => args[k] !== undefined).map((k) => [k, args[k]])),
@@ -106,7 +116,7 @@ export const addDatabaseTool: AnyAgentTool = {
           next_actions: [rolledBack ? '修复失败原因后可使用原 credential_ref 重试（若密码超长需重新签发更短密码的引用）' : '检查实例参数、网络目标策略和数据库存储状态后重试'],
         });
       }
-      const credentialStatus = credentialRefValue ? 'configured' : 'pending_credentials', hertzbeat = mutation.hertzbeat ?? { synced: false, syncStatus: 'none' as const };
+      const credentialStatus = (credentialRefValue || plaintextPassword) ? 'configured' : 'pending_credentials', hertzbeat = mutation.hertzbeat ?? { synced: false, syncStatus: 'none' as const };
       return {
         success: true, status: 'success', data: { instanceId: mutation.instanceId, name, db_type: dbType, host, port, environment, credentialStatus, hertzbeat },
         artifacts: { instanceId: mutation.instanceId }, details: { instanceId: mutation.instanceId, credentialStatus, hertzbeat },
@@ -185,6 +195,7 @@ interface ValidatedBatchTarget {
   port: number;
   environment: string;
   username: string;
+  password?: string;
   database_name?: string;
   description?: string;
   hertzbeat_collection_interval?: number;
@@ -244,14 +255,20 @@ export const batchAddDatabasesTool: AnyAgentTool = {
       return invalidArg(`targets 必须为 1-${MAX_BATCH_DATABASE_TARGETS} 项的数组`);
     }
     if (args.username !== undefined && typeof args.username !== 'string') return invalidArg('username 必须为字符串');
-    if (args.credential_ref !== undefined && (typeof args.credential_ref !== 'string' || !args.credential_ref.trim())) {
-      return invalidArg('credential_ref 不能为空');
-    }
+    const cred = extractCredentialInput(args, context, { allowPrivateKey: false });
+    if ('error' in cred) return cred.error;
     if (args.skip_existing !== undefined && typeof args.skip_existing !== 'boolean') return invalidArg('skip_existing 必须为布尔值');
     if (args.probe_after_create !== undefined && typeof args.probe_after_create !== 'boolean') return invalidArg('probe_after_create 必须为布尔值');
 
     const sharedUsername = typeof args.username === 'string' ? args.username.trim() : '';
-    const credentialRefValue = optionalNonEmptyString(args.credential_ref);
+    const credentialRefValue = cred.kind === 'ref' ? cred.ref : undefined;
+    const sharedPlaintextPassword = cred.kind === 'plaintext' ? cred.secret : undefined;
+    if (sharedPlaintextPassword !== undefined && !isDatabasePasswordWithinLimit(sharedPlaintextPassword)) {
+      return toolError(`批量纳管失败：${DATABASE_PASSWORD_TOO_LONG}`, DATABASE_PASSWORD_TOO_LONG, {
+        details: { retryable: false },
+        next_actions: ['使用不超过 90 字节的密码后重试'],
+      });
+    }
     const skipExisting = args.skip_existing !== false;
     const probeAfterCreate = args.probe_after_create === true;
 
@@ -283,9 +300,26 @@ export const batchAddDatabasesTool: AnyAgentTool = {
       const overrideErr = validateMonitorOverrideArgs(item);
       if (overrideErr) return invalidArg(`targets[${index}]: ${overrideErr}`);
 
+      let targetPassword: string | undefined;
+      if (item.password !== undefined) {
+        if (!context?.allowPlaintextCredentials) {
+          return toolError('禁止向 Agent Tool 传递明文凭据', 'PLAINTEXT_CREDENTIAL_DENIED');
+        }
+        if (typeof item.password !== 'string' || !item.password.trim()) {
+          return invalidArg(`targets[${index}].password 不能为空`);
+        }
+        if (!isDatabasePasswordWithinLimit(item.password)) {
+          return toolError(`批量纳管失败：${DATABASE_PASSWORD_TOO_LONG}`, DATABASE_PASSWORD_TOO_LONG, {
+            details: { retryable: false },
+            next_actions: ['使用不超过 90 字节的密码后重试'],
+          });
+        }
+        targetPassword = item.password;
+      }
+
       const resolvedUsername = (typeof item.username === 'string' && item.username.trim()) || sharedUsername;
-      if (credentialRefValue && !resolvedUsername) {
-        return invalidArg(`targets[${index}] 通过 credential_ref 写入密码时必须提供非空 username`);
+      if ((credentialRefValue || sharedPlaintextPassword || targetPassword) && !resolvedUsername) {
+        return invalidArg(`targets[${index}] 写入密码时必须提供非空 username`);
       }
 
       const nameKey = `${environment}:${name.toLowerCase()}`;
@@ -304,6 +338,7 @@ export const batchAddDatabasesTool: AnyAgentTool = {
         port,
         environment,
         username: resolvedUsername,
+        ...(targetPassword !== undefined ? { password: targetPassword } : {}),
         ...(typeof item.database_name === 'string' && item.database_name.trim() ? { database_name: item.database_name.trim() } : {}),
         ...(typeof item.description === 'string' ? { description: item.description } : {}),
         ...(item.hertzbeat_collection_interval !== undefined ? { hertzbeat_collection_interval: item.hertzbeat_collection_interval as number } : {}),
@@ -312,7 +347,7 @@ export const batchAddDatabasesTool: AnyAgentTool = {
       });
     }
 
-    let consumedPassword: string | undefined;
+    let consumedPassword: string | undefined = sharedPlaintextPassword;
     if (credentialRefValue) {
       let secret: string | null;
       try {
@@ -351,6 +386,7 @@ export const batchAddDatabasesTool: AnyAgentTool = {
 
     try {
       for (const target of validatedTargets) {
+        const effectivePassword = target.password ?? consumedPassword;
         const body: Record<string, unknown> = {
           name: target.name,
           db_type: target.db_type,
@@ -358,7 +394,7 @@ export const batchAddDatabasesTool: AnyAgentTool = {
           port: target.port,
           environment: target.environment,
           username: target.username,
-          ...(consumedPassword !== undefined ? { password: consumedPassword } : {}),
+          ...(effectivePassword !== undefined ? { password: effectivePassword } : {}),
           ...(target.database_name !== undefined ? { database_name: target.database_name } : {}),
           ...(target.description !== undefined ? { description: target.description } : {}),
           ...(target.hertzbeat_collection_interval !== undefined ? { hertzbeat_collection_interval: target.hertzbeat_collection_interval } : {}),
@@ -405,7 +441,7 @@ export const batchAddDatabasesTool: AnyAgentTool = {
 
           let probe: Record<string, unknown> | undefined;
           if (probeAfterCreate) {
-            if (!consumedPassword) {
+            if (!effectivePassword) {
               probe = { skipped: true, reason: 'PENDING_CREDENTIALS' };
             } else if (!canProbe) {
               probe = { skipped: true, reason: 'MISSING_PERMISSION' };
@@ -426,7 +462,7 @@ export const batchAddDatabasesTool: AnyAgentTool = {
             host: target.host,
             port: target.port,
             environment: target.environment,
-            credentialStatus: consumedPassword ? 'configured' : 'pending_credentials',
+            credentialStatus: effectivePassword ? 'configured' : 'pending_credentials',
             hertzbeat: mutation.hertzbeat ?? { synced: false, syncStatus: 'none' },
             ...(probe ? { probe } : {}),
           });

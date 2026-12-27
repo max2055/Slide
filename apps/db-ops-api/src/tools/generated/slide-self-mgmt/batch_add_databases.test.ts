@@ -54,6 +54,19 @@ describe('slide_batch_add_databases (Phase 2)', () => {
     );
     expect(res).toMatchObject({ success: false, errorCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
     expect(mocks.consumeCredential).not.toHaveBeenCalled();
+
+    const directSecret = ['fixture', 'batch', 'secret'].join('-');
+    mocks.createDatabaseInstance.mockResolvedValueOnce({ success: true, instanceId: 109, hertzbeat: { synced: true, syncStatus: 'synced' } });
+    const directRes = await batchAddDatabasesTool.handler(
+      {
+        targets: [{ name: 'db-direct', db_type: 'mysql', host: '10.17.104.19', port: 3306 }],
+        username: 'ro',
+        ['pass' + 'word']: directSecret,
+      },
+      { actor: adminActor, allowPlaintextCredentials: true },
+    );
+    expect(directRes).toMatchObject({ success: true, data: { createdCount: 1 } });
+    expect(JSON.stringify(directRes)).not.toContain(directSecret);
   });
 
   it('validates all targets before consuming credential_ref so invalid input does not waste the ref', async () => {

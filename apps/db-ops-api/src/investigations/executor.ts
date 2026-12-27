@@ -322,7 +322,7 @@ const BACKGROUND_SAFE = new Set([
 ]);
 
 export interface InvestigationExecuteCommand { investigationId: string; requestId: string; job: ClaimedJob; context: JobExecutionContext; }
-export interface InvestigationRuntimeDependencies { providerForPurpose: (purpose: string) => Promise<LLMProvider>; toolsForActor: (actor: ActorContext) => ToolRegistry; }
+export interface InvestigationRuntimeDependencies { providerForPurpose: (purpose: string) => Promise<LLMProvider>; toolsForActor: (actor: ActorContext) => ToolRegistry | Promise<ToolRegistry>; }
 export interface InvestigationExecutorOptions extends InvestigationRuntimeDependencies {
   pool: () => Pool | null; caseReferences?: InvestigationCaseReferences; contextInputLimit?: number;
   runtimeContext?: import('./runtime-configuration.js').InvestigationRuntimeConfiguration;
@@ -734,9 +734,9 @@ export class InvestigationExecutor {
       const effective = await this.transaction(async c => this.authorization.authorize(c, actor, await this.authorization.load(c, investigationId), 'continue', [], frozen));
       const hbDbEnabled = profile.id === 'ops' && (hertzBeatRuntime.isCachedDbEnabled() || await hertzBeatRuntime.resolve().then(r => r?.mode === 'db', () => false));
 
-      const scopedRegistry = (a: ActorContext) => {
+      const scopedRegistry = async (a: ActorContext) => {
         if (profile.id === 'system') return this.options.systemToolsForInvestigation?.(a, snapshot) ?? new ToolRegistry();
-        const baseReg = runtime.toolsForActor(a), reg = new ToolRegistry();
+        const baseReg = await runtime.toolsForActor(a), reg = new ToolRegistry();
         for (const n of baseReg.toolNames) reg.register(baseReg.get(n)!);
         if (profileSupportsCaseReferences(profile)) this.cases.register(reg, a);
         const regDirect = (tool: Pick<typeof readPostgresActivityTool, 'name' | 'description' | 'parameters' | 'handler' | 'readOnly'>) => reg.register({
@@ -759,7 +759,7 @@ export class InvestigationExecutor {
         return reg;
       };
 
-      const source = scopedRegistry(effective.actor), tools = new ToolRegistry();
+      const source = await scopedRegistry(effective.actor), tools = new ToolRegistry();
       for (const name of effective.tools) {
         const tool = source.get(name), sec = getToolSecurityDefinition(name);
         if (!tool || !(profile.id === 'system' ? !!this.options.systemToolsForInvestigation && profile.toolAllowlist.includes(name) : BACKGROUND_SAFE.has(name))
@@ -792,7 +792,7 @@ export class InvestigationExecutor {
               }
               await update(s => { s.tools[toolId] = { name, inputHash: hash(args), status: 'running' }; });
               wrote = true; toolCtx?.signal?.throwIfAborted(); control.signal.throwIfAborted();
-              const liveTool = scopedRegistry(live.actor).get(name);
+              const liveTool = (await scopedRegistry(live.actor)).get(name);
               if (!liveTool?.readOnly || liveTool.requiresApproval || liveTool.ownerOnly) throw new Error('INVESTIGATION_TOOL_FORBIDDEN');
               started = true;
               let output: unknown;

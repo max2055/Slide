@@ -8,7 +8,7 @@ export { checkStatusTool } from './check_status.js';
 export { addDatabaseTool, batchAddDatabasesTool, deleteDatabaseTool, probeDatabaseTool, databaseCrudTools } from './database_crud_tools.js';
 export { addNetworkDeviceTool } from './add_network_device.js';
 export { updateNetworkDeviceTool, deleteNetworkDeviceTool, networkDeviceCrudTools } from './network_device_crud_tools.js';
-export { addServerTool, updateServerTool, deleteServerTool, bootstrapServerReadonlyUserTool, serverCrudTools } from './server_crud_tools.js';
+export { addServerTool, updateServerTool, deleteServerTool, bootstrapServerReadonlyUserTool, batchBootstrapServersReadonlyUserTool, serverCrudTools } from './server_crud_tools.js';
 export {
   listUnclaimedMonitorsTool,
   adoptMonitorTool,

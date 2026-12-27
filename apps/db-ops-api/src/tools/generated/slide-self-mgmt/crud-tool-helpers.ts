@@ -38,8 +38,11 @@ export function validateMonitorOverrideArgs(args: Record<string, unknown>): stri
 export function guardCrudActor(args: Record<string, unknown>, context: ToolExecutionContext | undefined, opts: {
   allowCredentialRef: boolean; credentialMessage?: string; credentialNextActions?: string[]; serviceDeniedMessage: string; boundaryDeniedMessage?: string;
 }): { actor: ActorContext } | { error: ToolResult } {
+  const allowPlaintext = opts.allowCredentialRef && Boolean(context?.allowPlaintextCredentials);
   const violation = rejectPlaintextCredentialArgs(args, {
-    allowCredentialRef: opts.allowCredentialRef, ...(opts.credentialMessage ? { message: opts.credentialMessage } : {}),
+    allowCredentialRef: opts.allowCredentialRef,
+    allowPlaintextCredential: allowPlaintext,
+    ...(opts.credentialMessage ? { message: opts.credentialMessage } : {}),
     ...(opts.credentialNextActions ? { nextActions: opts.credentialNextActions } : {}),
   });
   if (violation) return { error: violation };
@@ -47,6 +50,46 @@ export function guardCrudActor(args: Record<string, unknown>, context: ToolExecu
   if (context.actor.principalKind === 'service') return { error: toolError(opts.serviceDeniedMessage, 'SERVICE_ACTOR_DENIED') };
   if (opts.boundaryDeniedMessage && context.actor.resourceBoundary) return { error: toolError(opts.boundaryDeniedMessage, 'RESOURCE_BOUNDARY_DENIED') };
   return { actor: context.actor };
+}
+
+export type ResolvedToolCredential =
+  | { kind: 'none' }
+  | { kind: 'ref'; ref: string }
+  | { kind: 'plaintext'; secret: string; field: 'password' | 'private_key' };
+
+export function extractCredentialInput(
+  args: Record<string, unknown>,
+  context: ToolExecutionContext | undefined,
+  opts: { allowPrivateKey?: boolean } = {},
+): ResolvedToolCredential | { error: ToolResult } {
+  const hasRef = args.credential_ref !== undefined;
+  const hasPassword = args.password !== undefined;
+  const hasPrivateKey = args.private_key !== undefined;
+  if ((hasPassword || hasPrivateKey) && !context?.allowPlaintextCredentials) {
+    return { error: rejectPlaintextCredentialArgs(args, { allowCredentialRef: true }) ?? toolError('禁止向 Agent Tool 传递明文凭据', 'PLAINTEXT_CREDENTIAL_DENIED') };
+  }
+  if (hasPrivateKey && !opts.allowPrivateKey) {
+    return { error: invalidArg('当前工具仅支持 password 或 credential_ref，不支持 private_key') };
+  }
+  if (hasPassword && hasPrivateKey) {
+    return { error: invalidArg('password 与 private_key 不能同时提供') };
+  }
+  if (hasRef && (hasPassword || hasPrivateKey)) {
+    return { error: invalidArg('credential_ref 与明文 password/private_key 不能同时提供') };
+  }
+  if (hasRef) {
+    if (typeof args.credential_ref !== 'string' || !args.credential_ref.trim()) return { error: invalidArg('credential_ref 不能为空') };
+    return { kind: 'ref', ref: args.credential_ref.trim() };
+  }
+  if (hasPassword) {
+    if (typeof args.password !== 'string' || !args.password.trim()) return { error: invalidArg('password 不能为空') };
+    return { kind: 'plaintext', secret: args.password, field: 'password' };
+  }
+  if (hasPrivateKey) {
+    if (typeof args.private_key !== 'string' || !args.private_key.trim()) return { error: invalidArg('private_key 不能为空') };
+    return { kind: 'plaintext', secret: args.private_key, field: 'private_key' };
+  }
+  return { kind: 'none' };
 }
 
 export function mapCredentialRefOutcome(outcome: string | undefined, opts: {

@@ -39,6 +39,7 @@ export type DirectEndpointProber = (
 ) => Promise<DirectTcpProbeResult>;
 
 const PORT_TO_DB_TYPE: Readonly<Record<number, string>> = Object.freeze({
+  22: 'ssh',
   1433: 'mssql',
   1521: 'oracle',
   3306: 'mysql',
@@ -122,6 +123,13 @@ export function parseMysqlHandshakeVersion(chunk: Buffer): string | null {
   return SAFE_VERSION_RE.test(raw) ? raw : null;
 }
 
+/** Parse an OpenSSH / SSH-2.0 banner without authenticating. */
+export function parseSshBannerVersion(chunk: Buffer): string | null {
+  const line = chunk.toString('ascii').split(/\r?\n/)[0]?.trim() ?? '';
+  const match = /^SSH-[12]\.\d+-([A-Za-z0-9._+-]{1,48})/.exec(line);
+  return match ? match[1] : null;
+}
+
 export function probeTcpDatabaseEndpoint(
   host: string,
   port: number,
@@ -154,7 +162,7 @@ export function probeTcpDatabaseEndpoint(
 
     socket.once('connect', () => {
       connected = true;
-      if (port === 3306) {
+      if (port === 22 || port === 3306) {
         handshakeTimer = setTimeout(() => {
           finish({ open: true, databaseType: defaultType, protocolVerified: false, version: null });
         }, Math.min(300, timeoutMs));
@@ -174,6 +182,17 @@ export function probeTcpDatabaseEndpoint(
       if (!connected || settled) return;
       chunks.push(chunk);
       const combined = Buffer.concat(chunks);
+      if (port === 22) {
+        const version = parseSshBannerVersion(combined);
+        if (version) {
+          finish({ open: true, databaseType: 'ssh', protocolVerified: true, version });
+          return;
+        }
+        if (combined.length >= 128 || combined.includes(0x0a)) {
+          finish({ open: true, databaseType: defaultType, protocolVerified: false, version: null });
+        }
+        return;
+      }
       if (port === 3306) {
         const version = parseMysqlHandshakeVersion(combined);
         if (version) {

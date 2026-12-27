@@ -60,7 +60,10 @@ export function canActorDiscoverTool(actor: ActorContext, tool: AnyAgentTool): b
   return [...perms].every((p) => actorHasPermission(actor, p)) && actorSatisfiesAnyPermission(actor, security.anyPermissions);
 }
 
-const INVENTORY_CREATE_TOOLS = new Set(['slide_add_database', 'slide_batch_add_databases', 'slide_add_server', 'slide_bootstrap_server_readonly_user', 'slide_add_network_device']);
+const INVENTORY_CREATE_TOOLS = new Set([
+  'slide_add_database', 'slide_batch_add_databases', 'slide_add_server',
+  'slide_bootstrap_server_readonly_user', 'slide_batch_bootstrap_servers_readonly_user', 'slide_add_network_device',
+]);
 const INVENTORY_DIRECT_MUTATION_RESOURCES = new Set(['database-target', 'instance', 'server', 'network_device']);
 const HERTZBEAT_HUMAN_UNBOUNDED_TOOLS = new Set([
   'slide_list_unclaimed_monitors', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor', 'slide_sync_monitor',
@@ -77,7 +80,7 @@ const RESOURCE_WRITE_PERM: Record<string, string> = { instance: 'instance:update
 export function decideToolPolicy(
   actor: ActorContext | undefined, tool: AnyAgentTool, args: Record<string, unknown>,
   resolvedResource: ToolPolicyResource = resolveToolResourceFromArgs(tool.name, args),
-  approvalConsumed = false, approvalRequiredOverride?: boolean,
+  approvalConsumed = false, approvalRequiredOverride?: boolean, allowPlaintextCredentials = false,
 ): PolicyDecision {
   const fail = (code: Exclude<ToolPolicyReasonCode, 'ALLOW'>) => deny(code, actor, tool, args, resolvedResource);
   const security = getToolSecurityDefinition(tool.name);
@@ -85,7 +88,11 @@ export function decideToolPolicy(
   if (!actor) return fail('MISSING_ACTOR');
   if (security.audience !== 'actor') return fail('INTERNAL_TOOL_DENIED');
   if (tool.ownerOnly && !actor.roles.includes('admin')) return fail('OWNER_REQUIRED');
-  if (findPlaintextCredentialArgViolations(args, { allowCredentialRef: toolAcceptsCredentialRef(tool) }).length > 0) {
+  const acceptsCredRef = toolAcceptsCredentialRef(tool);
+  if (findPlaintextCredentialArgViolations(args, {
+    allowCredentialRef: acceptsCredRef,
+    allowPlaintextCredential: allowPlaintextCredentials && acceptsCredRef,
+  }).length > 0) {
     return fail('PLAINTEXT_CREDENTIAL_DENIED');
   }
   const requiredPermissions = new Set([...security.permissions, ...(tool.requiredPermissions ?? [])]);
@@ -215,14 +222,16 @@ export async function executeToolWithPolicy(
   const risk: ExecuteCodeRisk | undefined = tool.name === 'execute_code'
     ? classifyExecuteCodeRisk({ runtime: String(args.runtime ?? ''), code: String(args.code ?? ''), files: Array.isArray(args.files) ? args.files : undefined }) : undefined;
   const mandatoryApproval = security?.approval === 'mandatory';
-  const approvalConfigEnabled = (await agentExecutionConfigService.get()).approvalEnabled;
+  const execConfig = await agentExecutionConfigService.get();
+  const approvalConfigEnabled = execConfig.approvalEnabled;
+  const allowPlaintextCredentials = Boolean(execConfig.allowPlaintextCredentials);
   const approvalRequired = mandatoryApproval || Boolean(approvalConfigEnabled && (risk?.requiresApproval ?? Boolean(tool.requiresApproval || (security && security.approval !== 'never'))));
   const riskMeta = mandatoryApproval ? { riskLevel: 'high' as const, approvalScope: 'once' as const } : risk ? { riskLevel: risk.level, approvalScope: risk.scope } : undefined;
   const approvalOptions: ApprovalConsumeOptions | undefined = mandatoryApproval || risk?.requiresApproval
     ? { sessionKey: executionOptions?.sessionKey, riskLevel: riskMeta!.riskLevel } : undefined;
   const agentPolicy = agentId ? agentSecurityPolicyService.get(agentId) : undefined;
   const agentDecision = agentId && security ? agentSecurityPolicyService.evaluateTool(agentId, tool.name, security.effect, resource) : { allowed: true };
-  let decision = agentDecision.allowed ? decideToolPolicy(actor, tool, args, resource, true, approvalRequired) : deny(agentDecision.reasonCode!, actor, tool, args, resource);
+  let decision = agentDecision.allowed ? decideToolPolicy(actor, tool, args, resource, true, approvalRequired, allowPlaintextCredentials) : deny(agentDecision.reasonCode!, actor, tool, args, resource);
   if (riskMeta) decision = { ...decision, ...riskMeta };
 
   let execution: ApprovalExecution | undefined;
@@ -295,6 +304,7 @@ export async function executeToolWithPolicy(
     actor, userId: actor.userId, userRole: actor.roles[0], instanceId: decision.resource.instanceId, policyDecision: decision,
     sessionId: executionOptions?.sessionKey, investigationId: executionOptions?.investigationId,
     signal: executionOptions?.signal, idempotencyKey: executionOptions?.idempotencyKey, progressCallback: executionOptions?.progressCallback,
+    allowPlaintextCredentials,
   };
   if (context.signal?.aborted) {
     try { await execution?.releaseBeforeHandler?.(); }

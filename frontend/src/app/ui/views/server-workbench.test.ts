@@ -16,28 +16,29 @@ const osSelect = (page: any) =>
 describe('server workbench Phase 142 contract', () => {
   afterEach(() => cleanupMounted());
 
-  it('offers only canonical Kylin, RHEL and CentOS OS choices on create', async () => {
+  it('offers all canonical supported Linux OS choices on create', async () => {
     const { el: page } = await mountLit<any>('servers-page');
     page._openAddDialog(); await page.updateComplete;
     const select = osSelect(page);
-    expect([...select.options].map((o) => o.value)).toEqual(['kylin', 'rhel', 'centos']);
+    expect([...select.options].map((o) => o.value)).toEqual(['kylin', 'rhel', 'centos', 'ubuntu', 'debian', 'rocky', 'almalinux', 'openeuler', 'anolis']);
     expect(select.value).toBe('centos');
   });
 
-  it.each(['debian', ''])('retains original OS %j only while editing and permits supported choices', async (original) => {
+  it.each(['freebsd', ''])('retains original OS %j only while editing and permits supported choices', async (original) => {
     const { el: page } = await mountLit<any>('servers-page');
     await page._openEditDialog({ id: 7, host: '192.0.2.80', port: 22, label: '原标签', os_type: original, credential_type: 'password' });
     await page.updateComplete;
+    const canonical = ['kylin', 'rhel', 'centos', 'ubuntu', 'debian', 'rocky', 'almalinux', 'openeuler', 'anolis'];
     const opts = () => [...osSelect(page).options].map((o) => o.value);
-    expect([opts(), osSelect(page).value]).toEqual([[original, 'kylin', 'rhel', 'centos'], original]);
-    for (const supported of ['kylin', 'rhel', 'centos']) {
+    expect([opts(), osSelect(page).value]).toEqual([[original, ...canonical], original]);
+    for (const supported of ['kylin', 'rhel', 'centos', 'ubuntu']) {
       osSelect(page).value = supported; osSelect(page).dispatchEvent(new Event('change')); await page.updateComplete;
-      expect([osSelect(page).value, opts()]).toEqual([supported, [original, 'kylin', 'rhel', 'centos']]);
+      expect([osSelect(page).value, opts()]).toEqual([supported, [original, ...canonical]]);
     }
     osSelect(page).value = original; osSelect(page).dispatchEvent(new Event('change')); await page.updateComplete;
     expect(osSelect(page).value).toBe(original);
     page._openAddDialog(); await page.updateComplete;
-    expect(opts()).toEqual(['kylin', 'rhel', 'centos']);
+    expect(opts()).toEqual(canonical);
   });
 
   it('keeps identity, address, OS version and monitoring status independent in the shared inventory table', async () => {

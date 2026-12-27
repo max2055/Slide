@@ -14,7 +14,7 @@ import '../components/app-dialog.js';
 
 interface SandboxStatus {
   status: string; activeJobs: number; maxConcurrentJobs: number;
-  daemon: { checkedAt: string; reachable: boolean; rootless: boolean };
+  daemon: { checkedAt: string; reachable: boolean; rootless: boolean; vmIsolated?: boolean; isolationMode?: 'rootless' | 'vm-isolated' | 'standard' };
   policy: { network: string; rootFilesystem: string; user: string; capabilities: string; noNewPrivileges: boolean; runtimes: string[]; limits: Record<string, number | string> };
   recentJobs: Array<{ jobId: string; runtime: string; status: 'succeeded' | 'failed' | 'timed_out'; exitCode: number | null; timedOut: boolean; outputTruncated: boolean; createdAt: string; durationMs: number }>;
 }
@@ -196,7 +196,9 @@ export class AgentSandboxStatusPage extends LitElement {
     if (!this.response.configured) return html`<app-card><app-empty-state icon="terminal" title="Sandbox Controller 未配置" description="沙箱当前不可用。请联系部署管理员核对 Controller 地址和签名密钥是否已按部署要求设置。"></app-empty-state></app-card>`;
     if (!this.response.reachable || !this.response.status) return html`<app-card><app-empty-state icon="circle-alert" title="Sandbox Controller 不可达" description="后端已配置 Controller，当前无法取得其运行状态。"></app-empty-state></app-card>`;
     const s = this.response.status;
-    const ready = s.status === 'ok' && s.daemon.reachable && s.daemon.rootless && s.policy.runtimes.some((r) => CODE_RUNTIMES.has(r));
+    const daemonIsolated = s.daemon.rootless || s.daemon.vmIsolated === true;
+    const ready = s.status === 'ok' && s.daemon.reachable && daemonIsolated && s.policy.runtimes.some((r) => CODE_RUNTIMES.has(r));
+    const isolationLabel = s.daemon.rootless ? '已启用 (Rootless)' : s.daemon.vmIsolated ? 'Docker VM 隔离' : '不合格';
     const jobRows = s.recentJobs.map((j) => ({
       createdAt: new Date(j.createdAt).toLocaleString(), jobId: html`<span class="mono">${j.jobId}</span>`, runtime: j.runtime,
       status: html`<app-badge variant=${j.status === 'succeeded' ? 'ok' : j.status === 'timed_out' ? 'warn' : 'danger'}>${j.status === 'succeeded' ? '成功' : j.status === 'timed_out' ? '超时' : '失败'}</app-badge>`,
@@ -212,7 +214,7 @@ export class AgentSandboxStatusPage extends LitElement {
         <div class="metric"><span class="metric-label">执行环境</span><span class="metric-value"><app-badge variant=${ready ? 'ok' : 'warn'}>${ready ? '就绪' : '未就绪'}</app-badge></span></div>
         <div class="metric"><span class="metric-label">Controller</span><span class="metric-value"><app-badge variant="ok">可达</app-badge></span></div>
         <div class="metric"><span class="metric-label">Docker Daemon</span><span class="metric-value"><app-badge variant=${s.daemon.reachable ? 'ok' : 'danger'}>${s.daemon.reachable ? '可达' : '不可达'}</app-badge></span></div>
-        <div class="metric"><span class="metric-label">Rootless</span><span class="metric-value"><app-badge variant=${s.daemon.rootless ? 'ok' : 'danger'}>${s.daemon.rootless ? '已启用' : '不合格'}</app-badge></span></div>
+        <div class="metric"><span class="metric-label">隔离模式</span><span class="metric-value"><app-badge variant=${daemonIsolated ? 'ok' : 'danger'}>${isolationLabel}</app-badge></span></div>
         <div class="metric"><span class="metric-label">并发作业</span><span class="metric-value">${s.activeJobs} / ${s.maxConcurrentJobs}</span></div>
       </div></app-card>
       <app-card><span slot="header">隔离策略</span>

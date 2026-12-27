@@ -36,7 +36,8 @@ export interface BootstrapServerReadonlyUserInput {
   port: number;
   bootstrapUsername: string;
   bootstrapAuthType: 'password' | 'key';
-  credentialRef: string;
+  credentialRef?: string;
+  bootstrapSecret?: string;
   readonlyUsername: string;
   osType?: string;
   label?: string;
@@ -127,10 +128,19 @@ export function detectSupportedOsFromOsRelease(content: string): SupportedServer
     if (!match) continue;
     fields[match[1]] = match[2].replace(/^['"]|['"]$/g, '').trim().toLowerCase();
   }
-  const combined = `${fields.ID ?? ''} ${fields.ID_LIKE ?? ''} ${fields.NAME ?? ''} ${fields.PRETTY_NAME ?? ''}`;
+  const primary = `${fields.ID ?? ''} ${fields.NAME ?? ''} ${fields.PRETTY_NAME ?? ''}`;
+  const combined = `${primary} ${fields.ID_LIKE ?? ''}`;
   if (/\bkylin\b/.test(combined)) return 'kylin';
+  if (/\bopeneuler\b/.test(primary)) return 'openeuler';
+  if (/\banolis\b/.test(primary)) return 'anolis';
+  if (/\brocky\b/.test(primary)) return 'rocky';
+  if (/\balmalinux\b|\balma\s+linux\b/.test(primary)) return 'almalinux';
+  if (/\bubuntu\b/.test(primary)) return 'ubuntu';
+  if (/\bdebian\b/.test(primary)) return 'debian';
   if (/\bcentos\b/.test(combined)) return 'centos';
   if (/\brhel\b|red hat enterprise linux/.test(combined)) return 'rhel';
+  if (/\bubuntu\b/.test(combined)) return 'ubuntu';
+  if (/\bdebian\b/.test(combined)) return 'debian';
   return null;
 }
 
@@ -169,7 +179,7 @@ export async function bootstrapServerReadonlyUser(
   if (input.osType !== undefined) {
     const normalized = normalizeServerOs(input.osType);
     if (!normalized) {
-      return { success: false, errorCode: 'HOST_OS_UNSUPPORTED', error: 'os_type 仅支持 kylin、rhel 或 centos', host, port, readonlyUsername };
+      return { success: false, errorCode: 'HOST_OS_UNSUPPORTED', error: 'os_type 仅支持 kylin、rhel、centos、ubuntu、debian、rocky、almalinux、openeuler 或 anolis', host, port, readonlyUsername };
     }
     explicitOs = normalized;
   }
@@ -247,19 +257,32 @@ export async function bootstrapServerReadonlyUser(
     return { success: false, errorCode: 'SERVER_LOOKUP_UNAVAILABLE', error: '无法核对服务器列表，已中止引导', host, port, readonlyUsername, credentialConsumed: false };
   }
 
-  // Consume single-use temporary bootstrap credential.
-  const consumeCredential = deps.consumeCredential ?? ((ref, ownerId, toolName) => credentialReferenceService.consume(ref, ownerId, toolName));
+  // Resolve temporary bootstrap credential (either direct in-memory secret or single-use credential_ref).
+  const hasDirectSecret = typeof input.bootstrapSecret === 'string';
   let bootstrapSecret: string | null;
-  try {
-    bootstrapSecret = await consumeCredential(input.credentialRef, input.actorUserId, input.toolName);
-  } catch {
-    return { success: false, errorCode: 'CREDENTIAL_REFERENCE_UNAVAILABLE', error: '凭据引用服务暂不可用', host, port, readonlyUsername, credentialConsumed: 'unknown' };
-  }
-  if (bootstrapSecret === null) {
-    return { success: false, errorCode: 'INVALID_CREDENTIAL_REF', error: '凭据引用无效、已过期或已消费', host, port, readonlyUsername, credentialConsumed: 'unknown' };
-  }
-  if (!bootstrapSecret.trim()) {
-    return { success: false, errorCode: 'EMPTY_CREDENTIAL', error: '临时引导凭据不能为空', host, port, readonlyUsername, credentialConsumed: true };
+  let credentialConsumed: boolean = false;
+  if (hasDirectSecret) {
+    bootstrapSecret = input.bootstrapSecret!;
+    if (!bootstrapSecret.trim()) {
+      return { success: false, errorCode: 'EMPTY_CREDENTIAL', error: '临时引导凭据不能为空', host, port, readonlyUsername, credentialConsumed: false };
+    }
+  } else {
+    if (!input.credentialRef || !input.credentialRef.trim()) {
+      return { success: false, errorCode: 'INVALID_ARGUMENTS', error: '必须提供临时引导凭据（credential_ref 或在开启直传凭据模式时提供 password/private_key）', host, port, readonlyUsername, credentialConsumed: false };
+    }
+    const consumeCredential = deps.consumeCredential ?? ((ref, ownerId, toolName) => credentialReferenceService.consume(ref, ownerId, toolName));
+    try {
+      bootstrapSecret = await consumeCredential(input.credentialRef, input.actorUserId, input.toolName);
+    } catch {
+      return { success: false, errorCode: 'CREDENTIAL_REFERENCE_UNAVAILABLE', error: '凭据引用服务暂不可用', host, port, readonlyUsername, credentialConsumed: 'unknown' };
+    }
+    if (bootstrapSecret === null) {
+      return { success: false, errorCode: 'INVALID_CREDENTIAL_REF', error: '凭据引用无效、已过期或已消费', host, port, readonlyUsername, credentialConsumed: 'unknown' };
+    }
+    credentialConsumed = true;
+    if (!bootstrapSecret.trim()) {
+      return { success: false, errorCode: 'EMPTY_CREDENTIAL', error: '临时引导凭据不能为空', host, port, readonlyUsername, credentialConsumed: true };
+    }
   }
 
   const sshPool = deps.sshPool ?? sshSessionPool;
@@ -307,11 +330,11 @@ export async function bootstrapServerReadonlyUser(
       return {
         success: false,
         errorCode: 'HOST_OS_UNSUPPORTED',
-        error: '无法从 /etc/os-release 识别受支持的操作系统（仅支持 kylin、rhel、centos）；可显式提供 os_type 后重试',
+        error: '无法从 /etc/os-release 识别受支持的操作系统（支持 kylin、rhel、centos、ubuntu、debian、rocky、almalinux、openeuler、anolis）；可显式提供 os_type 后重试',
         host,
         port,
         readonlyUsername,
-        credentialConsumed: true,
+        credentialConsumed,
       };
     }
 

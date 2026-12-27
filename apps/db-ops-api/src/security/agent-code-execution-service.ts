@@ -20,7 +20,8 @@ const runtimeCommand: Record<AgentCodeRuntime, { file: string; command: string[]
 
 const validRelativePath = (v: string) => v.length > 0 && v.length <= 240 && !v.includes('\0') && !v.includes('\\') && !v.startsWith('/') && !v.split('/').some((p) => p === '' || p === '.' || p === '..');
 const readyForRuntime = (s: unknown, runtime: AgentCodeRuntime, needsNetwork: boolean) => Boolean(
-  s && typeof s === 'object' && (s as any).status === 'ok' && (s as any).daemon?.reachable === true && (s as any).daemon?.rootless === true
+  s && typeof s === 'object' && (s as any).status === 'ok' && (s as any).daemon?.reachable === true
+  && ((s as any).daemon?.rootless === true || (s as any).daemon?.vmIsolated === true)
   && Array.isArray((s as any).policy?.runtimes) && (s as any).policy.runtimes.includes(runtime)
   && (!needsNetwork || (s as any).policy.network === 'restricted'),
 );

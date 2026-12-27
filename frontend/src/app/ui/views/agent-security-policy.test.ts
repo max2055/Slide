@@ -51,6 +51,41 @@ describe('Agent security execution controls', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await page.updateComplete;
     expect(mocks.put).toHaveBeenCalledWith('/agent/security/config', { approvalEnabled: false, restrictedNetworkEnabled: false });
+
+    mocks.put.mockResolvedValueOnce({
+      approvalEnabled: false,
+      restrictedNetworkEnabled: true,
+      allowPlaintextCredentials: true,
+      directScanAllowedCidrs: [],
+      reasonCode: 'EXECUTION_CONFIG_UPDATED',
+    });
+    const plaintextToggle = page.shadowRoot?.querySelector<HTMLInputElement>('[data-action="plaintext-credentials-toggle"]');
+    plaintextToggle?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await page.updateComplete;
+    expect(mocks.put).toHaveBeenLastCalledWith('/agent/security/config', {
+      approvalEnabled: false,
+      restrictedNetworkEnabled: true,
+      allowPlaintextCredentials: true,
+    });
+
+    mocks.put.mockResolvedValueOnce({
+      approvalEnabled: false,
+      restrictedNetworkEnabled: true,
+      allowPlaintextCredentials: true,
+      directScanAllowedCidrs: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
+      reasonCode: 'EXECUTION_CONFIG_UPDATED',
+    });
+    page.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="fill-private-cidrs"]')?.click();
+    await page.updateComplete;
+    page.shadowRoot?.querySelector<HTMLButtonElement>('[data-action="save-direct-scan-cidrs"]')?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await page.updateComplete;
+    expect(mocks.put).toHaveBeenLastCalledWith('/agent/security/config', {
+      approvalEnabled: false,
+      restrictedNetworkEnabled: true,
+      directScanAllowedCidrs: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
+    });
   });
 });
 

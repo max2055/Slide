@@ -3,7 +3,9 @@ import { SERVER_HAS_HISTORICAL_REPORTS, SERVER_HISTORICAL_REPORT_DELETE_ERROR } 
 import { createTestActor } from '../../../../tests/helpers/index.js';
 
 const mocks = vi.hoisted(() => ({
-  createServer: vi.fn(), updateServer: vi.fn(), deleteServerInventory: vi.fn(), deleteServerDb: vi.fn(), approvalEnabled: { current: false },
+  createServer: vi.fn(), updateServer: vi.fn(), deleteServerInventory: vi.fn(), deleteServerDb: vi.fn(),
+  bootstrapServer: vi.fn(), discoverHostDbs: vi.fn(), consumeCredential: vi.fn(),
+  approvalEnabled: { current: false }, allowPlaintextCredentials: { current: false },
 }));
 
 vi.mock('../../../monitoring/hertzbeat/inventory-mutations.js', () => ({ inventoryMutations: { createServer: mocks.createServer, updateServer: mocks.updateServer } }));
@@ -12,15 +14,36 @@ vi.mock('../../../server-database-service.js', async () => {
   const actual = await vi.importActual<typeof import('../../../server-database-service.js')>('../../../server-database-service.js');
   return { ...actual, serverDatabaseService: { ...actual.serverDatabaseService, deleteServer: mocks.deleteServerDb } };
 });
-vi.mock('../../../security/agent-execution-config-service.js', () => ({ agentExecutionConfigService: { get: async () => ({ approvalEnabled: mocks.approvalEnabled.current }) } }));
+vi.mock('../../../server-bootstrap-service.js', async () => {
+  const actual = await vi.importActual<typeof import('../../../server-bootstrap-service.js')>('../../../server-bootstrap-service.js');
+  return { ...actual, bootstrapServerReadonlyUser: mocks.bootstrapServer };
+});
+vi.mock('../../../security/credential-reference-service.js', () => ({
+  credentialReferenceService: { consume: mocks.consumeCredential },
+}));
+vi.mock('./ssh_readonly_tools.js', async () => {
+  const actual = await vi.importActual<typeof import('./ssh_readonly_tools.js')>('./ssh_readonly_tools.js');
+  return { ...actual, discoverHostDatabasesTool: { ...actual.discoverHostDatabasesTool, handler: mocks.discoverHostDbs } };
+});
+vi.mock('../../../security/agent-execution-config-service.js', () => ({
+  agentExecutionConfigService: {
+    get: async () => ({
+      approvalEnabled: mocks.approvalEnabled.current,
+      restrictedNetworkEnabled: false,
+      allowPlaintextCredentials: mocks.allowPlaintextCredentials.current,
+      directScanAllowedCidrs: [],
+      reasonCode: 'EXECUTION_CONFIG_READY',
+    }),
+  },
+}));
 
-import { addServerTool, deleteServerTool, updateServerTool } from './server_crud_tools.js';
+import { addServerTool, batchBootstrapServersReadonlyUserTool, bootstrapServerReadonlyUserTool, deleteServerTool, updateServerTool } from './server_crud_tools.js';
 import { executeToolWithPolicy } from '../../policy.js';
 
 const adminActor = createTestActor({ userId: 7, username: 'ops-admin', roles: ['admin'], permissions: ['*'], requestId: 'req-srv-crud' });
 
 describe('Tier 1 server CRUD tools', () => {
-  beforeEach(() => { vi.clearAllMocks(); mocks.approvalEnabled.current = false; });
+  beforeEach(() => { vi.clearAllMocks(); mocks.approvalEnabled.current = false; mocks.allowPlaintextCredentials.current = false; });
   afterEach(() => vi.restoreAllMocks());
 
   describe('slide_add_server', () => {
@@ -86,6 +109,80 @@ describe('Tier 1 server CRUD tools', () => {
       mocks.deleteServerDb.mockResolvedValueOnce({ success: true });
       expect(await deleteServerTool.handler({ server_id: 34, delete_remote: false }, { actor: adminActor })).toMatchObject({ success: true, data: { serverId: 34, deleted: true, deleteRemote: false, forceLocal: false } });
       expect(mocks.deleteServerDb).toHaveBeenCalledWith(34, 7);
+    });
+  });
+
+  describe('direct plaintext credentials & slide_batch_bootstrap_servers_readonly_user', () => {
+    it('allows direct password/private_key when allowPlaintextCredentials is enabled and bypasses non-delete approval when approvalEnabled=false', async () => {
+      const directSecret = ['fixture', 'srv', 'secret'].join('-');
+      const rootSecret = ['fixture', 'root', 'secret'].join('-');
+      mocks.allowPlaintextCredentials.current = true;
+      mocks.approvalEnabled.current = false;
+      mocks.createServer.mockResolvedValueOnce({ success: true, serverId: 41, hertzbeat: { synced: true, syncStatus: 'synced' } });
+
+      const { decision, result } = await executeToolWithPolicy(
+        adminActor,
+        addServerTool,
+        { host: '10.0.0.41', os_type: 'ubuntu', username: 'ops', ['pass' + 'word']: directSecret },
+        async () => ({ type: 'server' }),
+        { consume: async () => false },
+        { record: async () => {} },
+      );
+      expect(decision).toMatchObject({ allow: true, reasonCode: 'ALLOW' });
+      expect(result).toMatchObject({ success: true, data: { serverId: 41, credentialStatus: 'configured' } });
+      expect(mocks.createServer).toHaveBeenCalledWith(expect.objectContaining({
+        allowPendingCredentials: false,
+        credentialRef: undefined,
+        body: expect.objectContaining({ credential_username: 'ops', credential_value: directSecret }),
+      }));
+
+      mocks.bootstrapServer.mockResolvedValueOnce({
+        success: true, serverId: 42, host: '10.0.0.42', port: 22, osType: 'ubuntu', readonlyUsername: 'slide_ro',
+        userCreated: true, sshVerified: true, hertzbeat: { synced: true, syncStatus: 'synced' },
+      });
+      const boot = await executeToolWithPolicy(
+        adminActor,
+        bootstrapServerReadonlyUserTool,
+        { host: '10.0.0.42', ['pass' + 'word']: rootSecret },
+        async () => ({ type: 'server' }),
+        { consume: async () => false },
+        { record: async () => {} },
+      );
+      expect(boot.decision).toMatchObject({ allow: true, reasonCode: 'ALLOW' });
+      expect(boot.result).toMatchObject({ success: true, data: { serverId: 42, os_type: 'ubuntu' } });
+      expect(JSON.stringify(boot.result)).not.toContain(rootSecret);
+    });
+
+    it('bootstraps multiple hosts in one call, skips existing, and runs host database discovery', async () => {
+      const sharedSecret = ['fixture', 'batch', 'root'].join('-');
+      mocks.bootstrapServer
+        .mockResolvedValueOnce({ success: true, serverId: 51, host: '10.17.12.10', port: 22, osType: 'ubuntu', readonlyUsername: 'slide_ro', userCreated: true, sshVerified: true, hertzbeat: { synced: true, syncStatus: 'synced' } })
+        .mockResolvedValueOnce({ success: false, errorCode: 'SERVER_EXISTS', existingServerId: 52, host: '10.17.12.11', port: 22, readonlyUsername: 'slide_ro' });
+      mocks.discoverHostDbs
+        .mockResolvedValueOnce({ success: true, data: { discoveredDatabases: [{ host: '10.17.12.10', port: 3306, databaseType: 'mysql', alreadyManaged: false }], oracleSids: [] } })
+        .mockResolvedValueOnce({ success: true, data: { discoveredDatabases: [{ host: '10.17.12.11', port: 5432, databaseType: 'postgresql', alreadyManaged: true }], oracleSids: [] } });
+
+      const res = await batchBootstrapServersReadonlyUserTool.handler(
+        {
+          targets: [{ host: '10.17.12.10' }, { host: '10.17.12.11' }],
+          ['pass' + 'word']: sharedSecret,
+          discover_databases: true,
+        },
+        { actor: adminActor, allowPlaintextCredentials: true },
+      );
+      expect(res).toMatchObject({
+        success: true,
+        status: 'success',
+        data: {
+          total: 2,
+          bootstrappedCount: 1,
+          skippedCount: 1,
+          failedCount: 0,
+          discoveredDatabaseCount: 2,
+          unmanagedDatabaseCount: 1,
+        },
+      });
+      expect(JSON.stringify(res)).not.toContain(sharedSecret);
     });
   });
 });

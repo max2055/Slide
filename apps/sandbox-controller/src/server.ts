@@ -29,10 +29,12 @@ const restrictedNetwork = process.env.SANDBOX_RESTRICTED_NETWORK || '';
 const networkImage = process.env.SANDBOX_NETWORK_IMAGE || '';
 const maxBodyBytes = 2 * 1024 * 1024;
 const maxConcurrentJobs = Math.min(Math.max(Number(process.env.SANDBOX_MAX_CONCURRENT_JOBS || 4), 1), 32);
+const allowVmDocker = process.env.SANDBOX_ALLOW_VM_DOCKER === 'true';
+const VM_DOCKER_OS_RE = /docker desktop|orbstack|colima|rancher desktop|lima|podman machine/i;
 const concurrencyLimiter = new JobConcurrencyLimiter(maxConcurrentJobs);
 const jobHistory = new SandboxJobHistory(50);
 const execFile = promisify(execFileCallback);
-let daemonStatusCache: { checkedAt: number; reachable: boolean; rootless: boolean } | undefined;
+let daemonStatusCache: { checkedAt: number; reachable: boolean; rootless: boolean; vmIsolated: boolean; isolationMode: 'rootless' | 'vm-isolated' | 'standard' } | undefined;
 
 if (secret.length < 32) throw new Error('SANDBOX_CONTROLLER_SECRET must be at least 32 characters');
 if (Object.keys(images).length === 0) throw new Error('SANDBOX_IMAGES must contain at least one digest-pinned image');
@@ -126,14 +128,21 @@ async function runDocker(jobId: string, workspace: string, job: JobRequest): Pro
   });
 }
 
-async function dockerDaemonStatus(): Promise<{ checkedAt: string; reachable: boolean; rootless: boolean }> {
+async function dockerDaemonStatus(): Promise<{ checkedAt: string; reachable: boolean; rootless: boolean; vmIsolated: boolean; isolationMode: 'rootless' | 'vm-isolated' | 'standard' }> {
   const now = Date.now();
   if (!daemonStatusCache || now - daemonStatusCache.checkedAt > 30_000) {
     try {
-      const { stdout } = await execFile('docker', ['info', '--format', '{{json .SecurityOptions}}'], { timeout: 3000 });
-      const options = JSON.parse(stdout) as unknown;
-      daemonStatusCache = { checkedAt: now, reachable: true, rootless: Array.isArray(options) && options.some((e) => String(e).toLowerCase().includes('rootless')) };
-    } catch { daemonStatusCache = { checkedAt: now, reachable: false, rootless: false }; }
+      const { stdout } = await execFile('docker', ['info', '--format', '{{json .}}'], { timeout: 3000 });
+      const info = JSON.parse(stdout) as { SecurityOptions?: unknown; OperatingSystem?: unknown; Name?: unknown };
+      const options = info?.SecurityOptions;
+      const rootless = Array.isArray(options) && options.some((e) => String(e).toLowerCase().includes('rootless'));
+      const osLabel = `${String(info?.OperatingSystem ?? '')} ${String(info?.Name ?? '')}`;
+      const vmIsolated = !rootless && allowVmDocker && VM_DOCKER_OS_RE.test(osLabel);
+      const isolationMode = rootless ? 'rootless' : vmIsolated ? 'vm-isolated' : 'standard';
+      daemonStatusCache = { checkedAt: now, reachable: true, rootless, vmIsolated, isolationMode };
+    } catch {
+      daemonStatusCache = { checkedAt: now, reachable: false, rootless: false, vmIsolated: false, isolationMode: 'standard' };
+    }
   }
   return { ...daemonStatusCache, checkedAt: new Date(daemonStatusCache.checkedAt).toISOString() };
 }

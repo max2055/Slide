@@ -37,6 +37,7 @@ function collectSchemaPropertyNames(schema: unknown, prefix = '', seen = new Wea
 const CREDENTIAL_REF_TOOLS = new Set([
   'slide_add_database', 'slide_batch_add_databases', 'slide_update_db_config',
   'slide_add_server', 'slide_update_server', 'slide_bootstrap_server_readonly_user',
+  'slide_batch_bootstrap_servers_readonly_user',
 ]);
 const findViolations = (toolName: string, schema: unknown, allowCredentialRef = true) =>
   collectSchemaPropertyNames(schema).filter(({ key }) => isForbiddenCredentialFieldName(key, { allowCredentialRef })).map(({ path }) => `${toolName}:${path}`);
@@ -64,6 +65,10 @@ describe('credential-bearing and approval-gated Agent tools', () => {
     }
     expect([...ALLOWED_NON_SECRET_METADATA_FIELDS].sort()).toEqual(['credential_ref', 'snmp_port', 'ssh_port', 'ssh_trust_mode']);
     expect(isForbiddenCredentialFieldName('credential_ref', { allowCredentialRef: false })).toBe(true);
+    expect(isForbiddenCredentialFieldName('password', { allowCredentialRef: true, allowPlaintextCredential: true })).toBe(false);
+    expect(isForbiddenCredentialFieldName('private_key', { allowCredentialRef: true, allowPlaintextCredential: true })).toBe(false);
+    expect(isForbiddenCredentialFieldName('password', { allowCredentialRef: false, allowPlaintextCredential: true })).toBe(true);
+    expect(isForbiddenCredentialFieldName('api_key', { allowCredentialRef: true, allowPlaintextCredential: true })).toBe(true);
     expect(findPlaintextCredentialArgViolations({ nested: [{ ['db' + 'Password']: 'x' }], ok: '1' })).toEqual(['nested[0].dbPassword']);
     expect(rejectPlaintextCredentialArgs({ credential_ref: 'ref-1' }, { allowCredentialRef: false })).toMatchObject({ success: false, errorCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
 
