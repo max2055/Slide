@@ -77,7 +77,7 @@ describe('ServerDiagnosticService', () => {
     expect([getDecryptedCredentials.mock.calls.length, getConnection.mock.calls.length, execCommands.mock.calls.length]).toEqual([1, 1, cmdCount]);
 
     getDecryptedCredentials.mockClear(); getConnection.mockClear();
-    getServerById.mockResolvedValueOnce({ id: 3, os_type: 'Ubuntu 22.04' });
+    getServerById.mockResolvedValueOnce({ id: 3, os_type: 'Windows Server 2022' });
     await expect(create().collectDiagnostics(3)).rejects.toThrow('HOST_OS_UNSUPPORTED');
     expect([getDecryptedCredentials.mock.calls.length, getConnection.mock.calls.length]).toEqual([0, 0]);
 

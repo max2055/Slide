@@ -1,9 +1,12 @@
 export const databaseScanProfiles = Object.freeze({
   common_databases: Object.freeze([1433, 1521, 27017, 3306, 5236, 5432, 6379, 9200]),
+  databases_and_ssh: Object.freeze([22, 1433, 1521, 27017, 3306, 5236, 5432, 6379, 9200]),
 });
 
+const MAX_SCAN_PORTS = 32;
+
 export type DatabaseScanProfile = keyof typeof databaseScanProfiles;
-export interface DatabaseScanRequest { cidr: string; profile: string; }
+export interface DatabaseScanRequest { cidr: string; profile: string; ports?: readonly number[]; }
 export interface AuthorizedDatabaseScanRequest { cidr: string; profile: DatabaseScanProfile; ports: readonly number[]; }
 interface Cidr { value: number; prefix: number; start: number; end: number; }
 
@@ -29,6 +32,23 @@ function parseCidr(value: unknown, minimumPrefix = 24): Cidr {
 const normalizeCidr = (c: Cidr): string =>
   `${[Math.floor(c.start / 2 ** 24) % 256, Math.floor(c.start / 2 ** 16) % 256, Math.floor(c.start / 2 ** 8) % 256, c.start % 256].join('.')}/${c.prefix}`;
 
+function resolveScanPorts(profile: DatabaseScanProfile, extraPorts: unknown): readonly number[] {
+  const base = databaseScanProfiles[profile];
+  if (extraPorts === undefined) return base;
+  if (!Array.isArray(extraPorts) || extraPorts.length === 0 || extraPorts.length > MAX_SCAN_PORTS) {
+    throw new Error('SCAN_PORTS_INVALID');
+  }
+  const merged = new Set<number>(base);
+  for (const raw of extraPorts) {
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > 65535) {
+      throw new Error('SCAN_PORTS_INVALID');
+    }
+    merged.add(raw);
+  }
+  if (merged.size > MAX_SCAN_PORTS) throw new Error('SCAN_PORTS_INVALID');
+  return Object.freeze([...merged].sort((a, b) => a - b));
+}
+
 export function authorizeDatabaseScanTarget(input: DatabaseScanRequest, options: { allowedCidrs?: readonly string[]; production?: boolean } = {}): AuthorizedDatabaseScanRequest {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('SCAN_INPUT_INVALID');
   const target = parseCidr(input.cidr);
@@ -40,5 +60,5 @@ export function authorizeDatabaseScanTarget(input: DatabaseScanRequest, options:
     if (!allowed.some(c => target.start >= c.start && target.end <= c.end)) throw new Error('SCAN_CIDR_DENIED');
   } else if (options.production === true) throw new Error('SCAN_POLICY_NOT_CONFIGURED');
   const profile = input.profile as DatabaseScanProfile;
-  return { cidr: normalizeCidr(target), profile, ports: databaseScanProfiles[profile] };
+  return { cidr: normalizeCidr(target), profile, ports: resolveScanPorts(profile, input.ports) };
 }

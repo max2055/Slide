@@ -13,7 +13,9 @@ import { skillRegistry } from '../skills/loader.js';
 import { filterRuntimeSkills } from '../skills/runtime-policy.js';
 import { TrustedSkillsLoader } from '../skills/trusted-skills-loader.js';
 import { DEFAULT_AGENT_ID, agentSecurityPolicyService } from '../security/agent-security-policy-service.js';
+import { agentExecutionConfigService } from '../security/agent-execution-config-service.js';
 import { agentToolAuditService } from '../security/agent-tool-audit-service.js';
+import { toolAcceptsCredentialRef } from '../tools/credential-guard.js';
 
 type CoreToolExecutionContext = {
   sessionKey?: string; signal?: AbortSignal; idempotencyKey?: string;
@@ -173,10 +175,64 @@ const discoverablePlatformTools = (actor: ActorContext, agentId: string): AnyAge
       && agentSecurityPolicyService.evaluateTool(agentId, tool.name, security.effect).allowed);
   });
 
-export function createActorBoundToolRegistry(actor: ActorContext, agentId = DEFAULT_AGENT_ID): ToolRegistry {
+const SERVER_KEY_CREDENTIAL_TOOLS = new Set([
+  'slide_add_server',
+  'slide_update_server',
+  'slide_bootstrap_server_readonly_user',
+  'slide_batch_bootstrap_servers_readonly_user',
+]);
+
+export interface ActorToolRegistryOptions {
+  allowPlaintextCredentials?: boolean;
+  approvalEnabled?: boolean;
+}
+
+function projectToolForExecutionConfig(anyTool: AnyAgentTool, options?: ActorToolRegistryOptions): AnyAgentTool {
+  if (!options?.allowPlaintextCredentials || !toolAcceptsCredentialRef(anyTool)) return anyTool;
+  const allowPrivateKey = SERVER_KEY_CREDENTIAL_TOOLS.has(anyTool.name);
+  const properties: Record<string, any> = { ...anyTool.parameters.properties };
+  properties.password = {
+    type: 'string',
+    description: allowPrivateKey
+      ? '可选：SSH 登录密码（当前已开启本地模型直传凭据模式，可直接传入，无需额外弹窗；也可改用 credential_ref）'
+      : '可选：数据库登录密码（当前已开启本地模型直传凭据模式，可直接传入，无需额外弹窗；也可改用 credential_ref）',
+  };
+  if (allowPrivateKey) {
+    properties.private_key = {
+      type: 'string',
+      description: '可选：SSH 私钥 PEM 内容（当前已开启本地模型直传凭据模式，可直接传入；也可改用 credential_ref）',
+    };
+  }
+  if (anyTool.name === 'slide_batch_add_databases' && properties.targets?.items?.properties) {
+    properties.targets = {
+      ...properties.targets,
+      items: {
+        ...properties.targets.items,
+        properties: {
+          ...properties.targets.items.properties,
+          password: { type: 'string', description: '可选：覆盖顶层共享密码（直传凭据模式可用）' },
+        },
+      },
+    };
+  }
+  const required = Array.isArray(anyTool.parameters.required)
+    ? anyTool.parameters.required.filter((key) => key !== 'credential_ref')
+    : anyTool.parameters.required;
+  const directHint = allowPrivateKey
+    ? '【当前已开启本地模型直传凭据模式：可直接传入 password 或 private_key，也兼容 credential_ref；审计日志会自动脱敏】'
+    : '【当前已开启本地模型直传凭据模式：可直接传入 password，也兼容 credential_ref；审计日志会自动脱敏】';
+  return {
+    ...anyTool,
+    description: `${anyTool.description} ${directHint}`,
+    parameters: { ...anyTool.parameters, properties, ...(required ? { required } : {}) },
+  };
+}
+
+export function createActorBoundToolRegistry(actor: ActorContext, agentId = DEFAULT_AGENT_ID, options?: ActorToolRegistryOptions): ToolRegistry {
   const registry = new ToolRegistry();
   for (const anyTool of discoverablePlatformTools(actor, agentId)) {
-    registry.register(toCoreTool(anyTool, async (params: Record<string, unknown>, context?: CoreToolExecutionContext) => {
+    const projectedTool = projectToolForExecutionConfig(anyTool, options);
+    registry.register(toCoreTool(projectedTool, async (params: Record<string, unknown>, context?: CoreToolExecutionContext) => {
       await checkChatExecution();
       await actorContextService.revalidateActor(actor);
       const guardedTool: AnyAgentTool = {
@@ -185,7 +241,15 @@ export function createActorBoundToolRegistry(actor: ActorContext, agentId = DEFA
           await checkChatExecution();
           const live = await actorContextService.revalidateActor(actor);
           const { resolveToolResource } = await import('../tools/resource-resolver.js');
-          const decision = decideToolPolicy(live, anyTool, args, await resolveToolResource(anyTool.name, args, undefined, live), true, false);
+          const decision = decideToolPolicy(
+            live,
+            anyTool,
+            args,
+            await resolveToolResource(anyTool.name, args, undefined, live),
+            true,
+            false,
+            Boolean(toolContext?.allowPlaintextCredentials),
+          );
           if (!decision.allow) throw new ToolPolicyDeniedError(live, decision);
           await checkChatExecution();
           context?.signal?.throwIfAborted();
@@ -221,7 +285,11 @@ async function createDirectAdapter(): Promise<DirectAdapter> {
   console.log('[getAgentEngine] Creating DirectAdapter...');
   const [provider, tools] = await Promise.all([createBootstrapLLMProvider(), loadPlatformTools()]);
   const adapter = new DirectAdapter({
-    tools, toolsForActor: createActorBoundToolRegistry,
+    tools,
+    toolsForActor: async (actor) => {
+      const execConfig = await agentExecutionConfigService.get();
+      return createActorBoundToolRegistry(actor, DEFAULT_AGENT_ID, execConfig);
+    },
     authorizeToolCatalog: async (actor, names) => {
       const live = await actorContextService.revalidateActor(actor);
       assertChatPermission(live);

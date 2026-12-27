@@ -2,17 +2,23 @@ import type { AnyAgentTool, ToolResult } from '../types.js';
 import { toolCatalog } from '../catalog.js';
 import { buildOversizedChatToolResult, fitsChatToolResultBudget } from '../tool-result-budget.js';
 import { instanceDatabaseService } from '../../instance-database-service.js';
+import { serverDatabaseService } from '../../server-database-service.js';
 import { canReadResource } from '../../resources/resource-service.js';
 import { databaseNetworkScanService } from '../../security/database-network-scan-service.js';
 
 export const discoverDatabaseEndpointsTool: AnyAgentTool = {
   name: 'discover_database_endpoints',
-  description: '在预配置的受限网络或白名单 CIDR（SLIDE_AGENT_DIRECT_SCAN_ALLOWED_CIDRS）中发现网段内开放的数据库端口与协议特征，并标注哪些端点已被 Slide 纳管；仅执行固定数据库端口探测，不接受任意命令或镜像。首次调用若返回 approvalId，审批通过后必须在相同网段和 profile 的重试中携带该 ID。',
+  description: '在预配置的受限沙箱网络或白名单 CIDR（系统设置「Agent 安全 → 直连网段扫描白名单」或 SLIDE_AGENT_DIRECT_SCAN_ALLOWED_CIDRS）中扫描目标网段开放的数据库端口（及可选 SSH 22 端口与自定义端口），并自动对照 Slide 已纳管数据库/服务器资产列表',
   parameters: {
     type: 'object',
     properties: {
-      cidr: { type: 'string', description: '待扫描的 IPv4 CIDR，例如 10.17.12.0/24' },
-      profile: { type: 'string', enum: ['common_databases'], description: '预置数据库端口集合' },
+      cidr: { type: 'string', description: '待扫描的 IPv4 CIDR，例如 10.17.12.0/24（掩码不小于 /24）' },
+      profile: { type: 'string', enum: ['common_databases', 'databases_and_ssh'], description: '扫描端口集合：common_databases（8 个常见数据库端口）或 databases_and_ssh（同时扫描 SSH 22 端口以发现待引导服务器）' },
+      ports: {
+        type: 'array',
+        description: '可选：附加自定义探测端口列表（1-65535，与 profile 合并后最多 32 个端口），例如非标数据库端口 [3307, 5433, 1522]',
+        items: { type: 'number', minimum: 1, maximum: 65535 },
+      },
       approvalId: { type: 'string', description: '首次调用返回的服务端审批 ID；审批通过后重试时携带' },
     },
     required: ['cidr', 'profile'],
@@ -30,7 +36,11 @@ export const discoverDatabaseEndpointsTool: AnyAgentTool = {
     if (actor?.resourceBoundary) {
       return { success: false, status: 'error', errorCode: 'RESOURCE_BOUNDARY_DENIED', error: '受限委派会话禁止发起网段数据库扫描' };
     }
-    const scanRequest = { cidr: args.cidr as string, profile: args.profile as string };
+    const scanRequest = {
+      cidr: args.cidr as string,
+      profile: args.profile as string,
+      ...(args.ports !== undefined ? { ports: args.ports as number[] } : {}),
+    };
     const result = context?.signal
       ? await databaseNetworkScanService.scan(scanRequest, { signal: context.signal })
       : await databaseNetworkScanService.scan(scanRequest);
@@ -41,32 +51,65 @@ export const discoverDatabaseEndpointsTool: AnyAgentTool = {
     let enriched: Array<Record<string, unknown>> = rawResults;
     let managedCount: number | null = null;
     let unmanagedCount: number | null = null;
+    let unmanagedSshCount = 0;
+    let unmanagedDbCount = 0;
     let correlationUnavailable = false;
     try {
-      const existing = await instanceDatabaseService.getManagedInstances();
-      const visibleByEndpoint = new Map<string, { id: number; name: string; dbType: string }>();
-      for (const inst of existing) {
+      const [existingInstances, existingServers] = await Promise.all([
+        instanceDatabaseService.getManagedInstances(),
+        serverDatabaseService.getAllServers({ strict: false }).catch(() => []),
+      ]);
+      const visibleDbByEndpoint = new Map<string, { id: number; name: string; dbType: string }>();
+      for (const inst of existingInstances) {
         if (!canReadResource(actor, { type: 'instance', id: inst.id })) continue;
-        visibleByEndpoint.set(`${inst.host.trim().toLowerCase()}:${inst.port}`, {
+        visibleDbByEndpoint.set(`${inst.host.trim().toLowerCase()}:${inst.port}`, {
           id: inst.id,
           name: inst.name,
           dbType: inst.db_type,
+        });
+      }
+      const visibleServerByEndpoint = new Map<string, { id: number; label: string; osType: string }>();
+      for (const srv of existingServers) {
+        if (!canReadResource(actor, { type: 'server', id: srv.id })) continue;
+        visibleServerByEndpoint.set(`${srv.host.trim().toLowerCase()}:${srv.port}`, {
+          id: srv.id,
+          label: srv.label || srv.host,
+          osType: srv.os_type,
         });
       }
       managedCount = 0;
       enriched = rawResults.map((entry) => {
         const host = typeof entry.host === 'string' ? entry.host.trim().toLowerCase() : '';
         const port = Number(entry.port);
-        const matched = host && Number.isInteger(port) ? visibleByEndpoint.get(`${host}:${port}`) : undefined;
+        const isSsh = entry.databaseType === 'ssh' || port === 22;
+        if (isSsh) {
+          const matchedSrv = host && Number.isInteger(port) ? visibleServerByEndpoint.get(`${host}:${port}`) : undefined;
+          if (matchedSrv) {
+            managedCount! += 1;
+            return { ...entry, serviceType: 'ssh', alreadyManaged: true, managedServerId: matchedSrv.id, managedServerName: matchedSrv.label };
+          }
+          unmanagedSshCount += 1;
+          return { ...entry, serviceType: 'ssh', alreadyManaged: false };
+        }
+        const matched = host && Number.isInteger(port) ? visibleDbByEndpoint.get(`${host}:${port}`) : undefined;
         if (matched) {
           managedCount! += 1;
-          return { ...entry, alreadyManaged: true, managedInstanceId: matched.id, managedInstanceName: matched.name };
+          return { ...entry, serviceType: 'database', alreadyManaged: true, managedInstanceId: matched.id, managedInstanceName: matched.name };
         }
-        return { ...entry, alreadyManaged: false };
+        unmanagedDbCount += 1;
+        return { ...entry, serviceType: 'database', alreadyManaged: false };
       });
       unmanagedCount = enriched.length - managedCount;
     } catch {
       correlationUnavailable = true;
+    }
+
+    const nextActions: string[] = [];
+    if (unmanagedSshCount > 0) {
+      nextActions.push(`发现 ${unmanagedSshCount} 台未纳管 SSH 主机，可使用 slide_batch_bootstrap_servers_readonly_user 批量创建只读账号、纳管服务器并自动盘点宿主机运行的数据库进程`);
+    }
+    if (unmanagedDbCount > 0) {
+      nextActions.push(`发现 ${unmanagedDbCount} 个未纳管数据库端口，可使用 slide_batch_add_databases 批量纳管`);
     }
 
     const buildCandidate = (items: Array<Record<string, unknown>>, budgetTruncated: boolean): ToolResult => {
@@ -79,14 +122,12 @@ export const discoverDatabaseEndpointsTool: AnyAgentTool = {
           results: items,
           outputTruncated: truncated,
           ...(budgetTruncated ? { returnedResults: items.length, totalDiscovered: enriched.length } : {}),
-          ...(correlationUnavailable ? { inventoryCorrelation: 'unavailable' } : { managedCount, unmanagedCount }),
+          ...(correlationUnavailable ? { inventoryCorrelation: 'unavailable' } : { managedCount, unmanagedCount, unmanagedDbCount, unmanagedSshCount }),
         },
         summary: correlationUnavailable
-          ? `扫描完成：共发现 ${enriched.length} 个开放数据库端口（无法核对已纳管资产列表）`
-          : `扫描完成：共发现 ${enriched.length} 个开放数据库端口（已纳管 ${managedCount} 个，未纳管 ${unmanagedCount} 个${budgetTruncated ? `，已按返回预算截断至 ${items.length} 条` : ''}）`,
-        next_actions: unmanagedCount && unmanagedCount > 0
-          ? ['可使用 slide_batch_add_databases 批量纳管未纳管的数据库实例（通过 Chat 锁形按钮安全签发一次性 credential_ref）']
-          : [],
+          ? `扫描完成：共发现 ${enriched.length} 个开放端口（无法核对已纳管资产列表）`
+          : `扫描完成：共发现 ${enriched.length} 个开放端口（已纳管 ${managedCount} 个，未纳管 ${unmanagedCount} 个${unmanagedSshCount > 0 ? `，含 ${unmanagedSshCount} 台未纳管 SSH 主机` : ''}${budgetTruncated ? `，已按返回预算截断至 ${items.length} 条` : ''}）`,
+        next_actions: nextActions,
       };
     };
 

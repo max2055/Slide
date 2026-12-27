@@ -24,7 +24,15 @@ interface SecurityCatalogResponse {
   skills: Array<{ name: string; description: string; enabled: boolean; trusted: boolean }>;
 }
 interface PolicyHistoryRecord { id: number; version: number; changeNote: string; changedByUsername: string | null; changedBy: number; createdAt: string; }
-interface AgentExecutionConfig { approvalEnabled: boolean; restrictedNetworkEnabled: boolean; reasonCode: string; }
+interface AgentExecutionConfig {
+  approvalEnabled: boolean;
+  restrictedNetworkEnabled: boolean;
+  allowPlaintextCredentials?: boolean;
+  directScanAllowedCidrs?: string[];
+  reasonCode: string;
+}
+
+const RFC1918_PRIVATE_CIDRS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'] as const;
 
 const EFFECTS: Array<{ id: ToolEffect; label: string }> = [
   { id: 'read', label: '读取' }, { id: 'write', label: '写入' }, { id: 'execute', label: '执行' }, { id: 'secret', label: '凭据使用' }, { id: 'delegate', label: '委派' },
@@ -71,6 +79,8 @@ export class AgentSecurityPolicyPage extends LitElement {
   @state() private executionConfigLoading = false;
   @state() private executionConfigError = '';
   @state() private executionConfigSaving = false;
+  @state() private directScanCidrsDraft = '';
+  @state() private directScanCidrsError = '';
   @state() private catalogError = '';
   @state() private loading = true;
   @state() private saving = false;
@@ -111,7 +121,11 @@ export class AgentSecurityPolicyPage extends LitElement {
     fieldset { min-inline-size: 0; padding: 0; margin: 0; border: 0; }
     .empty-block { padding: var(--space-lg); border: 1px dashed var(--border); border-radius: var(--radius-sm); color: var(--muted); font-size: var(--text-sm); }
     .control-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-lg); padding: var(--space-md) 0; border-bottom: 1px solid var(--border); }
+    .control-row--stacked { align-items: stretch; flex-direction: column; gap: var(--space-sm); }
     .control-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .control-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--space-sm); flex-wrap: wrap; }
+    .control-actions-group { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; }
+    .control-error { color: var(--danger); font-size: var(--text-xs); }
     .control-copy { display: grid; gap: var(--space-xs); }
     .control-copy strong { color: var(--text-strong); font-size: var(--text-sm); }
     .control-copy span { color: var(--muted); font-size: var(--text-xs); line-height: 1.4; }
@@ -145,8 +159,12 @@ export class AgentSecurityPolicyPage extends LitElement {
 
   private async loadExecutionConfig(): Promise<void> {
     if (!hasPermission('admin:*')) { this.executionConfig = null; this.executionConfigError = ''; this.executionConfigLoading = false; return; }
-    this.executionConfigLoading = true; this.executionConfigError = '';
-    try { this.executionConfig = await apiClient.get<AgentExecutionConfig>('/agent/security/config'); }
+    this.executionConfigLoading = true; this.executionConfigError = ''; this.directScanCidrsError = '';
+    try {
+      const config = await apiClient.get<AgentExecutionConfig>('/agent/security/config');
+      this.executionConfig = config;
+      this.directScanCidrsDraft = (config.directScanAllowedCidrs ?? []).join(', ');
+    }
     catch { this.executionConfig = null; this.executionConfigError = '执行控制接口读取失败，当前状态未核实，无法确认执行审批与受限网络开关。'; showToast('加载 Agent 执行控制失败', 'error'); }
     finally { this.executionConfigLoading = false; }
   }
@@ -155,22 +173,46 @@ export class AgentSecurityPolicyPage extends LitElement {
     if (!this.executionConfig) return;
     const previous = this.executionConfig;
     this.executionConfigSaving = true;
+    this.directScanCidrsError = '';
     try {
-      this.executionConfig = await apiClient.put<AgentExecutionConfig>('/agent/security/config', {
+      const payload: Record<string, unknown> = {
         approvalEnabled: patch.approvalEnabled ?? previous.approvalEnabled,
         restrictedNetworkEnabled: patch.restrictedNetworkEnabled ?? previous.restrictedNetworkEnabled,
-      });
+      };
+      if (patch.allowPlaintextCredentials !== undefined) payload.allowPlaintextCredentials = patch.allowPlaintextCredentials;
+      if (patch.directScanAllowedCidrs !== undefined) payload.directScanAllowedCidrs = patch.directScanAllowedCidrs;
+      const updated = await apiClient.put<AgentExecutionConfig>('/agent/security/config', payload);
+      this.executionConfig = updated;
+      if (updated.directScanAllowedCidrs !== undefined) {
+        this.directScanCidrsDraft = updated.directScanAllowedCidrs.join(', ');
+      }
       showToast('Agent 执行控制已更新', 'success');
     } catch (error) {
       this.executionConfig = previous;
-      showToast((error instanceof Error ? error.message : '').includes('SANDBOX_NETWORK_NOT_READY') ? '受限网络未就绪，请先配置 Sandbox Controller 的专用网络' : '更新 Agent 执行控制失败', 'error');
+      const msg = error instanceof Error ? error.message : '';
+      if (msg.includes('DIRECT_SCAN_CIDRS_INVALID')) {
+        this.directScanCidrsError = 'CIDR 格式无效，请填写规范的 IPv4 网段（如 10.0.0.0/8 或 192.168.1.0/24）';
+        showToast('网段白名单格式无效', 'error');
+      } else {
+        showToast(msg.includes('SANDBOX_NETWORK_NOT_READY') ? '受限网络未就绪，请先配置 Sandbox Controller 的专用网络' : '更新 Agent 执行控制失败', 'error');
+      }
     } finally { this.executionConfigSaving = false; }
   }
 
-  private onExecutionToggle(key: 'approvalEnabled' | 'restrictedNetworkEnabled', event: Event): void {
+  private onExecutionToggle(key: 'approvalEnabled' | 'restrictedNetworkEnabled' | 'allowPlaintextCredentials', event: Event): void {
     const input = event.currentTarget as HTMLInputElement, enabled = input.checked;
     input.checked = this.executionConfig?.[key] === true;
     void this.saveExecutionConfig({ [key]: enabled });
+  }
+
+  private saveDirectScanCidrs(): void {
+    const entries = this.directScanCidrsDraft.split(/[\n,]+/).map((item) => item.trim()).filter(Boolean);
+    void this.saveExecutionConfig({ directScanAllowedCidrs: entries });
+  }
+
+  private fillPrivateCidrs(): void {
+    this.directScanCidrsDraft = RFC1918_PRIVATE_CIDRS.join(', ');
+    this.directScanCidrsError = '';
   }
 
   private applyPolicy(): void {
@@ -279,15 +321,40 @@ export class AgentSecurityPolicyPage extends LitElement {
           ${this.executionConfigLoading ? html`<div class="empty-block" role="status">正在读取执行控制配置…</div>`
             : this.executionConfig ? html`<div class="control-list">
               ${([
-                { key: 'approvalEnabled', action: 'approval-toggle', title: '执行审批', desc: '关闭后绕过 Agent 工具执行审批（包括代码执行和数据库发现）；用户权限、沙箱隔离和审计仍然保留。', aria: 'Agent 执行审批开关' },
-                { key: 'restrictedNetworkEnabled', action: 'restricted-network-toggle', title: '受限网络', desc: '允许代码请求预配置的受限 Sandbox 网络；仍需 Controller 配置专用网络和出口策略。', aria: 'Agent 受限网络开关' },
+                { key: 'approvalEnabled', action: 'approval-toggle', title: '执行审批', desc: '关闭后除不可逆删除操作外，绕过其余 Agent 工具执行审批（包括代码执行、网段发现、服务器引导与监控模板更新）；用户权限、沙箱隔离和审计仍然保留。', aria: 'Agent 执行审批开关' },
+                { key: 'restrictedNetworkEnabled', action: 'restricted-network-toggle', title: '受限网络', desc: '允许代码与网络发现请求预配置的受限 Sandbox 网络；仍需 Controller 配置专用网络和出口策略。', aria: 'Agent 受限网络开关' },
+                { key: 'allowPlaintextCredentials', action: 'plaintext-credentials-toggle', title: '对话直传凭据', desc: '适用于内网/本地部署大模型场景；开启后可在对话中直接提供 SSH 或数据库密码，无需每次弹窗签发 credential_ref。审计日志仍自动脱敏，临时引导密码用完即焚绝不入库。', aria: 'Agent 对话直传凭据开关' },
               ] as const).map(c => html`<div class="control-row">
                 <div class="control-copy"><strong>${c.title}</strong><span>${c.desc}</span></div>
-                <label class="toggle" title=${`${this.executionConfig![c.key] ? '关闭' : '开启'}${c.title}`}>
-                  <input data-action=${c.action} type="checkbox" .checked=${this.executionConfig![c.key]} .disabled=${this.executionConfigSaving} @change=${(e: Event) => this.onExecutionToggle(c.key, e)} aria-label=${c.aria}>
+                <label class="toggle" title=${`${this.executionConfig![c.key] === true ? '关闭' : '开启'}${c.title}`}>
+                  <input data-action=${c.action} type="checkbox" .checked=${this.executionConfig![c.key] === true} .disabled=${this.executionConfigSaving} @change=${(e: Event) => this.onExecutionToggle(c.key, e)} aria-label=${c.aria}>
                   <span class="toggle-track"></span>
                 </label>
               </div>`)}
+              <div class="control-row control-row--stacked">
+                <div class="control-copy">
+                  <strong>直连网段扫描白名单</strong>
+                  <span>未开启沙箱扫描时，允许 Agent 直接探测以下 IPv4 网段的数据库与 SSH 端口（可逗号或换行分隔，支持 /0-/32，最多 32 条）；回环地址（127/8）和云元数据 IP 始终硬拦截。</span>
+                </div>
+                <app-form-field label="允许扫描的 CIDR 网段" hint="例如 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16（留空表示不通过数据库配置放行）">
+                  <textarea
+                    data-action="direct-scan-cidrs-input"
+                    aria-label="允许扫描的 CIDR 网段"
+                    placeholder="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
+                    .value=${this.directScanCidrsDraft}
+                    .disabled=${this.executionConfigSaving}
+                    @input=${(e: Event) => { this.directScanCidrsDraft = (e.target as HTMLTextAreaElement).value; this.directScanCidrsError = ''; }}
+                  ></textarea>
+                </app-form-field>
+                ${this.directScanCidrsError ? html`<div class="control-error" role="alert">${this.directScanCidrsError}</div>` : nothing}
+                <div class="control-actions">
+                  <div class="control-actions-group">
+                    <button type="button" class="btn btn-sm" data-action="fill-private-cidrs" .disabled=${this.executionConfigSaving} @click=${this.fillPrivateCidrs}>填入私网段 (RFC1918)</button>
+                    <button type="button" class="btn btn-sm" data-action="clear-scan-cidrs" .disabled=${this.executionConfigSaving} @click=${() => { this.directScanCidrsDraft = ''; this.directScanCidrsError = ''; }}>清空</button>
+                  </div>
+                  <button type="button" class="btn-primary" data-action="save-direct-scan-cidrs" .disabled=${this.executionConfigSaving} @click=${this.saveDirectScanCidrs}>${icons.save} 保存网段白名单</button>
+                </div>
+              </div>
             </div>`
             : html`<div class="empty-block" role="alert"><div class="row-between"><span>${this.executionConfigError || '执行控制配置当前状态未核实，无法确认执行审批与受限网络开关。'}</span><button type="button" class="btn btn-sm" @click=${() => void this.loadExecutionConfig()}>重试读取执行控制</button></div></div>`}
         </app-card>` : nothing}

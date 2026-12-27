@@ -44,6 +44,10 @@ describe('AgentCodeExecutionService', () => {
     await expect(new AgentCodeExecutionService(cfg(true) as any, sbRoot as any).execute({ runtime: 'node', code: 'console.log(1)' })).resolves.toMatchObject({ success: false, errorCode: 'SANDBOX_UNAVAILABLE' });
     expect(sbRoot.execute).not.toHaveBeenCalled();
 
+    const sbVm = ctrl({ status: vi.fn().mockResolvedValue({ status: 'ok', daemon: { reachable: true, rootless: false, vmIsolated: true, isolationMode: 'vm-isolated' }, policy: { runtimes: ['node'] } }) });
+    await expect(new AgentCodeExecutionService(cfg(true) as any, sbVm as any).execute({ runtime: 'node', code: 'console.log(1)' })).resolves.toMatchObject({ success: true });
+    expect(sbVm.execute).toHaveBeenCalledTimes(1);
+
     // Restricted network gate
     const sbNetOff = ctrl();
     await expect(new AgentCodeExecutionService(cfg(true) as any, sbNetOff as any, execCfg() as any).execute({ runtime: 'shell', code: 'nmap -p 3306 10.17.12.0/24' })).resolves.toMatchObject({ success: false, errorCode: 'SANDBOX_NETWORK_DISABLED' });

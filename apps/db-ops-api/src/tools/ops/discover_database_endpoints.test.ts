@@ -6,7 +6,7 @@ describe('discover_database_endpoints tool', () => {
   it('exposes only the fixed scan profile and delegates typed input', async () => {
     expect(discoverDatabaseEndpointsTool.requiredPermissions).toEqual(['network:discover']);
     expect(discoverDatabaseEndpointsTool.requiresApproval).toBe(true);
-    expect(discoverDatabaseEndpointsTool.parameters.properties.profile.enum).toEqual(['common_databases']);
+    expect(discoverDatabaseEndpointsTool.parameters.properties.profile.enum).toEqual(['common_databases', 'databases_and_ssh']);
     expect(discoverDatabaseEndpointsTool.parameters.properties).not.toHaveProperty('command');
     expect(discoverDatabaseEndpointsTool.parameters.properties).not.toHaveProperty('image');
   });

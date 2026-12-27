@@ -48,14 +48,17 @@ export async function registerAgentToolApprovalRoutes(fastify: FastifyInstance, 
     try {
       const tool = await getPlatformTool(body.toolName);
       if (!tool || !canActorDiscoverTool(actor, tool)) return reply.code(403).send({ reasonCode: 'TOOL_NOT_AVAILABLE' });
-      if (findPlaintextCredentialArgViolations(args, { allowCredentialRef: toolAcceptsCredentialRef(tool) }).length > 0) return reply.code(400).send({ reasonCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
+      const execConfig = await agentExecutionConfigService.get();
+      const allowPlaintextCredentials = Boolean(execConfig.allowPlaintextCredentials);
+      const acceptsCredRef = toolAcceptsCredentialRef(tool);
+      if (findPlaintextCredentialArgViolations(args, { allowCredentialRef: acceptsCredRef, allowPlaintextCredential: allowPlaintextCredentials && acceptsCredRef }).length > 0) return reply.code(400).send({ reasonCode: 'PLAINTEXT_CREDENTIAL_DENIED' });
       const security = getToolSecurityDefinition(tool.name);
       const resource = await resolveToolResource(tool.name, args, undefined, actor);
       const risk = tool.name === 'execute_code' ? classifyExecuteCodeRisk({ runtime: String(args.runtime ?? ''), code: String(args.code ?? ''), files: Array.isArray(args.files) ? args.files : undefined }) : undefined;
       const mandatoryApproval = security?.approval === 'mandatory';
-      const approvalConfigEnabled = (await agentExecutionConfigService.get()).approvalEnabled;
+      const approvalConfigEnabled = execConfig.approvalEnabled;
       const approvalBaseRequired = risk?.requiresApproval ?? Boolean(tool.requiresApproval || (security && security.approval !== 'never'));
-      const decision = decideToolPolicy(actor, tool, args, resource, false, mandatoryApproval || Boolean(approvalConfigEnabled && approvalBaseRequired));
+      const decision = decideToolPolicy(actor, tool, args, resource, false, mandatoryApproval || Boolean(approvalConfigEnabled && approvalBaseRequired), allowPlaintextCredentials);
       if (decision.reasonCode !== 'APPROVAL_REQUIRED') return reply.code(decision.allow ? 409 : 403).send({ reasonCode: decision.allow ? 'APPROVAL_NOT_REQUIRED' : decision.reasonCode });
       const expiresInMs = Number.isSafeInteger(body.expiresInMs) ? Number(body.expiresInMs) : undefined;
       const approval = await getAgentToolApprovalService().submit(actor, tool, args, resource, { expiresInMs, scope: mandatoryApproval ? 'once' : risk?.scope, riskLevel: mandatoryApproval ? 'high' : risk?.level });

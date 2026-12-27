@@ -180,4 +180,32 @@ describe('Agent security routes', () => {
       configKey: 'agent_sandbox_enabled', oldValue: true, newValue: false, result: 'failure', errorMessage: 'SANDBOX_CONFIG_UPDATE_FAILED',
     }));
   });
+
+  it('updates allowPlaintextCredentials and directScanAllowedCidrs, validates CIDRs, and accepts vmIsolated sandbox daemon', async () => {
+    vi.spyOn(agentExecutionConfigService, 'get').mockResolvedValue({
+      approvalEnabled: false, restrictedNetworkEnabled: false, allowPlaintextCredentials: false, directScanAllowedCidrs: [], reasonCode: 'EXECUTION_CONFIG_READY',
+    });
+    const set = vi.spyOn(agentExecutionConfigService, 'set').mockResolvedValueOnce({
+      approvalEnabled: false, restrictedNetworkEnabled: false, allowPlaintextCredentials: true, directScanAllowedCidrs: ['10.0.0.0/8', '192.168.0.0/16'], reasonCode: 'EXECUTION_CONFIG_UPDATED',
+    }).mockRejectedValueOnce(new Error('DIRECT_SCAN_CIDRS_INVALID'));
+    const audit = vi.spyOn(auditLogManager, 'logConfigChange').mockResolvedValue();
+    const app = await appFor(['admin:*']);
+
+    const ok = await app.inject({ method: 'PUT', url: '/api/agent/security/config', payload: { allowPlaintextCredentials: true, directScanAllowedCidrs: ['10.0.0.0/8', '192.168.0.0/16'] } });
+    expect(ok.statusCode).toBe(200);
+    expect(set).toHaveBeenCalledWith({ allowPlaintextCredentials: true, directScanAllowedCidrs: ['10.0.0.0/8', '192.168.0.0/16'] }, 7);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ configKey: 'agent_plaintext_credentials_enabled', newValue: true }));
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ configKey: 'agent_direct_scan_allowed_cidrs', newValue: ['10.0.0.0/8', '192.168.0.0/16'] }));
+
+    const bad = await app.inject({ method: 'PUT', url: '/api/agent/security/config', payload: { directScanAllowedCidrs: ['bad-cidr'] } });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json()).toEqual({ reasonCode: 'DIRECT_SCAN_CIDRS_INVALID' });
+
+    vi.spyOn(agentSandboxConfigService, 'get').mockResolvedValue({ enabled: false, reasonCode: 'SANDBOX_DISABLED' });
+    vi.spyOn(agentSandboxConfigService, 'set').mockResolvedValue({ enabled: true, reasonCode: 'SANDBOX_ENABLED' });
+    vi.spyOn(sandboxClient, 'configured').mockReturnValue(true);
+    vi.spyOn(sandboxClient, 'status').mockResolvedValue({ status: 'ok', daemon: { reachable: true, rootless: false, vmIsolated: true }, policy: { runtimes: ['shell', 'python', 'node'] } });
+    const vmRes = await app.inject({ method: 'PUT', url: '/api/agent/security/sandbox/config', payload: { enabled: true } });
+    expect(vmRes.statusCode).toBe(200);
+  });
 });

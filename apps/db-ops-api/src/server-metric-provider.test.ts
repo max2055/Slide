@@ -57,8 +57,9 @@ describe('server metric provider fixed parsers', () => {
 
   it('rejects arbitrary dimension keys and unsupported OS labels', () => {
     expect(canonicalDimensions({ interface: 'eth0', arbitrary: 'x' })).toEqual({ interface: 'eth0' });
-    expect(serverMetricProvider.getDefinitions('Ubuntu 22.04')).toEqual([]);
+    expect(serverMetricProvider.getDefinitions('Windows Server 2022')).toEqual([]);
     expect(serverMetricProvider.getDefinitions('linux')).toEqual([]);
+    expect(serverMetricProvider.getDefinitions('Ubuntu 22.04').length).toBeGreaterThan(0);
     expect(serverMetricProvider.getDefinitions('Kylin V10').length).toBeGreaterThan(0);
   });
 });

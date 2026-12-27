@@ -55,21 +55,25 @@ describe("servers-page preserves an unchanged operating system", () => {
 
   it("displays unknown, empty, canonical, and non-canonical OS options accurately without staging centos", async () => {
     const el = await mount();
+    const canonical = ["kylin", "rhel", "centos", "ubuntu", "debian", "rocky", "almalinux", "openeuler", "anolis"];
 
-    await openEdit(el, server("Ubuntu 22.04"));
+    await openEdit(el, server("FreeBSD 14"));
     const s1 = osSelect(el);
-    expect([s1.value, s1.selectedOptions[0]?.textContent, s1.labels?.[0]?.textContent]).toEqual(["Ubuntu 22.04", "Ubuntu 22.04", "操作系统"]);
-    expect([...s1.options].map(o => o.value)).toEqual(["Ubuntu 22.04", "kylin", "rhel", "centos"]);
+    expect([s1.value, s1.selectedOptions[0]?.textContent, s1.labels?.[0]?.textContent]).toEqual(["FreeBSD 14", "FreeBSD 14", "操作系统"]);
+    expect([...s1.options].map(o => o.value)).toEqual(["FreeBSD 14", ...canonical]);
 
     el._showDialog = false; await el.updateComplete;
     await openEdit(el, server(""));
     expect([osSelect(el).value, osSelect(el).selectedOptions[0]?.textContent]).toEqual(["", "未知"]);
 
-    for (const osType of ["kylin", "rhel", "centos"] as const) {
+    for (const osType of ["kylin", "rhel", "centos", "ubuntu", "debian"] as const) {
       await openEdit(el, server(osType, { id: osType.length }));
       expect(osSelect(el).value).toBe(osType);
-      expect([...osSelect(el).options].map(o => o.value)).toEqual(["kylin", "rhel", "centos"]);
+      expect([...osSelect(el).options].map(o => o.value)).toEqual(canonical);
     }
+
+    await openEdit(el, server("Ubuntu 22.04"));
+    expect([osSelect(el).value, el._osTouched]).toEqual(["ubuntu", false]);
 
     await openEdit(el, server("CentOS Linux 7"));
     expect([osSelect(el).value, el._osTouched]).toEqual(["centos", false]);
@@ -77,12 +81,13 @@ describe("servers-page preserves an unchanged operating system", () => {
 
   it("omits unchanged os_type on edits (including touched-and-returned), sends explicit changes, and defaults new servers to centos", async () => {
     const el = await mount();
+    const canonical = ["kylin", "rhel", "centos", "ubuntu", "debian", "rocky", "almalinux", "openeuler", "anolis"];
 
     // Label & host edits omit os_type
-    await openEdit(el, server("debian"));
+    await openEdit(el, server("freebsd"));
     await setInput(el, "例如：生产环境主服务器", "只改标签");
     await el._handleSubmit();
-    await openEdit(el, server("debian"));
+    await openEdit(el, server("freebsd"));
     await setInput(el, "192.168.1.100", "192.0.2.81");
     await el._handleSubmit();
     const bodies = putBodies();
@@ -92,7 +97,7 @@ describe("servers-page preserves an unchanged operating system", () => {
     expect(bodies.every(b => !("os_type" in b))).toBe(true);
     expect(JSON.stringify(bodies)).not.toContain("centos");
 
-    for (const osType of ["kylin", "rhel", "centos", "RHEL 8", ""]) {
+    for (const osType of ["kylin", "rhel", "centos", "ubuntu", "RHEL 8", ""]) {
       authFetch.mockClear();
       await openEdit(el, server(osType));
       await setInput(el, "例如：生产环境主服务器", `标签-${osType || "empty"}`);
@@ -100,12 +105,12 @@ describe("servers-page preserves an unchanged operating system", () => {
       expect(putBodies()[0]).not.toHaveProperty("os_type");
     }
 
-    // Touch and return for unsupported ("debian") and empty ("")
-    for (const orig of ["debian", ""]) {
+    // Touch and return for unsupported ("freebsd") and empty ("")
+    for (const orig of ["freebsd", ""]) {
       authFetch.mockClear();
       await openEdit(el, server(orig));
       await chooseOs(el, "rhel");
-      expect([...osSelect(el).options].map(o => o.value)).toEqual([orig, "kylin", "rhel", "centos"]);
+      expect([...osSelect(el).options].map(o => o.value)).toEqual([orig, ...canonical]);
       if (orig === "") expect(osSelect(el).selectedOptions[0]?.textContent).toBe("Red Hat Enterprise Linux");
       await chooseOs(el, orig);
       expect(osSelect(el).value).toBe(orig);
@@ -116,7 +121,7 @@ describe("servers-page preserves an unchanged operating system", () => {
     }
 
     // Explicit supported change + create default centos
-    for (const [from, to] of [["debian", "kylin"], ["rhel", "centos"]] as const) {
+    for (const [from, to] of [["freebsd", "kylin"], ["rhel", "centos"], ["centos", "ubuntu"]] as const) {
       authFetch.mockClear();
       await openEdit(el, server(from)); await chooseOs(el, to); await el._handleSubmit();
       expect(putBodies()[0]).toMatchObject({ os_type: to });
@@ -151,17 +156,17 @@ describe("servers-page preserves an unchanged operating system", () => {
 
     // Return to original OS after failed change
     authFetch.mockClear();
-    await openEdit(el, server("debian"));
+    await openEdit(el, server("freebsd"));
     await chooseOs(el, "centos"); await setInput(el, "例如：生产环境主服务器", "失败后改回");
     await el._handleSubmit();
-    expect([...osSelect(el).options].map(o => o.value)).toContain("debian");
-    await chooseOs(el, "debian"); await el._handleSubmit();
+    expect([...osSelect(el).options].map(o => o.value)).toContain("freebsd");
+    await chooseOs(el, "freebsd"); await el._handleSubmit();
     expect(putBodies()[0]).toMatchObject({ os_type: "centos", label: "失败后改回" });
     expect(putBodies()[1]).not.toHaveProperty("os_type");
 
     // Cancel sends no PUT
     authFetch.mockClear();
-    await openEdit(el, server("debian")); await chooseOs(el, "rhel");
+    await openEdit(el, server("freebsd")); await chooseOs(el, "rhel");
     [...el.shadowRoot.querySelectorAll("button")].find((b: Element) => b.textContent?.trim() === "取消")!.click();
     await el.updateComplete;
     expect([putBodies(), el._showDialog]).toEqual([[], false]);

@@ -28,7 +28,8 @@ export type CredentialRefToolName =
   | "slide_update_db_config"
   | "slide_add_server"
   | "slide_update_server"
-  | "slide_bootstrap_server_readonly_user";
+  | "slide_bootstrap_server_readonly_user"
+  | "slide_batch_bootstrap_servers_readonly_user";
 export type CredentialInputMode = "password" | "private_key";
 export interface CredentialRefToolMeta {
   toolName: CredentialRefToolName; label: string; secretLabel: string;
@@ -42,6 +43,7 @@ export const CREDENTIAL_REF_TOOLS: readonly CredentialRefToolMeta[] = Object.fre
   { toolName: "slide_add_server", label: "新增服务器", secretLabel: "SSH 登录密码或私钥", hint: "支持 SSH 密码或 PEM 私钥，签发后仅用于本次新增服务器写入。", requiredPermission: "servers:manage", modes: ["password", "private_key"] },
   { toolName: "slide_update_server", label: "更新服务器", secretLabel: "SSH 登录密码或私钥", hint: "支持 SSH 密码或 PEM 私钥，签发后仅用于本次更新服务器写入。", requiredPermission: "servers:manage", modes: ["password", "private_key"] },
   { toolName: "slide_bootstrap_server_readonly_user", label: "引导初始化服务器只读账号", secretLabel: "临时高权 SSH 密码或私钥（如 root）", hint: "仅用于本次临时登录目标主机创建只读 OS 用户并自动纳管，用完即焚绝不入库，不会进入对话上下文。", requiredPermission: "servers:manage", modes: ["password", "private_key"] },
+  { toolName: "slide_batch_bootstrap_servers_readonly_user", label: "批量引导初始化服务器只读账号", secretLabel: "共享临时高权 SSH 密码或私钥（如 root）", hint: "签发一次即用于本批次全部服务器的临时引导登录，用完即焚绝不入库。", requiredPermission: "servers:manage", modes: ["password", "private_key"] },
 ]);
 
 const CREDENTIAL_REF_TOOL_SET = new Set<string>(CREDENTIAL_REF_TOOLS.map((t) => t.toolName));

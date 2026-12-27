@@ -13,9 +13,24 @@ import { agentExecutionConfigService, type AgentExecutionConfigUpdate } from './
 const SUPPORTED_AGENT_IDS = new Set([DEFAULT_AGENT_ID]);
 const CODE_RUNTIMES = new Set(['shell', 'sh', 'bash', 'python', 'python3', 'node', 'nodejs']);
 
-const isDaemonRootlessOk = (s: unknown): s is Record<string, any> => Boolean(s && typeof s === 'object' && (s as any).status === 'ok' && (s as any).daemon?.reachable === true && (s as any).daemon?.rootless === true);
-const sandboxReady = (s: unknown): boolean => isDaemonRootlessOk(s) && Array.isArray(s.policy?.runtimes) && s.policy.runtimes.some((r: unknown) => typeof r === 'string' && CODE_RUNTIMES.has(r));
-const restrictedNetworkReady = (s: unknown): boolean => isDaemonRootlessOk(s) && s.policy?.network === 'restricted';
+const isDaemonIsolatedOk = (s: unknown): s is Record<string, any> => Boolean(
+  s && typeof s === 'object' && (s as any).status === 'ok' && (s as any).daemon?.reachable === true
+  && ((s as any).daemon?.rootless === true || (s as any).daemon?.vmIsolated === true),
+);
+const sandboxReady = (s: unknown): boolean => isDaemonIsolatedOk(s) && Array.isArray(s.policy?.runtimes) && s.policy.runtimes.some((r: unknown) => typeof r === 'string' && CODE_RUNTIMES.has(r));
+const restrictedNetworkReady = (s: unknown): boolean => isDaemonIsolatedOk(s) && s.policy?.network === 'restricted';
+
+const EXECUTION_CONFIG_ALLOWED_KEYS = new Set(['approvalEnabled', 'restrictedNetworkEnabled', 'allowPlaintextCredentials', 'directScanAllowedCidrs']);
+function validExecutionConfigBody(value: unknown): value is AgentExecutionConfigUpdate {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length === 0) return false;
+  return entries.every(([k, v]) => {
+    if (!EXECUTION_CONFIG_ALLOWED_KEYS.has(k)) return false;
+    if (k === 'directScanAllowedCidrs') return Array.isArray(v) && v.every((item) => typeof item === 'string');
+    return typeof v === 'boolean';
+  });
+}
 
 function strictBooleanBody(value: unknown, allowedKeys: readonly string[]): value is Record<string, boolean> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -99,27 +114,37 @@ export async function registerAgentSecurityRoutes(fastify: FastifyInstance, veri
 
   fastify.put('/api/agent/security/config', { preHandler: admin }, async (request, reply) => {
     const actor = (request as any).user as ActorContext;
-    if (!strictBooleanBody(request.body, ['approvalEnabled', 'restrictedNetworkEnabled'])) return reply.code(400).send({ reasonCode: 'EXECUTION_CONFIG_UPDATE_INVALID' });
+    if (!validExecutionConfigBody(request.body)) return reply.code(400).send({ reasonCode: 'EXECUTION_CONFIG_UPDATE_INVALID' });
     const body = request.body as AgentExecutionConfigUpdate;
     const current = await agentExecutionConfigService.get();
     if (body.restrictedNetworkEnabled && !current.restrictedNetworkEnabled && !await requireSandboxCapability(actor, restrictedNetworkReady, 'SANDBOX_NETWORK_NOT_READY', 'agent_sandbox_network_enabled', reply)) return reply;
-    const pairs = [['approvalEnabled', 'agent_tool_approval_enabled'], ['restrictedNetworkEnabled', 'agent_sandbox_network_enabled']] as const;
+    const pairs = [
+      ['approvalEnabled', 'agent_tool_approval_enabled'],
+      ['restrictedNetworkEnabled', 'agent_sandbox_network_enabled'],
+      ['allowPlaintextCredentials', 'agent_plaintext_credentials_enabled'],
+      ['directScanAllowedCidrs', 'agent_direct_scan_allowed_cidrs'],
+    ] as const;
     let updated;
     try {
       updated = await agentExecutionConfigService.set(body, actor.userId);
     } catch (error) {
-      const reasonCode = error instanceof Error && error.message === 'EXECUTION_CONFIG_UPDATE_INVALID' ? error.message : 'EXECUTION_CONFIG_UPDATE_FAILED';
+      const reasonCode = error instanceof Error && (error.message === 'EXECUTION_CONFIG_UPDATE_INVALID' || error.message === 'DIRECT_SCAN_CIDRS_INVALID')
+        ? error.message
+        : 'EXECUTION_CONFIG_UPDATE_FAILED';
       for (const [field, configKey] of pairs) {
         if (body[field] !== undefined) {
           await auditLogManager.logConfigChange({ userId: String(actor.userId), username: actor.username, configKey, oldValue: current[field], newValue: body[field], clientIp: request.ip, result: 'failure', errorMessage: reasonCode })
             .catch(() => request.log.error({ reasonCode: 'EXECUTION_CONFIG_FAILURE_AUDIT_FAILED' }, 'Failed to persist execution config failure audit'));
         }
       }
-      return reply.code(reasonCode === 'EXECUTION_CONFIG_UPDATE_INVALID' ? 400 : 500).send({ reasonCode });
+      return reply.code(reasonCode === 'EXECUTION_CONFIG_UPDATE_FAILED' ? 500 : 400).send({ reasonCode });
     }
     try {
       for (const [field, configKey] of pairs) {
-        if (current[field] !== updated[field]) {
+        const changed = Array.isArray(current[field])
+          ? JSON.stringify(current[field]) !== JSON.stringify(updated[field])
+          : current[field] !== updated[field];
+        if (changed) {
           await auditLogManager.logConfigChange({ userId: String(actor.userId), username: actor.username, configKey, oldValue: current[field], newValue: updated[field], clientIp: request.ip });
         }
       }

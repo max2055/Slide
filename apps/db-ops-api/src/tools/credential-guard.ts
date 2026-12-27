@@ -2,13 +2,14 @@
 import type { AnyAgentTool, ToolResult } from './types.js';
 
 export const ALLOWED_NON_SECRET_METADATA_FIELDS: ReadonlySet<string> = new Set(['credential_ref', 'snmp_port', 'ssh_port', 'ssh_trust_mode']);
+export const ALLOWED_PLAINTEXT_CREDENTIAL_FIELDS: ReadonlySet<string> = new Set(['password', 'private_key']);
 const FORBIDDEN_SHORT_CREDENTIAL_TOKENS = new Set(['pwd', 'pass', 'jwt', 'pem', 'dsn', 'bearer', 'p12', 'pfx']);
 const FORBIDDEN_CREDENTIAL_SUBSTRING_PATTERN = /(?:password|passwd|secret|token|passphrase|credential|community|authorization|cookie|snmp|ssh|private_?key|priv_?key|api_?key|access_?key|secret_?key|auth_?key|subscription_?key|signing_?key|master_?key|enc(?:ryption)?_?key|connection_?(?:string|str|uri|url)|conn_?(?:str|uri|url)|jdbc_?url)/;
 
 export const toolAcceptsCredentialRef = (tool: Pick<AnyAgentTool, 'parameters'>): boolean =>
   Boolean(tool.parameters?.properties && Object.prototype.hasOwnProperty.call(tool.parameters.properties, 'credential_ref'));
 
-export interface CredentialFieldCheckOptions { allowCredentialRef?: boolean; }
+export interface CredentialFieldCheckOptions { allowCredentialRef?: boolean; allowPlaintextCredential?: boolean; }
 
 export function normalizeCredentialFieldTokens(rawKey: string): { underscore: string; tokens: string[] } {
   const tokens = rawKey.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -19,6 +20,9 @@ export function isForbiddenCredentialFieldName(rawKey: string, options: Credenti
   const { underscore, tokens } = normalizeCredentialFieldTokens(rawKey);
   if (!underscore) return false;
   if (underscore === 'credential_ref') return options.allowCredentialRef === false;
+  if (options.allowPlaintextCredential === true && options.allowCredentialRef !== false && ALLOWED_PLAINTEXT_CREDENTIAL_FIELDS.has(underscore)) {
+    return false;
+  }
   if (ALLOWED_NON_SECRET_METADATA_FIELDS.has(underscore)) return false;
   return tokens.some((t) => FORBIDDEN_SHORT_CREDENTIAL_TOKENS.has(t)) || FORBIDDEN_CREDENTIAL_SUBSTRING_PATTERN.test(underscore);
 }
@@ -41,7 +45,10 @@ export function findPlaintextCredentialArgViolations(
 export function rejectPlaintextCredentialArgs(
   args: Record<string, unknown>, options: CredentialFieldCheckOptions & { message?: string; nextActions?: string[] } = {},
 ): ToolResult | null {
-  const violations = findPlaintextCredentialArgViolations(args, { allowCredentialRef: options.allowCredentialRef });
+  const violations = findPlaintextCredentialArgViolations(args, {
+    allowCredentialRef: options.allowCredentialRef,
+    allowPlaintextCredential: options.allowPlaintextCredential,
+  });
   if (!violations.length) return null;
   return {
     success: false, status: 'error', error: options.message ?? '禁止向 Agent Tool 传递明文凭据',

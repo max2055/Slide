@@ -137,4 +137,52 @@ describe('direct-database-scanner (Phase 2)', () => {
     expect(prober).not.toHaveBeenCalled();
     expect(res.outputTruncated).toBe(true);
   });
+
+  it('supports DB-configured directScanAllowedCidrs, databases_and_ssh profile, custom ports, and vmIsolated sandbox daemon', async () => {
+    const sandboxDisabled = { get: vi.fn().mockResolvedValue({ enabled: false, reasonCode: 'SANDBOX_DISABLED' }) };
+    const sandboxUnused = { configured: vi.fn().mockReturnValue(false), status: vi.fn(), scanDatabaseEndpoints: vi.fn() };
+    const execWithCidrs = {
+      get: vi.fn().mockResolvedValue({
+        restrictedNetworkEnabled: false,
+        directScanAllowedCidrs: ['10.17.104.0/24'],
+        reasonCode: 'EXECUTION_CONFIG_READY',
+      }),
+    };
+    const directProber = vi.fn(async (host: string, port: number) => (
+      host === '10.17.104.64' && (port === 22 || port === 3307)
+        ? { open: true, databaseType: port === 22 ? 'ssh' : 'unknown', protocolVerified: port === 22, version: port === 22 ? 'OpenSSH_9.6' : null }
+        : { open: false, databaseType: 'unknown' }
+    ));
+
+    const svc = new DatabaseNetworkScanService(sandboxDisabled, sandboxUnused, execWithCidrs, {
+      directProber,
+      envProvider: () => ({}),
+    });
+    const res = await svc.scan({ cidr: '10.17.104.64/32', profile: 'databases_and_ssh', ports: [3307] });
+    expect(res).toMatchObject({
+      success: true,
+      data: {
+        scanMode: 'direct',
+        profile: 'databases_and_ssh',
+        openPorts: 2,
+        results: [
+          { host: '10.17.104.64', port: 22, databaseType: 'ssh', protocolVerified: true, version: 'OpenSSH_9.6' },
+          { host: '10.17.104.64', port: 3307, databaseType: 'unknown' },
+        ],
+      },
+    });
+
+    const sandboxEnabled = { get: vi.fn().mockResolvedValue({ enabled: true, reasonCode: 'SANDBOX_ENABLED' }) };
+    const sandboxVm = {
+      configured: vi.fn().mockReturnValue(true),
+      status: vi.fn().mockResolvedValue({ status: 'ok', daemon: { reachable: true, rootless: false, vmIsolated: true }, policy: { network: 'restricted' } }),
+      scanDatabaseEndpoints: vi.fn().mockResolvedValue({ jobId: 'job-vm-1', exitCode: 0, timedOut: false, outputTruncated: false, stdout: 'Host: 10.17.104.64 ()\tPorts: 22/open/tcp//ssh///\n', stderr: '' }),
+    };
+    const netEnabled = { get: vi.fn().mockResolvedValue({ restrictedNetworkEnabled: true, reasonCode: 'EXECUTION_CONFIG_READY' }) };
+    const vmRes = await new DatabaseNetworkScanService(sandboxEnabled, sandboxVm, netEnabled).scan({ cidr: '10.17.104.64/32', profile: 'databases_and_ssh' });
+    expect(vmRes).toMatchObject({
+      success: true,
+      data: { scanMode: 'sandbox', openPorts: 1, results: [{ host: '10.17.104.64', port: 22, databaseType: 'ssh', state: 'open' }] },
+    });
+  });
 });

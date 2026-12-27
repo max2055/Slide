@@ -48,6 +48,12 @@ const CANONICAL_OS_OPTIONS = [
   { value: "kylin", label: "Kylin OS" },
   { value: "rhel", label: "Red Hat Enterprise Linux" },
   { value: "centos", label: "CentOS" },
+  { value: "ubuntu", label: "Ubuntu" },
+  { value: "debian", label: "Debian" },
+  { value: "rocky", label: "Rocky Linux" },
+  { value: "almalinux", label: "AlmaLinux" },
+  { value: "openeuler", label: "openEuler" },
+  { value: "anolis", label: "Anolis OS" },
 ] as const;
 
 const DEFAULT_SERVER_FORM: ServerFormData = {
@@ -55,11 +61,20 @@ const DEFAULT_SERVER_FORM: ServerFormData = {
   credential_type: "password", credential_username: "", credential_value: "",
 };
 
-function canonicalOsKey(value: string | null | undefined): "kylin" | "rhel" | "centos" | "unknown" {
+type CanonicalOsKey = (typeof CANONICAL_OS_OPTIONS)[number]["value"] | "unknown";
+
+function canonicalOsKey(value: string | null | undefined): CanonicalOsKey {
   const n = String(value ?? "").trim().toLowerCase();
   if (n.startsWith("kylin")) return "kylin";
   if (n.startsWith("rhel") || n.startsWith("redhat") || n.startsWith("red hat")) return "rhel";
-  return n.startsWith("centos") ? "centos" : "unknown";
+  if (n.startsWith("centos")) return "centos";
+  if (n.startsWith("ubuntu")) return "ubuntu";
+  if (n.startsWith("debian")) return "debian";
+  if (n.startsWith("rocky")) return "rocky";
+  if (n.startsWith("alma")) return "almalinux";
+  if (n.startsWith("openeuler")) return "openeuler";
+  if (n.startsWith("anolis")) return "anolis";
+  return "unknown";
 }
 
 function canonicalOsLabel(value: string | null | undefined): string {

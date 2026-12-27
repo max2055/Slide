@@ -103,7 +103,7 @@ test('MAX-727 a completed policy save unlocks editing while history is pending',
   const saveArea = security.getByRole('group', { name: '策略保存', exact: true });
   const history = security.getByRole('region', { name: '策略变更记录', exact: true });
   const save = saveArea.getByRole('button', { name: '保存策略', exact: true });
-  const note = security.locator('textarea'), agent = security.getByLabel('Agent', { exact: true }), refresh = security.getByRole('button', { name: '刷新', exact: true });
+  const note = security.getByRole('textbox', { name: '变更说明' }), agent = security.getByLabel('Agent', { exact: true }), refresh = security.getByRole('button', { name: '刷新', exact: true });
   await expect(history.getByRole('alert')).toBeVisible();
 
   const firstPut = createDeferred(), oldHistory = createDeferred();

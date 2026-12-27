@@ -4,7 +4,7 @@ export interface SandboxExecutionRequest {
   runtime: string; command: string[]; networkMode?: 'restricted';
   files?: Array<{ path: string; contentBase64: string }>; env?: Record<string, string>; timeoutMs?: number;
 }
-export interface DatabaseNetworkScanRequest { cidr: string; profile: string; }
+export interface DatabaseNetworkScanRequest { cidr: string; profile: string; ports?: readonly number[]; }
 
 async function parseResponse(response: Response, failureCode: string): Promise<unknown> {
   if (!response.ok) { await response.body?.cancel().catch(() => undefined); throw new Error(`${failureCode}:${response.status}`); }

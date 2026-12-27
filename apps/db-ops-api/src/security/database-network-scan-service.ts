@@ -7,7 +7,7 @@ import { runDirectDatabaseScan, type DirectEndpointProber } from './direct-datab
 
 interface SandboxScanClient { configured(): boolean; status(signal?: AbortSignal): Promise<unknown>; scanDatabaseEndpoints(request: DatabaseScanRequest, signal?: AbortSignal): Promise<unknown>; }
 interface SandboxConfigReader { get(): Promise<{ enabled: boolean; reasonCode: string }>; }
-interface ExecutionConfigReader { get(): Promise<{ restrictedNetworkEnabled: boolean; reasonCode: string }>; }
+interface ExecutionConfigReader { get(): Promise<{ restrictedNetworkEnabled: boolean; directScanAllowedCidrs?: readonly string[]; reasonCode: string }>; }
 interface ScanResult { jobId: string; exitCode: number | null; timedOut: boolean; outputTruncated: boolean; stdout: string; stderr: string; }
 
 const failure = (errorCode: string): ToolResult<Record<string, unknown>> => ({ success: false, errorCode, error: 'Database network scan denied' });
@@ -31,6 +31,11 @@ const validScanResult = (v: unknown): v is ScanResult => Boolean(
   && typeof (v as any).timedOut === 'boolean' && typeof (v as any).outputTruncated === 'boolean' && typeof (v as any).stdout === 'string' && typeof (v as any).stderr === 'string',
 );
 
+const isSandboxDaemonIsolated = (daemon: unknown): boolean => Boolean(
+  daemon && typeof daemon === 'object' && (daemon as any).reachable === true
+  && ((daemon as any).rootless === true || (daemon as any).vmIsolated === true),
+);
+
 export class DatabaseNetworkScanService {
   constructor(
     private readonly sandboxConfig: SandboxConfigReader,
@@ -45,15 +50,25 @@ export class DatabaseNetworkScanService {
     } = {},
   ) {}
 
-  private resolveDirectAllowedCidrs(): readonly string[] | undefined {
+  private async resolveDirectAllowedCidrs(): Promise<readonly string[] | undefined> {
     if (this.policyOptions.directAllowedCidrs !== undefined) return this.policyOptions.directAllowedCidrs;
+    const merged: string[] = [];
+    const execState = await this.executionConfig.get().catch(() => null);
+    if (Array.isArray(execState?.directScanAllowedCidrs)) {
+      for (const entry of execState.directScanAllowedCidrs) {
+        if (typeof entry === 'string' && entry.trim()) merged.push(entry.trim());
+      }
+    }
     const raw = (this.policyOptions.envProvider ?? (() => process.env))().SLIDE_AGENT_DIRECT_SCAN_ALLOWED_CIDRS;
-    if (typeof raw !== 'string' || !raw.trim()) return undefined;
-    return raw.split(',').map((entry) => entry.trim()).filter(Boolean);
+    if (typeof raw === 'string' && raw.trim()) {
+      for (const entry of raw.split(',').map((item) => item.trim()).filter(Boolean)) merged.push(entry);
+    }
+    const deduped = [...new Set(merged)];
+    return deduped.length > 0 ? deduped : undefined;
   }
 
   private async tryDirectScan(input: DatabaseScanRequest, signal?: AbortSignal): Promise<ToolResult<Record<string, unknown>> | null> {
-    const directAllowedCidrs = this.resolveDirectAllowedCidrs();
+    const directAllowedCidrs = await this.resolveDirectAllowedCidrs();
     if (directAllowedCidrs === undefined) return null;
     let directTarget;
     try { directTarget = authorizeDatabaseScanTarget(input, { allowedCidrs: directAllowedCidrs, production: true }); }
@@ -73,10 +88,13 @@ export class DatabaseNetworkScanService {
     if (!this.sandbox.configured()) return (await this.tryDirectScan(input, options?.signal)) ?? failure('SANDBOX_UNAVAILABLE');
     try {
       const status = await this.sandbox.status(AbortSignal.timeout(4000)) as Record<string, any>;
-      if (status?.status !== 'ok' || status.daemon?.reachable !== true || status.daemon?.rootless !== true || status.policy?.network !== 'restricted') {
+      if (status?.status !== 'ok' || !isSandboxDaemonIsolated(status.daemon) || status.policy?.network !== 'restricted') {
         return failure('SANDBOX_NETWORK_NOT_READY');
       }
-      const result = await this.sandbox.scanDatabaseEndpoints({ cidr: target.cidr, profile: target.profile }, AbortSignal.timeout(125_000));
+      const result = await this.sandbox.scanDatabaseEndpoints(
+        { cidr: target.cidr, profile: target.profile, ...(input.ports !== undefined ? { ports: target.ports } : {}) },
+        AbortSignal.timeout(125_000),
+      );
       if (!validScanResult(result)) return failure('NETWORK_SCAN_FAILED');
       if (result.timedOut) return failure('NETWORK_SCAN_TIMEOUT');
       if (result.exitCode !== 0) return failure('NETWORK_SCAN_FAILED');

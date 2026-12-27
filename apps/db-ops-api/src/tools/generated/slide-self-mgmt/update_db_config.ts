@@ -1,14 +1,14 @@
 /** 更新数据库配置工具 */
 import type { ActorContext } from '../../../auth/actor-context.js';
 import { instanceDatabaseService } from '../../../instance-database-service.js';
-import { DATABASE_PASSWORD_TOO_LONG } from '../../../monitoring/hertzbeat/app-profiles.js';
+import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from '../../../monitoring/hertzbeat/app-profiles.js';
 import { inventoryMutations } from '../../../monitoring/hertzbeat/inventory-mutations.js';
 import { toolCatalog } from '../../catalog.js';
 import { rejectPlaintextCredentialArgs } from '../../credential-guard.js';
 import { actorCanWriteInstance } from '../../resource-resolver.js';
 import type { AnyAgentTool, ToolResult } from '../../types.js';
 import {
-  MONITOR_OVERRIDE_SCHEMA_PROPS, STANDARD_ENVIRONMENTS, invalidArg, isIntInRange,
+  MONITOR_OVERRIDE_SCHEMA_PROPS, STANDARD_ENVIRONMENTS, extractCredentialInput, invalidArg, isIntInRange,
   isPositiveInt, mapCredentialRefOutcome, toolError, validateMonitorOverrideArgs,
 } from './crud-tool-helpers.js';
 
@@ -46,9 +46,21 @@ export const updateDbConfigTool: AnyAgentTool = {
   },
   group: 'db_ops', requiresApproval: true, dangerLevel: 3,
   handler: async (args, context) => {
-    const credViolation = rejectPlaintextCredentialArgs(args, { allowCredentialRef: true, nextActions: ['使用服务端签发的 credential_ref 重试'] });
+    const credViolation = rejectPlaintextCredentialArgs(args, {
+      allowCredentialRef: true,
+      allowPlaintextCredential: Boolean(context?.allowPlaintextCredentials),
+      nextActions: ['使用服务端签发的 credential_ref 重试'],
+    });
     if (credViolation) return credViolation;
     if (context?.actor?.principalKind === 'service') return toolError('服务主体禁止直接修改数据库配置', 'SERVICE_ACTOR_DENIED');
+
+    const cred = extractCredentialInput(args, context, { allowPrivateKey: false });
+    if ('error' in cred) return cred.error;
+    const credentialRefValue = cred.kind === 'ref' ? cred.ref : undefined;
+    const plaintextPassword = cred.kind === 'plaintext' ? cred.secret : undefined;
+    if (plaintextPassword !== undefined && !isDatabasePasswordWithinLimit(plaintextPassword)) {
+      return toolError(`数据库密码超过 90 字节上限`, DATABASE_PASSWORD_TOO_LONG, { details: { retryable: false }, next_actions: ['请使用不超过 90 字节的新密码后重试'] });
+    }
 
     const a = args as unknown as UpdateDbConfigArgs;
     if (a.instance_id === undefined && a.instance_name === undefined) return toolError('请提供实例 ID 或实例名称', 'MISSING_ARGUMENTS');
@@ -56,13 +68,13 @@ export const updateDbConfigTool: AnyAgentTool = {
     if (a.instance_name !== undefined && (typeof a.instance_name !== 'string' || !a.instance_name.trim())) return invalidArg('instance_name 不能为空');
     if (a.instance_id !== undefined && a.instance_name !== undefined) return toolError('instance_id 与 instance_name 只能二选一', 'MUTUALLY_EXCLUSIVE_ARGUMENTS');
     if (a.port !== undefined && !isIntInRange(a.port, 1, 65535)) return invalidArg('port 必须为 1-65535 的整数');
-    for (const f of ['name', 'host', 'username', 'credential_ref'] as const) if (a[f] !== undefined && (typeof a[f] !== 'string' || !a[f]!.trim())) return invalidArg(`${f} 不能为空`);
+    for (const f of ['name', 'host', 'username'] as const) if (a[f] !== undefined && (typeof a[f] !== 'string' || !a[f]!.trim())) return invalidArg(`${f} 不能为空`);
     for (const f of ['database_name', 'description'] as const) if (a[f] !== undefined && typeof a[f] !== 'string') return invalidArg(`${f} 必须为字符串`);
     if (a.environment !== undefined && (typeof a.environment !== 'string' || !STANDARD_ENVIRONMENTS.has(a.environment))) return invalidArg('environment 必须为 development、testing、staging 或 production');
     const overrideErr = validateMonitorOverrideArgs(args);
     if (overrideErr) return invalidArg(overrideErr);
-    if (!BODY_FIELDS.some((f) => a[f] !== undefined) && a.credential_ref === undefined) return toolError('请提供至少一个要更新的字段', 'NO_UPDATE_FIELDS');
-    if (a.credential_ref && !context?.actor) return toolError('缺少认证执行上下文', 'MISSING_ACTOR');
+    if (!BODY_FIELDS.some((f) => a[f] !== undefined) && !credentialRefValue && plaintextPassword === undefined) return toolError('请提供至少一个要更新的字段', 'NO_UPDATE_FIELDS');
+    if (credentialRefValue && !context?.actor) return toolError('缺少认证执行上下文', 'MISSING_ACTOR');
 
     try {
       const resolved = a.instance_id !== undefined ? { id: a.instance_id } : await resolveInstanceIdByName(a.instance_name!, context?.actor);
@@ -77,10 +89,11 @@ export const updateDbConfigTool: AnyAgentTool = {
       for (const f of BODY_FIELDS) {
         if (a[f] !== undefined) body[f] = (f === 'name' || f === 'database_name') && typeof a[f] === 'string' ? (a[f] as string).trim() : a[f];
       }
-      const updatedFields = [...Object.keys(body), ...(a.credential_ref ? ['password'] : [])];
+      if (plaintextPassword !== undefined) body.password = plaintextPassword;
+      const updatedFields = [...Object.keys(body).filter((k) => k !== 'password'), ...(credentialRefValue || plaintextPassword !== undefined ? ['password'] : [])];
       const mutation = await inventoryMutations.updateDatabaseInstance({
         id: instanceId, body,
-        credentialRef: a.credential_ref ? { ref: a.credential_ref.trim(), ownerId: context!.actor!.userId, toolName: updateDbConfigTool.name } : undefined,
+        credentialRef: credentialRefValue ? { ref: credentialRefValue, ownerId: context!.actor!.userId, toolName: updateDbConfigTool.name } : undefined,
       });
       if (!mutation.success) {
         const credErr = mapCredentialRefOutcome(mutation.credentialOutcome, {

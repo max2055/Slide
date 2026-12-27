@@ -39,6 +39,7 @@ export interface ToolExecutionContext {
   actor?: import('../auth/actor-context.js').ActorContext;
   userId?: number; userRole?: string; sessionId?: string; investigationId?: string; instanceId?: number;
   policyDecision?: PolicyDecision; signal?: AbortSignal; idempotencyKey?: string;
+  allowPlaintextCredentials?: boolean;
   progressCallback?: ((event: Record<string, unknown>) => Promise<void> | void) | null;
   invokeTool?: (toolName: string, args: Record<string, unknown>) => Promise<ToolResult>;
   generateSummary?: (results: ToolResult[]) => string;
