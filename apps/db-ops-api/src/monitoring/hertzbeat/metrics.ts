@@ -16,8 +16,18 @@ type Reauthorize = () => Promise<boolean>;
 
 export class HertzBeatAccessChanged extends Error { constructor() { super('HERTZBEAT_ACCESS_CHANGED'); } }
 export class HertzBeatCatalogChanged extends Error {}
+export type HertzBeatMonitorErrorReason = 'HERTZBEAT_MONITOR_MISMATCH' | 'HERTZBEAT_HISTORY_KEY_CONFLICT' | 'HERTZBEAT_UPSTREAM_RESPONSE_INVALID';
+export class HertzBeatMonitorError extends Error {
+  constructor(readonly reasonCode: HertzBeatMonitorErrorReason) {
+    super('HERTZBEAT_UPSTREAM_UNAVAILABLE');
+    this.name = 'HertzBeatMonitorError';
+  }
+}
 
 const unavailable = (): never => { throw new Error('HERTZBEAT_UPSTREAM_UNAVAILABLE'); };
+const mismatch = (): never => { throw new HertzBeatMonitorError('HERTZBEAT_MONITOR_MISMATCH'); };
+const historyKeyConflict = (): never => { throw new HertzBeatMonitorError('HERTZBEAT_HISTORY_KEY_CONFLICT'); };
+const invalidResponse = (): never => { throw new HertzBeatMonitorError('HERTZBEAT_UPSTREAM_RESPONSE_INVALID'); };
 const asObject = (raw: unknown): Record<string, unknown> | undefined => raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
 const object = (raw: unknown): Record<string, unknown> => asObject(raw) ?? unavailable();
 const array = (raw: unknown): unknown[] => Array.isArray(raw) ? raw : unavailable();
@@ -33,19 +43,19 @@ function verifyHertzBeatMonitor(binding: HertzBeatBinding, raw: unknown, display
   const detail = transportObject(raw), monitor = transportObject(detail.monitor);
   if (monitor.id !== binding.monitorId || monitor.app !== binding.app || monitor.instance !== binding.monitorInstance
     || (!binding.managed && (typeof monitor.gmtUpdate !== 'string' || monitor.gmtUpdate !== monitor.gmtUpdate.trim() || !revisionPattern.test(monitor.gmtUpdate)))
-    || (monitor.scrape != null && monitor.scrape !== '' && monitor.scrape !== 'static') || (monitor.type != null && monitor.type !== 0)) return unavailable();
+    || (monitor.scrape != null && monitor.scrape !== '' && monitor.scrape !== 'static') || (monitor.type != null && monitor.type !== 0)) return mismatch();
   if (!binding.managed && monitor.gmtUpdate !== binding.monitorRevision) {
     const jobStart = hertzBeatJobStart(monitor.jobId);
-    if (!display || jobStart === undefined || jobStart <= binding.verifiedFromMs) return unavailable();
+    if (!display || jobStart === undefined || jobStart <= binding.verifiedFromMs) return mismatch();
   }
-  if (!Array.isArray(detail.params)) return unavailable();
+  if (!Array.isArray(detail.params)) return invalidResponse();
   const params = detail.params.map(transportObject);
-  const param = (name: string) => { const v = params.filter((p) => p.field === name); if (v.length > 1) return unavailable(); return v[0]?.paramValue; };
+  const param = (name: string) => { const v = params.filter((p) => p.field === name); if (v.length > 1) return invalidResponse(); return v[0]?.paramValue; };
   const host = param('host'), url = param('url'), contextName = param('contextName');
   const verifiedDirectUrl = url === 'verified' && (binding.app === 'mysql' || binding.app === 'oracle');
   if (typeof host !== 'string' || unbracketHost(host) !== unbracketHost(binding.monitorHost) || param('port') !== String(binding.monitorPort)
     || (!binding.managed && url != null && url !== '' && !verifiedDirectUrl) || !switchDisabled(param('enableSshTunnel')) || !switchDisabled(param('useProxy'))
-    || (contextName != null && contextName !== '') || (!binding.managed && binding.database !== undefined && param('database') !== binding.database)) return unavailable();
+    || (contextName != null && contextName !== '') || (!binding.managed && binding.database !== undefined && param('database') !== binding.database)) return mismatch();
   return { jobId: monitor.jobId, createdAt: monitor.gmtCreate, updatedAt: monitor.gmtUpdate, status: monitor.status, scheduleType: monitor.scheduleType, intervals: monitor.intervals };
 }
 
@@ -186,9 +196,10 @@ export function createHertzBeatMetricReader(reader: HertzBeatReader, now: () => 
 
   async function assertExclusiveHistoryKey(binding: HertzBeatBinding): Promise<void> {
     const entries = array(await reader.read('monitorsByApp', { app: binding.app })).map(object);
-    if (entries.some((e) => e.app !== binding.app || typeof e.id !== 'number' || typeof e.instance !== 'string')) return unavailable();
+    if (entries.some((e) => e.app !== binding.app || typeof e.id !== 'number' || typeof e.instance !== 'string')) return invalidResponse();
     const matching = entries.filter((e) => e.instance === binding.monitorInstance);
-    if (matching.length !== 1 || matching[0].id !== binding.monitorId) return unavailable();
+    if (matching.length > 1) return historyKeyConflict();
+    if (matching.length !== 1 || matching[0].id !== binding.monitorId) return mismatch();
   }
 
   async function readVerified(binding: HertzBeatBinding, reauth: Reauthorize, read: () => Promise<unknown>, historical: boolean) {
@@ -205,7 +216,7 @@ export function createHertzBeatMetricReader(reader: HertzBeatReader, now: () => 
     const raw = await read();
     await authorized(reauth);
     const after = await readBoundMonitor(binding);
-    if (!sameHertzBeatMonitor(before, after)) return unavailable();
+    if (!sameHertzBeatMonitor(before, after)) return mismatch();
     if (historical) { await authorized(reauth); await assertExclusiveHistoryKey(binding); }
     await authorized(reauth);
     return { raw, after };

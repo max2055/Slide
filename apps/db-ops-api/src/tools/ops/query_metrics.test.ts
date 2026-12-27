@@ -6,7 +6,9 @@ import { recordVerifiedCredential } from '../../auth/chat-credential.js';
 import { ChatExecution, guardedChatTools, withChatExecution } from '../../auth/chat-execution.js';
 import { PolicyError } from '../../resources/policy-primitives.js';
 import { resourceService } from '../../resources/resource-service.js';
+import { HertzBeatReadError } from '../../monitoring/hertzbeat/direct-reader.js';
 import * as monitoring from '../../monitoring/hertzbeat/investigation-monitoring.js';
+import { HertzBeatMonitorError } from '../../monitoring/hertzbeat/metrics.js';
 import { createTestActor } from '../../../tests/helpers/index.js';
 import { normalizeToolResult, type PolicyDecision } from '../types.js';
 
@@ -108,13 +110,24 @@ describe('query_metrics error codes', () => {
 
   it.each([
     [new Error('HERTZBEAT_NOT_BOUND'), 'HERTZBEAT_NOT_BOUND'],
+    [new Error('HERTZBEAT_NOT_ENABLED'), 'HERTZBEAT_NOT_ENABLED'],
+    [new Error('HERTZBEAT_CREDENTIALS_UNUSABLE'), 'HERTZBEAT_CREDENTIALS_UNUSABLE'],
+    [new Error('HERTZBEAT_MONITOR_NOT_FOUND'), 'HERTZBEAT_MONITOR_NOT_FOUND'],
     [new Error('RESOURCE_FORBIDDEN'), 'RESOURCE_FORBIDDEN'],
+    [new HertzBeatReadError('auth_failed', 'HERTZBEAT_AUTH_FAILED'), 'HERTZBEAT_AUTH_FAILED'],
+    [new HertzBeatReadError('upstream_unavailable', 'HERTZBEAT_UPSTREAM_HTTP_5XX'), 'HERTZBEAT_UPSTREAM_HTTP_5XX'],
+    [new HertzBeatReadError('upstream_unavailable', 'HERTZBEAT_ORIGIN_DNS_FAILED'), 'HERTZBEAT_ORIGIN_DNS_FAILED'],
+    [new HertzBeatReadError('upstream_unavailable', 'secret host 10.0.0.1:1157'), 'HERTZBEAT_UPSTREAM_UNAVAILABLE'],
+    [new HertzBeatMonitorError('HERTZBEAT_MONITOR_MISMATCH'), 'HERTZBEAT_MONITOR_MISMATCH'],
+    [new HertzBeatMonitorError('HERTZBEAT_HISTORY_KEY_CONFLICT'), 'HERTZBEAT_HISTORY_KEY_CONFLICT'],
+    [new Error('__proto__'), 'HERTZBEAT_MONITORING_UNAVAILABLE'],
+    [new Error('constructor'), 'HERTZBEAT_MONITORING_UNAVAILABLE'],
     [new Error('secret SQL details'), 'HERTZBEAT_MONITORING_UNAVAILABLE'],
-  ])('maps HertzBeat monitoring errors safely without leaking details', async (error, code) => {
+  ])('maps HertzBeat monitoring errors safely without leaking details (%#)', async (error, code) => {
     vi.spyOn(monitoring, 'readInvestigationMetrics').mockRejectedValueOnce(error);
     const result = await createQueryMetricsTool(service() as any).handler({ instance_id: 1 }, { actor: admin });
     expect(result).toMatchObject({ success: false, errorCode: code });
-    expect(JSON.stringify(result)).not.toContain('secret SQL details');
+    expect(JSON.stringify(result)).not.toMatch(/secret|10\.0\.0\.1/u);
   });
 });
 

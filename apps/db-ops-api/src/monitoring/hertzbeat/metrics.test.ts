@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createTestActor } from '../../../tests/helpers/index.js';
 import type { HertzBeatBinding } from './bindings.js';
-import { createHertzBeatMetricReader } from './metrics.js';
+import { createHertzBeatMetricReader, HertzBeatMonitorError } from './metrics.js';
 import { hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resource-access.js';
 import type { HertzBeatReader } from './transport.js';
 
@@ -180,7 +180,19 @@ describe('HertzBeat metric reader', () => {
     expect(read.mock.calls.map(([op]) => op)).toEqual(['monitor', 'monitorsByApp', 'history', 'monitor', 'monitorsByApp']);
 
     read.mockResolvedValueOnce(detail).mockResolvedValueOnce(entries).mockResolvedValueOnce(data).mockResolvedValueOnce(detail).mockResolvedValueOnce([...entries, { ...entries[0], id: 200 }]);
-    await expect(reader.query(postgres, history, granted)).rejects.toThrow('HERTZBEAT_UPSTREAM_UNAVAILABLE');
+    await expect(reader.query(postgres, history, granted)).rejects.toSatisfy((error: unknown) =>
+      error instanceof HertzBeatMonitorError && error.message === 'HERTZBEAT_UPSTREAM_UNAVAILABLE' && error.reasonCode === 'HERTZBEAT_HISTORY_KEY_CONFLICT');
+  });
+
+  it('classifies monitor target mismatch and malformed params via HertzBeatMonitorError while keeping backward-compatible message', async () => {
+    const { reader, read, detail } = fixture(oracle);
+    read.mockResolvedValueOnce({ ...detail, monitor: { ...detail.monitor, instance: '192.0.2.99:1522' } });
+    await expect(reader.assertBoundMonitor(oracle)).rejects.toSatisfy((error: unknown) =>
+      error instanceof HertzBeatMonitorError && error.message === 'HERTZBEAT_UPSTREAM_UNAVAILABLE' && error.reasonCode === 'HERTZBEAT_MONITOR_MISMATCH');
+
+    read.mockResolvedValueOnce({ ...detail, params: 'invalid' });
+    await expect(reader.assertBoundMonitor(oracle)).rejects.toSatisfy((error: unknown) =>
+      error instanceof HertzBeatMonitorError && error.message === 'HERTZBEAT_UPSTREAM_UNAVAILABLE' && error.reasonCode === 'HERTZBEAT_UPSTREAM_RESPONSE_INVALID');
   });
 
   it('skips unapproved metrics and refuses evidence outside the verified binding window', async () => {
