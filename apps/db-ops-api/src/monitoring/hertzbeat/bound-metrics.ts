@@ -11,7 +11,14 @@ export const hertzBeatTarget = (ref: ResourceRef) => ({
 
 export async function boundMetricSource(signal?: AbortSignal) {
   const runtime = await hertzBeatRuntime.resolve();
-  if (!runtime) throw new Error('HERTZBEAT_MONITORING_UNAVAILABLE');
+  if (!runtime) {
+    const state = typeof hertzBeatRuntime.inspectConfigState === 'function'
+      ? await hertzBeatRuntime.inspectConfigState().catch(() => 'error' as const)
+      : 'error' as const;
+    if (state === 'disabled' || state === 'absent') throw new Error('HERTZBEAT_NOT_ENABLED');
+    if (state === 'unusable') throw new Error('HERTZBEAT_CREDENTIALS_UNUSABLE');
+    throw new Error('HERTZBEAT_MONITORING_UNAVAILABLE');
+  }
   return {
     sourceId: runtime.sourceId,
     reader: runtime.createReader(signal),

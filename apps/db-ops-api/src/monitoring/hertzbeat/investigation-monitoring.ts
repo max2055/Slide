@@ -4,15 +4,76 @@ import type { ResourceRef } from '../../resources/types.js';
 import type { HertzBeatBinding } from './bindings.js';
 import { boundMetricSource, hertzBeatTarget, openBoundMetrics } from './bound-metrics.js';
 import type { HertzBeatMetricRange } from './contract.js';
+import { HertzBeatReadError } from './direct-reader.js';
 import { canReadEvent, countFiringResourceAlerts, eventExecutor, readEventProfiles } from './events-read.js';
 import { configuredRules, readHertzBeatEventStatus } from './events-sync.js';
 import { describeHertzBeatMetrics } from './metric-catalog.js';
-import { HertzBeatAccessChanged } from './metrics.js';
+import { HertzBeatAccessChanged, HertzBeatMonitorError } from './metrics.js';
 import { canReadHertzBeatResource, canReadHertzBeatResourceScope, hasHertzBeatResourceGrant } from './resource-access.js';
 import { projectMetricSeries, type ProjectionFocus } from './metric-projection.js';
 const denied = () => new Error('RESOURCE_FORBIDDEN');
 const unavailable = () => new Error('HERTZBEAT_MONITORING_UNAVAILABLE');
 const tags = { source: 'hertzbeat' } as const;
+
+const MONITORING_ERROR_EXPLANATIONS: Readonly<Record<string, string>> = Object.freeze({
+  HERTZBEAT_NOT_ENABLED: 'HertzBeat 监控集成未启用或未配置',
+  HERTZBEAT_CREDENTIALS_UNUSABLE: 'HertzBeat 已启用但已保存凭据不可用，请重新配置认证凭据',
+  HERTZBEAT_NOT_BOUND: '该资源未关联监控任务',
+  HERTZBEAT_BINDING_UNAVAILABLE: '当前无法确认资源与监控任务的关联',
+  HERTZBEAT_MONITOR_NOT_FOUND: 'HertzBeat 中未找到已绑定的监控任务（可能已被删除）',
+  HERTZBEAT_MONITOR_MISMATCH: 'Slide 绑定的资源端点或配置与 HertzBeat 远端监控任务不一致',
+  HERTZBEAT_HISTORY_KEY_CONFLICT: 'HertzBeat 中存在多个相同实例地址的监控任务，无法唯一确认历史指标归属',
+  HERTZBEAT_AUTH_FAILED: 'HertzBeat 认证失败，请核对监控集成凭据或令牌配置',
+  HERTZBEAT_ORIGIN_POLICY_DENIED: 'HertzBeat 接入地址被网络访问策略拒绝',
+  HERTZBEAT_ORIGIN_DNS_FAILED: 'HertzBeat 接入地址域名解析失败',
+  HERTZBEAT_UPSTREAM_HTTP_5XX: 'HertzBeat 上游服务返回 5xx 错误',
+  HERTZBEAT_UPSTREAM_HTTP_4XX: 'HertzBeat 上游接口拒绝读取请求（4xx）',
+  HERTZBEAT_UPSTREAM_RESPONSE_INVALID: 'HertzBeat 上游返回数据结构异常',
+  HERTZBEAT_UPSTREAM_UNAVAILABLE: 'HertzBeat 上游服务暂不可达或请求失败',
+  HERTZBEAT_ALERT_SYNC_UNAVAILABLE: '监控告警同步暂不可用',
+  RESOURCE_FORBIDDEN: '无权读取此资源的监控证据',
+  HERTZBEAT_ACCESS_CHANGED: '监控读取权限已变更',
+});
+
+const MESSAGE_ERROR_CODES = new Set([
+  'HERTZBEAT_NOT_ENABLED',
+  'HERTZBEAT_CREDENTIALS_UNUSABLE',
+  'HERTZBEAT_NOT_BOUND',
+  'HERTZBEAT_BINDING_UNAVAILABLE',
+  'HERTZBEAT_MONITOR_NOT_FOUND',
+  'HERTZBEAT_AUTH_FAILED',
+  'HERTZBEAT_ALERT_SYNC_UNAVAILABLE',
+  'RESOURCE_FORBIDDEN',
+  'HERTZBEAT_ACCESS_CHANGED',
+]);
+
+const MONITOR_LEVEL_FAILURE_REASONS = new Set([
+  'HERTZBEAT_AUTH_FAILED',
+  'HERTZBEAT_MONITOR_NOT_FOUND',
+  'HERTZBEAT_MONITOR_MISMATCH',
+  'HERTZBEAT_HISTORY_KEY_CONFLICT',
+  'HERTZBEAT_ORIGIN_POLICY_DENIED',
+  'HERTZBEAT_ORIGIN_DNS_FAILED',
+]);
+
+export function classifyMonitoringError(error: unknown): string | null {
+  if (error instanceof HertzBeatReadError) {
+    if (error.failureKind === 'auth_failed') return 'HERTZBEAT_AUTH_FAILED';
+    return Object.hasOwn(MONITORING_ERROR_EXPLANATIONS, error.reasonCode)
+      ? error.reasonCode
+      : 'HERTZBEAT_UPSTREAM_UNAVAILABLE';
+  }
+  if (error instanceof HertzBeatMonitorError) {
+    return Object.hasOwn(MONITORING_ERROR_EXPLANATIONS, error.reasonCode)
+      ? error.reasonCode
+      : 'HERTZBEAT_UPSTREAM_UNAVAILABLE';
+  }
+  if (error instanceof Error) {
+    if (MESSAGE_ERROR_CODES.has(error.message)) return error.message;
+    if (error.message === 'HERTZBEAT_RESPONSE_INVALID') return 'HERTZBEAT_UPSTREAM_RESPONSE_INVALID';
+  }
+  return null;
+}
 
 type Window = { from: number; to: number };
 type Selection = {
@@ -50,11 +111,16 @@ export async function readInvestigationMetrics(actor: ActorContext, resource: Re
   let rowsLeft = Math.min(selection.preserveRaw ? 10_000 : 100, Math.max(1, selection.limit ?? (selection.window || selection.range ? 60 : 20)));
   let truncated = selected.length < requested.length;
   const metrics = [];
+  let monitorFailureReason: string | null = null;
   for (const [index, id] of selected.entries()) {
     selection.signal?.throwIfAborted();
     const definition = definitions.find(d => d.id === id);
     if (!definition) { metrics.push({ id, status: 'unsupported', reason: 'HERTZBEAT_METRIC_UNAVAILABLE' }); continue; }
     if (rowsLeft === 0) { truncated = true; break; }
+    if (monitorFailureReason && (!(selection.window || selection.range) || definition.history)) {
+      metrics.push({ ...definition, status: 'unknown', reason: monitorFailureReason });
+      continue;
+    }
     try {
       if (selection.window || selection.range) {
         const win = selection.window;
@@ -106,7 +172,11 @@ export async function readInvestigationMetrics(actor: ActorContext, resource: Re
       }
     } catch (error) {
       if (error instanceof HertzBeatAccessChanged || selection.signal?.aborted) throw error;
-      metrics.push({ ...definition, status: 'unknown', reason: error instanceof Error && error.message === 'SERIES_INDEX_UNAVAILABLE' ? error.message : 'HERTZBEAT_SAMPLE_UNAVAILABLE' });
+      const reason = error instanceof Error && error.message === 'SERIES_INDEX_UNAVAILABLE'
+        ? error.message
+        : (classifyMonitoringError(error) ?? 'HERTZBEAT_SAMPLE_UNAVAILABLE');
+      if (MONITOR_LEVEL_FAILURE_REASONS.has(reason)) monitorFailureReason = reason;
+      metrics.push({ ...definition, status: 'unknown', reason });
     }
   }
   if (!await reauthorize()) throw denied();
@@ -192,14 +262,11 @@ export async function readInvestigationAlerts(actor: ActorContext, options: {
 }
 
 export function monitoringToolFailure(error: unknown) {
-  const code = error instanceof Error ? error.message : '';
-  const explanations: Record<string, string> = {
-    HERTZBEAT_NOT_BOUND: '该资源未关联监控任务',
-    HERTZBEAT_BINDING_UNAVAILABLE: '当前无法确认资源与监控任务的关联',
-    HERTZBEAT_ALERT_SYNC_UNAVAILABLE: '监控告警同步暂不可用',
-    RESOURCE_FORBIDDEN: '无权读取此资源的监控证据',
-    HERTZBEAT_ACCESS_CHANGED: '监控读取权限已变更',
+  const code = classifyMonitoringError(error);
+  return {
+    success: false,
+    status: 'error' as const,
+    errorCode: code ?? 'HERTZBEAT_MONITORING_UNAVAILABLE',
+    error: code ? MONITORING_ERROR_EXPLANATIONS[code] : '监控证据暂不可用',
   };
-  return { success: false, status: 'error' as const, errorCode: Object.hasOwn(explanations, code) ? code : 'HERTZBEAT_MONITORING_UNAVAILABLE',
-    error: Object.hasOwn(explanations, code) ? explanations[code] : '监控证据暂不可用' };
 }
