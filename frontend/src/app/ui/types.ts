@@ -22,6 +22,7 @@ export type GatewaySessionsDefaults = {
   modelProvider: string | null;
   model: string | null;
   contextTokens: number | null;
+  supportsVision?: boolean;
   reasoningProtocol?: ModelReasoningProtocol;
   thinkingLevels?: string[];
   thinkingOptions?: GatewayThinkingLevelOption[];
@@ -112,6 +113,7 @@ export type GatewaySessionRow = {
   elevatedLevel?: string;
   inputTokens?: number;
   outputTokens?: number;
+  cachedTokens?: number;
   totalTokens?: number;
   totalTokensFresh?: boolean;
   status?: SessionRunStatus;
@@ -154,6 +156,7 @@ export type ModelCatalogEntry = {
   contextWindow?: number;
   reasoning?: boolean;
   reasoningConfig?: ModelReasoningConfig;
+  supportsVision?: boolean;
   input?: Array<"text" | "image" | "document">;
 };
 

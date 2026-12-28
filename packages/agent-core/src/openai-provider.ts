@@ -95,6 +95,13 @@ function isReasoningParamRejectedError(err: unknown): boolean {
     || (msg.includes('thinking') && (msg.includes('unknown') || msg.includes('unrecognized') || msg.includes('unsupported') || msg.includes('not supported') || msg.includes('invalid') || msg.includes('not allowed') || msg.includes('extra')));
 }
 
+function isTemperatureRejectedError(err: unknown): boolean {
+  const status = Number((err as { status?: unknown })?.status);
+  if (status !== 400 && status !== 422) return false;
+  const msg = String((err as { message?: unknown; error?: { message?: unknown } })?.message ?? (err as { error?: { message?: unknown } })?.error?.message ?? err ?? '').toLowerCase();
+  return msg.includes('temperature') && (msg.includes('unsupported') || msg.includes('not supported') || msg.includes('invalid') || msg.includes('not allowed') || msg.includes('must be') || msg.includes('only the default'));
+}
+
 function isStreamOptionsRejectedError(err: unknown): boolean {
   const status = Number((err as { status?: unknown })?.status);
   const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
@@ -107,18 +114,30 @@ export class OpenAIProvider implements LLMProvider {
   private readonly tokenCounter = new FamilyTokenCounter();
   private readonly nativeOpenAI: boolean;
   private readonly capabilities?: ModelCapabilities;
+  private readonly providerIdentity: string;
 
   constructor(opts: { apiKey: string; baseURL?: string; model?: string; capabilities?: ModelCapabilities; defaultHeaders?: Record<string, string> }) {
     this.client = new OpenAI({ maxRetries: 0, apiKey: opts.apiKey, baseURL: opts.baseURL || undefined, defaultHeaders: opts.defaultHeaders });
     this.model = opts.model || "gpt-4.1";
     this.nativeOpenAI = isNativeOpenAIEndpoint(this.client.baseURL);
     this.capabilities = opts.capabilities ? { ...opts.capabilities } : undefined;
+    let origin = 'openai';
+    try { origin = new URL(this.client.baseURL).origin; } catch { /* default */ }
+    this.providerIdentity = `openai:${origin}`;
   }
 
+  getProviderIdentity(): string { return this.providerIdentity; }
+
   projectMessages(messages: Message[], model = this.getDefaultModel()): Message[] {
+    const caps = this.getModelCapabilities(model);
+    const replayReasoning = caps?.reasoning
+      ? (caps.reasoning.protocol !== 'none' ? 'tool-turn' : 'omit')
+      : (/deepseek|kimi|glm/i.test(model) ? 'tool-turn' : 'omit');
     return projectProviderMessages(messages, {
-      supportsVision: this.getModelCapabilities(model)?.supportsVision === true,
-      reasoning: /deepseek|kimi|glm/i.test(model) ? 'tool-turn' : 'omit',
+      supportsVision: caps?.supportsVision === true,
+      reasoning: replayReasoning,
+      targetModel: model,
+      targetProvider: this.providerIdentity,
     }).map(({ role, content, tool_calls, tool_call_id, reasoning_content, source, ...rest }) => {
       const extra = (rest as any)._extra;
       return {
@@ -145,7 +164,7 @@ export class OpenAIProvider implements LLMProvider {
 
   private prepareInput(messages: Message[], options?: LLMCallOptions) {
     const media = hasMessageAttachments(messages);
-    const projected = messages.some(m => m.messageParts || Array.isArray(m.content) || (m as any).attachments)
+    const projected = messages.some(m => m.messageParts || Array.isArray(m.content) || (m as any).attachments || m.replayModel || m.replayProvider || m.thinking_blocks)
       ? this.projectMessages(messages, options?.model) : messages;
     return { media, projected };
   }
@@ -160,15 +179,32 @@ export class OpenAIProvider implements LLMProvider {
       temperature: options?.temperature ?? 0, max_tokens: options?.maxTokens,
     };
     const hasReasoning = Object.keys(reasoningParams).length > 0;
+    const executeChat = async (withReasoning: boolean, withTemperature: boolean) => {
+      const { temperature, ...withoutTemp } = baseParams;
+      const core = withTemperature ? baseParams : withoutTemp;
+      return this.client.chat.completions.create({ ...core, ...(withReasoning && hasReasoning ? reasoningParams : {}) } as any, { signal: options?.signal });
+    };
     try {
       let response: OpenAI.ChatCompletion & { _request_id?: string | null };
-      try {
-        response = await this.client.chat.completions.create({ ...baseParams, ...(hasReasoning ? reasoningParams : {}) } as any, { signal: options?.signal });
-      } catch (err) {
-        if (hasReasoning && isReasoningParamRejectedError(err)) {
-          console.warn(`[OpenAIProvider] chat() reasoning params rejected by upstream for model ${model}; retrying without reasoning params`);
-          response = await this.client.chat.completions.create(baseParams, { signal: options?.signal });
-        } else throw err;
+      let withReasoning = hasReasoning;
+      let withTemperature = true;
+      for (;;) {
+        try {
+          response = await executeChat(withReasoning, withTemperature);
+          break;
+        } catch (err) {
+          if (withReasoning && isReasoningParamRejectedError(err)) {
+            console.warn(`[OpenAIProvider] chat() reasoning params rejected by upstream for model ${model}; retrying without reasoning params`);
+            withReasoning = false;
+            continue;
+          }
+          if (withTemperature && isTemperatureRejectedError(err)) {
+            console.warn(`[OpenAIProvider] chat() temperature rejected by upstream for model ${model}; retrying without temperature`);
+            withTemperature = false;
+            continue;
+          }
+          throw err;
+        }
       }
       return { ...parseOpenAIResponse(response), requestId: response._request_id ?? undefined };
     } catch (err) { return openAIErrorResponse('chat', err, media); }
@@ -185,12 +221,15 @@ export class OpenAIProvider implements LLMProvider {
         tools: tools.length > 0 ? tools.map(toOpenAITool) : undefined,
         temperature: options?.temperature ?? 0, max_tokens: options?.maxTokens, stream: true as const,
       };
-      const createStream = async (withReasoning: boolean) => {
-        const params = withReasoning && hasReasoning ? { ...coreParams, ...reasoningParams } : coreParams;
+      const createStream = async (withReasoning: boolean, withTemperature: boolean) => {
+        const { temperature: _t, ...withoutTemp } = coreParams;
+        const base = withTemperature ? coreParams : withoutTemp;
+        const params = withReasoning && hasReasoning ? { ...base, ...reasoningParams } : base;
         try {
           return await this.client.chat.completions.create({ ...params, stream_options: { include_usage: true } } as any, { signal: options?.signal });
         } catch (err) {
           if (withReasoning && hasReasoning && isReasoningParamRejectedError(err)) throw err;
+          if (withTemperature && isTemperatureRejectedError(err)) throw err;
           if (isStreamOptionsRejectedError(err)) {
             return await this.client.chat.completions.create(params as any, { signal: options?.signal });
           }
@@ -198,13 +237,25 @@ export class OpenAIProvider implements LLMProvider {
         }
       };
       let stream: Awaited<ReturnType<typeof this.client.chat.completions.create>>;
-      try {
-        stream = await createStream(true);
-      } catch (err) {
-        if (hasReasoning && isReasoningParamRejectedError(err)) {
-          console.warn(`[OpenAIProvider] chatStream() reasoning params rejected by upstream for model ${model}; retrying without reasoning params`);
-          stream = await createStream(false);
-        } else throw err;
+      let withReasoning = hasReasoning;
+      let withTemperature = true;
+      for (;;) {
+        try {
+          stream = await createStream(withReasoning, withTemperature);
+          break;
+        } catch (err) {
+          if (withReasoning && isReasoningParamRejectedError(err)) {
+            console.warn(`[OpenAIProvider] chatStream() reasoning params rejected by upstream for model ${model}; retrying without reasoning params`);
+            withReasoning = false;
+            continue;
+          }
+          if (withTemperature && isTemperatureRejectedError(err)) {
+            console.warn(`[OpenAIProvider] chatStream() temperature rejected by upstream for model ${model}; retrying without temperature`);
+            withTemperature = false;
+            continue;
+          }
+          throw err;
+        }
       }
 
       let content = "", finishReason = "error", reasoningContent = "", thinkTagBuffer = "", inThinkTag = false;
@@ -227,9 +278,10 @@ export class OpenAIProvider implements LLMProvider {
         callbacks.onActivity?.();
         if (chunk.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason;
         if (chunk.usage) {
+          const cached = chunk.usage.prompt_tokens_details?.cached_tokens;
           usage = {
             prompt_tokens: chunk.usage.prompt_tokens, completion_tokens: chunk.usage.completion_tokens,
-            ...(chunk.usage.prompt_tokens_details?.cached_tokens !== undefined ? { cached_tokens: chunk.usage.prompt_tokens_details.cached_tokens } : {}),
+            ...(cached !== undefined ? { cached_tokens: cached, uncached_prompt_tokens: Math.max(0, chunk.usage.prompt_tokens - cached) } : {}),
           };
         }
         const delta = chunk.choices?.[0]?.delta;

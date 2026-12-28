@@ -21,7 +21,7 @@ export interface ToolResult<T = unknown> {
   artifacts?: Record<string, unknown>;
 }
 
-const ARTIFACT_KEYS = ['instanceId', 'instance_id', 'scanId', 'runId', 'analysisId', 'reportId', 'jobId'] as const;
+const ARTIFACT_KEYS = ['instanceId', 'instance_id', 'scanId', 'runId', 'analysisId', 'reportId', 'jobId', 'spillId'] as const;
 
 export function normalizeToolResult<T>(result: ToolResult<T>, toolName = 'tool'): ToolResult<T> {
   const status: NonNullable<ToolResult['status']> = result.status ?? (result.success ? 'success' : 'error');
@@ -49,6 +49,7 @@ export interface AnyAgentTool {
   name: string; description: string; parameters: ToolParameterSchema; handler: ToolHandler;
   ownerOnly?: boolean; group?: string; pluginId?: string; requiresApproval?: boolean;
   dangerLevel?: number; readOnly?: boolean; requiredPermissions?: string[]; scope?: string[];
+  timeoutMs?: number; pollingSafe?: boolean;
 }
 
 export type ToolPolicyReasonCode =

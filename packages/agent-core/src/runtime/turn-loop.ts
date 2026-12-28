@@ -2,20 +2,21 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { StreamBoundary, type StreamSnapshot } from './stream-boundary.js';
 import { progressValue, rememberEvidence } from './progress-evidence.js';
 import { currentTime, projectContextBlocks, runtimeBlock } from '../context-block.js';
+import { fitOutputCap } from '../model-context.js';
 import { runtimeEvents } from './events.js';
 import { consumedTokens, assertRequestBudget, assertTokenBudget, assertToolBudget, withBudgetContext, planRequestBudget } from './budget.js';
 import type { AgentHookContext, AgentRunResult, AgentRunSpec, LLMProvider, LLMResponse, Message, ToolCallRequest } from "../types.js";
 import { ModelStep, TimeoutError } from "./model-step.js";
-import { ToolExecutor, executeTools } from "./tool-executor.js";
+import { ToolExecutor, executeTools, resetToolLoopGuard } from "./tool-executor.js";
 import { emitCheckpoint } from "./checkpoint.js";
 import { responseHash } from "./summary-receipt.js";
 import { createTurnState, transition } from "./turn-state.js";
-import { ContextManager, ensureNonemptyToolResult } from './context-manager.js';
+import { ContextManager, ensureNonemptyToolResult, pruneToolResults } from './context-manager.js';
 import { autoCompact, validateSummaryRecord } from './auto-compact.js';
 import { RapidRefill } from './rapid-refill.js';
 import { AnomalyGuard } from "./anomaly-guard.js";
 import { CompletionSupervisor } from "./supervisor.js";
-import { RecoveryPolicy, RuntimeError, runtimeError, cancellationError, backoff } from './recovery-policy.js';
+import { RecoveryPolicy, RuntimeError, runtimeError, cancellationError, backoff, exponentialJitterBackoffMs } from './recovery-policy.js';
 import { OutputContinuation } from './output-continuation.js';
 import { ToolRegistry } from '../tool-registry.js';
 
@@ -71,9 +72,10 @@ export class TurnLoop {
     let needsProgressBaseline = !comparableEvidence && (recovery.state.progressEvidence?.length ?? 0) > 0;
     let candidateEvidence = comparableEvidence ? recovery.state.progressCandidate : undefined;
     let needsCandidateBaseline = !comparableEvidence && recovery.state.progressCandidate !== undefined;
+    const cacheFriendly = spec.contextPolicy?.compactionMode === 'cache-friendly';
     const continuation = new OutputContinuation(typeof spec.resumeCheckpoint?.continuation_content === 'string' ? spec.resumeCheckpoint.continuation_content : '');
-    const compact = new RapidRefill(spec.resumeCheckpoint?.context_state_v1);
-    let manager: ContextManager | undefined, forceCompact = false, checkpoint = spec.resumeCheckpoint ?? {};
+    const compact = new RapidRefill(spec.resumeCheckpoint?.context_state_v1, cacheFriendly ? 5 : 3);
+    let manager: ContextManager | undefined, forceCompact = false, pressureCompactFailures = 0, checkpoint = spec.resumeCheckpoint ?? {};
     const saveCheckpoint = spec.checkpointCallback;
 
     spec = {
@@ -139,6 +141,7 @@ export class TurnLoop {
       state.injectionCycles = cycles;
       if (drained) {
         state.hadInjections = true; progressEpoch++; request = currentRequest(state.messages);
+        resetToolLoopGuard(state.externalLookupCounts);
         if (spec.budgetLimits) { recovery.state.noProgressSteps = 0; await persistCounters(); }
       }
       return drained;
@@ -175,9 +178,17 @@ export class TurnLoop {
         }
         const requestSuffix = () => {
           const left = remainingBudget();
+          const showBudget = Boolean(spec.budgetLimits) && (
+            spec.contextPolicy?.budgetNoticeMode !== 'threshold'
+            || isAnswerOnly()
+            || budgetAnswerOnly
+            || (left.tools !== undefined && left.tools <= 10)
+            || (left.attempts !== undefined && left.attempts <= 5)
+            || (left.tokens !== undefined && manager !== undefined && left.tokens <= manager.contextConfig.contextWindowTokens * 2)
+          );
           return [...continuation.project([]), ...projectContextBlocks([
-            runtimeBlock('runtime', currentTime()), ...(reminder ? [runtimeBlock('reminder', reminder)] : []),
-            ...(spec.budgetLimits ? [runtimeBlock('runtime', `Execution budget: remainingToolCalls=${left.tools}; remainingProviderAttempts=${left.attempts}; remainingTotalTokens=${left.tokens} (includes this request; summaries also consume attempts and tokens). ${isAnswerOnly() || budgetAnswerOnly ? 'No tools available for this request. Give the final answer from returned evidence, preserving uncertainty.' : 'Batch necessary reads; reserve capacity for summaries and the final answer.'}`)] : []),
+            runtimeBlock('runtime', currentTime(new Date(), cacheFriendly ? { bucketMinutes: 10 } : undefined)), ...(reminder ? [runtimeBlock('reminder', reminder)] : []),
+            ...(showBudget ? [runtimeBlock('runtime', `Execution budget: remainingToolCalls=${left.tools}; remainingProviderAttempts=${left.attempts}; remainingTotalTokens=${left.tokens} (includes this request; summaries also consume attempts and tokens). ${isAnswerOnly() || budgetAnswerOnly ? 'No tools available for this request. Give the final answer from returned evidence, preserving uncertainty.' : 'Batch necessary reads; reserve capacity for summaries and the final answer.'}`)] : []),
           ])];
         };
         const projectRequest = (view: ContextManager, keepTokens = 0) => {
@@ -206,12 +217,28 @@ export class TurnLoop {
           }
         }
         if (!finalFits && compactNeeded) {
+          if (forceCompact && cacheFriendly) {
+            // Model-free deterministic middle pruning first on overflow before invoking LLM summarization.
+            state.messages = pruneToolResults(state.messages, { keepRecent: 2, thresholdChars: 1600, headChars: 900, tailChars: 400 });
+          }
           const split = manager.split(state.messages), previousEnd = manager.summary?.sourceEnd ?? 0;
           if (forceCompact || (split.end > previousEnd && state.messages.slice(previousEnd, split.end).some(m => m.role === 'assistant' || m.role === 'tool'))) {
-            await autoCompact(manager, state.messages, this.getProvider(), recovery, compact, async (record, compactState, receipt) => {
-              await emitCheckpoint(spec, { ...(receipt ? { context_request_v1: receipt } : {}), ...(record ? { context_summary_v1: record } : {}), ...(compactState ? { context_state_v1: compactState } : {}) });
-            }, forceCompact, requestSuffix);
-            state.usage = { ...recovery.state.usage };
+            try {
+              await autoCompact(manager, state.messages, this.getProvider(), recovery, compact, async (record, compactState, receipt) => {
+                await emitCheckpoint(spec, { ...(receipt ? { context_request_v1: receipt } : {}), ...(record ? { context_summary_v1: record } : {}), ...(compactState ? { context_state_v1: compactState } : {}) });
+              }, forceCompact, requestSuffix);
+              pressureCompactFailures = 0;
+              state.usage = { ...recovery.state.usage };
+            } catch (compactErr) {
+              state.usage = { ...recovery.state.usage };
+              const fatalCompact = compactErr instanceof RuntimeError
+                && ['USER_CANCELLED', 'RUN_DEADLINE', 'MAX_PROVIDER_ATTEMPTS', 'TOKEN_BUDGET'].includes(compactErr.code);
+              if (cacheFriendly && !forceCompact && !fatalCompact && ++pressureCompactFailures < 3) {
+                console.warn('[TurnLoop] proactive pressure compaction failed; continuing turn:', compactErr instanceof Error ? compactErr.message : String(compactErr));
+              } else {
+                throw compactErr;
+              }
+            }
           }
         }
         forceCompact = false;
@@ -258,6 +285,11 @@ export class TurnLoop {
       let reservation: number, requestSpec: AgentRunSpec;
       try { ({ reservation, spec: requestSpec } = planRequestBudget(manager, messagesForModel, recovery.state)); }
       catch (error) { stopForBudget(error); break; }
+      if (spec.contextPolicy?.dynamicOutputCap) {
+        const estimatedInput = manager.tokens(messagesForModel);
+        const fittedMax = fitOutputCap(requestSpec.maxTokens ?? manager.contextConfig.maxTokens, manager.contextConfig.contextWindowTokens, estimatedInput);
+        if (fittedMax !== requestSpec.maxTokens) requestSpec = { ...requestSpec, maxTokens: fittedMax };
+      }
       const answerOnly = isAnswerOnly() || budgetAnswerOnly;
       if (answerOnly) requestSpec = { ...requestSpec, tools: new ToolRegistry() };
       try { assertRequestBudget(spec, recovery.state, reservation); } catch (error) { stopForBudget(error); break; }
@@ -277,7 +309,7 @@ export class TurnLoop {
 
       let response: LLMResponse;
       const providerStarted = Date.now();
-      try { response = await new ModelStep(this.getProvider()).request(requestSpec, messagesForModel, hook, context); }
+      try { response = await new ModelStep(this.getProvider()).request(requestSpec, messagesForModel, hook, context, undefined, manager); }
       catch (e: unknown) {
         const isTimeout = e instanceof TimeoutError, errMsg = isTimeout ? e.message : (e instanceof Error ? e.message : String(e));
         response = {
@@ -291,6 +323,9 @@ export class TurnLoop {
       const rawUsage = usageDict(response.usage);
       context.response = response; context.usage = { ...rawUsage }; context.toolCalls = [...response.toolCalls];
       accumulateUsage(state.usage, rawUsage); recovery.state.usage = { ...state.usage };
+      if (!response.error && !response.errorKind && Number.isSafeInteger(rawUsage.prompt_tokens) && rawUsage.prompt_tokens > 0) {
+        manager.observeProviderUsage(messagesForModel, rawUsage);
+      }
       if (Number.isFinite(rawUsage.prompt_tokens) && Number.isFinite(rawUsage.completion_tokens)) { recovery.state.unknownRequests--; recovery.state.reservedTokens -= reservation; }
       await persistCounters();
       if (spec.signal?.aborted) { state.stopReason = 'cancelled'; break; }
@@ -301,13 +336,14 @@ export class TurnLoop {
         await hook.emitReasoningEnd(); context.streamedReasoning = true;
       } else if (context.streamedReasoning) await hook.emitReasoningEnd();
 
+      const replayOwner = { model: spec.model, provider: this.getProvider().getProviderIdentity?.() };
       if (!response.error && !response.errorKind && response.finishReason !== 'error' && response.finishReason !== 'length' && response.shouldExecuteTools && response.toolCalls.length > 0) {
         try {
           assertToolBudget(spec, recovery.state, response.toolCalls.length);
           if (answerOnly) throw new RuntimeError('MAX_PROVIDER_ATTEMPTS', 'Final answer request cannot admit another tool batch');
         } catch (error) {
           stopForBudget(error);
-          const rejected = buildAssistantMessage(response.content || '', response.toolCalls, (response as any)._extra);
+          const rejected = buildAssistantMessage(response.content || '', response.toolCalls, (response as any)._extra, replayOwner);
           rejected.id = context.messageId;
           await emitCheckpoint(spec, {
             phase: 'rejected_tool_batch', iteration, model: spec.model, assistantMessage: rejected,
@@ -321,7 +357,7 @@ export class TurnLoop {
         emit('tools.start'); context.toolCalls = [...response.toolCalls];
         if (hook.wantsStreaming()) await hook.onStreamEnd(context, true);
 
-        const assistantMsg = buildAssistantMessage(response.content || "", response.toolCalls, (response as any)._extra);
+        const assistantMsg = buildAssistantMessage(response.content || "", response.toolCalls, (response as any)._extra, replayOwner);
         assistantMsg.id = context.messageId;
         if (continuation.content) { state.messages.push(buildAssistantMessage(continuation.content)); safeContent += continuation.content; continuation.clear(); }
         safeContent += response.content ?? '';
@@ -455,10 +491,11 @@ export class TurnLoop {
           await hook.onCandidateRejected?.(context, safeContent + continuation.content, error.code);
           await hook.afterIteration(context); continue;
         }
-        if (error.recoverable && boundary.state.anchor && !response.toolCalls.length && !response.hasToolCalls && recovery.consume('stream')) {
+        const canRetryWithoutAnchor = !context.streamedContent && !context.streamedReasoning && !response.toolCalls.length && !response.hasToolCalls;
+        if (error.recoverable && (boundary.state.anchor || canRetryWithoutAnchor) && !response.toolCalls.length && !response.hasToolCalls && recovery.consume('stream')) {
           emit('recovery.start'); await hook.onCandidateRejected?.(context, safeContent + continuation.content, error.code);
           state = transition(state, 'recovering'); await persistCounters(); await hook.afterIteration(context);
-          try { await backoff(Math.max(recovery.state.counts.stream * 1000, response.retryAfterMs ?? 0), spec.signal); }
+          try { await backoff(exponentialJitterBackoffMs(recovery.state.counts.stream, response.retryAfterMs), spec.signal); }
           catch { state.stopReason = 'cancelled'; break; }
           continue;
         }
@@ -560,8 +597,19 @@ async function tryDrainInjections(spec: AgentRunSpec, messages: Message[], assis
 const progressFingerprint = (value: unknown, key: Buffer) => createHmac('sha256', key).update(progressValue(value, true)).digest('hex');
 const tcToOpenAI = (tc: ToolCallRequest) => ({ id: tc.id, type: "function" as const, function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } });
 
-function buildAssistantMessage(content: string, toolCalls?: ToolCallRequest[], _extra?: Record<string, unknown>): Message {
-  const msg: Message = { role: "assistant", content: content || null, tool_calls: toolCalls?.map(tcToOpenAI) };
+function buildAssistantMessage(
+  content: string,
+  toolCalls?: ToolCallRequest[],
+  _extra?: Record<string, unknown>,
+  replayOwner?: { model?: string; provider?: string },
+): Message {
+  const msg: Message = {
+    role: "assistant",
+    content: content || null,
+    tool_calls: toolCalls?.map(tcToOpenAI),
+    ...(replayOwner?.model ? { replayModel: replayOwner.model } : {}),
+    ...(replayOwner?.provider ? { replayProvider: replayOwner.provider } : {}),
+  };
   if (_extra) {
     (msg as any)._extra = _extra;
     if (typeof _extra.reasoning_content === 'string') msg.reasoning_content = _extra.reasoning_content;

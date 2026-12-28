@@ -167,7 +167,7 @@ export async function loadChatHistory(state: ChatState, opts?: { clearNotices?: 
       }
       if (!isExplicitDeepLink) {
         allowChatSession(state);
-        state.sessionKey = ""; state.chatMessages = []; state.chatThinkingLevel = null; state.lastError = null;
+        state.sessionKey = ""; state.chatMessages = []; state.chatQueue = []; state.chatThinkingLevel = null; state.lastError = null;
         state.chatRecoveryNotice = "上次打开的会话已不存在或不可见，已为你切换到新对话。";
         return;
       }
@@ -189,9 +189,63 @@ function buildApiAttachments(attachments?: ChatAttachment[]) {
   return attachments
     .map((att) => {
       const match = /^data:([^;]+);base64,(.+)$/.exec(att.dataUrl);
-      return match ? { type: "image", mimeType: match[1], content: match[2] } : null;
+      return match ? { type: "image", mimeType: match[1], content: match[2], ...(att.filename ? { filename: att.filename } : {}) } : null;
     })
     .filter((a): a is NonNullable<typeof a> => a !== null);
+}
+
+type UploadedAttachmentRef = { attachmentId: string; mimeType: string; filename?: string };
+const uploadedAttachmentRefs = new WeakMap<ChatAttachment, { token: string | null; ref: UploadedAttachmentRef; expiresAt?: number }>();
+
+function currentAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return (window as any).__apiClient?.getToken?.() ?? localStorage.getItem("token") ?? null;
+}
+
+async function resolveAttachmentsForSend(
+  client: DirectGatewayClient,
+  attachments?: ChatAttachment[],
+): Promise<unknown[] | undefined> {
+  if (!attachments?.length) return undefined;
+  if (typeof client.uploadChatAttachments !== "function") {
+    return buildApiAttachments(attachments);
+  }
+  const token = currentAuthToken();
+  const now = Date.now();
+  const refs: Array<UploadedAttachmentRef | null> = new Array(attachments.length).fill(null);
+  const toUpload: Array<{ index: number; att: ChatAttachment; payload: { mimeType: string; dataBase64: string; filename?: string } }> = [];
+  for (let i = 0; i < attachments.length; i++) {
+    const att = attachments[i];
+    const cached = uploadedAttachmentRefs.get(att);
+    const stillFresh = !cached?.expiresAt || cached.expiresAt - 60_000 > now;
+    if (cached && cached.token === token && stillFresh) {
+      refs[i] = cached.ref;
+      continue;
+    }
+    const match = /^data:([^;]+);base64,(.+)$/.exec(att.dataUrl);
+    if (!match) continue;
+    toUpload.push({
+      index: i,
+      att,
+      payload: { mimeType: match[1], dataBase64: match[2], ...(att.filename ? { filename: att.filename } : {}) },
+    });
+  }
+  if (toUpload.length > 0) {
+    const uploaded = await client.uploadChatAttachments(toUpload.map((item) => item.payload));
+    for (let i = 0; i < toUpload.length; i++) {
+      const item = uploaded[i];
+      if (!item) continue;
+      const ref: UploadedAttachmentRef = {
+        attachmentId: item.attachmentId,
+        mimeType: item.mimeType,
+        ...(item.filename ? { filename: item.filename } : {}),
+      };
+      uploadedAttachmentRefs.set(toUpload[i].att, { token, ref, expiresAt: item.expiresAt });
+      refs[toUpload[i].index] = ref;
+    }
+  }
+  const resolved = refs.filter((item): item is UploadedAttachmentRef => item !== null);
+  return resolved.length > 0 ? resolved : undefined;
 }
 
 type UnconfirmedChat = { sessionKey: string; payload: string; runId: string; error: ChatAcceptanceTimeoutError; restoredDraftRevision?: number };
@@ -309,6 +363,9 @@ export async function retryUnconfirmedChat(state: ChatState): Promise<ChatSendRe
       ]);
       return { unconfirmedMessageId: err.messageId };
     }
+    if (err instanceof Error && err.message.includes("重试资格已失效")) {
+      setUnconfirmedChats(state, (unconfirmedChats.get(state) ?? []).filter((item) => item !== attempt));
+    }
     state.lastError = formatConnectError(err);
     return null;
   } finally {
@@ -318,8 +375,7 @@ export async function retryUnconfirmedChat(state: ChatState): Promise<ChatSendRe
 
 async function requestChatSend(state: ChatState, params: { message: string; attachments?: ChatAttachment[]; runId: string }): Promise<string> {
   const sessionKey = state.sessionKey;
-  const attachments = buildApiAttachments(params.attachments);
-  const payload = JSON.stringify({ message: params.message, attachments });
+  const payload = chatPayload(params.message, params.attachments);
   const previous = findUnconfirmedChat(state, payload);
   const runId = previous?.runId ?? params.runId;
   registerChatSend(state, runId);
@@ -334,15 +390,24 @@ async function requestChatSend(state: ChatState, params: { message: string; atta
     ? draftOverride.value.trim()
     : undefined;
   try {
-    if (previous) await previous.error.retry();
-    else await state.client!.request("chat.send", {
-      sessionKey, message: params.message, deliver: false, idempotencyKey: runId, attachments,
-      ...(draftThinkingLevel ? { thinkingLevel: draftThinkingLevel } : {}),
-      ...(draftModel ? { model: draftModel } : {}),
-    });
+    if (previous) {
+      await previous.error.retry();
+    } else {
+      const attachments = params.attachments?.length
+        ? await resolveAttachmentsForSend(state.client!, params.attachments)
+        : undefined;
+      await state.client!.request("chat.send", {
+        sessionKey, message: params.message, deliver: false, idempotencyKey: runId, attachments,
+        ...(draftThinkingLevel ? { thinkingLevel: draftThinkingLevel } : {}),
+        ...(draftModel ? { model: draftModel } : {}),
+      });
+    }
     if (previous) setUnconfirmedChats(state, (unconfirmedChats.get(state) ?? []).filter((item) => item !== previous));
     return runId;
   } catch (error) {
+    if ((error as { code?: string } | null)?.code === "ATTACHMENT_UNAVAILABLE" && params.attachments?.length) {
+      for (const att of params.attachments) uploadedAttachmentRefs.delete(att);
+    }
     if (error instanceof ChatAcceptanceTimeoutError && isCurrentChatSession(state)) {
       registerChatSend(state, error.messageId);
       setUnconfirmedChats(state, [...(unconfirmedChats.get(state) ?? []).filter((item) => item !== previous), { sessionKey, payload, runId, error }]);

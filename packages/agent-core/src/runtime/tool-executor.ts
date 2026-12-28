@@ -10,8 +10,12 @@ const MAX_CYCLE_PERIOD = 4;
 
 interface LoopHistoryEntry { key: string; resultSig?: string; }
 interface LoopGuardState { lastKey: string; consecutiveCount: number; history: LoopHistoryEntry[]; }
-interface LoopGuardHit { message: string; count: number; threshold: number; }
+interface LoopGuardHit { message: string; count: number; threshold: number; soft?: boolean; }
 const loopGuardStates = new WeakMap<object, LoopGuardState>();
+
+export function resetToolLoopGuard(counts: Record<string, number>): void {
+  loopGuardStates.delete(counts);
+}
 
 export class ToolExecutor {
   async runTool(spec: AgentRunSpec, toolCall: ToolCallRequest, counts: Record<string, number>, iteration?: number): Promise<{ result: unknown; event: ToolEvent; error: Error | null }> {
@@ -24,26 +28,30 @@ export class ToolExecutor {
   }
 
   private async executeTool(spec: AgentRunSpec, toolCall: ToolCallRequest, counts: Record<string, number>, iteration?: number): Promise<{ result: unknown; event: ToolEvent; error: Error | null }> {
-    const lookupError = repeatedExternalLookupError(toolCall.name, toolCall.arguments, counts, spec.loopGuardThreshold);
-    if (lookupError) {
+    const toolDef = spec.tools.get(toolCall.name);
+    const lookupCheck = repeatedExternalLookupError(toolCall.name, toolCall.arguments, counts, spec.loopGuardThreshold, toolDef?.pollingSafe === true);
+    if (lookupCheck && !lookupCheck.soft) {
       console.warn('[AgentRunner] repeated tool call blocked', {
         tool: toolCall.name, signature: redactedToolCallSignature(toolCall.arguments),
-        count: lookupError.count, threshold: lookupError.threshold, iteration: iteration ?? null,
+        count: lookupCheck.count, threshold: lookupCheck.threshold, iteration: iteration ?? null,
       });
-      return { result: lookupError.message + HINT, event: { toolCallId: toolCall.id, name: toolCall.name, status: "error", detail: "repeated identical tool call blocked" }, error: null };
+      return { result: lookupCheck.message + HINT, event: { toolCallId: toolCall.id, name: toolCall.name, status: "error", detail: "repeated identical tool call blocked" }, error: null };
     }
     const controller = new AbortController();
     const cancel = () => controller.abort(spec.signal?.reason);
     spec.signal?.addEventListener('abort', cancel, { once: true });
-    let timer: ReturnType<typeof setTimeout> | undefined, executionOpen = false, boundaryListener: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined, graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let executionOpen = false, boundaryListener: (() => void) | undefined;
     try {
       if (spec.signal?.aborted) {
         const error = new Error('Tool execution cancelled');
         return { result: `Error: ${error.message}`, event: { toolCallId: toolCall.id, name: toolCall.name, status: 'error', outcome: 'cancelled', detail: error.message }, error };
       }
-      const timeout = Math.min(spec.toolTimeoutMs ?? Infinity, spec.tools.get(toolCall.name)?.timeoutMs ?? Infinity);
+      const timeout = toolDef?.timeoutMs !== undefined && spec.toolTimeoutMode === 'return-error'
+        ? toolDef.timeoutMs
+        : Math.min(spec.toolTimeoutMs ?? Infinity, toolDef?.timeoutMs ?? Infinity);
       if (timeout !== Infinity && (!Number.isSafeInteger(timeout) || timeout <= 0)) throw new RuntimeError('INVALID_POLICY', 'Invalid tool timeout', 'tool');
-      if (timeout !== Infinity) timer = setTimeout(() => controller.abort(new RuntimeError('TOOL_TIMEOUT', 'Tool deadline exceeded; cancellation requested, settlement may still be pending', 'tool')), timeout);
+      if (timeout !== Infinity) timer = setTimeout(() => controller.abort(new RuntimeError('TOOL_TIMEOUT', `Tool '${toolCall.name}' timed out after ${timeout}ms`, 'tool')), timeout);
       await spec.onToolEvent?.({ toolCallId: toolCall.id, toolName: toolCall.name, phase: 'running', occurredAt: Date.now(), args: toolCall.arguments });
       controller.signal.throwIfAborted();
       executionOpen = true;
@@ -63,23 +71,54 @@ export class ToolExecutor {
         if (controller.signal.aborted) boundaryListener();
       });
       void boundary.catch(() => {});
-      const result = spec.onToolExecution && timeout !== Infinity ? await Promise.race([execution, boundary]) : await execution;
+      let result: unknown;
+      try {
+        result = (spec.onToolExecution || spec.toolTimeoutMode === 'return-error') && timeout !== Infinity
+          ? await Promise.race([execution, boundary])
+          : await execution;
+      } catch (caught) {
+        // In cooperative return-error mode for read-only tools, give the underlying driver a short grace window to unwind after abort.
+        if (spec.toolTimeoutMode === 'return-error' && toolDef?.readOnly === true && caught instanceof RuntimeError && caught.code === 'TOOL_TIMEOUT' && !spec.signal?.aborted) {
+          const graceMs = Math.min(spec.toolTimeoutGraceMs ?? 3000, timeout);
+          if (graceMs > 0) {
+            await Promise.race([
+              execution.then(() => undefined, () => undefined),
+              new Promise<void>(resolve => { graceTimer = setTimeout(resolve, graceMs); }),
+            ]);
+          }
+        }
+        throw caught;
+      }
       if (controller.signal.aborted) throw cancellationError(controller.signal);
       if (spec.signal?.aborted) throw new Error('Tool execution cancelled after settlement');
       recordToolCallEvidence(toolCall.name, toolCall.arguments, result, counts);
-      const failed = !spec.tools.get(toolCall.name) || (typeof result === 'string' && result.startsWith('Error'))
+      const failed = !toolDef || (typeof result === 'string' && result.startsWith('Error'))
         || (!!result && typeof result === 'object' && ((result as Record<string, unknown>).success === false || (result as Record<string, unknown>).status === 'error'));
-      const detail = result == null ? "(empty)" : String(result).replace(/\n/g, " ").trim().slice(0, 120);
-      return { result, event: { toolCallId: toolCall.id, name: toolCall.name, status: failed ? "error" : "ok", detail: detail || "(empty)" }, error: null };
+      const finalResult = lookupCheck?.soft && typeof result === 'string'
+        ? `${result}\n\n${lookupCheck.message}`
+        : result;
+      const detail = finalResult == null ? "(empty)" : String(finalResult).replace(/\n/g, " ").trim().slice(0, 120);
+      return { result: finalResult, event: { toolCallId: toolCall.id, name: toolCall.name, status: failed ? "error" : "ok", detail: detail || "(empty)" }, error: null };
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : String(e);
+      if (e instanceof RuntimeError && e.code === 'TOOL_TIMEOUT' && spec.toolTimeoutMode === 'return-error' && toolDef?.readOnly === true && !spec.failOnToolError && !spec.signal?.aborted) {
+        const structured = {
+          success: false, status: 'error', isError: true, errorCode: 'TOOL_TIMEOUT',
+          error: `只读工具 ${toolCall.name} 执行超时（${message}）。可缩小查询/扫描范围后重试，或先基于已有证据继续回答。`,
+        };
+        return {
+          result: structured,
+          event: { toolCallId: toolCall.id, name: toolCall.name, status: 'error', outcome: 'error', detail: message.slice(0, 120) },
+          error: null,
+        };
+      }
       return {
         result: `Error: ${message}` + (spec.failOnToolError ? "" : HINT),
         event: { toolCallId: toolCall.id, name: toolCall.name, status: "error", outcome: controller.signal.aborted ? "unknown" : "error", detail: message.slice(0, 120) },
         error: e instanceof RuntimeError || spec.failOnToolError ? (e instanceof Error ? e : new Error(message)) : null,
       };
     } finally {
-      executionOpen = false; clearTimeout(timer); spec.signal?.removeEventListener('abort', cancel);
+      executionOpen = false; clearTimeout(timer); clearTimeout(graceTimer); spec.signal?.removeEventListener('abort', cancel);
       if (boundaryListener) controller.signal.removeEventListener('abort', boundaryListener);
     }
   }
@@ -149,7 +188,13 @@ function detectNonProductiveCycle(history: readonly LoopHistoryEntry[], nextKey:
   return null;
 }
 
-function repeatedExternalLookupError(toolName: string, args: Record<string, unknown>, counts: Record<string, number>, configuredThreshold?: number): LoopGuardHit | null {
+function repeatedExternalLookupError(
+  toolName: string,
+  args: Record<string, unknown>,
+  counts: Record<string, number>,
+  configuredThreshold?: number,
+  pollingSafe = false,
+): LoopGuardHit | null {
   const raw = configuredThreshold ?? Number(process.env.AGENT_LOOP_THRESHOLD);
   const threshold = Number.isSafeInteger(raw) && raw >= 1 && raw <= MAX_LOOP_GUARD_THRESHOLD ? raw : DEFAULT_LOOP_GUARD_THRESHOLD;
   const key = `${toolName}:${stableJson(args, false)}`;
@@ -157,6 +202,19 @@ function repeatedExternalLookupError(toolName: string, args: Record<string, unkn
   if (!state) { state = { lastKey: '', consecutiveCount: 0, history: [] }; loopGuardStates.set(counts, state); }
   const consecutiveCount = state.lastKey === key ? state.consecutiveCount + 1 : 1;
   state.lastKey = key; state.consecutiveCount = consecutiveCount;
+  if (pollingSafe) {
+    state.history.push({ key });
+    if (state.history.length > MAX_LOOP_HISTORY) state.history.splice(0, state.history.length - MAX_LOOP_HISTORY);
+    if (consecutiveCount >= Math.max(8, threshold)) {
+      return {
+        message: `[提示：已连续 ${consecutiveCount} 次使用相同参数轮询 '${toolName}'，若目标状态长时间未变化请考虑汇报当前进度或调整排查方案。]`,
+        count: consecutiveCount,
+        threshold,
+        soft: true,
+      };
+    }
+    return null;
+  }
   if (consecutiveCount > threshold) {
     return { message: `Error: Tool '${toolName}' has been called ${consecutiveCount} times with the same parameters — possible loop detected. Do not retry the same parameters.`, count: consecutiveCount, threshold };
   }
@@ -166,6 +224,14 @@ function repeatedExternalLookupError(toolName: string, args: Record<string, unkn
   }
   state.history.push({ key });
   if (state.history.length > MAX_LOOP_HISTORY) state.history.splice(0, state.history.length - MAX_LOOP_HISTORY);
+  if (threshold >= 5 && consecutiveCount === Math.max(3, threshold - 2)) {
+    return {
+      message: `[提示：工具 '${toolName}' 已连续 ${consecutiveCount} 次使用完全相同的参数调用，如未获得新证据请更换参数或调整排查路径。]`,
+      count: consecutiveCount,
+      threshold,
+      soft: true,
+    };
+  }
   return null;
 }
 

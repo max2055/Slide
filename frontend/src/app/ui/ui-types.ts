@@ -2,6 +2,7 @@ export type ChatAttachment = {
   id: string;
   dataUrl: string;
   mimeType: string;
+  filename?: string;
 };
 
 export type ChatQueueItem = {

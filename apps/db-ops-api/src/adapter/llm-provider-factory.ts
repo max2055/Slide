@@ -40,10 +40,13 @@ export function configuredModelCapabilities(provider: LLMProvider, model: string
   const storedMax = selected?.maxTokens ?? provider.max_tokens;
   const maxOutputTokens = storedMax !== undefined && catalog?.maxTokens !== undefined ? Math.min(storedMax, catalog.maxTokens) : storedMax ?? catalog?.maxTokens;
   const reasoning = resolveModelReasoning(provider, model);
+  const preferredTemperature = typeof provider.temperature === 'number' && Number.isFinite(provider.temperature) && provider.temperature >= 0 && provider.temperature <= 2
+    ? provider.temperature : undefined;
   return {
     model, contextWindowTokens: window,
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(provider.max_tokens !== undefined ? { preferredOutputTokens: Math.min(provider.max_tokens, selected?.maxTokens ?? catalog?.maxTokens ?? Infinity, window - 1025) } : {}),
+    ...(preferredTemperature !== undefined ? { preferredTemperature } : {}),
     supportsTools: !!provider.supports_function_call,
     supportsVision: !!provider.supports_vision && (!catalog || catalog.input.includes('image')),
     ...(reasoning ? { reasoning } : {}),
@@ -52,13 +55,7 @@ export function configuredModelCapabilities(provider: LLMProvider, model: string
   };
 }
 
-export async function createConfiguredAgentProvider(store: ProviderStore, purpose = 'chat', requiresFunctionCall = true, allowUnconfigured = true): Promise<AgentProvider> {
-  let provider, model;
-  try { ({ provider, model } = await resolveSceneModel(store, purpose, { requiresFunctionCall })); }
-  catch (error) {
-    if (!(error instanceof LLMConfigurationError) || !allowUnconfigured) throw error;
-    return unavailableAgentProvider(error);
-  }
+async function buildAgentProviderInstance(store: ProviderStore, provider: LLMProvider, model: string, purpose: string): Promise<AgentProvider> {
   const apiKey = await store.getProviderApiKey(provider.name, provider);
   const connection = resolveProviderConnection({ ...provider, default_model: model }, apiKey);
   const capabilities = configuredModelCapabilities(provider, model);
@@ -68,4 +65,61 @@ export async function createConfiguredAgentProvider(store: ProviderStore, purpos
     : new OpenAIProvider({ ...connection, baseURL: connection.format === 'ollama' ? `${connection.baseURL!.replace(/\/+$/, '').replace(/\/v1$/, '')}/v1` : connection.baseURL, capabilities });
   setAnalysisProviderIdentity(selected, identity);
   return selected;
+}
+
+export async function createConfiguredAgentProvider(store: ProviderStore, purpose = 'chat', requiresFunctionCall = true, allowUnconfigured = true): Promise<AgentProvider> {
+  let provider, model;
+  try { ({ provider, model } = await resolveSceneModel(store, purpose, { requiresFunctionCall })); }
+  catch (error) {
+    if (!(error instanceof LLMConfigurationError) || !allowUnconfigured) throw error;
+    return unavailableAgentProvider(error);
+  }
+  return buildAgentProviderInstance(store, provider, model, purpose);
+}
+
+/**
+ * Resolves an explicit session-selected model reference (`provider/model` or `model`)
+ * against enabled configured providers so in-chat model switching actually routes requests.
+ */
+export async function createAgentProviderForModel(
+  store: ProviderStore,
+  modelRef: string,
+  requiresFunctionCall = true,
+): Promise<AgentProvider> {
+  const trimmed = modelRef.trim();
+  if (!trimmed) throw new LLMConfigurationError('所选模型标识为空，请切换回默认模型后重试');
+  const providers = await store.getAllProviders();
+  const enabledProviders = providers.filter(p => p.enabled);
+
+  let matchedProvider: LLMProvider | undefined;
+  let matchedModel: string | undefined;
+
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx > 0) {
+    const provName = trimmed.slice(0, slashIdx).trim();
+    const modelId = trimmed.slice(slashIdx + 1).trim();
+    const candidate = enabledProviders.find(p => p.name === provName);
+    if (candidate && (candidate.default_model === modelId || candidate.models_supported?.some(m => m.id === modelId))) {
+      matchedProvider = candidate;
+      matchedModel = modelId;
+    }
+  }
+  // Also support bare model IDs (or model IDs containing `/` like OpenRouter `anthropic/claude-sonnet-4`)
+  if (!matchedProvider) {
+    for (const candidate of enabledProviders) {
+      if (candidate.default_model === trimmed || candidate.models_supported?.some(m => m.id === trimmed)) {
+        matchedProvider = candidate;
+        matchedModel = trimmed;
+        break;
+      }
+    }
+  }
+  if (!matchedProvider || !matchedModel) {
+    throw new LLMConfigurationError(`所选模型「${trimmed}」当前不可用或已禁用，请切换回默认模型或其他已启用模型`);
+  }
+  const effective = providerForModel(matchedProvider, matchedModel);
+  if (requiresFunctionCall && !effective.supports_function_call) {
+    throw new LLMConfigurationError(`所选模型「${matchedModel}」不支持工具调用，无法用于运维对话，请切换其他模型`);
+  }
+  return buildAgentProviderInstance(store, matchedProvider, matchedModel, `chat:model:${matchedProvider.name}/${matchedModel}`);
 }

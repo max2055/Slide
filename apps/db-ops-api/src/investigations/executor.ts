@@ -349,7 +349,7 @@ interface ExecutionState {
 }
 
 export function investigationExecutionEvidence(source: readonly Message[], state: ExecutionState,
-  binding: Pick<InvestigationExecutionBinding, 'runId' | 'requestId' | 'jobId' | 'fencingToken'>, historyLength = 0, summary?: { sourceHash: string; summary: unknown }) {
+  binding: Pick<InvestigationExecutionBinding, 'runId' | 'requestId' | 'jobId' | 'fencingToken'>, historyLength = 0, summary?: { sourceHash: string; summary?: unknown }) {
   const result = { runId: binding.runId, requestId: binding.requestId, receipts: [] as Array<{ toolCallId: string; receiptHash: string; content: string }>, omitted: [] as any[] };
   if (state?.schemaVersion !== 1 || state.requestId !== binding.requestId || state.jobId !== binding.jobId || state.fencingToken !== binding.fencingToken) return result;
   if (summary) {

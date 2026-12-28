@@ -95,9 +95,9 @@ describe('MAX-329 independent review regressions', () => {
       { name: 'fixture', default_model: 'fixture-model' } as unknown as LLMProvider,
     ]);
     expect(chatModels).toEqual([
-      { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', provider: 'deepseek', contextWindow: 1048576, reasoning: true, reasoningConfig: validReasoning },
-      { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', provider: 'deepseek', contextWindow: 1048576, reasoning: false },
-      { id: 'fixture-model', name: 'fixture-model', provider: 'fixture', contextWindow: undefined, reasoning: false },
+      { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', provider: 'deepseek', contextWindow: 1048576, reasoning: true, supportsVision: false, reasoningConfig: validReasoning },
+      { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', provider: 'deepseek', contextWindow: 1048576, reasoning: false, supportsVision: false },
+      { id: 'fixture-model', name: 'fixture-model', provider: 'fixture', contextWindow: undefined, reasoning: false, supportsVision: false },
     ]);
 
     // MAX-329 regression: publicChatModels must never reflect non-numeric contextWindow objects/strings
@@ -107,7 +107,7 @@ describe('MAX-329 independent review regressions', () => {
         models_supported: [{ id: 'm1', name: 'M1', contextWindow: { secret } }],
       } as unknown as LLMProvider,
     ]);
-    expect(poisonedChatModels).toEqual([{ id: 'm1', name: 'M1', provider: 'poison', contextWindow: undefined, reasoning: false }]);
+    expect(poisonedChatModels).toEqual([{ id: 'm1', name: 'M1', provider: 'poison', contextWindow: undefined, reasoning: false, supportsVision: false }]);
     expect(JSON.stringify(poisonedChatModels)).not.toContain(secret);
   });
 });

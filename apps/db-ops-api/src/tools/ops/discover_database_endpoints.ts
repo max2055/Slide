@@ -1,6 +1,7 @@
 import type { AnyAgentTool, ToolResult } from '../types.js';
 import { toolCatalog } from '../catalog.js';
 import { buildOversizedChatToolResult, fitsChatToolResultBudget } from '../tool-result-budget.js';
+import { toolOutputSpillStore } from '../tool-output-spill.js';
 import { instanceDatabaseService } from '../../instance-database-service.js';
 import { serverDatabaseService } from '../../server-database-service.js';
 import { canReadResource } from '../../resources/resource-service.js';
@@ -133,10 +134,68 @@ export const discoverDatabaseEndpointsTool: AnyAgentTool = {
 
     const full = buildCandidate(enriched, false);
     if (fitsChatToolResultBudget('discover_database_endpoints', full, context?.policyDecision)) return full;
+
+    const spill = actor && context?.sessionId
+      ? toolOutputSpillStore.save({
+        actorId: actor.userId,
+        sessionId: context.sessionId,
+        toolName: 'discover_database_endpoints',
+        content: JSON.stringify({
+          cidr: (result.data as any).cidr,
+          profile: (result.data as any).profile,
+          totalDiscovered: enriched.length,
+          managedCount,
+          unmanagedCount,
+          unmanagedSshCount,
+          unmanagedDbCount,
+          results: enriched,
+        }, null, 2),
+      })
+      : null;
+
+    const attachSpill = (candidate: ToolResult): ToolResult => {
+      if (!spill) return candidate;
+      return {
+        ...candidate,
+        data: {
+          ...(candidate.data as Record<string, unknown>),
+          spillId: spill.spillId,
+          spillTotalChars: spill.totalChars,
+        },
+        summary: `${candidate.summary}；完整清单已保存至 ${spill.spillId}，可直接调用 slide_read_tool_output 分段读取，无需拆分网段重扫`,
+        next_actions: [
+          `调用 slide_read_tool_output(spillId="${spill.spillId}", offset=0, limit=6000) 查看完整 ${enriched.length} 条扫描结果，切勿拆分网段重复扫描`,
+          ...(candidate.next_actions ?? []),
+        ],
+      };
+    };
+
     for (const cap of [64, 32, 16, 8, 4]) {
       if (enriched.length <= cap) continue;
-      const candidate = buildCandidate(enriched.slice(0, cap), true);
+      const candidate = attachSpill(buildCandidate(enriched.slice(0, cap), true));
       if (fitsChatToolResultBudget('discover_database_endpoints', candidate, context?.policyDecision)) return candidate;
+    }
+    if (spill) {
+      const spillOnly: ToolResult = {
+        success: true,
+        status: 'warning',
+        data: {
+          scanId: (result.data as any).scanId,
+          cidr: (result.data as any).cidr,
+          totalDiscovered: enriched.length,
+          managedCount,
+          unmanagedCount,
+          unmanagedSshCount,
+          unmanagedDbCount,
+          outputTruncated: true,
+          spillId: spill.spillId,
+          spillTotalChars: spill.totalChars,
+          results: [],
+        },
+        summary: `扫描完成：共发现 ${enriched.length} 个开放端口，结果已落盘至 ${spill.spillId}，请调用 slide_read_tool_output 分段读取`,
+        next_actions: [`调用 slide_read_tool_output(spillId="${spill.spillId}", offset=0, limit=6000) 查看完整扫描结果`],
+      };
+      if (fitsChatToolResultBudget('discover_database_endpoints', spillOnly, context?.policyDecision)) return spillOnly;
     }
     return buildOversizedChatToolResult(
       'discover_database_endpoints',

@@ -14,7 +14,7 @@ export function loadAgentRuntimeLimits(env: NodeJS.ProcessEnv = process.env): Ag
     wsFramesPerWindow: boundedInt('AGENT_WS_FRAMES_PER_WINDOW', 60, 5, 1000, env),
     wsRateWindowMs: boundedInt('AGENT_WS_RATE_WINDOW_MS', 10_000, 1000, 60_000, env),
     authTimeoutMs: boundedInt('AGENT_WS_AUTH_TIMEOUT_MS', 10_000, 1000, 60_000, env),
-    maxMessageChars: boundedInt('AGENT_MAX_MESSAGE_CHARS', 16_000, 1000, 100_000, env),
+    maxMessageChars: boundedInt('AGENT_MAX_MESSAGE_CHARS', 32_000, 1000, 100_000, env),
     maxConcurrentRunsPerActor: boundedInt('AGENT_MAX_CONCURRENT_RUNS', 2, 1, 20, env),
     runTimeoutMs: boundedInt('AGENT_RUN_TIMEOUT_MS', 120_000, 5000, 30 * 60_000, env),
     maxIterations: boundedInt('AGENT_MAX_ITERATIONS', 40, 1, 200, env),

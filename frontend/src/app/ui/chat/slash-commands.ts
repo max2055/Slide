@@ -35,13 +35,13 @@ const MAX_REMOTE_ARG_NAME_LENGTH = 200;
 const COMMAND_ICON_OVERRIDES: Partial<Record<string, IconName>> = {
   help: "book", status: "bar-chart", usage: "bar-chart", export: "download", export_session: "download",
   tools: "terminal", skill: "zap", commands: "book", new: "plus", reset: "refresh", clear: "trash",
-  focus: "eye", unfocus: "eye", models: "brain", agents: "monitor", steer: "send",
+  stop: "stop", focus: "eye", unfocus: "eye", models: "brain", agents: "monitor", steer: "send",
 };
-const LOCAL_COMMANDS = new Set(["help", "new", "reset", "focus", "export-session", "usage", "agents", "steer"]);
+const LOCAL_COMMANDS = new Set(["help", "new", "reset", "stop", "focus", "export-session", "usage", "agents", "steer"]);
 const CATEGORY_OVERRIDES: Partial<Record<string, SlashCommandCategory>> = {
   help: "tools", commands: "tools", tools: "tools", skill: "tools", status: "tools", export_session: "tools", usage: "tools",
   agents: "agents", steer: "agents",
-  session: "session", reset: "session", new: "session", focus: "session", unfocus: "session",
+  session: "session", reset: "session", new: "session", stop: "session", focus: "session", unfocus: "session",
   models: "model", reasoning: "model", elevated: "model", queue: "model",
 };
 const UI_ONLY_COMMANDS: SlashCommandDef[] = [{
@@ -70,9 +70,9 @@ function toSlashCommand(command: CommandLike, source: "local" | "remote" = "loca
     key: command.key,
     name,
     aliases: (command.aliases ?? []).map((a) => a.trim().replace(/^\//, "")).filter((a) => a && a !== name),
-    description: command.key === "steer" ? "Inject a message into the active run" : command.description,
+    description: command.key === "steer" ? "向正在运行的任务追加或调整指令" : command.description,
     args: command.key === "steer"
-      ? "[id] <message>"
+      ? "[id] <消息>"
       : command.args?.length ? command.args.map((a) => (a.required ? `<${a.name}>` : `[${a.name}]`)).join(" ") : undefined,
     icon: COMMAND_ICON_OVERRIDES[uiKey] ?? "terminal",
     category,
@@ -83,15 +83,15 @@ function toSlashCommand(command: CommandLike, source: "local" | "remote" = "loca
 
 function buildLocalSlashCommands(): SlashCommandDef[] {
   const builtins: CommandLike[] = [
-    { key: "help", name: "help", aliases: ["/help"], description: "Show available commands.", category: "management" },
-    { key: "new", name: "new", aliases: ["/new"], description: "Start a new session.", args: [{ name: "model" }], category: "session" },
-    { key: "reset", name: "reset", aliases: ["/reset"], description: "Reset the current session.", args: [{ name: "model" }], category: "session" },
-    { key: "focus", name: "focus", aliases: ["/focus"], description: "Toggle focus mode.", category: "session" },
-    { key: "export-session", name: "export-session", aliases: ["/export-session", "/export"], description: "Export current session to Markdown.", category: "management" },
-    { key: "usage", name: "usage", aliases: ["/usage"], description: "Show current session token usage.", category: "management" },
-    { key: "agents", name: "agents", aliases: ["/agents"], description: "List configured agents.", category: "management" },
-    { key: "steer", name: "steer", aliases: ["/steer"], description: "Inject a message into the active run", category: "management" },
-    { key: "restart", name: "restart", aliases: ["/restart"], description: `Restart ${getProductName()}.`, category: "management" },
+    { key: "help", name: "help", aliases: ["/help"], description: `查看 ${getProductName()} 可用斜杠命令`, category: "management" },
+    { key: "new", name: "new", aliases: ["/new"], description: "开启新会话", category: "session" },
+    { key: "reset", name: "reset", aliases: ["/reset"], description: "开启新会话（等同于 /new）", category: "session" },
+    { key: "stop", name: "stop", aliases: ["/stop"], description: "停止当前正在进行的生成", category: "session" },
+    { key: "focus", name: "focus", aliases: ["/focus"], description: "切换专注模式", category: "session" },
+    { key: "export-session", name: "export-session", aliases: ["/export-session", "/export"], description: "导出当前会话为 Markdown", category: "management" },
+    { key: "usage", name: "usage", aliases: ["/usage"], description: "查看当前会话 Token 与上下文使用量", category: "management" },
+    { key: "agents", name: "agents", aliases: ["/agents"], description: "查看已配置的智能体列表", category: "management" },
+    { key: "steer", name: "steer", aliases: ["/steer"], description: "向正在运行的任务追加或调整指令", category: "management" },
   ];
   return [...builtins.map((c) => toSlashCommand(c, "local")).filter((c): c is SlashCommandDef => c !== null), ...UI_ONLY_COMMANDS];
 }
@@ -188,7 +188,7 @@ export function resetSlashCommandsForTest(): void {
 }
 
 const CATEGORY_ORDER: SlashCommandCategory[] = ["session", "model", "tools", "agents"];
-export const CATEGORY_LABELS: Record<SlashCommandCategory, string> = { session: "Session", model: "Model", agents: "Agents", tools: "Tools" };
+export const CATEGORY_LABELS: Record<SlashCommandCategory, string> = { session: "会话", model: "模型", agents: "智能体", tools: "工具" };
 
 export function getSlashCommandCompletions(filter: string): SlashCommandDef[] {
   const lower = normalizeLowercaseStringOrEmpty(filter);

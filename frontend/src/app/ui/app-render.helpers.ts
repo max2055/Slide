@@ -3,18 +3,18 @@ import { html, nothing, type TemplateResult } from "lit";
 import { repeat } from "lit/directives/repeat.js";
 import { t } from "../i18n/index.ts";
 import { refreshChat, refreshChatAvatar, flushChatQueueForEvent } from "./app-chat.ts";
-import { activateChatSession, chatSessionHost } from "./chat-session-state.ts";
+import { activateChatSession, chatSessionHost, isCurrentChatSession } from "./chat-session-state.ts";
 import { renderChatAgentSelect } from "./chat/session-controls.ts";
 import { syncUrlWithSessionKey } from "./app-settings.ts";
 import type { AppViewState } from "./app-view-state.ts";
 import { buildQualifiedChatModelValue, createChatModelOverride } from "./chat-model-ref.ts";
 import { resolveChatModelOverrideValue, resolveChatModelSelectState } from "./chat-model-select-state.ts";
-import { refreshSlashCommands } from "./chat/slash-commands.ts";
+import { restoreChatQueue } from "./chat/queue-storage.ts";
 import { ChatState, loadChatHistory } from "./controllers/chat.ts";
 import { loadSessions } from "./controllers/sessions.ts";
 import { icons } from "../../icons.js";
 import { iconForTab, pathForTab, titleForTab, type Tab } from "./navigation.ts";
-import { isLegacyMainSessionKey, parseAgentSessionKey } from "./session-key.ts";
+import { isLegacyMainSessionKey } from "./session-key.ts";
 import { normalizeLowercaseStringOrEmpty, normalizeOptionalString } from "./string-coerce.ts";
 import {
   formatThinkingDefaultLabel,
@@ -154,9 +154,19 @@ export function switchChatSession(state: AppViewState, nextSessionKey: string) {
   syncUrlWithSessionKey(state as unknown as Parameters<typeof syncUrlWithSessionKey>[0], nextSessionKey, true);
   if (!nextSessionKey) return;
   void refreshChatAvatar(state);
-  void refreshSlashCommands({ client: state.client, agentId: parseAgentSessionKey(nextSessionKey)?.agentId });
   const session = chatSessionHost(state);
-  void loadChatHistory(session as unknown as ChatState).then(() => { void flushChatQueueForEvent(session as unknown as Parameters<typeof flushChatQueueForEvent>[0]); });
+  void loadChatHistory(session as unknown as ChatState).then(() => {
+    if (!isCurrentChatSession(session) || session.sessionKey.trim() !== nextSessionKey.trim() || (session as Record<string, unknown>).chatAccessDenied) {
+      return;
+    }
+    if (!session.chatQueue.length) {
+      const restored = restoreChatQueue(nextSessionKey);
+      if (restored.length) session.chatQueue = restored;
+    }
+    if (!session.chatRunId && !session.chatSending) {
+      void flushChatQueueForEvent(session as unknown as Parameters<typeof flushChatQueueForEvent>[0]);
+    }
+  });
   try { (state.client as any)?.watchSession?.(nextSessionKey); } catch { /* best-effort */ }
   void refreshSessionOptions(state);
 }
@@ -181,6 +191,30 @@ function renderComposerSelect(params: {
       ${repeat(params.options, e => e.value, e => html`<option value=${e.value} ?selected=${e.value === params.currentOverride}>${e.label}</option>`)}
     </select>
   </label>`;
+}
+
+export function resolveActiveChatModelSupportsVision(state: AppViewState): boolean | undefined {
+  const sessionKey = state.sessionKey.trim();
+  const activeRow = sessionKey ? state.sessionsResult?.sessions?.find(row => row.key === sessionKey) : undefined;
+  const provider = activeRow?.modelProvider ?? state.sessionsResult?.defaults?.modelProvider ?? null;
+  const model = activeRow?.model ?? state.sessionsResult?.defaults?.model ?? null;
+  const catalog = state.chatModelCatalog ?? [];
+  const modelSelect = resolveChatModelSelectState(state);
+  const effectiveModelRef = modelSelect.currentOverride || modelSelect.defaultModel;
+  const matchedEntry = (effectiveModelRef
+    ? catalog.find(entry => buildQualifiedChatModelValue(entry.id, entry.provider) === effectiveModelRef || entry.id === effectiveModelRef)
+    : undefined)
+    ?? (provider && model ? catalog.find(entry => entry.provider === provider && entry.id === model) : undefined)
+    ?? (model ? catalog.find(entry => entry.id === model) : undefined);
+  if (matchedEntry) {
+    if (typeof matchedEntry.supportsVision === "boolean") return matchedEntry.supportsVision;
+    if (Array.isArray(matchedEntry.input)) return matchedEntry.input.includes("image");
+  }
+  const isDefaultModel = !modelSelect.currentOverride || modelSelect.currentOverride === modelSelect.defaultModel;
+  if (isDefaultModel && typeof state.sessionsResult?.defaults?.supportsVision === "boolean") {
+    return state.sessionsResult.defaults.supportsVision;
+  }
+  return undefined;
 }
 
 const isChatBusy = (state: AppViewState) => state.chatLoading || state.chatSending || Boolean(state.chatRunId) || state.chatStream !== null;

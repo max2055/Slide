@@ -1,4 +1,5 @@
 import { applyChatRecoveryNotice, clearChatRecoveryNotice, markChatRecoveryInterruption } from "./chat/recovery-notice.ts";
+import { clearPersistedChatQueues } from "./chat/queue-storage.ts";
 import { reportServiceUnavailable, subscribeServiceRecovery } from "../../api/service-recovery.js";
 import { PARTS_STREAM_CAPABILITY, readDisplayStreamEvent, inspectDisplayWatermark, type DisplayCursor, type DisplayStreamState, type DisplayStreamEvent } from "../../../../packages/agent-core/src/display-stream.ts";
 import type { MessageProjection } from "../../../../packages/agent-core/src/message-projection.ts";
@@ -53,6 +54,9 @@ export const defaultAdapterUrl = () => {
 
 export const MAX_RECONNECT_ATTEMPTS = 10;
 export const DEFAULT_CHAT_ACCEPT_TIMEOUT_MS = 60_000;
+export const HEARTBEAT_CAPABILITY = "heartbeat-v1";
+export const HEARTBEAT_INTERVAL_MS = 25_000;
+export const HEARTBEAT_PONG_TIMEOUT_MS = 10_000;
 const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const STABLE_CONNECTION_MS = 30_000;
@@ -134,6 +138,10 @@ export class DirectGatewayClient {
   private consecutiveAutoRefreshes = 0;
   private lastUserActivityAt: number | null = null;
   private activityListenersAttached = false;
+  private heartbeatEnabled = false;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatListenersAttached = false;
   private connectWaiters: Array<{ resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> }> = [];
 
   constructor(opts: DirectGatewayClientOptions) {
@@ -156,6 +164,94 @@ export class DirectGatewayClient {
       if (attach) window.addEventListener(ev, this.markUserActivity, { passive: true, capture: true });
       else window.removeEventListener(ev, this.markUserActivity, { capture: true });
     }
+  }
+
+  private readonly handleConnectivityProbe = (): void => {
+    if (this.closed || this.authFailed || this.awaitingAccessRefresh) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    if (this.isConnected()) {
+      if (this.heartbeatEnabled) this.sendHeartbeatPing();
+      return;
+    }
+    if (!this.ws) {
+      this.reconnectAttempts = 0;
+      this.clearReconnectTimer();
+      this.connect();
+    }
+  };
+
+  private toggleHeartbeatListeners(attach: boolean): void {
+    if (this.heartbeatListenersAttached === attach || typeof window === "undefined") return;
+    this.heartbeatListenersAttached = attach;
+    if (attach) {
+      window.addEventListener("online", this.handleConnectivityProbe);
+      if (typeof document !== "undefined") document.addEventListener("visibilitychange", this.handleConnectivityProbe);
+    } else {
+      window.removeEventListener("online", this.handleConnectivityProbe);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.handleConnectivityProbe);
+    }
+  }
+
+  private clearPongTimer(): void {
+    if (this.pongTimer !== null) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+
+  private stopHeartbeat(): void {
+    this.heartbeatEnabled = false;
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.clearPongTimer();
+  }
+
+  private sendHeartbeatPing(): void {
+    if (!this.heartbeatEnabled || !this.isConnected() || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.pongTimer !== null) return;
+    try {
+      this.ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+    } catch {
+      this.terminateStaleSocket(this.ws, "Heartbeat send failed");
+      return;
+    }
+    const socket = this.ws;
+    this.pongTimer = setTimeout(() => {
+      this.pongTimer = null;
+      if (this.ws !== socket || this.closed) return;
+      console.warn("[DirectGatewayClient] Heartbeat pong timeout; terminating stale socket");
+      this.terminateStaleSocket(socket, "Heartbeat timeout");
+    }, HEARTBEAT_PONG_TIMEOUT_MS);
+  }
+
+  private terminateStaleSocket(socket: WebSocket, reason: string): void {
+    this.stopHeartbeat();
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    try { socket.close(4000, reason); } catch { /* ignore */ }
+    if (this.ws !== socket) return;
+    this.ws = null;
+    if (this.authenticatedAt !== null && Date.now() - this.authenticatedAt >= STABLE_CONNECTION_MS) this.reconnectAttempts = 0;
+    this.authenticatedAt = null;
+    this.authenticated = false;
+    this.lastCloseDetails = { code: 4000, reason, wasClean: false };
+    this.notifyInvestigationObservers({ type: "investigation.disconnected", revoked: false });
+    this.rejectPendingSteers();
+    for (const id of this.pendingChatAcknowledgements.keys()) this.expireChat(id);
+    reportServiceUnavailable();
+    this.onStateChange("network_interrupted");
+    if (!this.closed) this.scheduleReconnect();
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatEnabled = true;
+    this.toggleHeartbeatListeners(true);
+    this.heartbeatTimer = setInterval(() => this.sendHeartbeatPing(), HEARTBEAT_INTERVAL_MS);
   }
 
   private hasRecentVisibleActivity(): boolean {
@@ -256,7 +352,7 @@ export class DirectGatewayClient {
         this.unconfirmedChats.clear();
       }
       this.socketToken = token;
-      if (token) socket.send(JSON.stringify({ type: "auth", capabilities: [PARTS_STREAM_CAPABILITY], token }));
+      if (token) socket.send(JSON.stringify({ type: "auth", capabilities: [PARTS_STREAM_CAPABILITY, HEARTBEAT_CAPABILITY], token }));
     };
     socket.onmessage = (ev: MessageEvent<string>) => {
       if (this.ws !== socket) return;
@@ -264,6 +360,7 @@ export class DirectGatewayClient {
     };
     socket.onclose = (ev: CloseEvent) => {
       if (this.ws !== socket) return;
+      this.stopHeartbeat();
       this.notifyInvestigationObservers({ type: "investigation.disconnected", revoked: ev.code === 4001 });
       this.ws = null;
       if (this.authenticatedAt !== null && Date.now() - this.authenticatedAt >= STABLE_CONNECTION_MS) this.reconnectAttempts = 0;
@@ -304,6 +401,7 @@ export class DirectGatewayClient {
         }
         this.authFailed = true;
         this.toggleActivityListeners(false);
+        this.toggleHeartbeatListeners(false);
         this.resolveConnectWaiters(false);
         this.stopServiceRecovery?.(); this.stopServiceRecovery = undefined;
         this.rejectPendingChatAcknowledgements(new Error(SESSION_EXPIRED_MESSAGE));
@@ -319,7 +417,7 @@ export class DirectGatewayClient {
         return;
       }
       reportServiceUnavailable();
-      this.onStateChange(ev.code === 1013 ? "service_unavailable" : ev.code === 1012 ? "service_restarting" : ev.code === 1006 ? "network_interrupted" : "disconnected");
+      this.onStateChange(ev.code === 1013 ? "service_unavailable" : ev.code === 1012 ? "service_restarting" : (ev.code === 1006 || ev.code === 4000) ? "network_interrupted" : "disconnected");
       if (!this.closed) this.scheduleReconnect();
     };
     socket.onerror = () => {};
@@ -328,7 +426,9 @@ export class DirectGatewayClient {
   disconnect(): void {
     this.awaitingAccessRefresh = false;
     this.activeAccessRefreshInFlight = false;
+    this.stopHeartbeat();
     this.toggleActivityListeners(false);
+    this.toggleHeartbeatListeners(false);
     this.resolveConnectWaiters(false);
     window.removeEventListener(ACCESS_TOKEN_REFRESHED_EVENT, this.reconnectAfterTokenRefresh);
     window.removeEventListener("storage", this.reconnectAfterSharedRefresh);
@@ -477,6 +577,43 @@ export class DirectGatewayClient {
     });
   }
 
+  async uploadChatAttachments(
+    attachments: Array<{ mimeType: string; dataBase64: string; filename?: string }>,
+  ): Promise<Array<{ attachmentId: string; mimeType: string; filename?: string; expiresAt?: number }>> {
+    const uploaded: Array<{ attachmentId: string; mimeType: string; filename?: string; expiresAt?: number }> = [];
+    for (const att of attachments) {
+      const response = await apiClient.fetchResponseWithAuth("/api/chat/attachments", {
+        method: "POST",
+        headers: this._authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          mimeType: att.mimeType,
+          dataBase64: att.dataBase64,
+          ...(att.filename ? { filename: att.filename } : {}),
+        }),
+      });
+      if (!response.ok) {
+        const body = (await response.text()).trim();
+        let message = `附件上传失败 (${response.status})`;
+        let code: string | undefined;
+        try {
+          const parsed = JSON.parse(body);
+          if (typeof parsed?.error === "string" && parsed.error.trim()) message = parsed.error.trim();
+          if (typeof parsed?.code === "string") code = parsed.code;
+        } catch { /* retain default message */ }
+        throw Object.assign(new Error(message), { status: response.status, code });
+      }
+      const saved = (await response.json()) as { attachmentId?: string; mimeType?: string; filename?: string; expiresAt?: number };
+      if (!saved?.attachmentId) throw new Error("附件上传响应缺少 attachmentId");
+      uploaded.push({
+        attachmentId: saved.attachmentId,
+        mimeType: saved.mimeType ?? att.mimeType,
+        ...(saved.filename || att.filename ? { filename: saved.filename ?? att.filename } : {}),
+        ...(typeof saved.expiresAt === "number" && Number.isFinite(saved.expiresAt) ? { expiresAt: saved.expiresAt } : {}),
+      });
+    }
+    return uploaded;
+  }
+
   private queueChat(frame: Record<string, unknown>): Promise<void> {
     if (this.closed || this.authFailed || this.chatForbidden || this.deniedSessions.has(String(frame.sessionKey ?? ""))) {
       return Promise.reject(new Error("聊天访问已结束，请重新核对权限和会话。"));
@@ -484,7 +621,9 @@ export class DirectGatewayClient {
     if (this.socketToken !== undefined && this.socketToken !== this._getToken()) {
       return Promise.reject(new Error("凭证已更新，请建立新连接；未自动重发。"));
     }
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("连接已中断，消息尚未发送。"));
+    if (!this.ws || (this.ws.readyState !== WebSocket.OPEN && this.ws.readyState !== WebSocket.CONNECTING)) {
+      return Promise.reject(new Error("连接已中断，消息尚未发送。"));
+    }
     const messageId = String(frame.messageId);
     const existing = this.pendingChatAcknowledgements.get(messageId);
     if (existing) return existing.promise;
@@ -592,9 +731,15 @@ export class DirectGatewayClient {
       else if (type === "investigation.error") this.notifyInvestigationObservers(msg);
       return;
     }
+    if (type === "pong") {
+      this.clearPongTimer();
+      return;
+    }
     if (type === "auth_ok") {
       if (this.authenticated) return;
       this.authenticated = true; this.authenticatedAt = Date.now(); this.consecutiveAutoRefreshes = 0; this.lastCloseDetails = null;
+      const serverCaps = Array.isArray(msg.capabilities) ? msg.capabilities : [];
+      if (serverCaps.includes(HEARTBEAT_CAPABILITY)) this.startHeartbeat();
       this.authOkWatchedSessions.clear();
       for (const sessionKey of Array.from(this.watchedSessions)) {
         if (sessionKey) { this.watchSession(sessionKey, { force: true }); this.authOkWatchedSessions.add(sessionKey); }
@@ -1029,6 +1174,7 @@ export function initChatClient(host: Record<string, unknown>): void {
 }
 
 export function clearExpiredChatState(host: Record<string, unknown>, opts?: { preserveDraft?: boolean }): void {
+  clearPersistedChatQueues();
   clearChatRecoveryNotice(host as unknown as Parameters<typeof clearChatRecoveryNotice>[0]);
   for (const scope of chatSessionHosts(host)) {
     clearPendingStreamUpdate(scope);

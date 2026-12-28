@@ -3,7 +3,8 @@ import { scheduleChatScroll, resetChatScroll } from "./app-scroll.ts";
 import { resetChatProjection } from "./chat/message-projection.ts";
 import type { ChatSideResult } from "./chat/side-result.ts";
 import { executeSlashCommand } from "./chat/slash-command-executor.ts";
-import { parseSlashCommand, refreshSlashCommands } from "./chat/slash-commands.ts";
+import { parseSlashCommand } from "./chat/slash-commands.ts";
+import { persistChatQueue } from "./chat/queue-storage.ts";
 import {
   loadChatHistory, sendChatMessage, sendDetachedChatMessage, restoreChatDraft,
   unconfirmedChatMessageId, updateChatDraft, type ChatState,
@@ -46,8 +47,9 @@ export type ChatHost = {
   onSlashAction?: (action: string) => void;
 };
 
-export const CHAT_SESSIONS_ACTIVE_MINUTES = 120;
+export const CHAT_SESSIONS_ACTIVE_MINUTES = 0;
 export const CHAT_SESSIONS_REFRESH_LIMIT = 100;
+export const MAX_CHAT_MESSAGE_CHARS = 32_000;
 export type ChatSendOutcome = "sent" | "queued" | "unconfirmed" | "failed";
 
 const NON_QUEUED_SLASH_COMMANDS = new Set(["stop", "focus", "export-session", "steer", "redirect", "new", "clear"]);
@@ -97,6 +99,7 @@ function enqueueChatMessage(
       refreshSessions, localCommandArgs: localCommand?.args, localCommandName: localCommand?.name,
     },
   ];
+  persistChatQueue(host.sessionKey, host.chatQueue);
 }
 
 function reconcilePostSendDraft(
@@ -149,6 +152,7 @@ async function flushChatQueue(host: ChatHost) {
   const state = host as unknown as ChatState;
   if (unconfirmedChatMessageId(state, next.text, next.attachments)) return;
   host.chatQueue = host.chatQueue.filter((_, index) => index !== nextIndex);
+  persistChatQueue(host.sessionKey, host.chatQueue);
   const draftRevision = host.chatDraftRevision;
   let ok = false;
   let unconfirmedMessageId: string | undefined;
@@ -168,6 +172,7 @@ async function flushChatQueue(host: ChatHost) {
       restoreChatDraft(state, next.text, next.attachments ?? [], unconfirmedMessageId);
     } else {
       host.chatQueue = [{ ...next, unconfirmedMessageId }, ...host.chatQueue];
+      persistChatQueue(host.sessionKey, host.chatQueue);
     }
   } else if (host.chatQueue.length > 0) {
     void flushChatQueue(host);
@@ -176,10 +181,14 @@ async function flushChatQueue(host: ChatHost) {
 
 export function removeQueuedMessage(host: ChatHost, id: string) {
   host.chatQueue = host.chatQueue.filter((item) => item.id !== id);
+  persistChatQueue(host.sessionKey, host.chatQueue);
 }
 
 export function clearPendingQueueItemsForRun(host: ChatHost, runId: string | undefined) {
-  if (runId) host.chatQueue = host.chatQueue.filter((item) => item.pendingRunId !== runId);
+  if (runId) {
+    host.chatQueue = host.chatQueue.filter((item) => item.pendingRunId !== runId);
+    persistChatQueue(host.sessionKey, host.chatQueue);
+  }
 }
 
 async function recoverHostForSend(rawHost: ChatHost, host: ChatHost, messageOverride?: string): Promise<ChatHost | null> {
@@ -232,6 +241,10 @@ export async function handleSendChat(rawHost: ChatHost, messageOverride?: string
   const attachmentsToSend = messageOverride == null ? attachments : [];
   const hasAttachments = attachmentsToSend.length > 0;
   if (!message && !hasAttachments) return "failed";
+  if (message.length > MAX_CHAT_MESSAGE_CHARS) {
+    host.lastError = `单条消息长度不能超过 ${MAX_CHAT_MESSAGE_CHARS.toLocaleString()} 个字符，请精简或分段发送。`;
+    return "failed";
+  }
 
   if (isChatStopCommand(message)) { await handleAbortChat(host); return "sent"; }
 
@@ -326,7 +339,6 @@ export async function refreshChat(host: ChatHost, opts?: { scheduleScroll?: bool
     loadSessions(host as unknown as SessionsState, { activeMinutes: 0, limit: 0, includeGlobal: true, includeUnknown: true }),
     refreshChatAvatar(host),
     refreshChatModels(host),
-    refreshSlashCommands({ client: host.client, agentId: resolveAgentIdForSession(host) }),
   ]);
   if (opts?.scheduleScroll !== false) scheduleChatScroll(host as unknown as Parameters<typeof scheduleChatScroll>[0]);
 }

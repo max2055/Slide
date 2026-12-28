@@ -32,7 +32,14 @@ it.each(['OpenAI', 'Anthropic'] as const)('%s suppresses media error URLs, proje
   });
   const msg = migrateMessageParts({ id: 'private-source', role: 'user', content: [{ type: 'text', text: 'inspect' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' }, _meta: { bytes: 5, tokens: 4096 } }] });
   const imgRes = await mkProvider(name, imgUrl, { model: 'vision', capabilities: visionCaps }).chat([msg], [], { model: 'vision' });
-  expect([calls, wire.messages[0].content.length, imgRes.requestId, imgRes.usage]).toEqual([1, 2, 'req-runtime-fixture', { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 60 }]);
+  expect([calls, wire.messages[0].content.length, imgRes.requestId, imgRes.usage]).toEqual([
+    1,
+    2,
+    'req-runtime-fixture',
+    name === 'Anthropic'
+      ? { prompt_tokens: 100, uncached_prompt_tokens: 20, completion_tokens: 10, cached_tokens: 60, cache_write_tokens: 20 }
+      : { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 60 },
+  ]);
   expect(JSON.stringify(wire)).not.toMatch(/messageParts|private-source|_meta/);
   expect(wire.messages[0].content[1]).toEqual(name === 'OpenAI' ? { type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' } } : { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } });
   await expect(mkProvider(name, imgUrl, { model: 'text' }).chat([msg], [], { model: 'text' })).rejects.toThrow('ATTACHMENT_UNSUPPORTED');

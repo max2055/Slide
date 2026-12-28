@@ -168,8 +168,8 @@ export class ChatDatabaseService {
     return { id: result.insertId, session_id: sessionId, user_id: actor.userId, title, instance_id: instanceId, message_count: 0, last_message_at: now, metadata: metaJson, created_at: now, updated_at: now };
   }
 
-  async getSessions(actor: ActorContext, limit = 20): Promise<ChatSessionRecord[]> {
-    const normalizedLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 200) : 20;
+  async getSessions(actor: ActorContext, limit = 50): Promise<ChatSessionRecord[]> {
+    const normalizedLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 200) : 50;
     const pool = this.getPool(), executor = toAuthExec(pool);
     await this.requireChatAccess(actor, executor);
 
@@ -338,18 +338,52 @@ export class ChatDatabaseService {
     );
   }
 
-  async updateSessionSettings(actor: ActorContext, sessionId: string, settings: { model?: string | null; thinkingLevel?: string | null }): Promise<boolean> {
+  async updateSessionSettings(actor: ActorContext, sessionId: string, settings: { model?: string | null; thinkingLevel?: string | null; title?: string | null }): Promise<boolean> {
     const assignments: string[] = [], values: unknown[] = [];
     if (settings.model !== undefined) { assignments.push("'$.model', ?"); values.push(settings.model || null); }
     if (settings.thinkingLevel !== undefined) { assignments.push("'$.thinkingLevel', ?"); values.push(settings.thinkingLevel || null); }
-    if (!assignments.length) return true;
+    const nextTitle = typeof settings.title === 'string' && settings.title.trim() ? settings.title.trim().slice(0, 120) : undefined;
+    if (!assignments.length && !nextTitle) return true;
+    const setClauses: string[] = [];
+    const params: unknown[] = [];
+    if (assignments.length) {
+      setClauses.push(`cs.metadata = JSON_SET(COALESCE(cs.metadata, JSON_OBJECT()), ${assignments.join(', ')})`);
+      params.push(...values);
+    }
+    if (nextTitle) {
+      setClauses.push('cs.title = ?');
+      params.push(nextTitle);
+    }
     const [result] = await this.getPool().query<ResultSetHeader>(
-      `UPDATE chat_sessions cs SET cs.metadata = JSON_SET(COALESCE(cs.metadata, JSON_OBJECT()), ${assignments.join(', ')})
+      `UPDATE chat_sessions cs SET ${setClauses.join(', ')}
        WHERE cs.session_id = ? AND ${this.accessPredicate('patch')}`,
-      [...values, sessionId, ...this.accessValues(actor, 'patch')],
+      [...params, sessionId, ...this.accessValues(actor, 'patch')],
     );
     if (result.affectedRows !== 1) throw new ChatSessionNotFoundError();
     return true;
+  }
+
+  async recordSessionUsage(
+    actor: ActorContext,
+    sessionId: string,
+    delta: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; contextTokens?: number },
+  ): Promise<void> {
+    const inTok = Number.isSafeInteger(delta.inputTokens) && (delta.inputTokens ?? 0) > 0 ? delta.inputTokens! : 0;
+    const outTok = Number.isSafeInteger(delta.outputTokens) && (delta.outputTokens ?? 0) > 0 ? delta.outputTokens! : 0;
+    const cacheTok = Number.isSafeInteger(delta.cachedTokens) && (delta.cachedTokens ?? 0) > 0 ? delta.cachedTokens! : 0;
+    const ctxTok = Number.isSafeInteger(delta.contextTokens) && (delta.contextTokens ?? 0) > 0 ? delta.contextTokens! : undefined;
+    if (!inTok && !outTok && !cacheTok && !ctxTok) return;
+    await this.getPool().query<ResultSetHeader>(
+      `UPDATE chat_sessions cs SET cs.metadata = JSON_SET(
+        COALESCE(cs.metadata, JSON_OBJECT()),
+        '$.inputTokens', COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.inputTokens')) AS UNSIGNED), 0) + ?,
+        '$.outputTokens', COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.outputTokens')) AS UNSIGNED), 0) + ?,
+        '$.cachedTokens', COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.cachedTokens')) AS UNSIGNED), 0) + ?,
+        '$.totalTokens', COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.totalTokens')) AS UNSIGNED), 0) + ?
+        ${ctxTok !== undefined ? ", '$.contextTokens', ?" : ''}
+      ) WHERE cs.session_id = ? AND ${this.accessPredicate('append')}`,
+      [inTok, outTok, cacheTok, inTok + outTok, ...(ctxTok !== undefined ? [ctxTok] : []), sessionId, ...this.accessValues(actor, 'append')],
+    );
   }
 
   async grantSessionShare(actor: ActorContext, sessionId: string, recipientUserId: number, permission: ChatSharePermission): Promise<void> {

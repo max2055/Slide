@@ -50,7 +50,21 @@ export function runtimeBlock(kind: 'runtime' | 'reminder', value: string): Conte
   return { kind, value, sourceIds: [], authority: 'runtime', lifetime: kind === 'reminder' ? 'step' : 'request', priority: 90, tokenPolicy: 'protected' };
 }
 
-export function currentTime(now = new Date()): string {
+export function currentTime(now = new Date(), options?: { bucketMinutes?: number }): string {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const bucketMinutes = options?.bucketMinutes;
+  if (bucketMinutes && Number.isFinite(bucketMinutes) && bucketMinutes > 0) {
+    const stepMs = bucketMinutes * 60_000;
+    const floored = new Date(Math.floor(now.getTime() / stepMs) * stepMs);
+    return `Current Time: ${floored.toISOString().slice(0, 16)}Z (UTC; local timezone: ${tz})`;
+  }
   return `Current Time: ${now.toISOString()} (UTC; local timezone: ${tz})`;
+}
+
+export function parseRuntimeTimeMs(content: unknown): number | null {
+  if (typeof content !== 'string') return null;
+  const match = /^Current Time:\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z)\b/.exec(content);
+  if (!match) return null;
+  const ms = Date.parse(match[1]);
+  return Number.isFinite(ms) ? ms : null;
 }

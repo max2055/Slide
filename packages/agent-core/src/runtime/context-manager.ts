@@ -4,13 +4,44 @@ import type { AgentRunSpec, Message, LLMProvider } from '../types.js';
 import { RuntimeError } from './recovery-policy.js';
 import { referenceMessages, projectContextBlocks } from '../context-block.js';
 import type { SummaryRecord } from './auto-compact.js';
-import { conservativePromptEstimate, estimateWithProvider, type PromptTokenEstimate } from '../token-estimation.js';
+import {
+  ANCHORED_TOKEN_ESTIMATOR_VERSION,
+  conservativePromptEstimate,
+  estimateAdaptivePromptTokens,
+  estimateWithProvider,
+  type PromptTokenEstimate,
+} from '../token-estimation.js';
 import { resolveContextConfig } from '../model-context.js';
 
-const MICROCOMPACT_KEEP_RECENT = 10;
-const MICROCOMPACT_MIN_CHARS = 500;
+const MICROCOMPACT_KEEP_RECENT = 6;
+const PRUNE_THRESHOLD_CHARS = 2400;
+const PRUNE_HEAD_CHARS = 1500;
+const PRUNE_TAIL_CHARS = 600;
 const BACKFILL_CONTENT = '[Tool result unavailable — call was interrupted or lost; do not replay without reconciliation]';
-const COMPACTABLE_TOOLS = new Set(['read_file', 'exec', 'grep', 'find_files', 'web_search', 'web_fetch', 'list_dir', 'list_exec_sessions']);
+
+/** Slice a string by Unicode code points without splitting UTF-16 surrogate pairs. */
+export function sliceHeadTailCodePoints(
+  text: string,
+  maxChars: number,
+  options?: { headChars?: number; tailChars?: number; marker?: (omitted: number) => string },
+): string {
+  const points = Array.from(text);
+  if (points.length <= maxChars) return text;
+  if (maxChars <= 3) return '.'.repeat(Math.max(0, maxChars));
+  if (maxChars <= 64) return points.slice(0, maxChars - 3).join('') + '...';
+  const estMarkerLen = 30;
+  const estRoom = Math.max(0, maxChars - estMarkerLen);
+  const estHead = options?.headChars !== undefined ? Math.min(options.headChars, estRoom) : Math.floor(estRoom * 0.7);
+  const estTail = options?.tailChars !== undefined ? Math.min(options.tailChars, Math.max(0, estRoom - estHead)) : Math.max(0, estRoom - estHead);
+  const omitted = Math.max(1, points.length - estHead - estTail);
+  const markerText = options?.marker ? options.marker(omitted) : `\n...[truncated ${omitted} chars]...\n`;
+  const markerPoints = Array.from(markerText);
+  const room = maxChars - markerPoints.length;
+  if (room <= 8) return points.slice(0, maxChars - 3).join('') + '...';
+  const head = options?.headChars !== undefined ? Math.min(options.headChars, room) : Math.floor(room * 0.7);
+  const tail = options?.tailChars !== undefined ? Math.min(options.tailChars, Math.max(0, room - head)) : Math.max(0, room - head);
+  return points.slice(0, head).join('') + markerText + (tail > 0 ? points.slice(points.length - tail).join('') : '');
+}
 
 export function normalizeToolGroups(messages: Message[]): Message[] {
   const result: Message[] = [];
@@ -39,7 +70,11 @@ export function normalizeToolGroups(messages: Message[]): Message[] {
 export const estimatePromptTokens = (messages: Message[], tools: unknown[]): number => conservativePromptEstimate(messages, tools).tokens;
 export const sourceHash = (messages: Message[]): string => createHash('sha256').update(JSON.stringify(messages.map(({ messageParts: _parts, ...fact }) => fact))).digest('hex');
 export const historicalData = (kind: string, value: unknown, key: string): Message[] => referenceMessages(kind, value, key);
-export const prepareMessages = (spec: AgentRunSpec, messages: Message[]): Message[] => applyToolResultBudget(spec, microcompact(normalizeToolGroups(messages)));
+export const prepareMessages = (spec: AgentRunSpec, messages: Message[]): Message[] => {
+  const normalized = normalizeToolGroups(messages);
+  const pruned = spec.contextPolicy?.compactionMode === 'cache-friendly' ? pruneToolResults(normalized) : normalized;
+  return applyToolResultBudget(spec, pruned);
+};
 
 export class ContextManager {
   lastEstimate?: PromptTokenEstimate;
@@ -48,6 +83,7 @@ export class ContextManager {
   readonly watermark: number;
   readonly target: number;
   summary?: SummaryRecord;
+  private usageAnchor?: { promptTokens: number; adaptiveTokens: number; model: string };
 
   constructor(readonly spec: AgentRunSpec, private readonly provider?: LLMProvider) {
     try { this.contextConfig = resolveContextConfig(spec, provider); }
@@ -69,12 +105,49 @@ export class ContextManager {
   requestReservation(): number { return this.contextConfig.contextWindowTokens; }
   tokens(messages: Message[], tools?: unknown[]): number { return this.estimate(messages, tools).tokens; }
 
+  /** Records authoritative provider prompt_tokens as an incremental metering anchor. */
+  observeProviderUsage(messages: Message[], usage: Record<string, number>, tools: unknown[] = this.spec.tools.getDefinitions()): void {
+    const promptTokens = usage.prompt_tokens;
+    if (!Number.isSafeInteger(promptTokens) || promptTokens <= 0) return;
+    const projection = this.provider?.projectMessages?.(messages, this.spec.model) ?? messages;
+    const adaptive = estimateAdaptivePromptTokens(projection, tools, this.spec.model);
+    this.usageAnchor = { promptTokens, adaptiveTokens: adaptive.tokens, model: this.spec.model };
+  }
+
+  clearUsageAnchor(): void {
+    this.usageAnchor = undefined;
+  }
+
   estimate(messages: Message[], tools: unknown[] = this.spec.tools.getDefinitions()): PromptTokenEstimate {
     const projection = this.provider?.projectMessages?.(messages, this.spec.model) ?? messages;
+    if (this.spec.contextPolicy?.tokenMeter === 'anchored') {
+      const adaptive = estimateAdaptivePromptTokens(projection, tools, this.spec.model);
+      if (this.usageAnchor && this.usageAnchor.model === this.spec.model) {
+        const delta = adaptive.tokens - this.usageAnchor.adaptiveTokens;
+        const anchoredTokens = Math.max(1, this.usageAnchor.promptTokens + delta);
+        this.lastEstimate = {
+          tokens: anchoredTokens,
+          rawTokens: adaptive.rawTokens,
+          method: 'exact',
+          model: this.spec.model,
+          version: ANCHORED_TOKEN_ESTIMATOR_VERSION,
+          margin: { ratio: 0, fixedTokens: 0, floorTokens: anchoredTokens },
+        };
+        return this.lastEstimate;
+      }
+      this.lastEstimate = adaptive;
+      return this.lastEstimate;
+    }
     this.lastEstimate = estimateWithProvider(projection, tools as import('../types.js').ToolSchema[], this.spec.model, this.provider);
     if (this.lastEstimate.fallbackReason === 'MEDIA_UNCALIBRATED') {
-      this.lastEstimate.tokens = Math.max(this.lastEstimate.tokens, this.contextConfig.contextWindowTokens);
-      this.lastEstimate.margin.floorTokens = this.lastEstimate.tokens;
+      const supportsVision = this.provider?.getModelCapabilities?.(this.spec.model)?.supportsVision === true;
+      if (supportsVision) {
+        const adaptive = estimateAdaptivePromptTokens(projection, tools, this.spec.model);
+        this.lastEstimate = { ...adaptive, fallbackReason: 'MEDIA_CALIBRATED' };
+      } else {
+        this.lastEstimate.tokens = Math.max(this.lastEstimate.tokens, this.contextConfig.contextWindowTokens);
+        this.lastEstimate.margin.floorTokens = this.lastEstimate.tokens;
+      }
     }
     return this.lastEstimate;
   }
@@ -101,9 +174,12 @@ export class ContextManager {
       || (s.originalSourceIds && JSON.stringify(raw.slice(0, s.sourceEnd).flatMap(m => m.id ? [m.id] : [])) !== JSON.stringify(s.originalSourceIds))) {
       throw new RuntimeError('SUMMARY_SOURCE_CHANGED', 'Summary source no longer matches history');
     }
+    const summaryPayload = s.schemaVersion === 2
+      ? { provenance: s.provenance ?? 'legacy/unknown', generation: s.generation ?? 0, sourceHash: s.sourceHash, format: 'markdown', summary: s.markdown }
+      : { provenance: s.provenance ?? 'legacy/unknown', generation: s.generation ?? 0, sourceHash: s.sourceHash, summary: s.summary };
     const summary = this.spec.contextEvidence
-      ? referenceMessages('context_summary', { provenance: s.provenance ?? 'legacy/unknown', generation: s.generation ?? 0, sourceHash: s.sourceHash, summary: s.summary }, s.sourceHash, 'mixed_summary')
-      : historicalData('context_summary', { provenance: s.provenance ?? 'legacy/unknown', generation: s.generation ?? 0, summary: s.summary }, s.sourceHash);
+      ? referenceMessages('context_summary', summaryPayload, s.sourceHash, 'mixed_summary')
+      : historicalData('context_summary', summaryPayload, s.sourceHash);
     const base = [...isolate(this.pins(raw, s.sourceEnd)), ...summary, ...prepareMessages(this.spec, isolate(raw.slice(s.sourceEnd)))];
     return includeEvidence ? this.withEvidence(base, raw.slice(0, s.sourceEnd), requestSuffix, limit, includeEvidence !== 'references') : base;
   }
@@ -143,6 +219,9 @@ export class ContextManager {
   }
 
   pins(raw: Message[], end: number): Message[] {
+    if (this.spec.contextPolicy?.compactionMode === 'cache-friendly') {
+      return this.boundedPins(raw, end);
+    }
     const pins: Message[] = structuredClone(raw.slice(0, end).filter(m => m.role === 'system' || m.role === 'user'));
     if (this.spec.contextPins) pins.push({ role: 'user', content: '[Runtime structured facts; permissions remain governed by system/tool policy]\n' + JSON.stringify(this.spec.contextPins) });
     const evidence = raw.slice(0, end).flatMap((m, index) => m.role === 'assistant' && (!m.source || m.source === 'fact') ? (m.tool_calls ?? []).map(call => ({
@@ -167,19 +246,86 @@ export class ContextManager {
     }
     return pins;
   }
+
+  /**
+   * Bounded pins for long interactive chat sessions: preserves system policy,
+   * explicit contextPins, unresolved tool call warnings, and only recent user turns
+   * within a capped token share so pins never grow monotonically forever.
+   */
+  private boundedPins(raw: Message[], end: number): Message[] {
+    const slice = raw.slice(0, end);
+    const pins: Message[] = structuredClone(slice.filter(m => m.role === 'system'));
+    if (this.spec.contextPins) {
+      pins.push({ role: 'user', content: '[Runtime structured facts; permissions remain governed by system/tool policy]\n' + JSON.stringify(this.spec.contextPins) });
+    }
+    const userBudget = Math.max(512, Math.min(16_384, Math.floor(this.inputBudget * 0.16)));
+    const userMessages = slice.filter(m => m.role === 'user' && (!m.source || m.source === 'fact'));
+    const keptUsers: Message[] = [];
+    let usedTokens = 0;
+    for (let i = userMessages.length - 1; i >= 0; i--) {
+      const candidate = structuredClone(userMessages[i]);
+      const cost = estimateAdaptivePromptTokens([candidate], [], this.spec.model).tokens;
+      if (keptUsers.length > 0 && usedTokens + cost > userBudget) break;
+      keptUsers.unshift(candidate);
+      usedTokens += cost;
+    }
+    pins.push(...keptUsers);
+
+    // Only pin unresolved/unsettled tool intents so settled historical tool args never accumulate forever.
+    const unresolved = slice.flatMap((m, index) => m.role === 'assistant' && (!m.source || m.source === 'fact')
+      ? (m.tool_calls ?? []).filter(call => !slice.slice(index + 1).some(r => r.role === 'tool' && (!r.source || r.source === 'fact') && r.tool_call_id === call.id))
+        .map(call => ({ toolCallId: call.id, toolName: call.function.name }))
+      : []);
+    if (unresolved.length) {
+      const hash = sourceHash(slice);
+      pins.push(...historicalData('evidence_references', {
+        canonicalSource: { from: 0, to: end, sha256: hash },
+        uncertain_do_not_replay: unresolved,
+      }, hash));
+    }
+    return pins;
+  }
+}
+
+export interface ToolResultPruneOptions {
+  keepRecent?: number;
+  thresholdChars?: number;
+  headChars?: number;
+  tailChars?: number;
+}
+
+/**
+ * Model-free deterministic middle pruning across ALL historical tool results (not restricted
+ * to coding-assistant tool names). Preserves head & tail on Unicode code-point boundaries.
+ */
+export function pruneToolResults(messages: Message[], options: ToolResultPruneOptions = {}): Message[] {
+  const keepRecent = options.keepRecent ?? MICROCOMPACT_KEEP_RECENT;
+  const thresholdChars = options.thresholdChars ?? PRUNE_THRESHOLD_CHARS;
+  const headChars = options.headChars ?? PRUNE_HEAD_CHARS;
+  const tailChars = options.tailChars ?? PRUNE_TAIL_CHARS;
+  const toolIndices = messages.flatMap((m, i) => (m.role === 'tool' && m.source !== 'derived' ? [i] : []));
+  if (toolIndices.length <= keepRecent) return messages;
+  let updated: Message[] | null = null;
+  for (const idx of toolIndices.slice(0, toolIndices.length - keepRecent)) {
+    const msg = messages[idx];
+    if (typeof msg.content !== 'string') continue;
+    const points = Array.from(msg.content);
+    if (points.length <= thresholdChars) continue;
+    const pruned = sliceHeadTailCodePoints(msg.content, headChars + tailChars + 80, {
+      headChars,
+      tailChars,
+      marker: omitted => `\n...[${msg.name || 'tool'} older output pruned: ${omitted} chars omitted]...\n`,
+    });
+    if (pruned !== msg.content) {
+      updated ??= messages.map(m => ({ ...m }));
+      updated[idx] = { ...updated[idx], source: 'derived', content: pruned };
+    }
+  }
+  return updated || messages;
 }
 
 export function microcompact(messages: Message[]): Message[] {
-  const compactable = messages.flatMap((m, i) => m.role === "tool" && m.name && COMPACTABLE_TOOLS.has(m.name) ? [i] : []);
-  if (compactable.length <= MICROCOMPACT_KEEP_RECENT) return messages;
-  let updated: Message[] | null = null;
-  for (const idx of compactable.slice(0, compactable.length - MICROCOMPACT_KEEP_RECENT)) {
-    const msg = messages[idx];
-    if (typeof msg.content !== "string" || msg.content.length < MICROCOMPACT_MIN_CHARS) continue;
-    updated ??= messages.map(m => ({ ...m }));
-    updated[idx] = { ...updated[idx], source: 'derived', content: `[${msg.name || "tool"} result omitted from context]` };
-  }
-  return updated || messages;
+  return pruneToolResults(messages);
 }
 
 export function applyToolResultBudget(spec: AgentRunSpec, messages: Message[]): Message[] {
@@ -198,7 +344,7 @@ export function applyToolResultBudget(spec: AgentRunSpec, messages: Message[]): 
 export function normalizeToolResult(spec: AgentRunSpec, _toolCallId: string, toolName: string, result: unknown): string {
   const text = ensureNonemptyToolResult(toolName, result);
   if (text.length <= spec.maxToolResultChars) return text;
-  return spec.maxToolResultChars <= 3 ? ".".repeat(spec.maxToolResultChars) : text.slice(0, spec.maxToolResultChars - 3) + "...";
+  return sliceHeadTailCodePoints(text, spec.maxToolResultChars);
 }
 
 export function ensureNonemptyToolResult(toolName: string, result: unknown): string {

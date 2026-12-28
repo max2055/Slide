@@ -10,12 +10,76 @@ export interface PromptTokenEstimate {
 }
 export interface FamilyTokenCounterOptions { calibrated?: boolean; ratio?: number; fixedTokens?: number; }
 export const TOKEN_ESTIMATOR_VERSION = 'utf8-upper-bound/v1';
+export const ADAPTIVE_TOKEN_ESTIMATOR_VERSION = 'adaptive-cjk-density/v1';
+export const ANCHORED_TOKEN_ESTIMATOR_VERSION = 'provider-usage-anchored/v1';
 export const FAMILY_TOKENIZER_VERSION = 'js-tiktoken/1.0.21;serialized-payload/v1';
 export const CALIBRATED_FAMILY_TOKENIZER_VERSION = 'js-tiktoken/1.0.21;calibrated-framing/v1';
+
+const DEFAULT_IMAGE_TOKENS = 1600;
+const ADAPTIVE_ROLE_OVERHEAD = 6;
+const ADAPTIVE_BLOCK_OVERHEAD = 4;
 
 export const hasMedia = (messages: Message[]): boolean => messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type !== 'text'));
 export const tokenPayload = (messages: Message[], tools: unknown[]): string => JSON.stringify({ messages: messages.map(({ messageParts: _parts, ...message }) => message), tools });
 export const conservativeTextTokens = (text: string | null): number => (text ? Buffer.byteLength(text, 'utf8') : 0);
+
+/**
+ * Estimates tokens for mixed ASCII/CJK text using calibrated character density
+ * (ASCII ~4 chars/token, non-ASCII/CJK ~1.5 chars/token) instead of 1 UTF-8 byte = 1 token.
+ */
+export function estimateAdaptiveTextTokens(text: string | null | undefined): number {
+  if (!text) return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) ascii++;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { nonAscii++; i++; }
+    else nonAscii++;
+  }
+  return Math.ceil(ascii / 4 + nonAscii / 1.5);
+}
+
+export function estimateAdaptivePromptTokens(
+  messages: Message[],
+  tools: unknown[],
+  model = 'unknown',
+): PromptTokenEstimate {
+  let rawTokens = 16;
+  if (tools.length > 0) {
+    rawTokens += estimateAdaptiveTextTokens(JSON.stringify(tools)) + ADAPTIVE_BLOCK_OVERHEAD;
+  }
+  for (const msg of messages) {
+    rawTokens += ADAPTIVE_ROLE_OVERHEAD;
+    if (typeof msg.content === 'string') {
+      rawTokens += estimateAdaptiveTextTokens(msg.content);
+    } else if (Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (block.type === 'text') {
+          rawTokens += estimateAdaptiveTextTokens(block.text) + ADAPTIVE_BLOCK_OVERHEAD;
+        } else if (block.type === 'image_url') {
+          const metaTokens = typeof block._meta?.tokens === 'number' && Number.isFinite(block._meta.tokens) && block._meta.tokens > 0
+            ? Math.ceil(block._meta.tokens)
+            : DEFAULT_IMAGE_TOKENS;
+          rawTokens += metaTokens + ADAPTIVE_BLOCK_OVERHEAD;
+        } else {
+          rawTokens += estimateAdaptiveTextTokens(JSON.stringify(block)) + ADAPTIVE_BLOCK_OVERHEAD;
+        }
+      }
+    }
+    if (msg.reasoning_content) rawTokens += estimateAdaptiveTextTokens(msg.reasoning_content) + ADAPTIVE_BLOCK_OVERHEAD;
+    if (msg.tool_calls?.length) rawTokens += estimateAdaptiveTextTokens(JSON.stringify(msg.tool_calls)) + ADAPTIVE_BLOCK_OVERHEAD;
+    if (msg.name) rawTokens += estimateAdaptiveTextTokens(msg.name);
+  }
+  return {
+    tokens: rawTokens,
+    rawTokens,
+    method: 'conservative-heuristic',
+    model,
+    version: ADAPTIVE_TOKEN_ESTIMATOR_VERSION,
+    margin: { ratio: 0, fixedTokens: 0, floorTokens: rawTokens },
+  };
+}
 
 export function conservativePromptEstimate(messages: Message[], tools: unknown[], model = 'unknown', fallbackReason?: string): PromptTokenEstimate {
   let rawTokens = 32 + Buffer.byteLength(JSON.stringify(tools), 'utf8');
