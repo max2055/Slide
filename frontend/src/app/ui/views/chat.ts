@@ -1760,7 +1760,7 @@ export function renderChat(props: ChatProps) {
               title=${visionDisabled
                 ? "当前模型不支持图片输入，请切换到支持视觉的模型"
                 : "添加图片附件（PNG/JPEG/WebP/GIF，单张 ≤ 5 MB，最多 4 张）"}
-              aria-label=${visionDisabled ? "当前模型不支持图片输入" : "添加图片附件"}
+              aria-label=${visionDisabled ? "当前模型不支持图片输入" : "添加附件"}
               ?disabled=${!canCompose || visionDisabled}
             >${icons["paperclip"]}</button>
             ${availableCredentialTools.length > 0
