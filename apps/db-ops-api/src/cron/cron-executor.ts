@@ -62,10 +62,16 @@ export class CronExecutor {
       const contextWindowTokens = modelCapabilities?.contextWindowTokens && Number.isSafeInteger(modelCapabilities.contextWindowTokens) && modelCapabilities.contextWindowTokens > 0
         ? Math.min(200_000, modelCapabilities.contextWindowTokens) : 200_000;
       const maxTokens = Math.min(4096, ...[modelCapabilities?.preferredOutputTokens, modelCapabilities?.maxOutputTokens, contextWindowTokens > 1025 ? contextWindowTokens - 1025 : undefined].filter((v): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0));
+      const modelReasoning = modelCapabilities?.reasoning;
+      const reasoningEffort = modelReasoning && modelReasoning.protocol !== 'none'
+        ? modelReasoning.defaultLevel
+        : undefined;
       const run = () => this.runner.run({
         initialMessages: [{ role: 'system', content: this.buildSystemPrompt(taskDescription, outputSchema) }, { role: 'user', content: taskDescription }] as Message[],
         tools: registry, model, ...runtimeSpec(policy), onRuntimeEvent: recordRuntimeEvent,
-        maxToolResultChars: this.runtimeLimits.maxToolResultChars, temperature: 0.0, reasoningEffort: 'medium',
+        maxToolResultChars: this.runtimeLimits.maxToolResultChars,
+        temperature: modelCapabilities?.preferredTemperature ?? 0.0,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
         hook, contextWindowTokens, maxTokens, failOnToolError: true, sessionKey, signal: controller.signal,
         onProviderRequest: observeOperation, onToolExecution: observeOperation,
       });

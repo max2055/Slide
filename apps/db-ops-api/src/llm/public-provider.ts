@@ -1,5 +1,7 @@
 import type { LLMProvider, ModelInfo } from '../llm-database-service.js';
 import { resolveModelReasoning, sanitizeModelReasoning } from './reasoning-config.js';
+import { providerForModel } from './model-parameters.js';
+import { getAllProviders } from './provider-catalog.js';
 
 const modelTextFields = ['id', 'name', 'desc', 'parameterProvider'];
 const modelBooleanFields = ['recommended', 'supportsFunctionCall', 'supportsVision'];
@@ -77,6 +79,7 @@ function positiveSafeInt(value: unknown): number | undefined {
 }
 
 export function publicChatModels(providers: LLMProvider[]) {
+  const catalogModels = getAllProviders().flatMap(p => p.models);
   return providers.flatMap(provider => {
     const providerContextWindow = positiveSafeInt(provider.context_window);
     const listed = Array.isArray(provider.models_supported) && provider.models_supported.length
@@ -85,15 +88,19 @@ export function publicChatModels(providers: LLMProvider[]) {
         ? [{ id: provider.default_model, name: provider.default_model, contextWindow: providerContextWindow }]
         : [];
     const seen = new Set<string>();
-    const toEntry = (m: { id: string; name?: unknown; contextWindow?: unknown }) => {
+    const toEntry = (m: { id: string; name?: unknown; contextWindow?: unknown; supportsVision?: unknown }) => {
       const reasoningConfig = resolveModelReasoning(provider, m.id);
       const hasReasoning = Boolean(reasoningConfig && reasoningConfig.protocol !== 'none');
+      const effectiveProvider = providerForModel(provider, m.id);
+      const catalog = catalogModels.find(c => c.id === m.id);
+      const supportsVision = Boolean(effectiveProvider.supports_vision && (!catalog || catalog.input.includes('image')));
       return {
         id: m.id,
         name: (typeof m.name === 'string' && m.name.trim()) ? m.name : m.id,
         provider: provider.name,
         contextWindow: positiveSafeInt(m.contextWindow) ?? providerContextWindow,
         reasoning: hasReasoning,
+        supportsVision,
         ...(hasReasoning && reasoningConfig ? { reasoningConfig } : {}),
       };
     };

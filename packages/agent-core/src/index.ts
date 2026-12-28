@@ -4,10 +4,14 @@ export type { MessageParts, MessagePart, PartStatus, PartBoundary, AttachmentSou
 export { AgentRunner, NoopHook } from "./runner.js";
 export { AgentRuntime } from './runtime/agent-runtime.js';
 export { MAX_TIMEOUT_MS } from './runtime/timeout-policy.js';
-export { conservativePromptEstimate, conservativeTextTokens, estimateWithProvider, FamilyTokenCounter, tokenPayload } from './token-estimation.js';
+export { conservativePromptEstimate, conservativeTextTokens, estimateAdaptiveTextTokens, estimateAdaptivePromptTokens, estimateWithProvider, FamilyTokenCounter, tokenPayload } from './token-estimation.js';
 export type { PromptTokenEstimate, TokenMethod } from './token-estimation.js';
-export { resolveContextConfig, UNKNOWN_CONTEXT_WINDOW, openAIModelCapabilities, isNativeOpenAIEndpoint, REASONING_PROTOCOLS, isValidReasoningLevelToken, isDisableReasoningLevel } from './model-context.js';
+export { resolveContextConfig, fitOutputCap, UNKNOWN_CONTEXT_WINDOW, openAIModelCapabilities, isNativeOpenAIEndpoint, REASONING_PROTOCOLS, isValidReasoningLevelToken, isDisableReasoningLevel } from './model-context.js';
 export type { ModelCapabilities, ReasoningProtocol, ModelReasoningConfig } from './model-context.js';
+export { pruneToolResults, sliceHeadTailCodePoints } from './runtime/context-manager.js';
+export type { ToolResultPruneOptions } from './runtime/context-manager.js';
+export { resetToolLoopGuard } from './runtime/tool-executor.js';
+export { exponentialJitterBackoffMs } from './runtime/recovery-policy.js';
 export { StreamingCoordinator } from './runtime/streaming-coordinator.js';
 export type { StreamingLimits, StreamingMetrics } from './runtime/streaming-coordinator.js';
 export { createTurnState, transition, snapshotTurnState, restoreTurnState } from './runtime/turn-state.js';

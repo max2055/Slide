@@ -13,7 +13,14 @@ export class TimeoutError extends RuntimeError {
 export class ModelStep {
   constructor(private readonly provider: import('../types.js').LLMProvider) {}
 
-  async request(spec: AgentRunSpec, messages: Message[], hook: AgentHook, context: AgentHookContext, requestIdentity?: import('./summary-receipt.js').SummaryIdentity): Promise<LLMResponse> {
+  async request(
+    spec: AgentRunSpec,
+    messages: Message[],
+    hook: AgentHook,
+    context: AgentHookContext,
+    requestIdentity?: import('./summary-receipt.js').SummaryIdentity,
+    contextManager?: ContextManager,
+  ): Promise<LLMResponse> {
     const timeoutS = spec.llmTimeoutS ?? (process.env.SLIDE_LLM_TIMEOUT_S === undefined ? 300 : Number(process.env.SLIDE_LLM_TIMEOUT_S));
     if (!Number.isFinite(timeoutS) || timeoutS <= 0 || timeoutS * 1000 > MAX_TIMEOUT_MS) throw new RuntimeError('INVALID_POLICY', `llmTimeoutS or SLIDE_LLM_TIMEOUT_S must be finite and positive, at most ${MAX_TIMEOUT_MS / 1000}s`);
     const idleS = spec.streamIdleTimeoutS ?? spec.llmTimeoutS ?? (parseFloat(process.env.SLIDE_STREAM_IDLE_TIMEOUT_S || '0') || undefined);
@@ -54,9 +61,14 @@ export class ModelStep {
         controller.signal.throwIfAborted();
         const definitions = spec.tools.getDefinitions();
         const hasTime = messages.some(m => m.source === 'runtime' && String(m.content).startsWith('Current Time:'));
-        const normalized = normalizeToolGroups(hasTime ? messages : [...messages, ...projectContextBlocks([runtimeBlock('runtime', currentTime())])]);
+        const timeOpts = spec.contextPolicy?.compactionMode === 'cache-friendly' ? { bucketMinutes: 10 } : undefined;
+        const normalized = normalizeToolGroups(hasTime ? messages : [...messages, ...projectContextBlocks([runtimeBlock('runtime', currentTime(new Date(), timeOpts))])]);
         const projection = this.provider.projectMessages?.(normalized, spec.model) ?? normalized;
-        new ContextManager(spec, this.provider).assertFits(projection, undefined, definitions);
+        const activeManager = contextManager ?? new ContextManager(spec, this.provider);
+        const effectiveLimit = contextManager
+          ? Math.max(1, Math.min(spec.contextBlockLimit ?? Infinity, contextManager.contextConfig.contextWindowTokens - (spec.maxTokens ?? contextManager.contextConfig.maxTokens) - 1024))
+          : undefined;
+        activeManager.assertFits(projection, effectiveLimit, definitions);
         context.providerInputHash = createHash('sha256').update(JSON.stringify([projection, definitions])).digest('hex');
         return hook.wantsStreaming() ? this.provider.chatStream(projection, definitions, {
           onContentDelta: async delta => { if (!active || controller.signal.aborted || !delta) return; await output(); activity(); context.streamedContent = true; if (context.provisionalBytes) context.provisionalBytes.text += Buffer.byteLength(delta); await queue!.enqueue({ type: 'text', delta }); },

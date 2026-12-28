@@ -642,9 +642,13 @@ async function start() {
     getModelDefaults: async () => {
       const { provider, model } = await resolveSceneModel(llmDatabaseService, 'chat', { requiresFunctionCall: true });
       const reasoning = resolveModelReasoning(provider, model);
+      const { configuredModelCapabilities } = await import('./src/adapter/llm-provider-factory.js');
+      const caps = configuredModelCapabilities(provider, model);
       return {
         model,
         modelProvider: provider.name,
+        supportsVision: caps.supportsVision === true,
+        contextTokens: caps.contextWindowTokens,
         ...(reasoning && reasoning.protocol !== 'none' ? {
           reasoningProtocol: reasoning.protocol,
           ...(reasoning.levels?.length ? { thinkingLevels: reasoning.levels } : {}),

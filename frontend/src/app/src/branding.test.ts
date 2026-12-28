@@ -16,15 +16,15 @@ it('#407 defers anonymous loading and refreshes existing consumers after authent
   const changed = vi.fn(); const unsubscribe = subscribeBranding(changed);
   const commands = SLASH_COMMANDS;
   await refreshSlashCommands({ client: { request: async () => ({ commands: [{ key: 'remote', textAliases: ['/remote'], description: 'Remote command' }] }) } as any });
-  const existingMenuCommand = commands.find(c => c.name === 'restart');
+  const existingMenuCommand = commands.find(c => c.name === 'help');
   apiClient.setToken('session-a'); await refreshBrandingCache();
   expect(existingMenuCommand?.description).toContain('Acme');
   expect(getProductName()).toBe('Acme'); expect(changed).toHaveBeenCalledOnce();
   expect(SLASH_COMMANDS).toBe(commands);
-  expect(commands.find(c => c.name === 'restart')?.description).toContain('Acme');
+  expect(commands.find(c => c.name === 'help')?.description).toContain('Acme');
   expect(commands.find(c => c.name === 'remote')).toBeDefined();
   fetch.mockResolvedValue(response('Renamed')); await refreshBrandingCache();
-  expect(commands.find(c => c.name === 'restart')?.description).toContain('Renamed');
+  expect(commands.find(c => c.name === 'help')?.description).toContain('Renamed');
   unsubscribe(); resetBrandingCache(); expect(changed).toHaveBeenCalledTimes(2);
 });
 

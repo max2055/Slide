@@ -76,7 +76,7 @@ describe('initChatClient', () => {
         expect(loader === 'agents' ? host.agentsList : host.sessionsResult).toBeNull();
       } else {
         expect(host[`${loader}Error`]).toBeNull();
-        expect(loader === 'agents' ? host.agentsList : host.sessionsResult).toEqual(loader === 'agents' ? agents : { ...sessions, queriedActiveMinutes: 120 });
+        expect(loader === 'agents' ? host.agentsList : host.sessionsResult).toEqual(loader === 'agents' ? agents : { ...sessions, queriedActiveMinutes: undefined });
       }
     }
 
@@ -129,7 +129,7 @@ describe('initChatClient', () => {
     // JWT auth without device identity
     const h0: Record<string, unknown> = { client: null, connected: false, lastError: null };
     initChatClient(h0); expect(h0.client).toBeTruthy();
-    await vi.waitFor(() => expect(AutoWs.latest?.frames).toContainEqual({ type: 'auth', capabilities: ['parts-stream-v1'], token: 'jwt-token' }));
+    await vi.waitFor(() => expect(AutoWs.latest?.frames).toContainEqual({ type: 'auth', capabilities: ['parts-stream-v1', 'heartbeat-v1'], token: 'jwt-token' }));
     expect(h0.connected).toBe(false);
     AutoWs.latest!.receive({ type: 'auth_ok' });
     await vi.waitFor(() => expect(h0.connected).toBe(true));

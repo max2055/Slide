@@ -7,7 +7,8 @@ import { t } from "../i18n/index.ts";
 import { getSafeLocalStorage } from "./local-storage.ts";
 import { ACCESS_EXPIRED_MESSAGE } from "./direct-gateway.ts";
 import { shouldRenderLoginGate } from "./auth-gate.ts";
-import { renderChatComposerSelectors, renderChatControls, renderChatMobileToggle, renderChatSessionSelect, renderTab } from "./app-render.helpers.ts";
+import { renderChatComposerSelectors, renderChatControls, renderChatMobileToggle, renderChatSessionSelect, renderTab, resolveActiveChatModelSupportsVision } from "./app-render.helpers.ts";
+import { removeQueuedMessage } from "./app-chat.ts";
 import { hasSlidePermission, hasTier2MonitorPermission, sqlConsoleAccess } from "./app-settings.ts";
 import type { AppViewState } from "./app-view-state.ts";
 import { dismissUnconfirmedChat, loadChatHistory, retryUnconfirmedChat, updateChatDraft } from "./controllers/chat.ts";
@@ -249,6 +250,7 @@ export function renderApp(state: AppViewState) {
             messageProjection: state.chatMessageProjection,
             sideResult: state.chatSideResult, sideResultTerminalRuns: state.chatSideResultTerminalRuns, thinkingLevel: state.chatThinkingLevel,
             modelCatalog: state.chatModelCatalog, modelsLoading: state.chatModelsLoading, modelOverrides: state.chatModelOverrides,
+            supportsVision: resolveActiveChatModelSupportsVision(state),
             composerSelectors: renderChatComposerSelectors(state), queue: state.chatQueue, manualRefreshInFlight: state.chatManualRefreshInFlight,
             newMessagesBelow: state.chatNewMessagesBelow, showNewMessages: state.chatNewMessagesBelow,
             onChatScroll: e => state.handleChatScroll(e), onScrollToBottom: () => state.scrollToBottom(),
@@ -284,7 +286,7 @@ export function renderApp(state: AppViewState) {
               void loadChatHistory(state, { clearNotices: true }).finally(() => { state.chatManualRefreshInFlight = false; });
             },
             onToggleFocusMode: () => state.applySettings({ ...state.settings, chatFocusMode: !state.settings.chatFocusMode }),
-            onQueueRemove: id => { state.chatQueue = state.chatQueue.filter(i => i.id !== id); },
+            onQueueRemove: id => removeQueuedMessage(state as unknown as Parameters<typeof removeQueuedMessage>[0], id),
             onAgentChange: agentId => { state.agentsSelectedId = agentId; },
           }) : nothing}
         ` : html`<app-empty-state icon="info" title=${legacyPermissions ? "当前账号无权访问此页面" : "正在确认页面访问权限"}></app-empty-state>`}

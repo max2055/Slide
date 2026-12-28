@@ -109,13 +109,13 @@ export function compatibleMessageParts<T extends Message>(message: T, boundary?:
 }
 
 export interface AttachmentBudget { maxBytes: number; maxTokens: number; }
-export interface ProviderPartPolicy { supportsVision: boolean; reasoning: 'omit' | 'tool-turn'; budget?: AttachmentBudget; }
+export interface ProviderPartPolicy { supportsVision: boolean; reasoning: 'omit' | 'tool-turn'; targetModel?: string; targetProvider?: string; budget?: AttachmentBudget; }
 export class AttachmentProjectionError extends Error {
   constructor(public readonly code: 'ATTACHMENT_UNSUPPORTED' | 'ATTACHMENT_BUDGET_EXCEEDED' | 'ATTACHMENT_SOURCE_UNAVAILABLE') { super(code); }
 }
 
 export function projectProviderMessages(messages: Message[], policy: ProviderPartPolicy): Message[] {
-  const budget = policy.budget ?? { maxBytes: 8 * 1024 * 1024, maxTokens: 8192 };
+  const budget = policy.budget ?? { maxBytes: 20 * 1024 * 1024, maxTokens: 16384 };
   if (![budget.maxBytes, budget.maxTokens].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error('INVALID_ATTACHMENT_BUDGET');
   let bytes = 0, tokens = 0, lastUser = -1;
   messages.forEach((m, i) => { if (m.role === 'user' && (!m.source || m.source === 'fact')) lastUser = i; });
@@ -157,7 +157,9 @@ export function projectProviderMessages(messages: Message[], policy: ProviderPar
     }
     if (derivedText && typeof original.content === 'string') blocks.unshift({ type: 'text', text: original.content });
     if (doc.role !== 'tool') projected.content = hasAttachment ? blocks : original.content === null && blocks.length === 0 ? null : blocks.map(b => (b.type === 'text' ? b.text : '')).join('');
-    const replay = policy.reasoning === 'tool-turn' && index > lastUser && original.role === 'assistant' && !!original.tool_calls?.length;
+    const sameReplayModel = !original.replayModel || !policy.targetModel || original.replayModel === policy.targetModel;
+    const sameReplayProvider = !original.replayProvider || !policy.targetProvider || original.replayProvider === policy.targetProvider;
+    const replay = sameReplayModel && sameReplayProvider && policy.reasoning === 'tool-turn' && index > lastUser && original.role === 'assistant' && !!original.tool_calls?.length;
     if (!replay) {
       delete projected.reasoning_content; delete projected.thinking_blocks;
       const extra = (projected as any)._extra;

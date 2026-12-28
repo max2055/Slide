@@ -30,6 +30,7 @@ export interface LLMProvider {
   projectMessages?(messages: Message[], model?: string): Message[];
   countPromptTokens?(messages: Message[], tools: ToolSchema[], model?: string): number | import('./token-estimation.js').PromptTokenEstimate | undefined;
   getModelCapabilities?(model?: string): import('./model-context.js').ModelCapabilities | undefined;
+  getProviderIdentity?(): string;
   getDefaultModel(): string;
   chat(messages: Message[], tools: ToolSchema[], options?: LLMCallOptions): Promise<LLMResponse>;
   chatStream(messages: Message[], tools: ToolSchema[], callbacks: StreamCallbacks, options?: LLMCallOptions): Promise<LLMResponse>;
@@ -53,6 +54,7 @@ export interface Message {
   id?: string; runId?: string; turnId?: string;
   source?: 'fact' | 'derived' | 'runtime' | 'synthetic';
   contextAuthority?: 'policy';
+  replayProvider?: string; replayModel?: string;
   role: "system" | "user" | "assistant" | "tool";
   content: string | ContentBlock[] | null;
   tool_calls?: ToolCall[]; tool_call_id?: string; name?: string;
@@ -111,7 +113,10 @@ export interface AgentRunSpec {
   };
   onRuntimeEvent?: (event: import("./runtime/events.js").RuntimeEvent) => void | Promise<void>;
   budgetLimits?: import("./runtime/contracts.js").RuntimeBudgetLimits;
-  runTimeoutMs?: number; toolTimeoutMs?: number; resumeCheckpoint?: Record<string, unknown>;
+  runTimeoutMs?: number; toolTimeoutMs?: number;
+  toolTimeoutMode?: 'abort-run' | 'return-error';
+  toolTimeoutGraceMs?: number;
+  resumeCheckpoint?: Record<string, unknown>;
   recoveryLimits?: import("./runtime/recovery-policy.js").RecoveryLimits;
   streamIdleTimeoutS?: number; onToolExecution?: (execution: Promise<unknown>) => void;
   supervisorMode?: "observe" | "enforce";
@@ -120,7 +125,14 @@ export interface AgentRunSpec {
   reasoningEffort?: string; hook: AgentHook; errorMessage?: string; maxIterationsMessage?: string;
   concurrentTools?: boolean; failOnToolError?: boolean; loopGuardThreshold?: number;
   workspace?: string; sessionKey?: string;
-  contextPolicy?: { watermark?: number; target?: number; summaryMaxTokens?: number; recentToolBatches?: 1 | 2; evidenceReferences?: 'full' | 'canonical' };
+  contextPolicy?: {
+    watermark?: number; target?: number; summaryMaxTokens?: number; recentToolBatches?: 1 | 2;
+    evidenceReferences?: 'full' | 'canonical';
+    compactionMode?: 'strict-json' | 'cache-friendly';
+    tokenMeter?: 'conservative' | 'anchored';
+    dynamicOutputCap?: boolean;
+    budgetNoticeMode?: 'always' | 'threshold';
+  };
   contextPins?: { goal?: string; constraints?: string[]; pending?: string[]; evidence?: string[]; uncertain?: string[] };
   contextWindowTokens?: number; contextBlockLimit?: number; providerRetryMode?: string;
   progressCallback?: ((incremental: string) => Promise<void>) | null;
@@ -167,6 +179,7 @@ export interface Tool {
   readonly timeoutMs?: number; readonly name: string; readonly description: string;
   readonly parameters: ToolSchema["parameters"]; readonly readOnly: boolean;
   readonly concurrencySafe: boolean; readonly exclusive: boolean;
+  readonly pollingSafe?: boolean;
   readonly scope?: string[]; readonly ownerOnly?: boolean; readonly group?: string;
   readonly pluginId?: string; readonly requiresApproval?: boolean; readonly dangerLevel?: number;
   execute(params: Record<string, unknown>, context?: ToolExecutionContext): Promise<unknown>;

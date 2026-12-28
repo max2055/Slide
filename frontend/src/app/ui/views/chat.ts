@@ -3,9 +3,14 @@ import { html, nothing, type TemplateResult } from "lit";
 import { ref } from "lit/directives/ref.js";
 import { repeat } from "lit/directives/repeat.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
-import type { ChatSendOutcome } from "../app-chat.ts";
+import { MAX_CHAT_MESSAGE_CHARS, type ChatSendOutcome } from "../app-chat.ts";
 import { DEFAULT_ASSISTANT_NAME } from "../assistant-identity.ts";
-import { CHAT_ATTACHMENT_ACCEPT, isSupportedChatAttachmentMimeType } from "../chat/attachment-support.ts";
+import {
+  CHAT_ATTACHMENT_ACCEPT,
+  MAX_CHAT_ATTACHMENT_BYTES,
+  MAX_CHAT_ATTACHMENTS,
+  isSupportedChatAttachmentMimeType,
+} from "../chat/attachment-support.ts";
 import { DeletedMessages } from "../chat/deleted-messages.ts";
 import { exportChatMarkdown } from "../chat/export.ts";
 import { apiClient, authFetch } from "../../../api/index.js";
@@ -81,19 +86,44 @@ const ERROR_MESSAGES: Record<string, string> = {
     "本轮结果超出会话保存容量，未能保存。如果本轮仅执行了只读查询，可以在当前对话缩小查询范围或换个问题继续。",
   tool_settlement_unknown:
     "工具执行结果尚未确认。请先查看目标资源状态或审计记录，确认操作是否已经生效，再决定下一步。",
+  output_limit: "本轮模型输出达到长度上限，内容可能不完整，请让助手继续或拆分任务。",
+  model_repetition_loop: "检测到模型输出陷入重复循环，本轮任务已自动中止，请重试或换一种表达方式。",
+  unresolved_tool_calls: "存在未完成的工具调用，请刷新会话后核对执行状态再继续。",
+  recovery_limit: "模型或上游服务连续异常，已达到最大自动恢复次数，请稍后重试。",
+  context_rapid_refill: "上下文在短时间内反复触及容量上限，建议开启新会话或缩小单次查询范围。",
+  context_unrecoverable: "当前会话上下文已超出模型最大容量且无法自动压缩，请开启新会话后继续。",
+  no_progress: "任务多轮未取得有效进展，已自动暂停，请补充更具体的目标或调整指令。",
+  run_concurrency_limit: "当前并发运行任务数已达上限，请等待已有任务完成后再试。",
+  message_too_large: "单条消息超过长度限制（最多 32,000 字符），请精简或分段发送。",
+  protocol_v2_invalid: "消息请求格式无效，请刷新页面后重试。",
+  stream_anchor_unavailable: "流式恢复锚点暂不可用，请刷新会话查看已保存内容。",
+  model_request_timeout: "模型响应超时，请稍后重试或适当调低推理等级。",
+  model_idle_timeout: "模型长时间未返回新内容，已中止等待，请重试。",
+  tool_timeout: "工具执行超时，请核对目标资源状态后缩小范围重试。",
+  attachment_unsupported: "当前模型不支持图片输入，请切换到支持视觉的模型。",
+  attachment_unsupported_mime: "仅支持 PNG、JPEG、WebP、GIF 格式的图片。",
+  attachment_too_large: "单张图片大小不能超过 5 MB，请压缩后重试。",
+  attachment_unavailable: "图片附件已过期或不存在，请重新添加图片后再发送。",
+  attachment_invalid: "图片附件内容无效或已损坏，请重新选择图片。",
+  "agent run ended: max_iterations": "单轮任务已达到最大执行步数上限，请分步下达指令或开启新会话继续。",
+  "[no response — task may have completed.]": "本轮未返回文本回复，相关操作可能已完成，请核对执行结果。",
 };
 
-function mapErrorMessage(error: string): string {
+export function mapErrorMessage(error: string): string {
+  const trimmed = error.trim();
   const code =
-    error === "Interrupted tool intent requires reconciliation"
+    trimmed === "Interrupted tool intent requires reconciliation"
       ? "tool_settlement_unknown"
-      : error.toLowerCase();
+      : trimmed.toLowerCase();
   if (Object.hasOwn(ERROR_MESSAGES, code)) return ERROR_MESSAGES[code];
   if (code === "summary rejected: incomplete") {
     return "对话历史过长，自动压缩上下文时模型输出被截断，本轮任务已暂停。请重试或开启新会话后继续。";
   }
   if (code.startsWith("summary rejected:")) {
     return "对话历史过长，自动压缩上下文失败，本轮任务已暂停。请重试或开启新会话后继续。";
+  }
+  if (code.startsWith("agent run ended:")) {
+    return "本轮任务因达到运行限制而中止，请核对已执行结果后分步继续或开启新会话。";
   }
   return error;
 }
@@ -180,6 +210,7 @@ export type ChatProps = {
   modelCatalog?: unknown[];
   modelsLoading?: boolean;
   modelOverrides?: Record<string, unknown>;
+  supportsVision?: boolean;
 };
 
 type ChatDeletion = { store: DeletedMessages; undoKey?: string };
@@ -463,14 +494,14 @@ function renderSideResult(
     >
       <div class="chat-side-result__header">
         <div class="chat-side-result__label-row">
-          <span class="chat-side-result__label">BTW</span>
-          <span class="chat-side-result__meta">Not saved to chat history</span>
+          <span class="chat-side-result__label">旁路问答</span>
+          <span class="chat-side-result__meta">不保存至对话历史</span>
         </div>
         <button
           class="btn chat-side-result__dismiss"
           type="button"
-          aria-label="Dismiss BTW result"
-          title="Dismiss"
+          aria-label="关闭旁路问答结果"
+          title="关闭"
           @click=${() => onDismiss?.()}
         >${icons["x"]}</button>
       </div>
@@ -524,7 +555,7 @@ function renderContextNotice(session: GatewaySessionRow | undefined, defaultCont
         <line x1="12" y1="9" x2="12" y2="13" />
         <line x1="12" y1="17" x2="12.01" y2="17" />
       </svg>
-      <span>${pct}% context used</span>
+      <span>上下文已使用 ${pct}%</span>
       <span class="context-notice__detail">${formatTokensCompact(used)} / ${formatTokensCompact(limit)}</span>
     </div>
   `;
@@ -561,20 +592,56 @@ function renderConnectionStatus(props: ChatProps, label: string): TemplateResult
 
 export function appendChatFiles(
   files: Iterable<File>,
-  props: Pick<ChatProps, "attachments" | "readAttachments" | "onAttachmentsChange">,
+  props: Pick<ChatProps, "attachments" | "readAttachments" | "onAttachmentsChange" | "supportsVision">,
 ) {
-  for (const file of files) {
-    if (!isSupportedChatAttachmentMimeType(file.type)) continue;
+  const list = Array.from(files);
+  if (list.length === 0) return;
+  if (props.supportsVision === false) {
+    showToast("当前模型不支持图片输入，请先切换到支持视觉的模型", "warning");
+    return;
+  }
+  const existingCount = (props.readAttachments?.() ?? props.attachments ?? []).length;
+  let remainingSlots = Math.max(0, MAX_CHAT_ATTACHMENTS - existingCount);
+  if (remainingSlots === 0) {
+    showToast(`单条消息最多附加 ${MAX_CHAT_ATTACHMENTS} 张图片`, "warning");
+    return;
+  }
+  let skippedUnsupported = false;
+  let skippedOversized = false;
+  let skippedOverflow = false;
+  for (const file of list) {
+    if (!isSupportedChatAttachmentMimeType(file.type)) {
+      skippedUnsupported = true;
+      continue;
+    }
+    if (file.size > MAX_CHAT_ATTACHMENT_BYTES) {
+      skippedOversized = true;
+      continue;
+    }
+    if (remainingSlots <= 0) {
+      skippedOverflow = true;
+      continue;
+    }
+    remainingSlots -= 1;
     const reader = new FileReader();
     reader.addEventListener("load", () => {
       const current = props.readAttachments?.() ?? props.attachments ?? [];
+      if (current.length >= MAX_CHAT_ATTACHMENTS) return;
       props.onAttachmentsChange?.([
         ...current,
-        { id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`, dataUrl: String(reader.result), mimeType: file.type },
+        {
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+          dataUrl: String(reader.result),
+          mimeType: file.type.trim().toLowerCase(),
+          ...(file.name ? { filename: file.name } : {}),
+        },
       ]);
     });
     reader.readAsDataURL(file);
   }
+  if (skippedUnsupported) showToast("仅支持 PNG、JPEG、WebP、GIF 格式的图片", "warning");
+  if (skippedOversized) showToast("单张图片大小不能超过 5 MB", "warning");
+  if (skippedOverflow) showToast(`单条消息最多附加 ${MAX_CHAT_ATTACHMENTS} 张图片`, "warning");
 }
 
 function handlePaste(e: ClipboardEvent, props: ChatProps) {
@@ -751,14 +818,14 @@ function renderSearchBar(requestUpdate: () => void): TemplateResult | typeof not
       ${icons["search"]}
       <input
         type="text"
-        placeholder="Search messages..."
-        aria-label="Search messages"
+        placeholder="搜索消息…"
+        aria-label="搜索消息"
         .value=${vs.searchQuery}
         @input=${(e: Event) => { vs.searchQuery = (e.target as HTMLInputElement).value; requestUpdate(); }}
       />
       <button
         class="btn btn--ghost"
-        aria-label="Close search"
+        aria-label="关闭搜索"
         @click=${() => { vs.searchOpen = false; vs.searchQuery = ""; requestUpdate(); }}
       >${icons["x"]}</button>
     </div>
@@ -808,7 +875,7 @@ function renderSlashMenu(requestUpdate: () => void, props: ChatProps): TemplateR
   if (vs.slashMenuMode === "args" && vs.slashMenuCommand && vs.slashMenuArgItems.length > 0) {
     const cmd = vs.slashMenuCommand;
     return html`
-      <div class="slash-menu" role="listbox" aria-label="Command arguments">
+      <div class="slash-menu" role="listbox" aria-label="命令参数">
         <div class="slash-menu-group">
           <div class="slash-menu-group__label">/${cmd.name} ${cmd.description}</div>
           ${vs.slashMenuArgItems.map(
@@ -828,7 +895,7 @@ function renderSlashMenu(requestUpdate: () => void, props: ChatProps): TemplateR
           )}
         </div>
         <div class="slash-menu-footer">
-          <kbd>↑↓</kbd> navigate <kbd>Tab</kbd> fill <kbd>Enter</kbd> run <kbd>Esc</kbd> close
+          <kbd>↑↓</kbd> 选择 <kbd>Tab</kbd> 补全 <kbd>Enter</kbd> 执行 <kbd>Esc</kbd> 关闭
         </div>
       </div>
     `;
@@ -844,7 +911,7 @@ function renderSlashMenu(requestUpdate: () => void, props: ChatProps): TemplateR
   });
 
   return html`
-    <div class="slash-menu" role="listbox" aria-label="Slash commands">
+    <div class="slash-menu" role="listbox" aria-label="斜杠命令">
       ${[...grouped.entries()].map(
         ([cat, entries]) => html`
           <div class="slash-menu-group">
@@ -863,9 +930,9 @@ function renderSlashMenu(requestUpdate: () => void, props: ChatProps): TemplateR
                   ${cmd.args ? html`<span class="slash-menu-args">${cmd.args}</span>` : nothing}
                   <span class="slash-menu-desc">${cmd.description}</span>
                   ${cmd.argOptions?.length
-                    ? html`<span class="slash-menu-badge">${cmd.argOptions.length} options</span>`
+                    ? html`<span class="slash-menu-badge">${cmd.argOptions.length} 个选项</span>`
                     : cmd.executeLocal && !cmd.args
-                      ? html`<span class="slash-menu-badge">instant</span>`
+                      ? html`<span class="slash-menu-badge">立即执行</span>`
                       : nothing}
                 </div>
               `,
@@ -874,7 +941,7 @@ function renderSlashMenu(requestUpdate: () => void, props: ChatProps): TemplateR
         `,
       )}
       <div class="slash-menu-footer">
-        <kbd>↑↓</kbd> navigate <kbd>Tab</kbd> fill <kbd>Enter</kbd> select <kbd>Esc</kbd> close
+        <kbd>↑↓</kbd> 选择 <kbd>Tab</kbd> 补全 <kbd>Enter</kbd> 确认 <kbd>Esc</kbd> 关闭
       </div>
     </div>
   `;
@@ -934,7 +1001,11 @@ export function renderChat(props: ChatProps) {
   window.addEventListener("storage", handleDeletedMessagesStorage);
   const inputHistory = getOrCreateSessionCacheValue(inputHistories, props.sessionKey, () => new InputHistory());
   const hasAttachments = (props.attachments?.length ?? 0) > 0;
-  const tokens = props.draft.length >= 100 ? `~${Math.ceil(props.draft.length / 4)} tokens` : null;
+  const draftLength = props.draft.length;
+  const isDraftOverLimit = draftLength > MAX_CHAT_MESSAGE_CHARS;
+  const showCharCounter = draftLength > 24_000;
+  const visionDisabled = props.supportsVision === false;
+  const tokens = !showCharCounter && draftLength >= 100 ? `~${Math.ceil(draftLength / 4)} tokens` : null;
 
   const connectionLabel = chatConnectionLabel(props.connected, props.disabledReason);
   const placeholder = props.connected
@@ -1537,6 +1608,8 @@ export function renderChat(props: ChatProps) {
         .connection-status__dot.connecting { background: var(--muted); box-shadow: 0 0 0 4px color-mix(in srgb, var(--muted) 14%, transparent); }
         .connection-status__reconnect { margin-left: auto; padding: 4px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elevated); color: var(--text); font-size: var(--text-sm); font-weight: 600; cursor: pointer; transition: border-color 100ms ease, background 100ms ease, color 100ms ease; }
         .connection-status__reconnect:hover { border-color: var(--accent); background: var(--accent-subtle); color: var(--accent-text); }
+        .agent-chat__char-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+        .agent-chat__char-count--over { color: var(--danger); font-weight: 600; }
       </style>
       ${[...new Set([props.error ?? props.lastError, props.disabledReason].filter(Boolean))].map((message) =>
         message === ACCESS_EXPIRED_MESSAGE
@@ -1652,7 +1725,7 @@ export function renderChat(props: ChatProps) {
           accept=${CHAT_ATTACHMENT_ACCEPT}
           multiple
           class="agent-chat__file-input"
-          ?disabled=${!canCompose}
+          ?disabled=${!canCompose || visionDisabled}
           @change=${(e: Event) => {
             const input = e.target as HTMLInputElement;
             if (input.files && props.onAttachmentsChange) appendChatFiles(input.files, props);
@@ -1677,10 +1750,18 @@ export function renderChat(props: ChatProps) {
             <button
               class="agent-chat__input-btn"
               type="button"
-              @click=${() => document.querySelector<HTMLInputElement>(".agent-chat__file-input")?.click()}
-              title="添加附件"
-              aria-label="添加附件"
-              ?disabled=${!canCompose}
+              @click=${() => {
+                if (visionDisabled) {
+                  showToast("当前模型不支持图片输入，请先切换到支持视觉的模型", "warning");
+                  return;
+                }
+                document.querySelector<HTMLInputElement>(".agent-chat__file-input")?.click();
+              }}
+              title=${visionDisabled
+                ? "当前模型不支持图片输入，请切换到支持视觉的模型"
+                : "添加图片附件（PNG/JPEG/WebP/GIF，单张 ≤ 5 MB，最多 4 张）"}
+              aria-label=${visionDisabled ? "当前模型不支持图片输入" : "添加附件"}
+              ?disabled=${!canCompose || visionDisabled}
             >${icons["paperclip"]}</button>
             ${availableCredentialTools.length > 0
               ? html`
@@ -1695,7 +1776,11 @@ export function renderChat(props: ChatProps) {
                   >${icons["lock"]}</button>
                 `
               : nothing}
-            ${tokens ? html`<span class="agent-chat__token-count">${tokens}</span>` : nothing}
+            ${showCharCounter
+              ? html`<span class="agent-chat__char-count ${isDraftOverLimit ? "agent-chat__char-count--over" : ""}" role="status">${draftLength.toLocaleString()} / ${MAX_CHAT_MESSAGE_CHARS.toLocaleString()} 字</span>`
+              : tokens
+                ? html`<span class="agent-chat__token-count">${tokens}</span>`
+                : nothing}
           </div>
 
           <div class="agent-chat__toolbar-right">
@@ -1721,9 +1806,9 @@ export function renderChat(props: ChatProps) {
                   <button
                     class="chat-send-btn"
                     @click=${() => { if (props.draft.trim()) inputHistory.push(props.draft); props.onSend(); }}
-                    ?disabled=${!canCompose || props.sending}
-                    title=${isBusy ? "加入待发送队列" : "发送消息"}
-                    aria-label=${isBusy ? "加入待发送队列" : "发送消息"}
+                    ?disabled=${!canCompose || props.sending || isDraftOverLimit}
+                    title=${isDraftOverLimit ? `消息超出 ${MAX_CHAT_MESSAGE_CHARS.toLocaleString()} 字符上限` : isBusy ? "加入待发送队列" : "发送消息"}
+                    aria-label=${isDraftOverLimit ? "消息超出长度上限" : isBusy ? "加入待发送队列" : "发送消息"}
                   >${icons["send"]}</button>
                 `}
           </div>

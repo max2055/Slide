@@ -36,7 +36,8 @@ import { recordRuntimeEvent } from '../platform/runtime-events.js';
 import { platformLogs } from '../platform/structured-log-evidence-adapter.js';
 import type { IAgentEngine, ChatEvent, ChatEventConsumer, AgentCapabilities, ChatResult, InvokeResult, InvokeOptions } from './types.js';
 import { guardedAnalysisProvider } from '../analysis/analysis-provider.js';
-import { validateChatSendV2 } from './protocol-v2.js';
+import { validateChatSendV2, type ChatAttachmentRefV2 } from './protocol-v2.js';
+import { ChatAttachmentError, chatAttachmentStore } from '../chat-attachments.js';
 import { agentRunService, type AgentRun } from './agent-run-service.js';
 import { isActorFacingTool, isDeclarativelyReadOnlyTool } from '../tools/security-catalog.js';
 import { ActorConcurrencyLimiter, FixedWindowRateLimiter, loadAgentRuntimeLimits } from '../security/agent-runtime-limits.js';
@@ -64,6 +65,21 @@ const chatAuthErrorCode = (err: unknown): Record<string, string> =>
 
 const chatAuthErrorText = (err: unknown, fallback: string): string =>
   err instanceof ChatForbiddenError ? '权限不足' : err instanceof ChatSessionNotFoundError ? 'Session not found' : fallback;
+
+export function deriveSessionTitle(message: string, hasAttachments = false): string {
+  const inlineRedacted = redactSensitiveText(message).replace(
+    /((?:用|使用|用户|账号|账户|login|ssh|user)\s*[A-Za-z0-9._-]+)\/[^\s,，;；]+/gi,
+    '$1/[REDACTED]',
+  );
+  const cleaned = inlineRedacted
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[#>*`_\[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return hasAttachments ? '图片对话' : '新会话';
+  const points = Array.from(cleaned);
+  return points.length > 24 ? `${points.slice(0, 24).join('')}…` : cleaned;
+}
 
 export function normalizeThinkingLevel(level?: string, reasoning?: ModelReasoningConfig): string | undefined {
   if (reasoning?.protocol === 'none') return undefined;
@@ -181,6 +197,7 @@ export interface DirectAdapterOptions {
   recordToolDiscovery?: (actor: ActorContext, names: readonly string[]) => Promise<void>;
   llmProvider: import('@slide/agent-core').LLMProvider;
   providerForPurpose?: (purpose?: string) => Promise<import('@slide/agent-core').LLMProvider>;
+  providerForModel?: (modelRef: string) => Promise<import('@slide/agent-core').LLMProvider>;
   workspace?: string;
   sessionManager?: SessionStore;
   contextBuilder?: ContextBuilder;
@@ -214,6 +231,7 @@ export class DirectAdapter implements IAgentEngine {
   private memoryPipelineWorkspace = '';
   private readonly retiredMemoryCloses = new Set<Promise<void>>();
   private providerForPurpose?: DirectAdapterOptions['providerForPurpose'];
+  private providerForModel?: DirectAdapterOptions['providerForModel'];
   private registry: ToolRegistry;
   private toolsForActor?: (actor: ActorContext) => ToolRegistry | Promise<ToolRegistry>;
   private readonly authorizeToolCatalog?: DirectAdapterOptions['authorizeToolCatalog'];
@@ -248,6 +266,7 @@ export class DirectAdapter implements IAgentEngine {
     });
     this.investigationExecutor = opts.investigationExecutor;
     this.providerForPurpose = opts.providerForPurpose;
+    this.providerForModel = opts.providerForModel;
     this.authorizeToolCatalog = opts.authorizeToolCatalog;
     this.recordToolDiscovery = opts.recordToolDiscovery;
     this.registry = opts.tools;
@@ -495,6 +514,11 @@ export class DirectAdapter implements IAgentEngine {
           }
         })();
       }
+      if (type === 'pong') {
+        if (!connectionActor || authState !== 'authenticated') return false;
+        try { assertChatCredential(connectionActor); return ws.readyState === WebSocket.OPEN; }
+        catch { dropSubscriptions(); closeAfterAuthFailure(4001, 'Access credential expired'); return false; }
+      }
       if (type === 'auth_ok' || type === 'protocol.error' || type.startsWith('investigation.')
         || (type === 'error' && !payload.finalContent && !payload.messageParts && !payload.projection)) return true;
       if (!connectionActor || authState !== 'authenticated') return false;
@@ -589,6 +613,11 @@ export class DirectAdapter implements IAgentEngine {
       if (msg.type === 'auth') {
         if (authState !== 'unauthenticated') { closeAfterAuthFailure(4001, 'Authentication already attempted'); return; }
         const authToken = msg.token as string;
+        const clientCapabilities = Array.isArray(msg.capabilities) ? msg.capabilities.filter((c): c is string => typeof c === 'string') : [];
+        const negotiatedCapabilities = [
+          PARTS_STREAM_CAPABILITY,
+          ...(clientCapabilities.includes('heartbeat-v1') ? ['heartbeat-v1'] : []),
+        ];
         const jwtSecret = process.env.JWT_SECRET_KEY;
         if (!jwtSecret) { console.error('[DirectAdapter] JWT_SECRET_KEY not set, rejecting all auth'); closeAfterAuthFailure(4001, 'Server misconfigured: JWT_SECRET_KEY not set'); return; }
         authState = 'authenticating'; authGeneration += 1; const authGen = authGeneration; (ws as any)._authState = authState;
@@ -602,7 +631,7 @@ export class DirectAdapter implements IAgentEngine {
             credentialTimer = setTimeout(() => closeAfterAuthFailure(4001, 'Access credential expired'), Math.max(0, cred.expiresAt - Date.now()));
             connectionActor = actor; connectionCeiling = actor; authenticatedUserId = actor.userId; authState = 'authenticated';
             (ws as any)._actorContext = actor; (ws as any)._authState = authState; clearTimeout(authTimer);
-            this.sendSocketEvent(ws, { type: 'auth_ok', capabilities: [PARTS_STREAM_CAPABILITY] });
+            this.sendSocketEvent(ws, { type: 'auth_ok', capabilities: negotiatedCapabilities });
             console.log('[DirectAdapter] WS authenticated', JSON.stringify({ connectionId, userId: authenticatedUserId }));
           }
         } catch (error) {
@@ -620,6 +649,16 @@ export class DirectAdapter implements IAgentEngine {
         if ((authState as AuthState) === 'closed' || ws.readyState !== WebSocket.OPEN) return;
       }
       if (authState !== 'authenticated' || !connectionActor) { closeAfterAuthFailure(4002, 'Authenticate first'); return; }
+
+      // Application-layer heartbeat keeps connections alive through proxies that ignore WS control pings
+      // and lets the browser detect half-open TCP links before sending a message.
+      if (msg.type === 'ping') {
+        try { assertChatCredential(connectionActor); }
+        catch { closeAfterAuthFailure(4001, 'Access credential expired'); return; }
+        (ws as any)._isAlive = true;
+        this.sendSocketEvent(ws, { type: 'pong', ...(typeof msg.ts === 'number' && Number.isFinite(msg.ts) ? { ts: msg.ts } : {}) });
+        return;
+      }
 
       if ((msg.type === 'chat.watch' || msg.type === 'chat.send') && typeof msg.sessionKey === 'string'
         && typeof msg.subscriptionId === 'string' && msg.subscriptionId.length > 0 && msg.subscriptionId.length <= 512) {
@@ -712,14 +751,16 @@ export class DirectAdapter implements IAgentEngine {
           const rawSessionKey = (msg.sessionKey as string | undefined)?.trim() || '';
           if (rawSessionKey.length > 512) { this.sendSocketEvent(ws, { type: 'error', error: 'Session key too long' }); return; }
           let sessionKey = chatSessionId(rawSessionKey);
-          const userMessage = (msg.message as string) || '';
-          if (!userMessage) { this.sendSocketEvent(ws, { type: 'error', error: 'Message is required' }); return; }
+          const userMessage = typeof msg.message === 'string' ? msg.message : '';
+          const rawAttachments = Array.isArray(msg.attachments) ? (msg.attachments as ChatAttachmentRefV2[]) : [];
+          if (!userMessage.trim() && rawAttachments.length === 0) { this.sendSocketEvent(ws, { type: 'error', error: 'Message is required' }); return; }
           if (userMessage.length > this.runtimeLimits.maxMessageChars) { this.sendSocketEvent(ws, { type: 'protocol.error', code: 'MESSAGE_TOO_LARGE' }); return; }
-
           const idempotencyKey = msg.idempotencyKey as string | undefined;
           const messageId = msg.messageId as string | undefined;
           const subId = typeof msg.subscriptionId === 'string' && msg.subscriptionId.length > 0 && msg.subscriptionId.length <= 512 ? msg.subscriptionId : randomUUID();
           let replayRunId: string | undefined;
+          // Resolve idempotent retries BEFORE resolving ephemeral in-memory attachment refs
+          // so retries after server restart / eviction / TTL still recover the existing run.snapshot.
           if (idempotencyKey && messageId) {
             pendingMessages.set(messageId, idempotencyKey);
             while (pendingMessages.size > 100) pendingMessages.delete(pendingMessages.keys().next().value!);
@@ -753,6 +794,22 @@ export class DirectAdapter implements IAgentEngine {
             }
           }
 
+          let resolvedAttachments: ReturnType<typeof chatAttachmentStore.resolveForActor> = [];
+          if (rawAttachments.length > 0) {
+            try {
+              resolvedAttachments = chatAttachmentStore.resolveForActor(messageActor.userId, rawAttachments);
+            } catch (attErr) {
+              const code = attErr instanceof ChatAttachmentError ? attErr.code : 'ATTACHMENT_UNAVAILABLE';
+              const text = attErr instanceof Error ? attErr.message : '图片附件不可用，请重新上传';
+              this.sendSocketEvent(ws, { type: 'error', code, error: text, sessionKey, messageId });
+              return;
+            }
+          }
+          if (!userMessage.trim() && resolvedAttachments.length === 0) {
+            this.sendSocketEvent(ws, { type: 'error', error: 'Message is required', sessionKey, messageId });
+            return;
+          }
+
           const chatPolicy = await this.resolvePolicy('chat');
           if (!this.runLimiter.acquire(messageActor.userId)) { this.sendSocketEvent(ws, { type: 'protocol.error', code: 'RUN_CONCURRENCY_LIMIT' }); return; }
           const controller = new AbortController();
@@ -771,7 +828,10 @@ export class DirectAdapter implements IAgentEngine {
               const initialMeta = (initialThinking || initialModel)
                 ? { ...(initialThinking ? { thinkingLevel: initialThinking } : {}), ...(initialModel ? { model: initialModel } : {}) }
                 : undefined;
-              const created = await chatDatabaseService.createSession(messageActor, { title: '新会话', ...(initialMeta ? { metadata: initialMeta } : {}) });
+              const created = await chatDatabaseService.createSession(messageActor, {
+                title: deriveSessionTitle(userMessage, resolvedAttachments.length > 0),
+                ...(initialMeta ? { metadata: initialMeta } : {}),
+              });
               sessionKey = created.session_id; grantSessionLease(sessionKey);
               this.sendSocketEvent(ws, { type: 'session.created', sessionKey, messageId });
             } else {
@@ -794,7 +854,18 @@ export class DirectAdapter implements IAgentEngine {
               subscribeToSession(sessionKey, subId, false);
             }
             const userFactId = persistentRun ? `run_${persistentRun.run.id}_user` : `msg_${randomUUID()}_user`;
-            await chatDatabaseService.addMessage(messageActor, sessionKey, { messageId: userFactId, role: 'user', content: userMessage, metadata: { canonicalRunId: persistentRun?.run.id ?? userFactId, canonicalTurnId: userFactId } });
+            const persistedUserContent = userMessage.trim()
+              ? userMessage
+              : `[图片附件：${resolvedAttachments.map(a => a.meta.filename || a.meta.mimeType).join('、')}]`;
+            await chatDatabaseService.addMessage(messageActor, sessionKey, {
+              messageId: userFactId, role: 'user', content: persistedUserContent,
+              metadata: {
+                canonicalRunId: persistentRun?.run.id ?? userFactId, canonicalTurnId: userFactId,
+                ...(resolvedAttachments.length > 0 ? {
+                  attachments: resolvedAttachments.map(a => ({ attachmentId: a.meta.attachmentId, mimeType: a.meta.mimeType, bytes: a.meta.bytes, filename: a.meta.filename })),
+                } : {}),
+              },
+            });
             if (!persistentRun) subscribeToSession(sessionKey, subId, false);
 
             let completionEvent: Extract<ChatEvent, { type: 'complete' }> | undefined;
@@ -815,7 +886,7 @@ export class DirectAdapter implements IAgentEngine {
               }
               if (persistentRun && (event.type === 'error' || event.type === 'cancelled')) { failureEvent = event; return; }
               sendToSession(sessionKey, { ...event, ...(persistentRun ? { runId: persistentRun.run.id, sessionKey } : {}) }, event.type !== 'error' && event.type !== 'cancelled');
-            }, messageActor, controller.signal, idempotencyKey, persistentRun?.run.id, userFactId);
+            }, messageActor, controller.signal, idempotencyKey, persistentRun?.run.id, userFactId, resolvedAttachments.map(a => a.source));
 
             if (chatResult.stopReason === 'completed') {
               completionAttempted = true;
@@ -1041,7 +1112,8 @@ export class DirectAdapter implements IAgentEngine {
   }
 
   async chat(sessionKey: string, message: string, onEvent: ChatEventConsumer, _actor?: ActorContext,
-    signal?: AbortSignal, idempotencyKey?: string, runtimeRunId?: string, persistedUserId?: string): Promise<ChatResult> {
+    signal?: AbortSignal, idempotencyKey?: string, runtimeRunId?: string, persistedUserId?: string,
+    attachments?: import('@slide/agent-core').AttachmentSource[]): Promise<ChatResult> {
     this.lifecycle.signal.throwIfAborted();
     const combined = signal ? AbortSignal.any([signal, this.lifecycle.signal]) : this.lifecycle.signal;
     const scope = _actor ? new ChatExecution(_actor, sessionKey, runtimeRunId ?? randomUUID(), () => chatDatabaseService.authorizeSession(_actor, sessionKey, 'append'), combined) : undefined;
@@ -1052,14 +1124,15 @@ export class DirectAdapter implements IAgentEngine {
     const work = () => this.observeOperation(this.withSessionLock(sessionKey, async () => {
       combined.throwIfAborted();
       await scope?.check();
-      return this.runChat(sessionKey, message, onEvent, _actor, scope ? AbortSignal.any([combined, scope.controller.signal]) : combined, idempotencyKey, runtimeRunId, persistedUserId);
+      return this.runChat(sessionKey, message, onEvent, _actor, scope ? AbortSignal.any([combined, scope.controller.signal]) : combined, idempotencyKey, runtimeRunId, persistedUserId, attachments);
     }));
     try { return await (scope ? withChatExecution(scope, work) : work()); }
     finally { scope?.release(); }
   }
 
   private async runChat(sessionKey: string, message: string, onEvent: ChatEventConsumer, _actor?: ActorContext,
-    signal?: AbortSignal, idempotencyKey?: string, runtimeRunId?: string, persistedUserId?: string): Promise<ChatResult> {
+    signal?: AbortSignal, idempotencyKey?: string, runtimeRunId?: string, persistedUserId?: string,
+    attachments?: import('@slide/agent-core').AttachmentSource[]): Promise<ChatResult> {
     const policy = await this.resolvePolicy('chat');
     const cacheKey = _actor ? `db:${_actor.userId}:${sessionKey}` : sessionKey;
     const requestKey = idempotencyKey ? createHash('sha256').update(idempotencyKey).digest('hex') : randomUUID();
@@ -1107,7 +1180,7 @@ export class DirectAdapter implements IAgentEngine {
     const currentIndex = session.messages.findIndex(m => m.id === userFactId);
     const resumingTurn = currentIndex >= 0 && usesCheckpointTurn;
     if (currentIndex >= 0 && !resumingTurn) session.messages = session.messages.slice(0, currentIndex);
-    const historyBeforeCurrentMessage = session.getHistory(120) as any[];
+    const historyBeforeCurrentMessage = session.getHistory(400) as any[];
     if (!resumingTurn) session.addMessage('user', message, { id: userFactId, runId, turnId: userFactId });
 
     const skillNames = this.skillsLoader.listSkills().map(s => s.name);
@@ -1118,6 +1191,13 @@ export class DirectAdapter implements IAgentEngine {
     if (resumingTurn && historyBeforeCurrentMessage.some(m => m.id === userFactId)) {
       const idx = contextMessages.findLastIndex(m => m.role === 'user');
       if (idx >= 0) contextMessages.splice(idx, 1);
+    }
+    if (attachments?.length) {
+      const lastUserIdx = contextMessages.findLastIndex(m => m.role === 'user' && m.source !== 'runtime');
+      if (lastUserIdx >= 0) {
+        const cur = contextMessages[lastUserIdx];
+        contextMessages[lastUserIdx] = { ...cur, attachments };
+      }
     }
 
     const restoredStream = (resumeCheckpoint?.canonical_run_id === undefined || resumeCheckpoint.canonical_run_id === runId
@@ -1206,10 +1286,26 @@ export class DirectAdapter implements IAgentEngine {
 
     let terminalEmitted = false;
     try {
-      const provider = this.providerForPurpose ? await this.providerForPurpose('chat') : this.provider;
-      const modelReasoning = provider.getModelCapabilities?.(provider.getDefaultModel())?.reasoning;
+      const sessionModel = typeof sessMeta?.model === 'string' && sessMeta.model.trim() ? sessMeta.model.trim() : undefined;
+      const provider = sessionModel && this.providerForModel
+        ? await this.providerForModel(sessionModel)
+        : this.providerForPurpose ? await this.providerForPurpose('chat') : this.provider;
+      const modelId = provider.getDefaultModel();
+      const modelCaps = provider.getModelCapabilities?.(modelId);
+      if (attachments?.length && modelCaps?.supportsVision !== true) {
+        throw new Error(`当前模型「${modelId}」不支持图片输入，请切换到支持视觉的模型后重试。`);
+      }
+      const modelReasoning = modelCaps?.reasoning;
       const sessionThinking = normalizeThinkingLevel((sessMeta?.thinkingLevel as string) || undefined, modelReasoning);
       const reasoningEffort = sessionThinking ?? normalizeThinkingLevel(modelReasoning?.defaultLevel, modelReasoning);
+      const effectiveMaxTokens = modelCaps?.contextWindowTokens
+        ? Math.min(
+          32_768,
+          modelCaps.maxOutputTokens ?? modelCaps.preferredOutputTokens ?? 16_384,
+          Math.max(1024, modelCaps.contextWindowTokens - 1025),
+        )
+        : undefined;
+      const chatSpecBase = runtimeSpec(policy);
       let discovery: Promise<void> | undefined, discoveryFailure: unknown;
       const auditDiscovery = _actor && this.authorizeToolCatalog && this.recordToolDiscovery ? async (tools: ToolSchema[]) => {
         const names = tools.map(t => t.name);
@@ -1221,12 +1317,27 @@ export class DirectAdapter implements IAgentEngine {
           await this.authorizeToolCatalog!(_actor, names);
         } catch (error) { discoveryFailure = error; throw error; }
       } : undefined;
-      const runner = this.providerForPurpose || auditDiscovery ? new AgentRunner(guardedChatProvider(provider, auditDiscovery)) : this.runner;
+      const runner = sessionModel || this.providerForPurpose || auditDiscovery ? new AgentRunner(guardedChatProvider(provider, auditDiscovery)) : this.runner;
 
       const result = await runner.run({
         initialMessages: contextMessages as Message[],
         tools: guardedChatTools(_actor && this.toolsForActor ? await this.toolsForActor(_actor) : new ToolRegistry(), this.runtimeLimits.maxToolResultChars),
-        model: provider.getDefaultModel(), ...runtimeSpec(policy), streamingLimits: this.streamingLimits, runtimeRunId: runId,
+        model: modelId,
+        ...chatSpecBase,
+        llmTimeoutS: chatSpecBase.llmTimeoutS && chatSpecBase.llmTimeoutS !== 300 ? chatSpecBase.llmTimeoutS : 1800,
+        streamIdleTimeoutS: chatSpecBase.streamIdleTimeoutS ?? 120,
+        toolTimeoutMs: chatSpecBase.toolTimeoutMs ?? 90_000,
+        toolTimeoutMode: 'return-error',
+        toolTimeoutGraceMs: 5000,
+        recoveryLimits: { total: 12, stream: 5 },
+        contextPolicy: {
+          compactionMode: 'cache-friendly',
+          tokenMeter: 'anchored',
+          dynamicOutputCap: true,
+          budgetNoticeMode: 'threshold',
+        },
+        ...(effectiveMaxTokens !== undefined ? { maxTokens: effectiveMaxTokens } : {}),
+        streamingLimits: this.streamingLimits, runtimeRunId: runId,
         injectionCallback: _actor ? async (limit = 3) => {
           const active = this.activeRuns.get(runId);
           if (!active || active.controller.signal.aborted || !active.injections.length) return [];
@@ -1246,7 +1357,7 @@ export class DirectAdapter implements IAgentEngine {
         } : undefined,
         onRuntimePhase: async phase => { await deliver({ type: 'message_parts', operations: [{ type: 'run.status', phase }] }); },
         onRuntimeEvent: recordRuntimeEvent, maxToolResultChars: this.runtimeLimits.maxToolResultChars, concurrentTools: this.concurrentTools,
-        temperature: 0.0, reasoningEffort, hook, checkpointCallback, resumeCheckpoint,
+        temperature: modelCaps?.preferredTemperature ?? 0.2, reasoningEffort, hook, checkpointCallback, resumeCheckpoint,
         onProviderRequest: req => this.observeSessionOperation(sessionKey, req), onToolExecution: req => this.observeSessionOperation(sessionKey, req),
         sessionKey, signal, idempotencyKey,
         onToolEvent: async event => {
@@ -1294,7 +1405,15 @@ export class DirectAdapter implements IAgentEngine {
       const displayContent = thinkingContent ? `<think>${thinkingContent}</think>\n\n${cleanContent}` : cleanContent;
 
       const prevMsgs = [...session.messages], prevCp = session.metadata.runtime_checkpoint;
-      const finalMeta = { id: `run_${runId}_assistant`, runId, turnId: userFactId, role: 'assistant' as const, content: displayContent, source: 'fact' as const };
+      const finalMeta = { id: `run_${runId}_assistant`, runId, turnId: userFactId, role: 'assistant' as const, content: displayContent, source: 'fact' as const, replayModel: modelId };
+      if (_actor && result.usage) {
+        void chatDatabaseService.recordSessionUsage(_actor, sessionKey, {
+          inputTokens: result.usage.prompt_tokens,
+          outputTokens: result.usage.completion_tokens,
+          cachedTokens: result.usage.cached_tokens,
+          contextTokens: modelCaps?.contextWindowTokens,
+        }).catch(() => {});
+      }
       if (displayContent && !_actor) {
         const doc = projection.finalDocument(finalMeta, stopReason !== 'completed');
         session.addMessage('assistant', displayContent, { ...(thinkingContent ? { reasoning_content: thinkingContent } : {}), ...finalMeta, messageParts: doc, metadata: { stopReason } });

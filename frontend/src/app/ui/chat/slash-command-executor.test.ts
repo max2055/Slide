@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { executeSlashCommand } from './slash-command-executor.ts';
-import { SLASH_COMMANDS } from './slash-commands.ts';
+import { CATEGORY_LABELS, SLASH_COMMANDS } from './slash-commands.ts';
 import type { DirectGatewayClient } from '../direct-gateway.ts';
 
 const run = async (name: string, row: Record<string, unknown> = {}, args = '') => {
@@ -27,13 +27,18 @@ describe('MAX-626 /usage trustworthy statistics (#413)', () => {
   it.each([null, -1, NaN, Infinity, '10'])('rejects untrusted numeric value %s', async value => {
     expect((await run('usage', { inputTokens: value, outputTokens: 2 })).result.content).toContain('Total: 不可用');
   });
+  it('displays real contextTokens and cachedTokens when present', async () => {
+    const { result } = await run('usage', { inputTokens: 1200, outputTokens: 300, cachedTokens: 800, contextTokens: 128000 });
+    expect(result.content).toContain('Cached: **800** tokens');
+    expect(result.content).toContain('Context: **128k** tokens');
+  });
 });
 
 it('MAX-644 /help groups all commands under one heading per category (#712)', async () => {
   const { result } = await run('help');
   const categories = [...new Set(SLASH_COMMANDS.map(c => c.category ?? 'session'))];
   for (const cat of categories) {
-    const title = `**${cat.charAt(0).toUpperCase() + cat.slice(1)}**`;
+    const title = `**${CATEGORY_LABELS[cat] ?? cat}**`;
     expect(result.content.split(title)).toHaveLength(2);
     const block = result.content.split(title)[1].split('\n**')[0];
     for (const cmd of SLASH_COMMANDS.filter(c => (c.category ?? 'session') === cat)) expect(block).toContain(`/${cmd.name}`);

@@ -10,7 +10,10 @@ export interface RecoverySnapshot {
 }
 export interface RecoveryLimits { total?: number; empty?: number; continuation?: number; stream?: number; repetition?: number; context?: number; }
 const defaults = { total: 8, empty: 2, continuation: 3, stream: 2, repetition: 2, context: 4 };
+const MAX_LIMITS: Record<keyof typeof defaults, number> = { total: 20, empty: 4, continuation: 6, stream: 5, repetition: 4, context: 8 };
 const RECOVERY_KINDS: readonly RecoveryKind[] = ['empty', 'continuation', 'stream', 'repetition', 'context'];
+const CONTEXT_OVERFLOW_CODES = new Set(['context_length_exceeded', 'context_window_exceeded', 'max_tokens_exceeded', 'prompt_too_long', 'input_too_long', 'model_context_window_exceeded']);
+const TRANSIENT_CODES = new Set(['rate_limit_exceeded', 'llm_rate_limited', 'llm_provider_unavailable', 'incomplete_stream', 'apiconnectionerror', 'overloaded_error', 'service_unavailable']);
 
 export class RuntimeError extends Error {
   constructor(
@@ -24,11 +27,23 @@ export function runtimeError(error: unknown, attemptId?: number): RuntimeError {
   if (error instanceof RuntimeError) return new RuntimeError(error.code, error.message, error.source, error.retryable, error.recoverable, error.causeCode, error.providerStatus, attemptId ?? error.attemptId);
   const e = error as Partial<LLMResponse> & { message?: string; code?: string; status?: number; name?: string };
   const status = e?.providerStatus ?? e?.status, cause = e?.errorCode ?? e?.code, message = e?.error ?? e?.message ?? String(error);
-  if (status === 401 || status === 403) return new RuntimeError('PROVIDER_AUTH', message, 'provider', false, false, cause, status, attemptId);
-  if (/context_length_exceeded|context window|prompt is too long|maximum context/i.test((cause ?? '') + message)) return new RuntimeError('CONTEXT_OVERFLOW', message, 'provider', false, false, cause, status, attemptId);
-  const network = /INCOMPLETE_STREAM|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|UND_ERR|APIConnectionError/.test(cause ?? e?.name ?? '') || /connection error|fetch failed/i.test(message);
+  const normalizedCause = (cause ?? '').trim().toLowerCase();
+  if (status === 401 || status === 403 || normalizedCause === 'llm_authentication_failed') return new RuntimeError('PROVIDER_AUTH', message, 'provider', false, false, cause, status, attemptId);
+  if (CONTEXT_OVERFLOW_CODES.has(normalizedCause) || /context_length_exceeded|context window|prompt is too long|maximum context|too many tokens|exceeds the context/i.test((cause ?? '') + ' ' + message)) {
+    return new RuntimeError('CONTEXT_OVERFLOW', message, 'provider', false, false, cause, status, attemptId);
+  }
+  const network = TRANSIENT_CODES.has(normalizedCause)
+    || /INCOMPLETE_STREAM|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|UND_ERR|APIConnectionError/.test(cause ?? e?.name ?? '')
+    || /connection error|fetch failed|socket hang up|terminated/i.test(message);
   const retryable = status === 429 || (status !== undefined && status >= 500 && status <= 599) || network;
   return new RuntimeError(e?.errorKind === 'timeout' ? 'MODEL_REQUEST_TIMEOUT' : retryable ? 'PROVIDER_TRANSIENT' : 'PROVIDER_ERROR', message, 'provider', retryable, retryable, cause, status, attemptId);
+}
+
+export function exponentialJitterBackoffMs(attempt: number, retryAfterMs?: number, rand = Math.random): number {
+  const n = Math.max(1, Math.trunc(attempt));
+  const base = Math.min(30_000, 1000 * Math.pow(2, n - 1));
+  const jittered = Math.round(base * (0.75 + Math.min(1, Math.max(0, rand())) * 0.5));
+  return Math.max(jittered, Number.isFinite(retryAfterMs) && (retryAfterMs ?? 0) > 0 ? Math.trunc(retryAfterMs!) : 0);
 }
 
 export function cancellationError(signal?: AbortSignal): RuntimeError {
@@ -43,7 +58,7 @@ export class RecoveryPolicy {
   readonly limits: typeof defaults;
   constructor(snapshot?: unknown, limits: RecoveryLimits = {}) {
     this.limits = { ...defaults, ...limits };
-    for (const [key, value] of Object.entries(this.limits)) if (!Number.isSafeInteger(value) || value < 0 || value > defaults[key as keyof typeof defaults]) throw new Error('Invalid recovery limit');
+    for (const [key, value] of Object.entries(this.limits)) if (!Number.isSafeInteger(value) || value < 0 || value > MAX_LIMITS[key as keyof typeof defaults]) throw new Error('Invalid recovery limit');
     this.state = snapshot === undefined
       ? { schemaVersion: 1, modelSteps: 0, providerAttempts: 0, toolCalls: 0, total: 0, counts: { empty: 0, continuation: 0, stream: 0, repetition: 0, context: 0 }, unknownRequests: 0, reservedTokens: 0, usage: {} }
       : validateRecoverySnapshot(snapshot);

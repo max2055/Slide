@@ -115,7 +115,7 @@ it.each([
   ['/api/v1/rbac/roles', []], ['/api/llm/configs', []],
   ['/api/logs', { logs: [{ id: 9, source: 'mysql_error', message: 'fixture log' }], total: 1 }, '/api/logs?instanceId=25'],
   ['/api/logs/stats', { total: 1 }, '/api/logs/stats?instanceId=25'],
-  ['/api/models', [{ id: 'fixture-model', name: 'fixture-model', provider: 'fixture', reasoning: false }]],
+  ['/api/models', [{ id: 'fixture-model', name: 'fixture-model', provider: 'fixture', reasoning: false, supportsVision: false }]],
   ['/api/scoring/config', { cpu: 1 }], ['/api/users', []], ['/api/v1/rbac/permissions', []],
 ] as const)('completes GET %s with one JSON response', async (path, expected, requestPath?: string) => {
   const { fastify, send } = await setup(), verifyAdmin = verifyAs(['*']);

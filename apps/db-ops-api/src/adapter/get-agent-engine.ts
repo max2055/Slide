@@ -29,6 +29,24 @@ let toolsLoaded = false;
 let platformToolRegistry: ToolRegistry | null = null;
 let platformTools: AnyAgentTool[] = [];
 
+const TOOL_TIMEOUT_OVERRIDES_MS: Readonly<Record<string, number>> = Object.freeze({
+  discover_database_endpoints: 150_000,
+  slide_batch_bootstrap_servers_readonly_user: 180_000,
+  slide_batch_add_databases: 150_000,
+  slide_bootstrap_server_readonly_user: 120_000,
+  collect_server_diagnostics: 120_000,
+  slide_discover_host_databases: 120_000,
+  execute_sql_readonly: 90_000,
+  execute_ssh_readonly: 90_000,
+});
+
+const POLLING_SAFE_TOOLS = new Set([
+  'query_metrics', 'get_server_metrics', 'get_server_alerts', 'list_active_alerts',
+  'slide_check_status', 'slide_check_hertzbeat_health', 'slide_read_tool_output',
+  'read_mysql_activity', 'read_postgres_activity', 'read_oracle_activity', 'read_dameng_activity',
+  'get_instance_summary', 'get_platform_observations',
+]);
+
 const toCoreTool = (
   anyTool: AnyAgentTool,
   execute: Tool['execute'],
@@ -37,7 +55,10 @@ const toCoreTool = (
   name: anyTool.name, description: anyTool.description, parameters: anyTool.parameters as Tool['parameters'],
   readOnly: overrides?.readOnly ?? isDeclarativelyReadOnlyTool(anyTool.name),
   concurrencySafe: overrides?.concurrencySafe ?? (isDeclarativelyReadOnlyTool(anyTool.name) && !anyTool.ownerOnly),
-  exclusive: false, scope: anyTool.scope, ownerOnly: anyTool.ownerOnly, group: anyTool.group,
+  exclusive: false,
+  timeoutMs: anyTool.timeoutMs ?? TOOL_TIMEOUT_OVERRIDES_MS[anyTool.name],
+  pollingSafe: anyTool.pollingSafe ?? POLLING_SAFE_TOOLS.has(anyTool.name),
+  scope: anyTool.scope, ownerOnly: anyTool.ownerOnly, group: anyTool.group,
   pluginId: anyTool.pluginId, requiresApproval: anyTool.requiresApproval, dangerLevel: anyTool.dangerLevel,
   execute,
 });
@@ -70,6 +91,7 @@ export async function loadPlatformTools(): Promise<ToolRegistry> {
       import('../tools/ops/get_instance_summary.js'), import('../tools/ops/list_active_alerts.js'),
       import('../tools/ops/query_metrics.js'), import('../tools/ops/query_tier2_monitor.js'),
       import('../tools/ops/execute_sql_readonly.js'), import('../tools/ops/database_diagnostic_tools.js'),
+      import('../tools/ops/read_tool_output.js'),
     ]);
     if (Array.isArray((generatedIndex as any).slideSelfMgmtTools)) toolCatalog.registerAll((generatedIndex as any).slideSelfMgmtTools);
     for (const mod of opsModules) {
@@ -275,6 +297,12 @@ export async function createLLMProvider(purpose?: string): Promise<import('@slid
   return createConfiguredAgentProvider(llmDatabaseService, purpose ?? 'chat', true, purpose === undefined);
 }
 
+export async function createLLMProviderForModel(modelRef: string): Promise<import('@slide/agent-core').LLMProvider> {
+  const { llmDatabaseService } = await import('../llm-database-service.js');
+  const { createAgentProviderForModel } = await import('./llm-provider-factory.js');
+  return createAgentProviderForModel(llmDatabaseService, modelRef, true);
+}
+
 export async function createBootstrapLLMProvider(): Promise<import('@slide/agent-core').LLMProvider> {
   const { llmDatabaseService } = await import('../llm-database-service.js');
   const { createBootstrapAgentProvider } = await import('./llm-provider-factory.js');
@@ -297,7 +325,7 @@ async function createDirectAdapter(): Promise<DirectAdapter> {
       if (names.some(name => !visible.has(name))) throw new ChatForbiddenError();
     },
     recordToolDiscovery: (actor, names) => agentToolAuditService.recordDiscovery(actor, DEFAULT_AGENT_ID, names),
-    llmProvider: provider, providerForPurpose: createLLMProvider,
+    llmProvider: provider, providerForPurpose: createLLMProvider, providerForModel: createLLMProviderForModel,
     skillsLoader: new TrustedSkillsLoader(() => filterRuntimeSkills(DEFAULT_AGENT_ID, skillRegistry.getAll())),
     workspace: process.env.AGENT_WORKSPACE || process.cwd(),
   });

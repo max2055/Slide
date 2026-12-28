@@ -3,7 +3,7 @@ import type { DirectGatewayClient } from "../direct-gateway.ts";
 import { DEFAULT_AGENT_ID, DEFAULT_MAIN_KEY, isSubagentSessionKey, parseAgentSessionKey } from "../session-key.ts";
 import { normalizeLowercaseStringOrEmpty, normalizeOptionalLowercaseString } from "../string-coerce.ts";
 import type { AgentsListResult, ChatModelOverride, GatewaySessionRow, ModelCatalogEntry, SessionsListResult } from "../types.ts";
-import { SLASH_COMMANDS } from "./slash-commands.ts";
+import { CATEGORY_LABELS, SLASH_COMMANDS, type SlashCommandCategory } from "./slash-commands.ts";
 
 export type SlashCommandResult = {
   failure?: "retryable" | "unknown";
@@ -21,11 +21,12 @@ export type SlashCommandContext = {
 };
 
 const STATIC_COMMAND_RESULTS: Record<string, SlashCommandResult> = {
-  new: { content: "Starting new session...", action: "new-session" },
-  reset: { content: "Resetting session...", action: "reset" },
-  clear: { content: "Chat history cleared.", action: "clear" },
-  focus: { content: "Toggled focus mode.", action: "toggle-focus" },
-  "export-session": { content: "Exporting session...", action: "export" },
+  new: { content: "正在开启新会话…", action: "new-session" },
+  reset: { content: "正在开启新会话…", action: "reset" },
+  stop: { content: "正在停止当前生成…", action: "stop" },
+  clear: { content: "当前不支持清空历史。", action: "clear" },
+  focus: { content: "已切换专注模式。", action: "toggle-focus" },
+  "export-session": { content: "正在导出当前会话…", action: "export" },
 };
 
 export async function executeSlashCommand(
@@ -40,23 +41,23 @@ export async function executeSlashCommand(
   if (commandName === "usage") return executeUsage(client, sessionKey);
   if (commandName === "agents") return executeAgents(client);
   if (commandName === "steer") return executeSteer(client, sessionKey, args, context);
-  return { content: `Unknown command: \`/${commandName}\`` };
+  return { content: `未知命令：\`/${commandName}\`` };
 }
 
 function executeHelp(): SlashCommandResult {
-  const lines = ["**Available Commands**\n"];
-  const groups = new Map<string, typeof SLASH_COMMANDS>();
+  const lines = ["**可用命令**\n"];
+  const groups = new Map<SlashCommandCategory, typeof SLASH_COMMANDS>();
   for (const cmd of SLASH_COMMANDS) {
     const cat = cmd.category ?? "session";
     groups.set(cat, [...(groups.get(cat) ?? []), cmd]);
   }
   for (const [cat, commands] of groups) {
-    lines.push(`**${cat.charAt(0).toUpperCase() + cat.slice(1)}**`);
+    lines.push(`**${CATEGORY_LABELS[cat] ?? cat}**`);
     for (const cmd of commands) {
-      lines.push(`\`/${cmd.name}${cmd.args ? ` ${cmd.args}` : ""}\` — ${cmd.description}${cmd.executeLocal ? "" : " *(agent)*"}`);
+      lines.push(`\`/${cmd.name}${cmd.args ? ` ${cmd.args}` : ""}\` — ${cmd.description}${cmd.executeLocal ? "" : " *（服务端）*"}`);
     }
   }
-  lines.push("\nType `/` to open the command menu.");
+  lines.push("\n输入 `/` 可打开命令快捷菜单。");
   return { content: lines.join("\n") };
 }
 
@@ -83,13 +84,22 @@ async function executeUsage(client: DirectGatewayClient, sessionKey: string): Pr
     const agentId = parseAgentSessionKey(normKey ?? "")?.agentId ?? (normKey === DEFAULT_MAIN_KEY ? DEFAULT_AGENT_ID : undefined);
     const aliases = normKey ? resolveEquivalentSessionKeys(normKey, agentId) : new Set<string>();
     const session = sessions?.sessions?.find((s) => { const k = normalizeOptionalLowercaseString(s.key); return Boolean(k && aliases.has(k)); });
-    if (!session) return { content: "No active session." };
+    if (!session) return { content: "当前没有活跃会话。" };
     const measured = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+    const positive = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
     const input = measured(session.inputTokens) ? session.inputTokens : null;
     const output = measured(session.outputTokens) ? session.outputTokens : null;
+    const cached = measured(session.cachedTokens) ? session.cachedTokens : null;
     const total = measured(session.totalTokens) ? session.totalTokens : input !== null && output !== null ? input + output : null;
+    const contextLimit = positive(session.contextTokens)
+      ? session.contextTokens
+      : positive(sessions?.defaults?.contextTokens)
+        ? sessions.defaults.contextTokens
+        : null;
     const fmt = (v: number | null) => v === null ? "不可用" : `**${fmtTokens(v)}** tokens`;
-    const lines = ["**Session Usage**", `Input: ${fmt(input)}`, `Output: ${fmt(output)}`, `Total: ${fmt(total)}`, "Context: 不可用"];
+    const lines = ["**会话用量统计**", `Input: ${fmt(input)}`, `Output: ${fmt(output)}`];
+    if (cached !== null && cached > 0) lines.push(`Cached: ${fmt(cached)}`);
+    lines.push(`Total: ${fmt(total)}`, `Context: ${fmt(contextLimit)}`);
     if (session.model) lines.push(`Model: \`${session.model}\``);
     return { content: lines.join("\n") };
   } catch (err) {
@@ -101,15 +111,15 @@ async function executeAgents(client: DirectGatewayClient): Promise<SlashCommandR
   try {
     const result = await client.request<AgentsListResult>("agents.list", {});
     const agents = result?.agents ?? [];
-    if (!agents.length) return { content: "No agents configured." };
+    if (!agents.length) return { content: "暂未配置可用智能体。" };
     return {
       content: [
-        `**Agents** (${agents.length})\n`,
-        ...agents.map((a) => `- \`${a.id}\` — ${a.identity?.name || a.name || a.id}${a.id === result?.defaultId ? " *(default)*" : ""}`),
+        `**智能体列表** (${agents.length})\n`,
+        ...agents.map((a) => `- \`${a.id}\` — ${a.identity?.name || a.name || a.id}${a.id === result?.defaultId ? " *（默认）*" : ""}`),
       ].join("\n"),
     };
   } catch (err) {
-    return { content: `Failed to list agents: ${String(err)}`, failure: "retryable" };
+    return { content: `获取智能体列表失败：${String(err)}`, failure: "retryable" };
   }
 }
 

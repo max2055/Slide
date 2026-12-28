@@ -4,16 +4,27 @@ import { normalizeThinkingLevel } from '../direct-adapter.js';
 
 describe('WS protocol v2', () => {
   const valid = { type: 'chat.send', protocolVersion: CHAT_PROTOCOL_VERSION, messageId: 'message-1', idempotencyKey: '1234567890abcdef', sessionKey: 'session-1', message: 'hello' };
-  it('accepts a bounded v2 chat send frame', () => {
+  it('accepts a bounded v2 chat send frame including verified image attachment refs', () => {
     expect(validateChatSendV2(valid).ok).toBe(true);
     expect(validateChatSendV2({ ...valid, sessionKey: undefined, thinkingLevel: 'none', model: 'deepseek/deepseek-flash' }).ok).toBe(true);
+    expect(validateChatSendV2({
+      ...valid,
+      message: '',
+      attachments: [{ attachmentId: 'att_1234567890abcdef', mimeType: 'image/png', filename: 'shot.png' }],
+    }).ok).toBe(true);
   });
-  it('rejects unknown versions, oversized content, and unsupported attachments', () => {
+  it('rejects unknown versions, oversized content, empty message without attachments, and malformed/excessive attachments', () => {
     expect(validateChatSendV2({ ...valid, protocolVersion: 3 }).ok).toBe(false);
+    expect(validateChatSendV2({ ...valid, message: '   ' }).ok).toBe(false);
     expect(validateChatSendV2({ ...valid, message: 'x'.repeat(32_001) }).ok).toBe(false);
     expect(validateChatSendV2({ ...valid, thinkingLevel: 'x'.repeat(65) }).ok).toBe(false);
     expect(validateChatSendV2({ ...valid, model: 'x'.repeat(257) }).ok).toBe(false);
     expect(validateChatSendV2({ ...valid, attachments: [{ name: 'x' }] }).ok).toBe(false);
+    expect(validateChatSendV2({ ...valid, attachments: [{ attachmentId: 'bad-id' }] }).ok).toBe(false);
+    expect(validateChatSendV2({
+      ...valid,
+      attachments: Array.from({ length: 5 }, (_, i) => ({ attachmentId: `att_123456789${i}` })),
+    }).ok).toBe(false);
   });
 });
 

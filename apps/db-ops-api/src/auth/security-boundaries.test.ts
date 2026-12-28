@@ -390,7 +390,7 @@ describe('websocket actor boundary', () => {
     ws1.send(JSON.stringify({ type: 'chat.send', protocolVersion: 2, message: 'hello', messageId: 'message-new-session', idempotencyKey: 'idempotency-new-session', sessionKey: '', userId: 999 }));
     expect(await announcements).toEqual([{ type: 'session.created', sessionKey: 'server-generated-session', messageId: 'message-new-session' }, { type: 'run.started', runId: 'server-run', sessionKey: 'server-generated-session', messageId: 'message-new-session' }]);
     await vi.waitFor(() => expect(chat1).toHaveBeenCalled());
-    expect(chatDatabaseService.createSession).toHaveBeenCalledWith(a1, { title: '新会话' });
+    expect(chatDatabaseService.createSession).toHaveBeenCalledWith(a1, { title: 'hello' });
     expect(chatDatabaseService.addMessage).toHaveBeenCalledWith(a1, 'server-generated-session', expect.objectContaining({ role: 'user', content: 'hello' }));
     expect(chat1.mock.calls[0][0]).toBe('server-generated-session'); expect(chat1.mock.calls[0][3]).toBe(a1);
 

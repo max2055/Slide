@@ -99,8 +99,21 @@ export class AnthropicProvider implements LLMProvider {
       : { ...config, ...(config.capabilities ? { capabilities: { ...config.capabilities } } : {}) };
   }
 
+  getProviderIdentity(): string {
+    let origin = 'anthropic';
+    if (this.config.baseURL) {
+      try { origin = new URL(this.config.baseURL).origin; } catch { /* default */ }
+    }
+    return `anthropic:${origin}`;
+  }
+
   projectMessages(messages: Message[], model = this.getDefaultModel()): Message[] {
-    return projectProviderMessages(messages, { supportsVision: this.getModelCapabilities(model)?.supportsVision === true, reasoning: 'tool-turn' });
+    return projectProviderMessages(messages, {
+      supportsVision: this.getModelCapabilities(model)?.supportsVision === true,
+      reasoning: 'tool-turn',
+      targetModel: model,
+      targetProvider: this.getProviderIdentity(),
+    });
   }
 
   getModelCapabilities(model = this.getDefaultModel()): ModelCapabilities | undefined {
@@ -192,8 +205,12 @@ export class AnthropicProvider implements LLMProvider {
     const cacheUsage = response.usage as typeof response.usage & { cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
     const usage: Record<string, number> = {};
     if (Number.isSafeInteger(cacheUsage?.input_tokens) && cacheUsage.input_tokens >= 0) {
-      usage.prompt_tokens = cacheUsage.input_tokens + (cacheUsage.cache_read_input_tokens ?? 0) + (cacheUsage.cache_creation_input_tokens ?? 0);
-      usage.cached_tokens = cacheUsage.cache_read_input_tokens ?? 0;
+      const cacheRead = cacheUsage.cache_read_input_tokens ?? 0;
+      const cacheWrite = cacheUsage.cache_creation_input_tokens ?? 0;
+      usage.prompt_tokens = cacheUsage.input_tokens + cacheRead + cacheWrite;
+      usage.uncached_prompt_tokens = cacheUsage.input_tokens;
+      usage.cached_tokens = cacheRead;
+      if (cacheWrite > 0) usage.cache_write_tokens = cacheWrite;
     }
     if (Number.isSafeInteger(cacheUsage?.output_tokens) && cacheUsage.output_tokens >= 0) usage.completion_tokens = cacheUsage.output_tokens;
     return {

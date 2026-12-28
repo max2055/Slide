@@ -58,11 +58,13 @@ export class ContextBuilder {
       if (selected.length >= this.memoryLimits.maxCount) break;
       if (memoryReferenceTokens([...selected, item]) <= this.memoryLimits.maxTokens) selected.push(item);
     }
+    // Place stable policy + conversation history first so memory retrieval variance
+    // and throttled runtime time never invalidate the historical KV prefix cache.
     return [
       { kind: 'policy', sourceIds: this.systemPrompt ? ['configured-system-prompt'] : [], authority: 'policy', lifetime: 'session', priority: 100, tokenPolicy: 'protected', messages: [{ role: 'system', content: policy }] },
-      ...(selected.length ? [memoryReferenceBlock(selected)] : []),
       { kind: 'history', sourceIds: history.flatMap(m => (m.id ? [m.id] : [])), authority: 'user', lifetime: 'session', priority: 50, tokenPolicy: 'bounded', messages: history as Message[] },
-      runtimeBlock('runtime', currentTime()),
+      ...(selected.length ? [memoryReferenceBlock(selected)] : []),
+      runtimeBlock('runtime', currentTime(new Date(), { bucketMinutes: 10 })),
       { kind: 'current_user', sourceIds: [], authority: 'user', lifetime: 'session', priority: 100, tokenPolicy: 'protected', messages: [{ role: 'user', content: userMessage }] },
     ];
   }

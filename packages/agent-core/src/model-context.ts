@@ -32,6 +32,7 @@ export interface ModelCapabilities {
   contextWindowTokens: number;
   maxOutputTokens?: number;
   preferredOutputTokens?: number;
+  preferredTemperature?: number;
   supportsTools?: boolean;
   supportsVision?: boolean;
   reasoning?: ModelReasoningConfig;
@@ -52,6 +53,28 @@ export function openAIModelCapabilities(model: string): ModelCapabilities | unde
   return { model, contextWindowTokens: context, maxOutputTokens: base.startsWith('gpt-4.1') ? 32768 : base === 'gpt-4' ? 8192 : 16384,
     supportsTools: true, supportsVision: !['gpt-4', 'gpt-3.5-turbo'].includes(base), source: 'catalog', version: 'openai-context/v1' };
 }
+const OUTPUT_CAP_MARGIN_TOKENS = 32_768;
+const OUTPUT_CAP_MARGIN_SHARE = 4;
+const OUTPUT_CAP_MIN_TOKENS = 1_024;
+
+/**
+ * Dynamically fits a request's output cap to the remaining room inside the model's context window,
+ * reserving 25% of the remaining room (up to 32k tokens) as estimation margin while never dropping
+ * below 1,024 tokens unless configured smaller.
+ */
+export function fitOutputCap(
+  configuredMaxTokens: number,
+  contextWindowTokens: number,
+  estimatedInputTokens: number,
+): number {
+  if (!Number.isFinite(configuredMaxTokens) || configuredMaxTokens <= 0) return OUTPUT_CAP_MIN_TOKENS;
+  if (!Number.isFinite(contextWindowTokens) || contextWindowTokens <= 0) return Math.trunc(configuredMaxTokens);
+  const room = contextWindowTokens - Math.max(0, estimatedInputTokens);
+  const margin = Math.min(OUTPUT_CAP_MARGIN_TOKENS, room / OUTPUT_CAP_MARGIN_SHARE);
+  const fitted = Math.min(configuredMaxTokens, Math.floor(room - margin));
+  return Math.max(Math.min(OUTPUT_CAP_MIN_TOKENS, Math.trunc(configuredMaxTokens)), fitted);
+}
+
 export function resolveContextConfig(spec: Pick<AgentRunSpec, 'model' | 'contextWindowTokens' | 'maxTokens'>, provider?: LLMProvider) {
   const profile = provider?.getModelCapabilities?.(spec.model);
   if (profile && profile.model !== spec.model) throw new Error('MODEL_CAPABILITY_MISMATCH');

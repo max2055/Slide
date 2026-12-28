@@ -494,5 +494,64 @@ describe('DirectAdapter', () => {
       await a3.chat('interactive-round8-retained', 'hello', () => {});
       expect(mgr.exportSnapshot('interactive-round8-retained')).not.toBeNull();
     });
+
+    it('negotiates heartbeat-v1 capability and enforces authentication on ping/pong frames', async () => {
+      vi.stubEnv('AGENT_WS_PORT', '28996'); vi.stubEnv('JWT_SECRET_KEY', 'test-websocket-secret-that-is-long-enough');
+      const viewer = verifiedViewer(75, 'ws-heartbeat-viewer', 'ws-heartbeat-test');
+      const adapter = isolatedAdapter({ tools: new ToolRegistry(), llmProvider: mkProvider(), actorContextService: authSvcFor(viewer) });
+      await adapter.start();
+
+      // Unauthenticated ping is rejected with 4002 (never replies pong)
+      const unauthClose = await new Promise<{ code: number; reason: string; gotPong: boolean }>((res, rej) => {
+        const ws = new WebSocket('ws://127.0.0.1:28996'), t = setTimeout(() => rej(new Error('timeout')), 5_000);
+        let gotPong = false;
+        ws.on('open', () => ws.send(JSON.stringify({ type: 'ping', ts: 123 })));
+        ws.on('message', raw => { if (JSON.parse(raw.toString()).type === 'pong') gotPong = true; });
+        ws.on('close', (c, r) => { clearTimeout(t); res({ code: c, reason: r.toString(), gotPong }); });
+        ws.on('error', e => { clearTimeout(t); rej(e); });
+      });
+      expect(unauthClose).toEqual({ code: 4002, reason: 'Authenticate first', gotPong: false });
+
+      // Authenticated client requesting heartbeat-v1 receives capability and pong echoes ts
+      const hbResult = await new Promise<{ authOk: Record<string, unknown>; pong: Record<string, unknown> }>((res, rej) => {
+        const ws = new WebSocket('ws://127.0.0.1:28996'), t = setTimeout(() => rej(new Error('timeout')), 5_000);
+        let authOk: Record<string, unknown> | undefined;
+        ws.on('open', () => ws.send(JSON.stringify({ type: 'auth', token: 'hb-token', capabilities: ['parts-stream-v1', 'heartbeat-v1'] })));
+        ws.on('message', raw => {
+          const m = JSON.parse(raw.toString());
+          if (m.type === 'auth_ok') { authOk = m; ws.send(JSON.stringify({ type: 'ping', ts: 424242 })); }
+          else if (m.type === 'pong') { clearTimeout(t); ws.close(); res({ authOk: authOk!, pong: m }); }
+        });
+        ws.on('error', e => { clearTimeout(t); rej(e); });
+      });
+      expect(hbResult.authOk).toEqual({ type: 'auth_ok', capabilities: ['parts-stream-v1', 'heartbeat-v1'] });
+      expect(hbResult.pong).toEqual({ type: 'pong', ts: 424242 });
+
+      // Idempotent WS v2 retry recovers existing run.snapshot even when ephemeral attachmentId is no longer in memory
+      vi.spyOn(agentRunService, 'findByIdempotencyKey').mockResolvedValueOnce({
+        id: 'existing-att-run', actorId: viewer.userId, sessionId: 'att-replay-sess',
+        messageId: 'att-msg-1', idempotencyKey: 'att-idem-key-123456', state: 'running',
+      } as any);
+      vi.spyOn(agentRunService, 'recoverCompletion').mockImplementationOnce(async r => r);
+      vi.spyOn(chatDatabaseService, 'authorizeSession').mockResolvedValue({} as any);
+      const replaySnap = await new Promise<Record<string, unknown>>((res, rej) => {
+        const ws = new WebSocket('ws://127.0.0.1:28996'), t = setTimeout(() => rej(new Error('timeout')), 5_000);
+        ws.on('open', () => ws.send(JSON.stringify({ type: 'auth', token: 'hb-token', capabilities: ['parts-stream-v1'] })));
+        ws.on('message', raw => {
+          const m = JSON.parse(raw.toString());
+          if (m.type === 'auth_ok') {
+            ws.send(JSON.stringify({
+              type: 'chat.send', protocolVersion: 2, sessionKey: 'att-replay-sess',
+              messageId: 'att-msg-1', idempotencyKey: 'att-idem-key-123456', message: 'inspect',
+              attachments: [{ attachmentId: 'att_expired123456789' }],
+            }));
+          } else if (m.type === 'run.snapshot' || m.type === 'error') {
+            clearTimeout(t); ws.close(); res(m);
+          }
+        });
+        ws.on('error', e => { clearTimeout(t); rej(e); });
+      });
+      expect(replaySnap).toMatchObject({ type: 'run.snapshot', sessionKey: 'att-replay-sess', run: { id: 'existing-att-run' } });
+    }, 10_000);
   });
 });

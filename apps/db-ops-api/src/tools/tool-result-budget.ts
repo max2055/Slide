@@ -1,5 +1,8 @@
 import { compactChatPolicyDecision, currentChatExecution, currentChatToolResultCharLimit } from '../auth/chat-execution.js';
 import { normalizeToolResult, type PolicyDecision, type ToolResult } from './types.js';
+import { toolOutputSpillStore } from './tool-output-spill.js';
+import { redactSensitiveText } from '../security/log-redaction.js';
+import { sliceHeadTailCodePoints } from '@slide/agent-core';
 
 export const MAX_CHAT_RESULT_BYTES = 16 * 1024;
 
@@ -32,12 +35,41 @@ export function buildOversizedChatToolResult(
 }
 
 export interface EnforceBudgetOptions {
-  errorCode: string; errorMessage: string; nextActions: string[]; policyDecision?: PolicyDecision; maxBytes?: number; alwaysEnforce?: boolean;
+  errorCode: string; errorMessage: string; nextActions: string[]; policyDecision?: PolicyDecision; maxBytes?: number; alwaysEnforce?: boolean; allowSpill?: boolean;
 }
 
 export function enforceChatToolResultBudget(toolName: string, result: ToolResult, options: EnforceBudgetOptions): ToolResult {
   const maxBytes = options.maxBytes ?? MAX_CHAT_RESULT_BYTES;
-  if (!(options.alwaysEnforce || currentChatExecution()) || fitsChatToolResultBudget(toolName, result, options.policyDecision, maxBytes)) return result;
+  const chatExec = currentChatExecution();
+  if (!(options.alwaysEnforce || chatExec) || fitsChatToolResultBudget(toolName, result, options.policyDecision, maxBytes)) return result;
+  if (options.allowSpill && chatExec && result.success) {
+    try {
+      const serialized = redactSensitiveText(JSON.stringify(result.data ?? result, null, 2));
+      const spill = toolOutputSpillStore.save({
+        actorId: chatExec.actor.userId,
+        sessionId: chatExec.sessionId,
+        toolName,
+        content: serialized,
+      });
+      if (spill) {
+        const preview = sliceHeadTailCodePoints(serialized, 2400);
+        const spilledResult: ToolResult = {
+          success: true,
+          status: 'warning',
+          data: {
+            outputTruncated: true,
+            spillId: spill.spillId,
+            spillTotalChars: spill.totalChars,
+            spillTotalLines: spill.totalLines,
+            preview,
+          },
+          summary: `${result.summary ?? `${toolName} 执行完成`}（完整结果共 ${spill.totalChars} 字符，已保存至 ${spill.spillId}，可用 slide_read_tool_output 分段读取）`,
+          next_actions: [`如需查看完整数据，请调用 slide_read_tool_output(spillId="${spill.spillId}", offset=0, limit=6000) 或传入 query 关键词检索`],
+        };
+        if (fitsChatToolResultBudget(toolName, spilledResult, options.policyDecision, maxBytes)) return spilledResult;
+      }
+    } catch { /* fall through to oversized error */ }
+  }
   return buildOversizedChatToolResult(toolName, options.errorCode, options.errorMessage, options.nextActions, options.policyDecision, maxBytes);
 }
 

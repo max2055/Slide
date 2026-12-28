@@ -3,20 +3,22 @@ import { chatAuthorization, ChatForbiddenError, assertChatCredential } from './a
 import { ActorAuthenticationError, type ActorContext } from './auth/actor-context.js';
 import { PlatformUnavailableError, platformUnavailableResponse } from './lifecycle/platform-unavailable.js';
 import { ChatSessionNotFoundError, parseSessionMetadata, type ChatDatabaseService } from './chat-database-service.js';
+import { ChatAttachmentError, chatAttachmentStore } from './chat-attachments.js';
+import { toolOutputSpillStore } from './tools/tool-output-spill.js';
 import type { ChatResult } from './adapter/types.js';
 import { strictBody } from './utils/strict-body.js';
 
 type ChatRouteService = Pick<ChatDatabaseService, 'getMessages' | 'getMessagePage' | 'getSessions' | 'updateSessionSettings' | 'deleteSession' | 'enforceMessageCap' | 'getSessionMetadata'> & Partial<Pick<ChatDatabaseService, 'getSession'>>;
 type ChatSendHandler = (actor: ActorContext, params: { sessionKey?: string; message: string }) => Promise<ChatResult & { sessionKey: string }>;
-type ChatModelDefaults = { model?: string; modelProvider?: string; reasoningProtocol?: string; thinkingLevels?: string[]; thinkingDefault?: string };
+type ChatModelDefaults = { model?: string; modelProvider?: string; reasoningProtocol?: string; thinkingLevels?: string[]; thinkingDefault?: string; supportsVision?: boolean; contextTokens?: number };
 
 export interface ChatRouteDependencies {
   verifyToken: preHandlerHookHandler; service: ChatRouteService; handleChatSend: ChatSendHandler;
   authorizeChat?: typeof chatAuthorization.require; getGreeting?: () => string; getModelDefaults?: () => Promise<ChatModelDefaults>;
 }
 
-const MAX_HISTORY_LIMIT = 500, MAX_SESSION_MESSAGES = 10_000, MAX_ACTIVE_MINUTES = 365 * 24 * 60;
-const GUARDED_URLS = new Set(['/api/chat/send', '/api/chat/history', '/api/chat/greeting', '/api/sessions', '/api/sessions/:key', '/api/sessions/:key/cap']);
+const MAX_HISTORY_LIMIT = 500, MAX_SESSIONS_LIMIT = 100, MAX_SESSION_MESSAGES = 10_000, MAX_ACTIVE_MINUTES = 365 * 24 * 60;
+const GUARDED_URLS = new Set(['/api/chat/send', '/api/chat/attachments', '/api/chat/history', '/api/chat/greeting', '/api/sessions', '/api/sessions/:key', '/api/sessions/:key/cap']);
 
 function authenticatedActor(req: { user?: ActorContext }): ActorContext {
   if (!req.user) throw new Error('Authenticated actor is unavailable');
@@ -40,8 +42,14 @@ function mapChatAuthError(error: unknown): { code: number; body: unknown } | nul
 }
 
 function formatMessageContent(raw: string): { content: unknown } {
-  const m = /<think>([\s\S]*?)<\/think>/.exec(raw);
-  return !m ? { content: raw } : { content: [{ type: 'thinking', thinking: m[1].trim() }, { type: 'text', text: raw.replace(/<think>[\s\S]*?<\/think>\s*/g, '').trim() }] };
+  const thinkBlocks: string[] = [];
+  const text = raw.replace(/<\s*think(?:ing)?\s*>([\s\S]*?)<\s*\/\s*think(?:ing)?\s*>\s*/gi, (_m, inner: string) => {
+    const trimmed = inner.trim();
+    if (trimmed) thinkBlocks.push(trimmed);
+    return '';
+  }).trim();
+  if (!thinkBlocks.length) return { content: raw };
+  return { content: [{ type: 'thinking', thinking: thinkBlocks.join('\n\n') }, { type: 'text', text }] };
 }
 
 export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRouteDependencies): Promise<void> {
@@ -84,6 +92,58 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
   });
 
   if (deps.getGreeting) fastify.get('/api/chat/greeting', { preHandler }, async () => ({ greeting: deps.getGreeting!() }));
+
+  const attachmentUploadRate = new Map<number, number[]>();
+  const ATTACHMENT_UPLOAD_WINDOW_MS = 60_000;
+  const ATTACHMENT_UPLOAD_MAX_PER_WINDOW = 20;
+  const allowAttachmentUpload = (actorId: number): boolean => {
+    const now = Date.now();
+    const cutoff = now - ATTACHMENT_UPLOAD_WINDOW_MS;
+    const recent = (attachmentUploadRate.get(actorId) ?? []).filter(ts => ts > cutoff);
+    if (recent.length >= ATTACHMENT_UPLOAD_MAX_PER_WINDOW) {
+      attachmentUploadRate.set(actorId, recent);
+      return false;
+    }
+    recent.push(now);
+    attachmentUploadRate.set(actorId, recent);
+    if (attachmentUploadRate.size > 1000) {
+      for (const [id, times] of attachmentUploadRate) {
+        if (!times.some(ts => ts > cutoff)) attachmentUploadRate.delete(id);
+      }
+    }
+    return true;
+  };
+
+  fastify.post('/api/chat/attachments', { preHandler, bodyLimit: 8 * 1024 * 1024 }, async (req, reply) => {
+    try {
+      const actor = authenticatedActor(req as any);
+      if (!allowAttachmentUpload(actor.userId)) {
+        return reply.code(429).send({ error: '图片上传过于频繁，请稍后再试', code: 'RATE_LIMITED' });
+      }
+      const check = strictBody(req.body as Record<string, unknown>, ['mimeType', 'dataBase64', 'filename'], 'POST /api/chat/attachments');
+      if (check.error) return reply.code(400).send(check.error);
+      const { mimeType, dataBase64, filename } = check.body;
+      if (typeof mimeType !== 'string' || typeof dataBase64 !== 'string') {
+        return reply.code(400).send({ error: 'mimeType 与 dataBase64 必须为字符串', code: 'ATTACHMENT_INVALID' });
+      }
+      if (filename !== undefined && typeof filename !== 'string') {
+        return reply.code(400).send({ error: 'filename 必须为字符串', code: 'ATTACHMENT_INVALID' });
+      }
+      const saved = chatAttachmentStore.saveBase64Image({
+        actorId: actor.userId,
+        mimeType,
+        dataBase64,
+        ...(typeof filename === 'string' ? { filename } : {}),
+      });
+      return reply.code(201).send(saved);
+    } catch (err) {
+      if (err instanceof ChatAttachmentError) {
+        const status = err.code === 'ATTACHMENT_TOO_LARGE' ? 413 : 400;
+        return reply.code(status).send({ error: err.message, code: err.code });
+      }
+      return reject(err, reply) ? reply : reply.code(500).send({ error: '上传图片附件失败，请稍后重试' });
+    }
+  });
 
   fastify.post('/api/chat/send', { preHandler }, async (req, reply) => {
     try {
@@ -133,14 +193,18 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
 
   fastify.get('/api/sessions', { preHandler }, async (req, reply) => {
     try {
-      const { activeMinutes: amText } = req.query as { activeMinutes?: string };
+      const { activeMinutes: amText, limit: limitText } = req.query as { activeMinutes?: string; limit?: string };
       const activeMinutes = amText === undefined ? undefined : parseBoundedPositiveInteger(amText, MAX_ACTIVE_MINUTES);
       if (activeMinutes === null) return reply.code(400).send({ error: `activeMinutes must be a positive integer up to ${MAX_ACTIVE_MINUTES}` });
-      const sessions = await deps.service.getSessions(authenticatedActor(req as any));
+      const limit = limitText === undefined ? undefined : parseBoundedPositiveInteger(limitText, MAX_SESSIONS_LIMIT);
+      if (limit === null) return reply.code(400).send({ error: `limit must be a positive integer up to ${MAX_SESSIONS_LIMIT}` });
+      const actor = authenticatedActor(req as any);
+      const sessions = limit !== undefined ? await deps.service.getSessions(actor, limit) : await deps.service.getSessions(actor);
       const now = Date.now();
       const filtered = activeMinutes !== undefined ? sessions.filter(s => now - (s.last_message_at ? new Date(s.last_message_at).getTime() : 0) < activeMinutes * 60_000) : sessions;
       let defaults: ChatModelDefaults = {};
       try { defaults = (await deps.getModelDefaults?.()) ?? {}; } catch { req.log.warn({ code: 'CHAT_MODEL_DEFAULTS_UNAVAILABLE' }, 'Chat model defaults unavailable'); }
+      const finiteNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
       return reply.send({
         ok: true, defaults,
         sessions: filtered.map(s => {
@@ -153,6 +217,11 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
             thinkingLevel: typeof m?.thinkingLevel === 'string' ? m.thinkingLevel : null,
             thinkingDefault: typeof m?.thinkingDefault === 'string' ? m.thinkingDefault : null,
             thinkingLevels: Array.isArray(m?.thinkingLevels) ? m.thinkingLevels : undefined,
+            ...(finiteNum(m?.inputTokens) !== undefined ? { inputTokens: finiteNum(m?.inputTokens) } : {}),
+            ...(finiteNum(m?.outputTokens) !== undefined ? { outputTokens: finiteNum(m?.outputTokens) } : {}),
+            ...(finiteNum(m?.cachedTokens) !== undefined ? { cachedTokens: finiteNum(m?.cachedTokens) } : {}),
+            ...(finiteNum(m?.totalTokens) !== undefined ? { totalTokens: finiteNum(m?.totalTokens) } : {}),
+            ...(finiteNum(m?.contextTokens) !== undefined ? { contextTokens: finiteNum(m?.contextTokens) } : {}),
           };
         }),
       });
@@ -163,14 +232,22 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
 
   fastify.patch('/api/sessions/:key', { preHandler }, async (req, reply) => {
     try {
-      const body = req.body as { model?: string | null; thinkingLevel?: string | null };
-      await deps.service.updateSessionSettings(authenticatedActor(req as any), (req.params as { key: string }).key, { model: body.model, thinkingLevel: body.thinkingLevel });
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        return reply.code(400).send({ error: 'Invalid session settings body' });
+      }
+      const body = req.body as { model?: string | null; thinkingLevel?: string | null; title?: string | null };
+      await deps.service.updateSessionSettings(authenticatedActor(req as any), (req.params as { key: string }).key, { model: body.model, thinkingLevel: body.thinkingLevel, title: body.title });
       return reply.send({ ok: true });
     } catch (err) { return reject(err, reply) ? reply : reply.code(500).send({ error: `更新会话设置失败：${String((err as Error).message)}` }); }
   });
 
   fastify.delete('/api/sessions/:key', { preHandler }, async (req, reply) => {
-    try { return reply.send({ ok: await deps.service.deleteSession(authenticatedActor(req as any), (req.params as { key: string }).key) }); }
+    try {
+      const key = (req.params as { key: string }).key;
+      const ok = await deps.service.deleteSession(authenticatedActor(req as any), key);
+      if (ok) toolOutputSpillStore.clearSession(key);
+      return reply.send({ ok });
+    }
     catch (err) { return reject(err, reply) ? reply : reply.code(500).send({ error: `删除会话失败：${String((err as Error).message)}` }); }
   });
 
