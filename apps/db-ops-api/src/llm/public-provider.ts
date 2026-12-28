@@ -1,10 +1,11 @@
 import type { LLMProvider, ModelInfo } from '../llm-database-service.js';
+import { resolveModelReasoning, sanitizeModelReasoning } from './reasoning-config.js';
 
 const modelTextFields = ['id', 'name', 'desc', 'parameterProvider'];
 const modelBooleanFields = ['recommended', 'supportsFunctionCall', 'supportsVision'];
 const modelLimitFields = ['contextWindow', 'maxTokens'];
 const modelPriceFields = ['input', 'output'];
-const browserModelFields = new Set([...modelTextFields, ...modelBooleanFields, ...modelLimitFields, 'parameterSource', 'cost']);
+const browserModelFields = new Set([...modelTextFields, ...modelBooleanFields, ...modelLimitFields, 'parameterSource', 'cost', 'reasoning']);
 const providerFields = [
   'id', 'name', 'display_name', 'deployment_type', 'api_format', 'default_model', 'context_window',
   'supports_function_call', 'supports_vision', 'input_cost_per_1k', 'output_cost_per_1k', 'enabled', 'is_default',
@@ -36,6 +37,8 @@ function publicModel(model: Record<string, unknown>) {
     for (const f of modelPriceFields) { const v = source[f]; if (typeof v === 'number' && Number.isFinite(v) && v >= 0) cost[f] = v; }
     metadata.cost = cost;
   }
+  const reasoning = sanitizeModelReasoning(model.reasoning);
+  if (reasoning) metadata.reasoning = reasoning;
   return metadata;
 }
 
@@ -67,4 +70,42 @@ export function publicLLMProvider(provider: LLMProvider) {
         Boolean(m) && typeof m === 'object' && !Array.isArray(m) && typeof m.id === 'string' && m.id.trim().length > 0).map(publicModel)
       : null,
   };
+}
+
+function positiveSafeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+export function publicChatModels(providers: LLMProvider[]) {
+  return providers.flatMap(provider => {
+    const providerContextWindow = positiveSafeInt(provider.context_window);
+    const listed = Array.isArray(provider.models_supported) && provider.models_supported.length
+      ? provider.models_supported.filter(m => Boolean(m) && typeof m.id === 'string' && m.id.trim().length > 0)
+      : provider.default_model
+        ? [{ id: provider.default_model, name: provider.default_model, contextWindow: providerContextWindow }]
+        : [];
+    const seen = new Set<string>();
+    const toEntry = (m: { id: string; name?: unknown; contextWindow?: unknown }) => {
+      const reasoningConfig = resolveModelReasoning(provider, m.id);
+      const hasReasoning = Boolean(reasoningConfig && reasoningConfig.protocol !== 'none');
+      return {
+        id: m.id,
+        name: (typeof m.name === 'string' && m.name.trim()) ? m.name : m.id,
+        provider: provider.name,
+        contextWindow: positiveSafeInt(m.contextWindow) ?? providerContextWindow,
+        reasoning: hasReasoning,
+        ...(hasReasoning && reasoningConfig ? { reasoningConfig } : {}),
+      };
+    };
+    const entries = [];
+    for (const m of listed) {
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+      entries.push(toEntry(m));
+    }
+    if (provider.default_model && !seen.has(provider.default_model)) {
+      entries.unshift(toEntry({ id: provider.default_model, name: provider.default_model, contextWindow: providerContextWindow }));
+    }
+    return entries;
+  });
 }

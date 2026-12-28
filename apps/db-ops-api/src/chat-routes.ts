@@ -8,7 +8,7 @@ import { strictBody } from './utils/strict-body.js';
 
 type ChatRouteService = Pick<ChatDatabaseService, 'getMessages' | 'getMessagePage' | 'getSessions' | 'updateSessionSettings' | 'deleteSession' | 'enforceMessageCap' | 'getSessionMetadata'> & Partial<Pick<ChatDatabaseService, 'getSession'>>;
 type ChatSendHandler = (actor: ActorContext, params: { sessionKey?: string; message: string }) => Promise<ChatResult & { sessionKey: string }>;
-type ChatModelDefaults = { model?: string; modelProvider?: string };
+type ChatModelDefaults = { model?: string; modelProvider?: string; reasoningProtocol?: string; thinkingLevels?: string[]; thinkingDefault?: string };
 
 export interface ChatRouteDependencies {
   verifyToken: preHandlerHookHandler; service: ChatRouteService; handleChatSend: ChatSendHandler;

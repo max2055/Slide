@@ -1,9 +1,11 @@
 import mysql from 'mysql2/promise';
+import type { ModelReasoningConfig } from '@slide/agent-core';
 import { isSupportedApiFormat, API_FORMAT_MIGRATION_MESSAGE } from './llm/provider-api-format.js';
 import type { LLMScene, SceneBinding } from './llm/scene-routing.js';
 import { dbConnection, encryptData, decryptData, needsEncryptionMigration } from './db-connection';
 import { CredentialDestinationError } from './llm/credential-destination-policy.js';
 import { retainStoredModelMetadata } from './llm/public-provider.js';
+import { sanitizeModelReasoning, validateModelReasoning } from './llm/reasoning-config.js';
 import { buildUpdateSet, parseJsonColumn, withTransaction } from './db/query-helper.js';
 
 export type DeploymentType = 'local' | 'cloud' | 'api';
@@ -11,6 +13,7 @@ export interface ModelInfo {
   id: string; name: string; recommended?: boolean; desc?: string; contextWindow?: number; maxTokens?: number;
   supportsFunctionCall?: boolean; supportsVision?: boolean; parameterProvider?: string;
   parameterSource?: 'api' | 'catalog' | 'unknown' | 'manual';
+  reasoning?: ModelReasoningConfig;
 }
 export interface LLMProvider {
   id: number; name: string; display_name: string; deployment_type: DeploymentType;
@@ -111,7 +114,8 @@ class LLMDatabaseService {
         || (m.contextWindow !== undefined && (!pos(m.contextWindow) || m.contextWindow <= 1025))
         || (m.maxTokens !== undefined && !pos(m.maxTokens))
         || (m.supportsFunctionCall !== undefined && typeof m.supportsFunctionCall !== 'boolean')
-        || (m.supportsVision !== undefined && typeof m.supportsVision !== 'boolean'))))) return invalid();
+        || (m.supportsVision !== undefined && typeof m.supportsVision !== 'boolean')
+        || !validateModelReasoning(m.reasoning))))) return invalid();
 
     const pool = this.getPool();
     if (!pool) return { success: false, error: '数据库未连接' };
@@ -125,7 +129,11 @@ class LLMDatabaseService {
       if (existing) {
         const { sets: updates, values } = buildUpdateSet(config as unknown as Record<string, unknown>, PROVIDER_UPDATE_COLUMNS as any);
         if (config.apiKey !== undefined && config.apiKey.trim() !== '') { updates.push('api_key_encrypted = ?'); values.push(encryptData(config.apiKey)); }
-        if (config.modelsSupported !== undefined) { updates.push('models_supported = ?'); values.push(JSON.stringify(retainStoredModelMetadata(config.modelsSupported, existing.models_supported))); }
+        if (config.modelsSupported !== undefined) {
+          const normalizedModels = config.modelsSupported.map(m => m.reasoning === undefined ? m : { ...m, reasoning: sanitizeModelReasoning(m.reasoning) });
+          updates.push('models_supported = ?');
+          values.push(JSON.stringify(retainStoredModelMetadata(normalizedModels, existing.models_supported)));
+        }
         if (config.enabled !== undefined) { updates.push('enabled = ?'); values.push(config.enabled ? 1 : 0); if (!config.enabled) updates.push('is_default = FALSE'); }
         if (updates.length > 0) {
           values.push(config.name);
@@ -146,7 +154,7 @@ class LLMDatabaseService {
         [
           config.name, config.displayName ?? config.name.toUpperCase(), config.deploymentType || 'api', config.apiFormat || null,
           config.apiKey ? encryptData(config.apiKey) : null, config.baseURL || null, config.model || null,
-          config.modelsSupported ? JSON.stringify(config.modelsSupported) : null, config.contextWindow || 4096,
+          config.modelsSupported ? JSON.stringify(config.modelsSupported.map(m => m.reasoning === undefined ? m : { ...m, reasoning: sanitizeModelReasoning(m.reasoning) })) : null, config.contextWindow || 4096,
           config.supportsFunctionCall ? 1 : 0, config.supportsVision ? 1 : 0, config.inputCostPer1k || 0, config.outputCostPer1k || 0,
           config.enabled !== false ? 1 : 0, config.temperature ?? 0.7, config.maxTokens ?? 2048, config.timeoutMs ?? 30000,
           config.rateLimitPerMinute ?? 60, config.dailyQuota ?? null, config.dailyQuotaAlertThreshold ?? 80,

@@ -7,7 +7,7 @@ import { activateChatSession, chatSessionHost } from "./chat-session-state.ts";
 import { renderChatAgentSelect } from "./chat/session-controls.ts";
 import { syncUrlWithSessionKey } from "./app-settings.ts";
 import type { AppViewState } from "./app-view-state.ts";
-import { createChatModelOverride } from "./chat-model-ref.ts";
+import { buildQualifiedChatModelValue, createChatModelOverride } from "./chat-model-ref.ts";
 import { resolveChatModelOverrideValue, resolveChatModelSelectState } from "./chat-model-select-state.ts";
 import { refreshSlashCommands } from "./chat/slash-commands.ts";
 import { ChatState, loadChatHistory } from "./controllers/chat.ts";
@@ -16,7 +16,13 @@ import { icons } from "../../icons.js";
 import { iconForTab, pathForTab, titleForTab, type Tab } from "./navigation.ts";
 import { isLegacyMainSessionKey, parseAgentSessionKey } from "./session-key.ts";
 import { normalizeLowercaseStringOrEmpty, normalizeOptionalString } from "./string-coerce.ts";
-import { listThinkingLevelLabels, normalizeThinkLevel, resolveThinkingDefaultForModel } from "./thinking.ts";
+import {
+  formatThinkingDefaultLabel,
+  formatThinkingOptionLabel,
+  listThinkingLevelLabels,
+  normalizeThinkLevel,
+  resolveThinkingDefaultForModel,
+} from "./thinking.ts";
 import { countHiddenCronSessions, resolveSessionOptionGroups } from "./session-presentation.ts";
 export { parseSessionKey, resolveSessionDisplayName, isCronSessionKey, resolveSessionOptionGroups } from "./session-presentation.ts";
 export type { SessionKeyInfo } from "./session-presentation.ts";
@@ -189,25 +195,66 @@ function renderChatModelSelect(state: AppViewState) {
 }
 
 function renderChatThinkingSelect(state: AppViewState) {
-  const activeRow = state.sessionsResult?.sessions?.find(row => row.key === state.sessionKey);
-  const persisted = activeRow?.thinkingLevel;
+  const sessionKey = state.sessionKey.trim();
+  const activeRow = sessionKey ? state.sessionsResult?.sessions?.find(row => row.key === sessionKey) : undefined;
+  const persisted = sessionKey ? (activeRow ? activeRow.thinkingLevel : state.chatThinkingLevel) : state.chatThinkingLevel;
   const currentOverride = typeof persisted === "string" && persisted.trim() ? (normalizeThinkLevel(persisted) ?? persisted.trim()) : "";
   const provider = activeRow?.modelProvider ?? state.sessionsResult?.defaults?.modelProvider ?? null;
   const model = activeRow?.model ?? state.sessionsResult?.defaults?.model ?? null;
-  const defaultLevel = provider && model ? resolveThinkingDefaultForModel({ provider, model, catalog: state.chatModelCatalog ?? [] }) : "off";
+  const catalog = state.chatModelCatalog ?? [];
+  const modelSelect = resolveChatModelSelectState(state);
+  const effectiveModelRef = modelSelect.currentOverride || modelSelect.defaultModel;
+  const matchedEntry = (effectiveModelRef
+    ? catalog.find(entry => buildQualifiedChatModelValue(entry.id, entry.provider) === effectiveModelRef || entry.id === effectiveModelRef)
+    : undefined)
+    ?? (provider && model ? catalog.find(entry => entry.provider === provider && entry.id === model) : undefined)
+    ?? (model ? catalog.find(entry => entry.id === model) : undefined);
+  const isDefaultModel = !modelSelect.currentOverride || modelSelect.currentOverride === modelSelect.defaultModel;
+  const defaults = state.sessionsResult?.defaults;
+
+  let rawLevels: readonly string[];
+  let defaultLevel: string | undefined;
+  let hideWhenEmpty = false;
+  if (matchedEntry?.reasoningConfig) {
+    if (matchedEntry.reasoningConfig.protocol === "none") {
+      hideWhenEmpty = true;
+      rawLevels = [];
+    } else {
+      rawLevels = matchedEntry.reasoningConfig.levels ?? [];
+      defaultLevel = matchedEntry.reasoningConfig.defaultLevel;
+    }
+  } else if (matchedEntry && matchedEntry.reasoning === false) {
+    hideWhenEmpty = true;
+    rawLevels = [];
+  } else if (isDefaultModel && defaults?.reasoningProtocol === "none") {
+    hideWhenEmpty = true;
+    rawLevels = [];
+  } else if (isDefaultModel && defaults?.thinkingLevels?.length) {
+    rawLevels = defaults.thinkingLevels;
+    defaultLevel = defaults.thinkingDefault;
+  } else if (activeRow?.thinkingLevels?.length) {
+    rawLevels = activeRow.thinkingLevels;
+    defaultLevel = activeRow.thinkingDefault;
+  } else {
+    rawLevels = listThinkingLevelLabels(provider);
+    defaultLevel = provider && model ? resolveThinkingDefaultForModel({ provider, model, catalog }) : undefined;
+  }
+
+  if (hideWhenEmpty && !currentOverride) return nothing;
   const seen = new Set<string>(), options: Array<{ value: string; label: string }> = [];
   const addOption = (value: string) => {
     const trimmed = value.trim(), key = normalizeLowercaseStringOrEmpty(trimmed);
     if (!trimmed || seen.has(key)) return;
     seen.add(key);
-    options.push({ value: trimmed, label: trimmed.split(/[-_]/g).map(p => (p ? p[0].toUpperCase() + p.slice(1) : p)).join(" ") });
+    options.push({ value: trimmed, label: formatThinkingOptionLabel(trimmed) });
   };
-  for (const label of listThinkingLevelLabels(provider)) addOption(normalizeThinkLevel(label) ?? normalizeLowercaseStringOrEmpty(label));
+  for (const label of rawLevels) addOption(normalizeThinkLevel(label) ?? normalizeLowercaseStringOrEmpty(label));
   if (currentOverride) addOption(currentOverride);
+  if (!options.length && !currentOverride) return nothing;
   return renderComposerSelect({
     modifier: "thinking", dataAttr: "data-chat-thinking-select", ariaLabel: t("chat.selectors.thinkingLevel"),
     disabled: !state.connected || isChatBusy(state) || !state.client,
-    currentOverride, defaultLabel: `默认（${defaultLevel}）`, options, onChange: next => switchChatThinkingLevel(state, next),
+    currentOverride, defaultLabel: formatThinkingDefaultLabel(defaultLevel), options, onChange: next => switchChatThinkingLevel(state, next),
   });
 }
 
@@ -236,6 +283,11 @@ async function runSessionPatchRequest(
 async function switchChatModel(state: AppViewState, nextModel: string) {
   if (!state.client || !state.connected || resolveChatModelOverrideValue(state) === nextModel) return;
   const key = state.sessionKey, prev = state.chatModelOverrides[key], next = createChatModelOverride(nextModel);
+  if (!key.trim()) {
+    state.lastError = null;
+    state.chatModelOverrides = { ...state.chatModelOverrides, [key]: next };
+    return;
+  }
   await runSessionPatchRequest(state, modelSwitchRequests, key, { model: nextModel || null }, "Failed to set model",
     () => { state.chatModelOverrides = { ...state.chatModelOverrides, [key]: next }; },
     () => { if (state.chatModelOverrides[key] === next) state.chatModelOverrides = { ...state.chatModelOverrides, [key]: prev }; });
@@ -249,8 +301,17 @@ function patchSessionThinkingLevel(state: AppViewState, sessionKey: string, thin
 async function switchChatThinkingLevel(state: AppViewState, nextThinkingLevel: string) {
   if (!state.client || !state.connected) return;
   const key = state.sessionKey;
-  const prevRaw = state.sessionsResult?.sessions?.find(r => r.key === key)?.thinkingLevel;
   const next = (normalizeThinkLevel(nextThinkingLevel) ?? nextThinkingLevel.trim()) || undefined;
+  if (!key.trim()) {
+    const prevDraft = typeof state.chatThinkingLevel === "string" && state.chatThinkingLevel.trim()
+      ? (normalizeThinkLevel(state.chatThinkingLevel) ?? state.chatThinkingLevel.trim())
+      : undefined;
+    if ((prevDraft ?? "") === (next ?? "")) return;
+    state.lastError = null;
+    state.chatThinkingLevel = next ?? null;
+    return;
+  }
+  const prevRaw = state.sessionsResult?.sessions?.find(r => r.key === key)?.thinkingLevel;
   const prev = typeof prevRaw === "string" && prevRaw.trim() ? (normalizeThinkLevel(prevRaw) ?? prevRaw.trim()) : undefined;
   if ((prev ?? "") === (next ?? "")) return;
   await runSessionPatchRequest(state, thinkingSwitchRequests, key, { thinkingLevel: next ?? null }, "Failed to set thinking level",

@@ -10,7 +10,7 @@ import { shouldRenderLoginGate } from "./auth-gate.ts";
 import { renderChatComposerSelectors, renderChatControls, renderChatMobileToggle, renderChatSessionSelect, renderTab } from "./app-render.helpers.ts";
 import { hasSlidePermission, hasTier2MonitorPermission, sqlConsoleAccess } from "./app-settings.ts";
 import type { AppViewState } from "./app-view-state.ts";
-import { loadChatHistory, updateChatDraft } from "./controllers/chat.ts";
+import { dismissUnconfirmedChat, loadChatHistory, retryUnconfirmedChat, updateChatDraft } from "./controllers/chat.ts";
 import "./components/dashboard-header.ts";
 import "./components/app-toggle.ts";
 import "./components/app-select-field.ts";
@@ -257,6 +257,8 @@ export function renderApp(state: AppViewState) {
             showToolCalls: state.onboarding ? true : state.settings.chatShowToolCalls,
             settings: state.settings, sessionKey: state.sessionKey, hello: state.hello, canSend: state.connected,
             error: state.lastError, lastError: null, receiptNotice: state.chatReceiptNotice, recoveryNotice: state.chatRecoveryNotice,
+            onRetryReceiptNotice: () => { void retryUnconfirmedChat(state); },
+            onDismissReceiptNotice: () => dismissUnconfirmedChat(state),
             onDismissRecoveryNotice: () => dismissChatRecoveryNotice(state), sessions: (state.sessionsResult as any) ?? null,
             focusMode: state.settings.chatFocusMode || false, sidebarOpen: state.sidebarOpen, sidebarContent: state.sidebarContent, sidebarError: state.sidebarError,
             onOpenSidebar: content => state.handleOpenSidebar(content), onCloseSidebar: () => state.handleCloseSidebar(),

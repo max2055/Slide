@@ -248,6 +248,74 @@ export function confirmChatSend(state: ChatState, messageId?: string, accepted =
   return sameSession && sameRun;
 }
 
+export function dismissUnconfirmedChat(state: ChatState): void {
+  state = chatSessionHost(state);
+  const attempts = unconfirmedChats.get(state) ?? [];
+  const remaining = attempts.filter(
+    (item) => item.sessionKey !== state.sessionKey && item.error.getSessionKey() !== state.sessionKey,
+  );
+  setUnconfirmedChats(state, remaining);
+  if (state.chatQueue?.some((item) => item.unconfirmedMessageId)) {
+    const activeIds = new Set(remaining.map((item) => item.error.messageId));
+    state.chatQueue = state.chatQueue.filter((item) => !item.unconfirmedMessageId || activeIds.has(item.unconfirmedMessageId));
+  }
+}
+
+export async function retryUnconfirmedChat(state: ChatState): Promise<ChatSendResult> {
+  state = chatSessionHost(state);
+  if (!isCurrentChatSession(state) || state.chatAccessDenied || !state.client || !state.connected || state.chatSending || state.chatRunId) {
+    return null;
+  }
+  const attempts = unconfirmedChats.get(state) ?? [];
+  const attempt = attempts.find(
+    (item) => item.sessionKey === state.sessionKey || item.error.getSessionKey() === state.sessionKey,
+  );
+  if (!attempt) return null;
+
+  state.chatSending = true;
+  state.lastError = null;
+  clearChatRecoveryNotice(state);
+  const runId = attempt.runId;
+  registerChatSend(state, runId);
+  state.chatRunId = runId;
+  state.chatStream = "";
+  state.chatStreamStartedAt = Date.now();
+  const sendSessionKey = state.sessionKey;
+  let updateSendingState = true;
+  try {
+    await attempt.error.retry();
+    if (!isCurrentChatSession(state)) return null;
+    setUnconfirmedChats(state, (unconfirmedChats.get(state) ?? []).filter((item) => item !== attempt));
+    if (state.chatQueue?.some((item) => item.unconfirmedMessageId === attempt.error.messageId)) {
+      state.chatQueue = state.chatQueue.filter((item) => item.unconfirmedMessageId !== attempt.error.messageId);
+    }
+    if (attempt.restoredDraftRevision !== undefined && state.chatDraftRevision === attempt.restoredDraftRevision) {
+      updateChatDraft(state, "", []);
+    }
+    return { runId };
+  } catch (err) {
+    if (!isCurrentChatSession(state) || clearDeniedChatAccess(state, err)) return null;
+    if ((state.chatRunId && state.chatRunId !== runId) ||
+      (state.sessionKey !== sendSessionKey && !(err instanceof ChatAcceptanceTimeoutError && state.sessionKey === err.getSessionKey()))) {
+      updateSendingState = false;
+      return null;
+    }
+    state.chatRunId = null; state.chatStream = null; state.chatStreamStartedAt = null;
+    if (err instanceof ChatAcceptanceTimeoutError) {
+      registerChatSend(state, err.messageId);
+      setUnconfirmedChats(state, [
+        ...(unconfirmedChats.get(state) ?? []).filter((item) => item !== attempt),
+        { ...attempt, error: err },
+      ]);
+      return { unconfirmedMessageId: err.messageId };
+    }
+    state.lastError = formatConnectError(err);
+    return null;
+  } finally {
+    if (updateSendingState) state.chatSending = false;
+  }
+}
+
 async function requestChatSend(state: ChatState, params: { message: string; attachments?: ChatAttachment[]; runId: string }): Promise<string> {
   const sessionKey = state.sessionKey;
   const attachments = buildApiAttachments(params.attachments);
@@ -256,9 +324,22 @@ async function requestChatSend(state: ChatState, params: { message: string; atta
   const runId = previous?.runId ?? params.runId;
   registerChatSend(state, runId);
   if (previous && state.chatRunId === params.runId) state.chatRunId = runId;
+  const draftThinkingLevel = !sessionKey.trim() && typeof state.chatThinkingLevel === "string" && state.chatThinkingLevel.trim()
+    ? state.chatThinkingLevel.trim()
+    : undefined;
+  const draftOverride = !sessionKey.trim()
+    ? (state as { chatModelOverrides?: Record<string, { value?: string } | null> }).chatModelOverrides?.[sessionKey]
+    : undefined;
+  const draftModel = typeof draftOverride?.value === "string" && draftOverride.value.trim()
+    ? draftOverride.value.trim()
+    : undefined;
   try {
     if (previous) await previous.error.retry();
-    else await state.client!.request("chat.send", { sessionKey, message: params.message, deliver: false, idempotencyKey: runId, attachments });
+    else await state.client!.request("chat.send", {
+      sessionKey, message: params.message, deliver: false, idempotencyKey: runId, attachments,
+      ...(draftThinkingLevel ? { thinkingLevel: draftThinkingLevel } : {}),
+      ...(draftModel ? { model: draftModel } : {}),
+    });
     if (previous) setUnconfirmedChats(state, (unconfirmedChats.get(state) ?? []).filter((item) => item !== previous));
     return runId;
   } catch (error) {

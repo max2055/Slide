@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDisableReasoningLevel, type ModelReasoningConfig } from '../model-context.js';
 import { parseSummaryJson, responseHash, summaryRejection, type SummaryReceipt } from './summary-receipt.js';
 import { assertRequestBudget, assertTokenBudget, planRequestBudget } from './budget.js';
 import { currentTime, projectContextBlocks, runtimeBlock } from '../context-block.js';
@@ -57,6 +58,29 @@ export function validateSummaryRecord(value: unknown): SummaryRecord {
   };
 }
 
+export function summaryReasoningEffort(reasoning?: ModelReasoningConfig): string | undefined {
+  if (!reasoning || reasoning.protocol === 'none') return undefined;
+  if (reasoning.protocol === 'deepseek_thinking' || reasoning.protocol === 'chat_template_kwargs') return 'none';
+  if (reasoning.protocol === 'enable_thinking' || reasoning.protocol === 'anthropic_thinking') return 'off';
+  if (reasoning.protocol === 'openai_effort') {
+    const levels = reasoning.levels?.map(level => level.trim().toLowerCase()) ?? [];
+    const disable = levels.find(isDisableReasoningLevel);
+    if (disable) return disable;
+    if (levels.includes('minimal')) return 'minimal';
+    if (levels.includes('low')) return 'low';
+  }
+  return undefined;
+}
+
+function summaryRequiresThinkingBudget(reasoning?: ModelReasoningConfig): boolean {
+  if (!reasoning || reasoning.protocol === 'none') return false;
+  if (reasoning.protocol === 'openai_effort') {
+    const levels = reasoning.levels?.map(level => level.trim().toLowerCase()) ?? [];
+    return !levels.some(isDisableReasoningLevel);
+  }
+  return false;
+}
+
 export function summaryOutputAllocation(spec: Pick<AgentRunSpec, 'model' | 'maxTokens' | 'contextPolicy'>, provider?: LLMProvider): number {
   const capability = provider?.getModelCapabilities?.(spec.model);
   const verifiedOutput = capability?.source === 'conservative-fallback' ? undefined : capability?.maxOutputTokens;
@@ -67,7 +91,9 @@ export function summaryOutputAllocation(spec: Pick<AgentRunSpec, 'model' | 'maxT
   if (configured !== undefined && configured > 4096 && verifiedOutput === undefined) {
     throw new RuntimeError('CONTEXT_UNRECOVERABLE', 'Summary output requires verified model capacity');
   }
-  const maxTokens = configured ?? Math.min(2048, spec.maxTokens ?? 4096, verifiedOutput ?? Infinity);
+  const defaultCap = summaryRequiresThinkingBudget(capability?.reasoning) ? 4096 : 2048;
+  const windowLimit = capability?.contextWindowTokens !== undefined ? Math.max(1, capability.contextWindowTokens - 1025) : Infinity;
+  const maxTokens = configured ?? Math.min(defaultCap, spec.maxTokens ?? 4096, verifiedOutput ?? Infinity, windowLimit);
   if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0) throw new RuntimeError('CONTEXT_UNRECOVERABLE', 'Invalid summary output budget');
   return maxTokens;
 }
@@ -110,6 +136,7 @@ export async function autoCompact(
   ];
   const summarySpec: AgentRunSpec = {
     ...spec, tools: new ToolRegistry(), maxTokens,
+    reasoningEffort: summaryReasoningEffort(provider.getModelCapabilities?.(spec.model)?.reasoning),
     llmTimeoutS: Math.min(spec.llmTimeoutS && spec.llmTimeoutS > 0 ? spec.llmTimeoutS : 300, 300),
     streamIdleTimeoutS: Math.min(spec.streamIdleTimeoutS && spec.streamIdleTimeoutS > 0 ? spec.streamIdleTimeoutS : 60, 60),
   };

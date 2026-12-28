@@ -102,6 +102,37 @@ describe('model loading and parameter selection', () => {
     d.resolve({ models: [model], source: 'api' }); await pending;
     expect(el.form.name).toBe('deepseek'); expect(el.form.models).toEqual([]);
   });
+
+  it('edits per-model reasoning protocol and custom levels in the model dialog', async () => {
+    const el = await mountPage();
+    el._selectProvider({
+      id: 5, name: 'deepseek', default_model: 'deepseek-flash', context_window: 1048576, max_tokens: 4096,
+      models_supported: [{ id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', contextWindow: 1048576, maxTokens: 393216 }],
+    });
+    await el.updateComplete;
+    el.shadowRoot.querySelector('button[aria-label="编辑模型 DeepSeek-V4.1-Flash"]').click();
+    await el.updateComplete;
+
+    const protocolSel = el.shadowRoot.querySelector('select[aria-label="推理控制协议"]');
+    protocolSel.value = 'deepseek_thinking';
+    protocolSel.dispatchEvent(new Event('change'));
+    await el.updateComplete;
+
+    const levelsInput = el.shadowRoot.querySelector('input[aria-label="允许的推理档位"]');
+    expect(levelsInput.value).toBe('none, low, high, max');
+    levelsInput.value = 'none, low, high, max, ultra';
+    levelsInput.dispatchEvent(new Event('input'));
+    await el.updateComplete;
+
+    put.mockResolvedValueOnce({ success: true });
+    await el._saveModel();
+    expect(put).toHaveBeenCalledWith('/llm/configs/5', expect.objectContaining({
+      modelsSupported: [expect.objectContaining({
+        id: 'deepseek-flash',
+        reasoning: { protocol: 'deepseek_thinking', levels: ['none', 'low', 'high', 'max', 'ultra'], defaultLevel: 'low' },
+      })],
+    }));
+  });
 });
 
 describe('connection test feedback lifecycle', () => {

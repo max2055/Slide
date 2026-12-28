@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { projectProviderMessages, hasMessageAttachments } from './message-parts.js';
 import { conservativePromptEstimate, FamilyTokenCounter, hasMedia } from './token-estimation.js';
-import { isNativeOpenAIEndpoint, openAIModelCapabilities, type ModelCapabilities } from './model-context.js';
+import { isDisableReasoningLevel, isNativeOpenAIEndpoint, openAIModelCapabilities, type ModelCapabilities, type ModelReasoningConfig } from './model-context.js';
 import type { LLMProvider, Message, ToolSchema, LLMResponse, LLMCallOptions, StreamCallbacks } from "./types.js";
 
 const THINK_OPEN = /<\s*think(?:ing)?\s*>/i;
@@ -62,6 +62,45 @@ function openAIErrorResponse(method: 'chat' | 'chatStream', err: unknown, media:
   };
 }
 
+export function buildOpenAIReasoningParams(
+  reasoningEffort: string | undefined,
+  config?: ModelReasoningConfig,
+): Record<string, unknown> {
+  const raw = reasoningEffort?.trim();
+  if (!raw) return {};
+  const level = raw.toLowerCase();
+  const protocol = config?.protocol;
+  if (protocol === 'none' || protocol === 'anthropic_thinking') return {};
+  if (protocol === 'deepseek_thinking') {
+    if (isDisableReasoningLevel(level)) return { reasoning_effort: 'none', thinking: { type: 'disabled' } };
+    if (level === 'on' || level === 'enabled' || level === 'true') return { thinking: { type: 'enabled' } };
+    return { reasoning_effort: level, thinking: { type: 'enabled' } };
+  }
+  if (protocol === 'enable_thinking') {
+    return { enable_thinking: !isDisableReasoningLevel(level) };
+  }
+  if (protocol === 'chat_template_kwargs') {
+    if (isDisableReasoningLevel(level)) return { chat_template_kwargs: { thinking: false } };
+    if (level === 'on' || level === 'enabled' || level === 'true') return { chat_template_kwargs: { thinking: true } };
+    return { chat_template_kwargs: { thinking: true, reasoning_effort: level } };
+  }
+  return { reasoning_effort: level };
+}
+
+function isReasoningParamRejectedError(err: unknown): boolean {
+  const status = Number((err as { status?: unknown })?.status);
+  if (status !== 400 && status !== 422) return false;
+  const msg = String((err as { message?: unknown; error?: { message?: unknown } })?.message ?? (err as { error?: { message?: unknown } })?.error?.message ?? err ?? '').toLowerCase();
+  return msg.includes('reasoning_effort') || msg.includes('enable_thinking') || msg.includes('chat_template_kwargs')
+    || (msg.includes('thinking') && (msg.includes('unknown') || msg.includes('unrecognized') || msg.includes('unsupported') || msg.includes('not supported') || msg.includes('invalid') || msg.includes('not allowed') || msg.includes('extra')));
+}
+
+function isStreamOptionsRejectedError(err: unknown): boolean {
+  const status = Number((err as { status?: unknown })?.status);
+  const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
+  return status === 400 && (msg.includes('stream_options') || msg.includes('include_usage') || msg.includes('unrecognized') || msg.includes('unknown'));
+}
+
 export class OpenAIProvider implements LLMProvider {
   private client: OpenAI;
   private model: string;
@@ -113,33 +152,58 @@ export class OpenAIProvider implements LLMProvider {
 
   async chat(messages: Message[], tools: ToolSchema[], options?: LLMCallOptions): Promise<LLMResponse> {
     const { media, projected } = this.prepareInput(messages, options);
+    const model = options?.model || this.model;
+    const reasoningParams = buildOpenAIReasoningParams(options?.reasoningEffort, this.getModelCapabilities(model)?.reasoning);
+    const baseParams = {
+      model, messages: projected.map(toOpenAIMessage),
+      tools: tools.length > 0 ? tools.map(toOpenAITool) : undefined,
+      temperature: options?.temperature ?? 0, max_tokens: options?.maxTokens,
+    };
+    const hasReasoning = Object.keys(reasoningParams).length > 0;
     try {
-      const response = await this.client.chat.completions.create({
-        model: options?.model || this.model, messages: projected.map(toOpenAIMessage),
-        tools: tools.length > 0 ? tools.map(toOpenAITool) : undefined,
-        temperature: options?.temperature ?? 0, max_tokens: options?.maxTokens,
-      }, { signal: options?.signal });
+      let response: OpenAI.ChatCompletion & { _request_id?: string | null };
+      try {
+        response = await this.client.chat.completions.create({ ...baseParams, ...(hasReasoning ? reasoningParams : {}) } as any, { signal: options?.signal });
+      } catch (err) {
+        if (hasReasoning && isReasoningParamRejectedError(err)) {
+          console.warn(`[OpenAIProvider] chat() reasoning params rejected by upstream for model ${model}; retrying without reasoning params`);
+          response = await this.client.chat.completions.create(baseParams, { signal: options?.signal });
+        } else throw err;
+      }
       return { ...parseOpenAIResponse(response), requestId: response._request_id ?? undefined };
     } catch (err) { return openAIErrorResponse('chat', err, media); }
   }
 
   async chatStream(messages: Message[], tools: ToolSchema[], callbacks: StreamCallbacks, options?: LLMCallOptions): Promise<LLMResponse> {
     const { media, projected } = this.prepareInput(messages, options);
+    const model = options?.model || this.model;
+    const reasoningParams = buildOpenAIReasoningParams(options?.reasoningEffort, this.getModelCapabilities(model)?.reasoning);
+    const hasReasoning = Object.keys(reasoningParams).length > 0;
     try {
-      const baseParams = {
-        model: options?.model || this.model, messages: projected.map(toOpenAIMessage),
+      const coreParams = {
+        model, messages: projected.map(toOpenAIMessage),
         tools: tools.length > 0 ? tools.map(toOpenAITool) : undefined,
         temperature: options?.temperature ?? 0, max_tokens: options?.maxTokens, stream: true as const,
-        ...(options?.reasoningEffort ? { reasoning_effort: options.reasoningEffort } as any : {}),
+      };
+      const createStream = async (withReasoning: boolean) => {
+        const params = withReasoning && hasReasoning ? { ...coreParams, ...reasoningParams } : coreParams;
+        try {
+          return await this.client.chat.completions.create({ ...params, stream_options: { include_usage: true } } as any, { signal: options?.signal });
+        } catch (err) {
+          if (withReasoning && hasReasoning && isReasoningParamRejectedError(err)) throw err;
+          if (isStreamOptionsRejectedError(err)) {
+            return await this.client.chat.completions.create(params as any, { signal: options?.signal });
+          }
+          throw err;
+        }
       };
       let stream: Awaited<ReturnType<typeof this.client.chat.completions.create>>;
       try {
-        stream = await this.client.chat.completions.create({ ...baseParams, stream_options: { include_usage: true } }, { signal: options?.signal });
+        stream = await createStream(true);
       } catch (err) {
-        const status = Number((err as { status?: unknown })?.status);
-        const msg = String((err as { message?: unknown })?.message ?? err ?? '').toLowerCase();
-        if (status === 400 && (msg.includes('stream_options') || msg.includes('include_usage') || msg.includes('unrecognized') || msg.includes('unknown'))) {
-          stream = await this.client.chat.completions.create(baseParams, { signal: options?.signal });
+        if (hasReasoning && isReasoningParamRejectedError(err)) {
+          console.warn(`[OpenAIProvider] chatStream() reasoning params rejected by upstream for model ${model}; retrying without reasoning params`);
+          stream = await createStream(false);
         } else throw err;
       }
 

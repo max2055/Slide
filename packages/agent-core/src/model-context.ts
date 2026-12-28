@@ -1,5 +1,32 @@
 import type { AgentRunSpec, LLMProvider } from './types.js';
 
+export const REASONING_PROTOCOLS = [
+  'none',
+  'openai_effort',
+  'deepseek_thinking',
+  'enable_thinking',
+  'chat_template_kwargs',
+  'anthropic_thinking',
+] as const;
+export type ReasoningProtocol = (typeof REASONING_PROTOCOLS)[number];
+
+export interface ModelReasoningConfig {
+  protocol: ReasoningProtocol;
+  levels?: string[];
+  defaultLevel?: string;
+}
+
+const REASONING_LEVEL_TOKEN_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const DISABLE_REASONING_LEVELS = new Set(['none', 'off', 'disabled', 'false']);
+
+export function isValidReasoningLevelToken(value: unknown): value is string {
+  return typeof value === 'string' && REASONING_LEVEL_TOKEN_RE.test(value.trim());
+}
+
+export function isDisableReasoningLevel(level: string): boolean {
+  return DISABLE_REASONING_LEVELS.has(level.trim().toLowerCase());
+}
+
 export interface ModelCapabilities {
   model: string;
   contextWindowTokens: number;
@@ -7,6 +34,7 @@ export interface ModelCapabilities {
   preferredOutputTokens?: number;
   supportsTools?: boolean;
   supportsVision?: boolean;
+  reasoning?: ModelReasoningConfig;
   source: 'configuration' | 'catalog' | 'conservative-fallback';
   version: string;
 }

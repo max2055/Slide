@@ -17,10 +17,23 @@ interface LLMProvider {
   enabled: boolean; is_default: boolean; supports_function_call?: boolean;
   context_window?: number; max_tokens?: number; supports_vision?: boolean;
 }
+type ModelReasoningProtocol =
+  | "none"
+  | "openai_effort"
+  | "deepseek_thinking"
+  | "enable_thinking"
+  | "chat_template_kwargs"
+  | "anthropic_thinking";
+interface ModelReasoningConfig {
+  protocol: ModelReasoningProtocol;
+  levels?: string[];
+  defaultLevel?: string;
+}
 interface ModelConfig {
   id: string; name?: string; contextWindow?: number; maxTokens?: number;
   cost?: { input?: number; output?: number }; supportsFunctionCall?: boolean; supportsVision?: boolean;
   parameterSource?: "api" | "catalog" | "unknown" | "manual"; parameterProvider?: string;
+  reasoning?: ModelReasoningConfig;
 }
 interface FormData {
   name: string; display_name: string; api_base_url: string; default_model: string; deployment_type: string;
@@ -57,6 +70,22 @@ const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 const SCENE_LABELS: Record<string, string> = { default: "全局默认", chat: "智能对话", sql_analysis: "SQL 分析", fault_diagnosis: "故障诊断", health_check: "健康检查" };
 const APPLY_ERROR_REASONS: Record<string, string> = { LLM_CONFIGURATION_UNAVAILABLE: "运行时未能建立可用的模型客户端，请检查凭据和模型配置；运行时继续使用上一份可用配置。" };
 const PARAM_SOURCE_LABELS: Record<string, string> = { api: "供应商 API", catalog: "参数目录", manual: "手动配置", unknown: "未知" };
+const REASONING_PROTOCOL_OPTIONS: ReadonlyArray<{ value: ModelReasoningProtocol; label: string }> = [
+  { value: "none", label: "不控制（跟随模型 / 非推理模型）" },
+  { value: "deepseek_thinking", label: "DeepSeek 推理（reasoning_effort + thinking）" },
+  { value: "openai_effort", label: "OpenAI 兼容（reasoning_effort）" },
+  { value: "enable_thinking", label: "开关型（enable_thinking）" },
+  { value: "chat_template_kwargs", label: "vLLM / SGLang（chat_template_kwargs）" },
+  { value: "anthropic_thinking", label: "Anthropic Thinking（budget_tokens / adaptive）" },
+];
+const REASONING_PROTOCOL_DEFAULTS: Record<Exclude<ModelReasoningProtocol, "none">, { levels: string[]; defaultLevel?: string }> = {
+  deepseek_thinking: { levels: ["none", "low", "high", "max"], defaultLevel: "low" },
+  openai_effort: { levels: ["low", "medium", "high"], defaultLevel: "low" },
+  enable_thinking: { levels: ["off", "on"], defaultLevel: "off" },
+  chat_template_kwargs: { levels: ["none", "low", "high", "max"], defaultLevel: "low" },
+  anthropic_thinking: { levels: ["off", "low", "medium", "high", "max"], defaultLevel: "off" },
+};
+const REASONING_LEVEL_TOKEN_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const blankForm = (): FormData => ({ name: "", display_name: "", api_base_url: "", default_model: "", deployment_type: "api", api_format: "", api_key: "", enabled: true, is_default: false, models: [] });
 
 @customElement("llm-config-page")
@@ -86,6 +115,7 @@ export class LLMConfigPage extends LitElement {
   @state() private modelsLoading = false;
   @state() private modelsMessage = "";
   @state() private modelDraft: ModelConfig | null = null;
+  @state() private modelLevelsText = "";
   @state() private modelIndex = -1;
   @state() private modelError = "";
   @state() private modelSaving = false;
@@ -370,12 +400,33 @@ export class LLMConfigPage extends LitElement {
   }
 
   _addModel() { this._editModel(-1); }
-  private _editModel(index: number) { this.modelIndex = index; this.modelDraft = index < 0 ? { id: "" } : structuredClone(this.form.models[index]); this.modelError = ""; }
+  private _editModel(index: number) {
+    this.modelIndex = index;
+    const draft = index < 0 ? { id: "" } : structuredClone(this.form.models[index]);
+    this.modelDraft = draft;
+    this.modelLevelsText = draft.reasoning?.levels?.join(", ") ?? "";
+    this.modelError = "";
+  }
   private _patchModel(patch: Partial<ModelConfig>) {
     this.modelDraft = {
       ...this.modelDraft!, ...patch,
-      ...(Object.keys(patch).some((k) => ["contextWindow", "maxTokens", "supportsFunctionCall", "supportsVision"].includes(k)) ? { parameterSource: "manual" as const } : {}),
+      ...(Object.keys(patch).some((k) => ["contextWindow", "maxTokens", "supportsFunctionCall", "supportsVision", "reasoning"].includes(k)) ? { parameterSource: "manual" as const } : {}),
     };
+  }
+  private _setModelReasoningProtocol(protocol: ModelReasoningProtocol) {
+    if (!this.modelDraft) return;
+    if (protocol === "none") {
+      this.modelLevelsText = "";
+      this._patchModel({ reasoning: { protocol: "none" } });
+      return;
+    }
+    const current = this.modelDraft.reasoning;
+    const preset = REASONING_PROTOCOL_DEFAULTS[protocol];
+    const shouldPrefill = !current || current.protocol === "none" || !this.modelLevelsText.trim();
+    const levels = shouldPrefill ? [...preset.levels] : current.levels;
+    const defaultLevel = shouldPrefill ? preset.defaultLevel : current.defaultLevel;
+    if (shouldPrefill) this.modelLevelsText = preset.levels.join(", ");
+    this._patchModel({ reasoning: { protocol, ...(levels?.length ? { levels } : {}), ...(defaultLevel ? { defaultLevel } : {}) } });
   }
 
   private async _saveModel() {
@@ -391,6 +442,25 @@ export class LLMConfigPage extends LitElement {
       }
       for (const price of [model.cost?.input, model.cost?.output]) {
         if (price !== undefined && (!Number.isFinite(price) || price < 0)) throw new Error("价格必须为不小于 0 的数值；未知时留空。");
+      }
+      if (model.reasoning && model.reasoning.protocol !== "none") {
+        const parsedLevels = [...new Set(this.modelLevelsText.split(/[\s,，]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))];
+        if (!parsedLevels.length) throw new Error("启用推理控制时，请至少填写一个推理档位（例如 none, low, high, max）。");
+        if (parsedLevels.length > 12) throw new Error("推理档位最多配置 12 个。");
+        if (parsedLevels.some((token) => !REASONING_LEVEL_TOKEN_RE.test(token))) {
+          throw new Error("推理档位仅支持字母、数字、下划线或连字符（最长 32 字符）。");
+        }
+        const defaultLevel = model.reasoning.defaultLevel?.trim().toLowerCase();
+        if (defaultLevel && !REASONING_LEVEL_TOKEN_RE.test(defaultLevel)) {
+          throw new Error("模型默认推理档位仅支持字母、数字、下划线或连字符（最长 32 字符）。");
+        }
+        model.reasoning = {
+          protocol: model.reasoning.protocol,
+          levels: parsedLevels,
+          ...(defaultLevel ? { defaultLevel } : {}),
+        };
+      } else if (model.reasoning?.protocol === "none") {
+        model.reasoning = { protocol: "none" };
       }
       const apply = (list: ModelConfig[]) => {
         const idx = original ? list.findIndex((m) => m.id === original.id) : -1;
@@ -706,7 +776,7 @@ export class LLMConfigPage extends LitElement {
         ${this.modelsMessage ? html`<p class="form-hint" role="status" aria-live="polite">${this.modelsMessage}</p>` : ""}
         <div class="model-list" aria-label="模型清单">
           ${this.form.models.length ? this.form.models.map((m, i) => html`<div class="model-row">
-            <div class="model-summary"><strong>${m.name || m.id}</strong>${m.id === this.form.default_model ? html` <app-badge variant="muted">默认</app-badge>` : ""}<p>${m.id} · 上下文 ${m.contextWindow === undefined ? "未知" : m.contextWindow.toLocaleString()} · 价格与能力见编辑</p></div>
+            <div class="model-summary"><strong>${m.name || m.id}</strong>${m.id === this.form.default_model ? html` <app-badge variant="muted">默认</app-badge>` : ""}<p>${m.id} · 上下文 ${m.contextWindow === undefined ? "未知" : m.contextWindow.toLocaleString()}${m.reasoning && m.reasoning.protocol !== "none" && m.reasoning.levels?.length ? ` · 推理 ${m.reasoning.levels.join("/")}` : ""} · 价格与能力见编辑</p></div>
             <button class="btn" @click=${() => this._editModel(i)} aria-label=${`编辑模型 ${m.name || m.id}`}>编辑</button>
           </div>`) : html`<p class="scope-hint">尚无模型清单。可加载模型或手动添加；默认模型也可在连接高级项配置。</p>`}
         </div>
@@ -770,6 +840,26 @@ export class LLMConfigPage extends LitElement {
             <app-form-field label="显示名称"><input class="form-input" aria-label="模型显示名称" .value=${m.name || ""} @input=${(e: Event) => this._patchModel({ name: (e.target as HTMLInputElement).value || undefined })} /></app-form-field>
             ${numberField("模型上下文窗口", m.contextWindow, (n) => this._patchModel({ contextWindow: n }), 1026)}
             ${numberField("最大输出限制", m.maxTokens, (n) => this._patchModel({ maxTokens: n }), 1)}
+          </div>
+          <div class="model-fields">
+            <app-form-field label="推理控制协议" hint="对话选「默认」时使用下方默认档位；留空则不传参数、跟随模型默认。">
+              <select class="form-select" aria-label="推理控制协议" .value=${m.reasoning?.protocol ?? "none"}
+                @change=${(e: Event) => this._setModelReasoningProtocol((e.target as HTMLSelectElement).value as ModelReasoningProtocol)}>
+                ${REASONING_PROTOCOL_OPTIONS.map((opt) => html`<option value=${opt.value} .selected=${(m.reasoning?.protocol ?? "none") === opt.value}>${opt.label}</option>`)}
+              </select>
+            </app-form-field>
+            ${m.reasoning && m.reasoning.protocol !== "none" ? html`
+              <app-form-field label="模型默认推理档位" hint="对话处于「默认」时实际生效的档位；留空表示不传参数、跟随模型默认。">
+                <input class="form-input" aria-label="模型默认推理档位" placeholder="如 low / none / high"
+                  .value=${m.reasoning.defaultLevel || ""}
+                  @input=${(e: Event) => this._patchModel({ reasoning: { ...m.reasoning!, defaultLevel: (e.target as HTMLInputElement).value.trim() || undefined } })} />
+              </app-form-field>
+              <app-form-field label="允许的推理档位" hint="逗号分隔，可自由增删自定义档位（如 none, low, high, max）。" style="grid-column: 1 / -1">
+                <input class="form-input" aria-label="允许的推理档位" placeholder="none, low, high, max"
+                  .value=${this.modelLevelsText}
+                  @input=${(e: Event) => { this.modelLevelsText = (e.target as HTMLInputElement).value; }} />
+              </app-form-field>
+            ` : ""}
           </div>
           <details class="model-advanced"><summary>计价、能力与参数来源</summary>
             <div class="model-fields">

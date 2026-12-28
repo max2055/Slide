@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Message } from '@slide/agent-core';
-import { AnthropicProvider } from './llm-provider.js';
+import { AnthropicProvider, anthropicThinkingParams } from './llm-provider.js';
 
 function fixture() {
   const response = { content: [{ type: 'text', text: 'Complete.' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 2 } };
@@ -66,5 +66,15 @@ describe.each(['chat', 'chatStream'] as const)('AnthropicProvider.%s tool result
     expect([sent.max_tokens, sent.thinking.budget_tokens < 4096, sent.thinking.budget_tokens >= 1024]).toEqual([4096, true, true]);
     await expect(call(f3.provider, conv(), onDelta3, { maxTokens: 1024, reasoningEffort: 'high' })).rejects.toThrow('ANTHROPIC_THINKING_BUDGET_EXCEEDS_MAX_TOKENS');
     expect(dispatch3).toHaveBeenCalledOnce();
+  });
+});
+
+describe('anthropicThinkingParams dynamic levels', () => {
+  it('omits thinking for off/none, supports adaptive and max budgets', () => {
+    expect(anthropicThinkingParams(undefined, 4096)).toEqual({ max_tokens: 4096 });
+    expect(anthropicThinkingParams('off', 4096)).toEqual({ max_tokens: 4096 });
+    expect(anthropicThinkingParams('none', 4096)).toEqual({ max_tokens: 4096 });
+    expect(anthropicThinkingParams('adaptive', 4096)).toEqual({ thinking: { type: 'adaptive' }, max_tokens: 4096, temperature: 1 });
+    expect(anthropicThinkingParams('max', 32000)).toEqual({ thinking: { type: 'enabled', budget_tokens: 16384 }, max_tokens: 32000, temperature: 1 });
   });
 });

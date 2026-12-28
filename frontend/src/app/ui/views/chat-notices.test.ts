@@ -33,6 +33,28 @@ describe('single actionable notice', () => {
     expect(root.querySelector('app-notice[severity="warning"]')?.textContent).toBe('恢复快照仅保留本轮尾部');
     expect(root.textContent?.split('余额不足').length).toBe(2);
   });
+
+  it('translates internal compaction rejection errors into readable Chinese and provides retry/dismiss controls on receipt notice', () => {
+    const root = document.createElement('div'); document.body.append(root);
+    render(renderChat({ ...props('Summary rejected: incomplete'), disabledReason: null }), root);
+    expect(root.textContent).toContain('自动压缩上下文时模型输出被截断');
+    expect(root.textContent).not.toContain('Summary rejected: incomplete');
+
+    const onRetry = vi.fn(), onDismiss = vi.fn();
+    render(renderChat({
+      ...props(''), error: null, lastError: null, disabledReason: null,
+      receiptNotice: '发送结果尚未确认。测试提示',
+      onRetryReceiptNotice: onRetry, onDismissReceiptNotice: onDismiss,
+    }), root);
+    const notice = root.querySelector('app-notice[severity="warning"]')!;
+    const retryBtn = notice.querySelector<HTMLButtonElement>('button')!;
+    expect(retryBtn.textContent?.trim()).toBe('重试发送');
+    expect(retryBtn.disabled).toBe(false);
+    retryBtn.click();
+    expect(onRetry).toHaveBeenCalledOnce();
+    notice.dispatchEvent(new CustomEvent('dismiss'));
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
   it('login network failure uses the form only', async () => {
     vi.spyOn(apiClient, 'directLogin').mockRejectedValue(new Error('offline'));
     const notify = vi.spyOn(toast, 'showToast');

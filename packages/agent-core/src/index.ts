@@ -6,8 +6,8 @@ export { AgentRuntime } from './runtime/agent-runtime.js';
 export { MAX_TIMEOUT_MS } from './runtime/timeout-policy.js';
 export { conservativePromptEstimate, conservativeTextTokens, estimateWithProvider, FamilyTokenCounter, tokenPayload } from './token-estimation.js';
 export type { PromptTokenEstimate, TokenMethod } from './token-estimation.js';
-export { resolveContextConfig, UNKNOWN_CONTEXT_WINDOW, openAIModelCapabilities, isNativeOpenAIEndpoint } from './model-context.js';
-export type { ModelCapabilities } from './model-context.js';
+export { resolveContextConfig, UNKNOWN_CONTEXT_WINDOW, openAIModelCapabilities, isNativeOpenAIEndpoint, REASONING_PROTOCOLS, isValidReasoningLevelToken, isDisableReasoningLevel } from './model-context.js';
+export type { ModelCapabilities, ReasoningProtocol, ModelReasoningConfig } from './model-context.js';
 export { StreamingCoordinator } from './runtime/streaming-coordinator.js';
 export type { StreamingLimits, StreamingMetrics } from './runtime/streaming-coordinator.js';
 export { createTurnState, transition, snapshotTurnState, restoreTurnState } from './runtime/turn-state.js';
@@ -20,7 +20,7 @@ export { SkillsLoader } from "./skills.js";
 export type { Skill, SkillMeta } from "./skills.js";
 export { ContextBuilder } from "./context.js";
 export type { ContextRequest } from './context.js';
-export { OpenAIProvider, normalizeProviderError } from "./openai-provider.js";
+export { OpenAIProvider, normalizeProviderError, buildOpenAIReasoningParams } from "./openai-provider.js";
 export type { NormalizedProviderError } from "./openai-provider.js";
 export type {
   LLMProvider, LLMResponse, LLMCallOptions, StreamCallbacks, ToolCallRequest, Message,

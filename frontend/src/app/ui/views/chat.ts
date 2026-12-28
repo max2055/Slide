@@ -88,7 +88,14 @@ function mapErrorMessage(error: string): string {
     error === "Interrupted tool intent requires reconciliation"
       ? "tool_settlement_unknown"
       : error.toLowerCase();
-  return Object.hasOwn(ERROR_MESSAGES, code) ? ERROR_MESSAGES[code] : error;
+  if (Object.hasOwn(ERROR_MESSAGES, code)) return ERROR_MESSAGES[code];
+  if (code === "summary rejected: incomplete") {
+    return "对话历史过长，自动压缩上下文时模型输出被截断，本轮任务已暂停。请重试或开启新会话后继续。";
+  }
+  if (code.startsWith("summary rejected:")) {
+    return "对话历史过长，自动压缩上下文失败，本轮任务已暂停。请重试或开启新会话后继续。";
+  }
+  return error;
 }
 
 export type ChatProps = {
@@ -118,6 +125,8 @@ export type ChatProps = {
   error: string | null;
   lastError: string | null;
   receiptNotice?: string | null;
+  onRetryReceiptNotice?: () => void;
+  onDismissReceiptNotice?: () => void;
   recoveryNotice?: string | null;
   onDismissRecoveryNotice?: () => void;
   sessions: SessionsListResult | null;
@@ -1536,7 +1545,30 @@ export function renderChat(props: ChatProps) {
             ? html`<app-notice severity="info" role="status">${message}</app-notice>`
             : html`<app-notice severity="error" role="alert">${mapErrorMessage(message!)}</app-notice>`,
       )}
-      ${props.receiptNotice ? html`<app-notice severity="warning" role="status">${props.receiptNotice}</app-notice>` : nothing}
+      ${props.receiptNotice
+        ? html`
+            <app-notice
+              severity="warning"
+              role="status"
+              .dismissible=${!!props.onDismissReceiptNotice}
+              @dismiss=${props.onDismissReceiptNotice}
+            >
+              ${props.receiptNotice}
+              ${props.onRetryReceiptNotice
+                ? html`
+                    <button
+                      class="btn btn-ghost btn-sm"
+                      type="button"
+                      ?disabled=${!props.connected || props.sending}
+                      @click=${props.onRetryReceiptNotice}
+                    >
+                      重试发送
+                    </button>
+                  `
+                : nothing}
+            </app-notice>
+          `
+        : nothing}
       ${props.recoveryNotice && ![props.error, props.lastError, props.disabledReason].includes(props.recoveryNotice)
         ? html`<app-notice severity="warning" role="status" .dismissible=${!!props.onDismissRecoveryNotice} @dismiss=${props.onDismissRecoveryNotice}>${props.recoveryNotice}</app-notice>`
         : nothing}

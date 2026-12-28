@@ -60,6 +60,7 @@ const DEFAULT_SERVER_FORM: ServerFormData = {
   host: "", port: 22, label: "", environment: "unknown", os_type: "centos",
   credential_type: "password", credential_username: "", credential_value: "",
 };
+const MASKED_SAVED_PASSWORD = "************";
 
 type CanonicalOsKey = (typeof CANONICAL_OS_OPTIONS)[number]["value"] | "unknown";
 
@@ -117,7 +118,9 @@ function serverCredentialCopy(isEdit: boolean, isPassword: boolean, rawState: Ed
   return {
     label: `${base}（已保存，留空沿用）`,
     placeholder: isPassword ? "已保存凭据，留空沿用" : "已保存私钥，留空沿用",
-    hint: `当前已保存${base}，留空将沿用原凭据；输入新值将覆盖保存（加密存储）`,
+    hint: isPassword
+      ? `当前已保存${base}，留空将沿用原凭据；点击右侧眼睛图标可查看已保存密码，输入新值将覆盖保存（加密存储）`
+      : `当前已保存${base}，留空将沿用原凭据；输入新值将覆盖保存（加密存储）`,
     note: "",
     state: "",
   };
@@ -131,6 +134,12 @@ export class ServersPage extends LitElement {
     .loading { min-height: 300px; }
     .form-grid { display: grid; gap: var(--space-md); --app-form-field-label-width: 160px; }
     .form-grid app-form-field { margin-bottom: 0; }
+    .password-input-wrap { position: relative; display: flex; align-items: center; }
+    .password-input-wrap .form-input { width: 100%; padding-right: 36px; }
+    .password-toggle-btn { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 26px; height: 26px; padding: 0; border: none; border-radius: var(--radius-sm); background: transparent; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+    .password-toggle-btn:hover:not(:disabled) { color: var(--text); background: var(--bg-hover, rgba(0, 0, 0, 0.04)); }
+    .password-toggle-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .password-toggle-btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .dialog-footer { justify-content: space-between; }
   `];
 
@@ -150,6 +159,10 @@ export class ServersPage extends LitElement {
   @state() private _syncingServerId: number | null = null;
   @state() private _testingConnection = false;
   @state() private _isSubmitting = false;
+  @state() private _showCredential = false;
+  @state() private _revealingCredential = false;
+  @state() private _revealedCredential: string | null = null;
+  @state() private _credentialDirty = false;
   @state() private _form: ServerFormData = { ...DEFAULT_SERVER_FORM };
   private _osTouched = false;
   private _editOriginalCredentialUsername = "";
@@ -178,7 +191,7 @@ export class ServersPage extends LitElement {
   private readonly listAccessChanged = (event: Event) => {
     this.inventoryRequest++; this.editorRequest++;
     this._servers = []; this.metricsLoading = false; this.canManageServerEditor = false;
-    if (this._editingId !== null) { this._editingId = null; this._editingServer = null; this._showDialog = false; }
+    if (this._editingId !== null) { this._editingId = null; this._editingServer = null; this._showDialog = false; this._resetCredentialViewState(); }
     this._deletingServer = null; this._showDeleteDialog = false;
     if (event.type === 'slide-permissions-loaded' && hasListPermission('servers:view')) void this._loadServers();
     else { this._loading = false; this.inventoryError = '无法读取服务器清单，请确认登录和查看权限'; }
@@ -195,6 +208,7 @@ export class ServersPage extends LitElement {
   }
   override disconnectedCallback() {
     this.inventoryRequest++; this.editorRequest++;
+    this._resetCredentialViewState();
     window.removeEventListener('slide-permissions-loaded', this.listAccessChanged);
     window.removeEventListener('slide-session-expired', this.listAccessChanged);
     window.removeEventListener('slide-nav-reset', this.handleNavReset);
@@ -244,8 +258,16 @@ export class ServersPage extends LitElement {
     }
   }
 
+  private _resetCredentialViewState() {
+    this._showCredential = false;
+    this._revealingCredential = false;
+    this._revealedCredential = null;
+    this._credentialDirty = false;
+  }
+
   private _openAddDialog() {
     this._editingId = null; this._editingServer = null;
+    this._resetCredentialViewState();
     this.monitorInterval = '60'; this.monitorHost = ''; this.monitorPort = ''; this.advancedMonitorOpen = false;
     this.initialMonitorOverrides = { interval: '60', host: '', port: '' };
     this._osTouched = false; this._editOriginalOs = null;
@@ -258,6 +280,7 @@ export class ServersPage extends LitElement {
   private async _openEditDialog(server: ServerRow) {
     const request = ++this.editorRequest;
     this._editingId = server.id; this._editingServer = server;
+    this._resetCredentialViewState();
     const bound = isHertzBeatBound(server.hertzbeat);
     this.monitorInterval = bound ? '60' : String(server.hertzbeat?.collectionInterval ?? 60);
     this.monitorHost = server.hertzbeat?.monitorHost ?? '';
@@ -315,6 +338,7 @@ export class ServersPage extends LitElement {
   private async _finishCloseDialog() {
     const id = this._editingId;
     this._showDialog = false; this._editingId = null; this._editingServer = null; this._editOriginalOs = null;
+    this._resetCredentialViewState();
     this._testConnectionMessage = ""; this._testConnectionSuccess = null;
     await this.updateComplete;
     const table = this.renderRoot.querySelector<ResourceMetricsTable>('resource-metrics-table');
@@ -328,7 +352,97 @@ export class ServersPage extends LitElement {
     return this._osTouched && CANONICAL_OS_OPTIONS.some(o => o.value === this._form.os_type);
   }
   private _onOsChange = (event: Event) => { this._osTouched = true; this._updateForm("os_type", (event.target as HTMLSelectElement).value); };
-  private _updateForm<K extends keyof ServerFormData>(field: K, value: ServerFormData[K]) { this._form = { ...this._form, [field]: value }; }
+  private _updateForm<K extends keyof ServerFormData>(field: K, value: ServerFormData[K]) {
+    if (field === "credential_value") this._credentialDirty = true;
+    this._form = { ...this._form, [field]: value };
+  }
+
+  private _onAuthTypeChange(nextType: "password" | "key") {
+    if (nextType === this._form.credential_type) return;
+    this._resetCredentialViewState();
+    this._form = { ...this._form, credential_type: nextType, credential_value: "" };
+  }
+
+  private _canRevealSavedPassword(isEdit: boolean, rawState: EditCredentialState | null, switched: boolean): boolean {
+    return isEdit && this._form.credential_type === "password" && !switched && rawState === "saved";
+  }
+
+  private _isShowingMaskedSavedPlaceholder(isEdit: boolean, rawState: EditCredentialState | null, switched: boolean): boolean {
+    return this._canRevealSavedPassword(isEdit, rawState, switched)
+      && !this._credentialDirty
+      && !this._showCredential
+      && this._revealedCredential === null;
+  }
+
+  private _displayedPasswordValue(isEdit: boolean, rawState: EditCredentialState | null, switched: boolean): string {
+    if (this._credentialDirty) return this._form.credential_value;
+    if (this._revealedCredential !== null) return this._revealedCredential;
+    if (this._isShowingMaskedSavedPlaceholder(isEdit, rawState, switched)) return MASKED_SAVED_PASSWORD;
+    return this._form.credential_value;
+  }
+
+  private _onPasswordMouseDown(e: MouseEvent, showingMasked: boolean) {
+    if (!showingMasked) return;
+    const input = e.currentTarget as HTMLInputElement;
+    if (document.activeElement !== input) {
+      e.preventDefault();
+      input.focus();
+      input.select();
+    }
+  }
+
+  private _onPasswordFocusOrClick(e: Event, showingMasked: boolean) {
+    if (showingMasked) (e.currentTarget as HTMLInputElement).select();
+  }
+
+  private _onPasswordInput(e: Event, showingMasked: boolean) {
+    const input = e.target as HTMLInputElement;
+    let next = input.value;
+    if (showingMasked) {
+      if (next.length < MASKED_SAVED_PASSWORD.length && MASKED_SAVED_PASSWORD.includes(next)) {
+        next = "";
+      } else if (next.startsWith(MASKED_SAVED_PASSWORD)) {
+        next = next.slice(MASKED_SAVED_PASSWORD.length);
+      } else if (next.endsWith(MASKED_SAVED_PASSWORD)) {
+        next = next.slice(0, -MASKED_SAVED_PASSWORD.length);
+      }
+      if (input.value !== next) input.value = next;
+    }
+    this._updateForm("credential_value", next);
+  }
+
+  private async _toggleCredentialVisibility(isEdit: boolean, rawState: EditCredentialState | null, switched: boolean) {
+    if (this._revealingCredential) return;
+    if (this._showCredential) {
+      this._showCredential = false;
+      if (!this._credentialDirty) this._revealedCredential = null;
+      return;
+    }
+    if (!this._credentialDirty && this._revealedCredential === null && this._editingId !== null && this._canRevealSavedPassword(isEdit, rawState, switched)) {
+      const request = this.editorRequest;
+      const serverId = this._editingId;
+      this._revealingCredential = true;
+      try {
+        const res = await authFetch(`/api/servers/${serverId}/reveal-credential`, { method: "POST" });
+        const body = await res.json().catch(() => ({})) as { credential_value?: string; error?: string };
+        if (request !== this.editorRequest || this._editingId !== serverId || !this._showDialog) return;
+        if (!res.ok || typeof body.credential_value !== "string") {
+          showToast(body.error || "无法获取已保存的密码", "error");
+          return;
+        }
+        this._revealedCredential = body.credential_value;
+        this._showCredential = true;
+      } catch {
+        if (request === this.editorRequest && this._editingId === serverId && this._showDialog) {
+          showToast("获取已保存的密码失败", "error");
+        }
+      } finally {
+        if (request === this.editorRequest) this._revealingCredential = false;
+      }
+      return;
+    }
+    this._showCredential = true;
+  }
 
   private async _handleSubmit() {
     if (this._isSubmitting) return;
@@ -458,17 +572,21 @@ export class ServersPage extends LitElement {
     if (!this._form.host || !this._form.credential_username) { showToast("请先填写主机地址和SSH用户名", "warning"); return; }
     this._testingConnection = true; this._testConnectionMessage = ""; this._testConnectionSuccess = null;
     try {
-      const res = await authFetch("/api/servers/test-connection", {
+      const isEdit = this._editingId !== null;
+      const url = isEdit ? `/api/servers/${this._editingId}/test-connection` : "/api/servers/test-connection";
+      const payload: Record<string, unknown> = {
+        host: this._form.host, port: this._form.port, credential_type: this._form.credential_type,
+        credential_username: this._form.credential_username,
+        ...(this._form.host_key_fingerprint ? { host_key_fingerprint: this._form.host_key_fingerprint } : {}),
+        ...(this._form.credential_type === "key" && this._form.ssh_trust_mode ? { ssh_trust_mode: this._form.ssh_trust_mode } : {}),
+      };
+      if (!isEdit || this._form.credential_value) payload.credential_value = this._form.credential_value;
+      const res = await authFetch(url, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          host: this._form.host, port: this._form.port, credential_type: this._form.credential_type,
-          credential_username: this._form.credential_username, credential_value: this._form.credential_value,
-          host_key_fingerprint: this._form.host_key_fingerprint,
-          ssh_trust_mode: this._form.credential_type === "key" ? this._form.ssh_trust_mode : undefined,
-        }),
+        body: JSON.stringify(payload),
       });
-      const result = await res.json();
-      if (result.success) {
+      const result = await res.json().catch(() => ({}));
+      if (res.ok && result.success) {
         this._testConnectionSuccess = true;
         this._testConnectionMessage = `连接成功：${this._form.host}:${this._form.port}`;
       } else {
@@ -592,7 +710,11 @@ export class ServersPage extends LitElement {
     if (!this._showDialog) return nothing;
     const isEdit = this._editingId !== null, isPassword = this._form.credential_type === "password";
     const switched = isEdit && this._editingServer !== null && this._form.credential_type !== this._editingServer.credential_type;
-    const cred = serverCredentialCopy(isEdit, isPassword, isEdit ? resolveEditCredentialState(this._editingServer) : null, switched);
+    const rawCredentialState = isEdit ? resolveEditCredentialState(this._editingServer) : null;
+    const cred = serverCredentialCopy(isEdit, isPassword, rawCredentialState, switched);
+    const showingMaskedSaved = this._isShowingMaskedSavedPlaceholder(isEdit, rawCredentialState, switched);
+    const displayedPassword = this._displayedPasswordValue(isEdit, rawCredentialState, switched);
+    const togglePasswordLabel = this._revealingCredential ? "正在读取已保存密码…" : this._showCredential ? "隐藏密码" : (showingMaskedSaved ? "显示已保存的密码" : "显示密码");
     const bound = isEdit && isHertzBeatBound(this._editingServer?.hertzbeat), identityLocked = this._isSubmitting || bound;
     const monitorTargetChanged = bound && (this.monitorHost.trim() !== this.initialMonitorOverrides.host.trim() || this.monitorPort.trim() !== this.initialMonitorOverrides.port.trim());
     return html`<resource-editor-shell .heading=${isEdit ? "编辑服务器" : "添加服务器"} .caption=${`${this._form.label || this._form.host || '新资源'} · ${this._form.os_type} · ${this._form.host}:${this._form.port}`} .busy=${this._isSubmitting} @editor-close=${this._closeDialog}>
@@ -608,7 +730,7 @@ export class ServersPage extends LitElement {
         </div>
         <div class="form-row">
           <app-form-field label="操作系统" .inline=${true}><select class="form-select" .value=${this._form.os_type} @change=${this._onOsChange}>${this._editOriginalOs !== null ? html`<option .value=${this._editOriginalOs} ?selected=${this._form.os_type === this._editOriginalOs}>${this._editOriginalOs.trim() || "未知"}</option>` : nothing}${CANONICAL_OS_OPTIONS.map(o => html`<option value=${o.value} ?selected=${o.value === this._form.os_type}>${o.label}</option>`)}</select></app-form-field>
-          <app-form-field label="SSH 认证方式" .inline=${true}><app-ssh-auth-selector .value=${this._form.credential_type} @ssh-auth-change=${(e: CustomEvent<{ value: "password" | "key" }>) => this._updateForm("credential_type", e.detail.value)}></app-ssh-auth-selector></app-form-field>
+          <app-form-field label="SSH 认证方式" .inline=${true}><app-ssh-auth-selector .value=${this._form.credential_type} @ssh-auth-change=${(e: CustomEvent<{ value: "password" | "key" }>) => this._onAuthTypeChange(e.detail.value)}></app-ssh-auth-selector></app-form-field>
         </div>
         ${!isPassword ? html`
           <app-form-field label="SSH 主机身份策略" .inline=${true}><select class="form-select" aria-label="SSH 主机身份策略" .value=${this._form.ssh_trust_mode || "pending"} @change=${(e: any) => this._updateForm("ssh_trust_mode", e.target.value)}><option value="pending" disabled>待确认（暂停 SSH）</option><option value="pinned">固定指纹</option><option value="insecure">不验证（风险兼容）</option></select></app-form-field>
@@ -618,7 +740,10 @@ export class ServersPage extends LitElement {
         <app-form-field label="SSH 用户名" required .inline=${true}><input class="form-input" type="text" .value=${this._form.credential_username} @input=${(e: any) => this._updateForm("credential_username", e.target.value)} placeholder="root" /></app-form-field>
         <app-form-field label=${cred.label} hint=${cred.hint} .required=${!isEdit || switched} .inline=${true}>
           ${isPassword
-            ? html`<input name="credential_value" class="form-input" type="password" autocomplete="new-password" .value=${this._form.credential_value} @input=${(e: any) => this._updateForm("credential_value", e.target.value)} placeholder=${cred.placeholder} />`
+            ? html`<div class="password-input-wrap">
+                <input name="credential_value" class="form-input" type=${this._showCredential ? "text" : "password"} autocomplete="new-password" .value=${displayedPassword} @mousedown=${(e: MouseEvent) => this._onPasswordMouseDown(e, showingMaskedSaved)} @focus=${(e: FocusEvent) => this._onPasswordFocusOrClick(e, showingMaskedSaved)} @click=${(e: MouseEvent) => this._onPasswordFocusOrClick(e, showingMaskedSaved)} @input=${(e: Event) => this._onPasswordInput(e, showingMaskedSaved)} placeholder=${cred.placeholder} />
+                <button type="button" class="password-toggle-btn" data-action="toggle-credential-visibility" aria-label=${togglePasswordLabel} title=${togglePasswordLabel} aria-pressed=${String(this._showCredential)} aria-busy=${String(this._revealingCredential)} ?disabled=${this._revealingCredential || this._isSubmitting} @click=${() => void this._toggleCredentialVisibility(isEdit, rawCredentialState, switched)}>${this._showCredential ? icons["eye-off"] : icons["eye"]}</button>
+              </div>`
             : html`<textarea name="credential_value" class="form-textarea" .value=${this._form.credential_value} @input=${(e: any) => this._updateForm("credential_value", e.target.value)} placeholder=${cred.placeholder} rows="4"></textarea>`}
           ${cred.note ? html`<p class="monitor-note monitor-note--warn" role="note" data-credential-state=${cred.state}>${cred.note}</p>` : nothing}
         </app-form-field>

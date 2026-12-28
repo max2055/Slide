@@ -7,6 +7,7 @@ import { getAllProviders } from '../llm/provider-catalog.js';
 import { setAnalysisProviderIdentity } from '../analysis/analysis-execution.js';
 import { evidenceHash } from '../analysis/analysis-evidence.js';
 import { providerForModel } from '../llm/model-parameters.js';
+import { resolveModelReasoning } from '../llm/reasoning-config.js';
 
 type ProviderStore = Pick<typeof llmDatabaseService, 'getAllProviders' | 'getSceneBindings' | 'getProviderApiKey'>;
 
@@ -38,12 +39,14 @@ export function configuredModelCapabilities(provider: LLMProvider, model: string
   const window = configured !== undefined ? Math.min(configured, catalog?.contextWindow ?? Infinity) : nativeCatalog?.contextWindow ?? UNKNOWN_CONTEXT_WINDOW;
   const storedMax = selected?.maxTokens ?? provider.max_tokens;
   const maxOutputTokens = storedMax !== undefined && catalog?.maxTokens !== undefined ? Math.min(storedMax, catalog.maxTokens) : storedMax ?? catalog?.maxTokens;
+  const reasoning = resolveModelReasoning(provider, model);
   return {
     model, contextWindowTokens: window,
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(provider.max_tokens !== undefined ? { preferredOutputTokens: Math.min(provider.max_tokens, selected?.maxTokens ?? catalog?.maxTokens ?? Infinity, window - 1025) } : {}),
     supportsTools: !!provider.supports_function_call,
     supportsVision: !!provider.supports_vision && (!catalog || catalog.input.includes('image')),
+    ...(reasoning ? { reasoning } : {}),
     source: configured !== undefined ? 'configuration' : nativeCatalog ? 'catalog' : 'conservative-fallback',
     version: 'slide-provider-config/catalog-v1',
   };

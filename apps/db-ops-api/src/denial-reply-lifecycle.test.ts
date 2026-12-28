@@ -18,7 +18,7 @@ import { dbConnection } from './db-connection.js';
 import { instanceDatabaseService } from './instance-database-service.js';
 import { PlatformUnavailableError } from './lifecycle/platform-unavailable.js';
 import { validateNotificationChannelConfig } from './notification-channel-config.js';
-import { publicLLMProvider } from './llm/public-provider.js';
+import { publicChatModels, publicLLMProvider } from './llm/public-provider.js';
 import { registerResourceIdentityRoutes } from './resources/resource-identity-routes.js';
 import { getReportAccessScope } from './report-access.js';
 import { reportDatabaseService } from './report-database-service.js';
@@ -125,7 +125,7 @@ it.each([
   } else {
     registerInline({
       fastify, verifyToken: verifyAdmin, requirePermission, hasPermission, getReportAccessScope,
-      getAccessibleInstanceIds, requireInstanceAccess, hasInstanceAccess, publicLLMProvider, publicNotificationDto: publicDto.publicNotificationDto,
+      getAccessibleInstanceIds, requireInstanceAccess, hasInstanceAccess, publicChatModels, publicLLMProvider, publicNotificationDto: publicDto.publicNotificationDto,
       dbConnection: { getPool: () => ({ query: async () => [[{ config_key: 'slide_version', config_value: 'test-version' }]] }) },
       brandingConfigService: { getBranding: async () => ({ cli_name: 'slide' }) },
       databaseLogService: { getLogs: async () => ({ logs: [{ id: 9, source: 'mysql_error', message: 'fixture log' }], total: 1 }), getLogsStats: async () => ({ total: 1 }) },
