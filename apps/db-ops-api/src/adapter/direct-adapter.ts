@@ -6,7 +6,8 @@ import { Value } from '@sinclair/typebox/value';
 import {
   resolveContextConfig, AgentRunner, ToolRegistry, InMemorySessionStore, Session,
   checkpointFacts, ContextBuilder, SkillsLoader, cancellationError, RuntimeError,
-  type AgentHook, type AgentHookContext, type Message, type ToolSchema, type SessionStore,
+  isDisableReasoningLevel, isValidReasoningLevelToken,
+  type AgentHook, type AgentHookContext, type Message, type ToolSchema, type SessionStore, type ModelReasoningConfig,
 } from '@slide/agent-core';
 import { boundedToolValue, buildToolPreview } from '@slide/agent-core/tool-stream';
 import { projectionDocuments, reduceMessageProjection, type ProjectionFrame, type ProjectionOperation } from '@slide/agent-core/message-projection';
@@ -42,7 +43,6 @@ import { ActorConcurrencyLimiter, FixedWindowRateLimiter, loadAgentRuntimeLimits
 
 const HOT_EVENT_TYPES = new Set(['text_delta', 'thinking_delta', 'thinking_end', 'tool_progress', 'tool_start']);
 const TERMINAL_EVENT_TYPES = new Set(['complete', 'error', 'cancelled']);
-const VALID_THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high']);
 const ONE_SHOT_BG_PURPOSES = new Set(['sql_audit', 'sql_approval', 'topsql_analysis', 'alert_rca', 'fault_diagnosis', 'resource_diagnosis']);
 const COMPLETION_UNCONFIRMED_MSG = '回答保存未确认，请重试或重连恢复。';
 
@@ -65,8 +65,15 @@ const chatAuthErrorCode = (err: unknown): Record<string, string> =>
 const chatAuthErrorText = (err: unknown, fallback: string): string =>
   err instanceof ChatForbiddenError ? '权限不足' : err instanceof ChatSessionNotFoundError ? 'Session not found' : fallback;
 
-function normalizeThinkingLevel(level?: string): string | undefined {
-  return level && VALID_THINKING_LEVELS.has(level) ? level : undefined;
+export function normalizeThinkingLevel(level?: string, reasoning?: ModelReasoningConfig): string | undefined {
+  if (reasoning?.protocol === 'none') return undefined;
+  const trimmed = typeof level === 'string' ? level.trim().toLowerCase() : '';
+  if (!trimmed || !isValidReasoningLevelToken(trimmed)) return undefined;
+  const allowed = reasoning?.levels?.map(item => item.trim().toLowerCase()).filter(Boolean);
+  if (!allowed?.length) return trimmed;
+  if (allowed.includes(trimmed)) return trimmed;
+  if (isDisableReasoningLevel(trimmed)) return allowed.find(isDisableReasoningLevel);
+  return undefined;
 }
 
 function chatSessionId(raw: string): string {
@@ -755,7 +762,16 @@ export class DirectAdapter implements IAgentEngine {
           const turnStartedAt = Date.now();
           try {
             if (!sessionKey) {
-              const created = await chatDatabaseService.createSession(messageActor, { title: '新会话' });
+              const initialThinking = typeof msg.thinkingLevel === 'string' && isValidReasoningLevelToken(msg.thinkingLevel)
+                ? msg.thinkingLevel.trim().toLowerCase()
+                : undefined;
+              const initialModel = typeof msg.model === 'string' && msg.model.trim() && msg.model.trim().length <= 256
+                ? msg.model.trim()
+                : undefined;
+              const initialMeta = (initialThinking || initialModel)
+                ? { ...(initialThinking ? { thinkingLevel: initialThinking } : {}), ...(initialModel ? { model: initialModel } : {}) }
+                : undefined;
+              const created = await chatDatabaseService.createSession(messageActor, { title: '新会话', ...(initialMeta ? { metadata: initialMeta } : {}) });
               sessionKey = created.session_id; grantSessionLease(sessionKey);
               this.sendSocketEvent(ws, { type: 'session.created', sessionKey, messageId });
             } else {
@@ -1093,7 +1109,6 @@ export class DirectAdapter implements IAgentEngine {
     if (currentIndex >= 0 && !resumingTurn) session.messages = session.messages.slice(0, currentIndex);
     const historyBeforeCurrentMessage = session.getHistory(120) as any[];
     if (!resumingTurn) session.addMessage('user', message, { id: userFactId, runId, turnId: userFactId });
-    const reasoningEffort = normalizeThinkingLevel((sessMeta?.thinkingLevel as string) || undefined);
 
     const skillNames = this.skillsLoader.listSkills().map(s => s.name);
     const memory = _actor ? await this.getBusinessMemory() : null;
@@ -1192,6 +1207,9 @@ export class DirectAdapter implements IAgentEngine {
     let terminalEmitted = false;
     try {
       const provider = this.providerForPurpose ? await this.providerForPurpose('chat') : this.provider;
+      const modelReasoning = provider.getModelCapabilities?.(provider.getDefaultModel())?.reasoning;
+      const sessionThinking = normalizeThinkingLevel((sessMeta?.thinkingLevel as string) || undefined, modelReasoning);
+      const reasoningEffort = sessionThinking ?? normalizeThinkingLevel(modelReasoning?.defaultLevel, modelReasoning);
       let discovery: Promise<void> | undefined, discoveryFailure: unknown;
       const auditDiscovery = _actor && this.authorizeToolCatalog && this.recordToolDiscovery ? async (tools: ToolSchema[]) => {
         const names = tools.map(t => t.name);

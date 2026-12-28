@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { LLMProvider } from '../llm-database-service.js';
-import { publicLLMProvider } from './public-provider.js';
+import { publicChatModels, publicLLMProvider } from './public-provider.js';
 
 describe('GitHub #292 provider response boundary', () => {
   it('allowlists provider and nested model metadata without mutating runtime credentials', () => {
@@ -67,5 +67,47 @@ describe('MAX-329 independent review regressions', () => {
     const result = publicLLMProvider({ models_supported: [null, [], 'bad', { id: { secret } }, model] } as unknown as LLMProvider);
     expect(result.models_supported).toEqual([{ id: 'm', cost: {} }]);
     expect(publicLLMProvider({ models_supported: { secret } } as unknown as LLMProvider).models_supported).toBeNull();
+  });
+
+  it('sanitizes model reasoning metadata and resolves chat model reasoning capabilities safely', () => {
+    const validReasoning = { protocol: 'deepseek_thinking' as const, levels: ['none', 'low', 'high', 'max'], defaultLevel: 'low' };
+    const dto = publicLLMProvider({
+      name: 'deepseek', api_base_url: 'https://api.deepseek.com/v1',
+      models_supported: [
+        { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', reasoning: { ...validReasoning, secret } },
+        { id: 'bad-reasoning', reasoning: { protocol: 'unknown', levels: [secret] } },
+      ],
+    } as unknown as LLMProvider);
+    expect(dto.models_supported).toEqual([
+      { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', reasoning: validReasoning },
+      { id: 'bad-reasoning' },
+    ]);
+    expect(JSON.stringify(dto)).not.toContain(secret);
+
+    const chatModels = publicChatModels([
+      {
+        name: 'deepseek', api_base_url: 'https://api.deepseek.com/v1', default_model: 'deepseek-flash', context_window: 1048576,
+        models_supported: [
+          { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' },
+          { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', reasoning: { protocol: 'none' } },
+        ],
+      } as unknown as LLMProvider,
+      { name: 'fixture', default_model: 'fixture-model' } as unknown as LLMProvider,
+    ]);
+    expect(chatModels).toEqual([
+      { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', provider: 'deepseek', contextWindow: 1048576, reasoning: true, reasoningConfig: validReasoning },
+      { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', provider: 'deepseek', contextWindow: 1048576, reasoning: false },
+      { id: 'fixture-model', name: 'fixture-model', provider: 'fixture', contextWindow: undefined, reasoning: false },
+    ]);
+
+    // MAX-329 regression: publicChatModels must never reflect non-numeric contextWindow objects/strings
+    const poisonedChatModels = publicChatModels([
+      {
+        name: 'poison', default_model: 'm1', context_window: { secret },
+        models_supported: [{ id: 'm1', name: 'M1', contextWindow: { secret } }],
+      } as unknown as LLMProvider,
+    ]);
+    expect(poisonedChatModels).toEqual([{ id: 'm1', name: 'M1', provider: 'poison', contextWindow: undefined, reasoning: false }]);
+    expect(JSON.stringify(poisonedChatModels)).not.toContain(secret);
   });
 });

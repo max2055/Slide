@@ -16,8 +16,14 @@ const credCtrl = (el: HTMLElement) => el.shadowRoot!.querySelector<HTMLInputElem
 const credField = (el: HTMLElement) => credCtrl(el).closest("app-form-field") as HTMLElement & { label: string; hint: string; required: boolean };
 const putBodies = () => authFetch.mock.calls.filter(c => c[1]?.method === "PUT").map(c => JSON.parse(String(c[1].body)) as Record<string, unknown>);
 
-async function mountPage(list: Array<ReturnType<typeof makeServer>>, detailById: Record<number, Record<string, unknown>> = {}) {
+async function mountPage(
+  list: Array<ReturnType<typeof makeServer>>,
+  detailById: Record<number, Record<string, unknown>> = {},
+  extraHandler?: (url: string, init?: RequestInit) => Response | undefined,
+) {
   authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    const custom = extraHandler?.(String(url), init);
+    if (custom) return custom;
     if (init?.method === "PUT") return jsonResponse({ message: "更新成功" });
     if (url === "/api/servers") return jsonResponse(list);
     const m = /^\/api\/servers\/(\d+)$/.exec(String(url));
@@ -38,8 +44,8 @@ describe("servers-page edit credential state (#1256)", () => {
     const el = await mountPage([rPwd, rKey], { 101: { ...rPwd, credential_username: "ops" }, 102: { ...rKey, credential_username: "deploy" } });
 
     await el._openEditDialog(rPwd); await el.updateComplete;
-    expect([credCtrl(el).tagName, credCtrl(el).value, credField(el).label, credCtrl(el).placeholder, el.shadowRoot!.querySelector("[data-credential-state]")])
-      .toEqual(["INPUT", "", "SSH 密码（已保存，留空沿用）", "已保存凭据，留空沿用", null]);
+    expect([credCtrl(el).tagName, (credCtrl(el) as HTMLInputElement).type, credCtrl(el).value, credField(el).label, credCtrl(el).placeholder, el.shadowRoot!.querySelector("[data-credential-state]")])
+      .toEqual(["INPUT", "password", "************", "SSH 密码（已保存，留空沿用）", "已保存凭据，留空沿用", null]);
     expect(credField(el).hint).toContain("当前已保存SSH 密码，留空将沿用原凭据");
 
     el._updateForm("label", "renamed-server"); await el._handleSubmit();
@@ -87,5 +93,68 @@ describe("servers-page edit credential state (#1256)", () => {
     el._updateForm("credential_username", "ops"); el._updateForm("credential_value", recoveredVal);
     await el._handleSubmit();
     expect(putBodies()[0]).toMatchObject({ credential_username: "ops", credential_value: recoveredVal });
+  });
+
+  it("reveals saved password on eye toggle without marking dirty, strips mask on typing, and tests saved vs edited credentials", async () => {
+    const savedSecret = ["stored", "slide", "ro", "val"].join("-");
+    const rPwd = makeServer({ id: 201, host: "10.17.104.64", port: 22 });
+    const el = await mountPage([rPwd], { 201: { ...rPwd, credential_username: "slide_ro" } }, (url, init) => {
+      if (url === "/api/servers/201/reveal-credential" && init?.method === "POST") {
+        return jsonResponse({ credential_type: "password", credential_username: "slide_ro", credential_value: savedSecret });
+      }
+      if (url === "/api/servers/201/test-connection" && init?.method === "POST") {
+        return jsonResponse({ success: true, message: "连接成功：10.17.104.64:22" });
+      }
+      return undefined;
+    });
+
+    await el._openEditDialog(rPwd); await el.updateComplete;
+    const eyeBtn = () => el.shadowRoot!.querySelector('[data-action="toggle-credential-visibility"]') as HTMLButtonElement;
+
+    // Test connection before touching password uses /api/servers/201/test-connection without credential_value
+    await el._handleTestConnection(); await el.updateComplete;
+    const testCalls = () => authFetch.mock.calls.filter(c => c[0] === "/api/servers/201/test-connection");
+    expect(testCalls()).toHaveLength(1);
+    expect(JSON.parse(String(testCalls()[0][1].body))).toEqual({
+      host: "10.17.104.64", port: 22, credential_type: "password", credential_username: "slide_ro",
+    });
+    expect(el._testConnectionMessage).toBe("连接成功：10.17.104.64:22");
+
+    // Eye button reveals saved password on demand without marking form dirty
+    eyeBtn().click();
+    await vi.waitFor(() => expect((credCtrl(el) as HTMLInputElement).type).toBe("text"));
+    expect(credCtrl(el).value).toBe(savedSecret);
+    expect(el._hasBasicFormChanges()).toBe(false);
+
+    // Toggling eye off clears revealed plaintext from DOM and returns to masked placeholder
+    eyeBtn().click(); await el.updateComplete;
+    expect([(credCtrl(el) as HTMLInputElement).type, credCtrl(el).value]).toEqual(["password", "************"]);
+
+    // Saving metadata after revealing does not overwrite credential_value
+    el._updateForm("label", "after-reveal");
+    await el._handleSubmit();
+    expect(putBodies()[0]).toMatchObject({ label: "after-reveal" });
+    expect(putBodies()[0]).not.toHaveProperty("credential_value");
+
+    // Reopening clears cached revealed secret and returns to masked default
+    await el._openEditDialog(rPwd); await el.updateComplete;
+    expect([(credCtrl(el) as HTMLInputElement).type, credCtrl(el).value]).toEqual(["password", "************"]);
+
+    // Typing over masked placeholder strips mask cleanly and sends new credential_value on test-connection
+    const input = credCtrl(el) as HTMLInputElement;
+    input.value = "************new-val";
+    input.dispatchEvent(new Event("input"));
+    await el.updateComplete;
+    expect([input.value, el._form.credential_value]).toEqual(["new-val", "new-val"]);
+    await el._handleTestConnection();
+    expect(JSON.parse(String(testCalls()[1][1].body))).toMatchObject({ credential_value: "new-val" });
+
+    // Add mode toggles eye locally without calling reveal API
+    authFetch.mockClear();
+    el._openAddDialog(); await el.updateComplete;
+    expect([(credCtrl(el) as HTMLInputElement).type, credCtrl(el).value]).toEqual(["password", ""]);
+    eyeBtn().click(); await el.updateComplete;
+    expect((credCtrl(el) as HTMLInputElement).type).toBe("text");
+    expect(authFetch).not.toHaveBeenCalled();
   });
 });

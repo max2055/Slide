@@ -76,3 +76,27 @@ it('applies default and explicit summary limits across full AgentRunner runs (lo
   const fOk = fixture(10240, { history: 'short history', maxOutputTokens: 16384 });
   expect([(await new AgentRunner(fOk.provider).run(fOk.spec)).stopReason, fOk.bodies.length, fOk.bodies[0].max_tokens]).toEqual(['completed', 1, 4096]);
 });
+
+it('disables reasoning during compaction for DeepSeek models and caps effort/widens budget for non-disableable reasoning models', async () => {
+  // DeepSeek-V4.1-Flash running at high effort must still disable thinking during internal compaction
+  const fDs = fixture();
+  fDs.spec.reasoningEffort = 'high';
+  fDs.provider.getModelCapabilities = () => ({
+    model: 'chat-model', contextWindowTokens: 32768, maxOutputTokens: 393216, preferredOutputTokens: 4096,
+    reasoning: { protocol: 'deepseek_thinking', levels: ['none', 'low', 'high', 'max'], defaultLevel: 'low' },
+    source: 'configuration', version: 'fixture',
+  });
+  await fDs.run();
+  expect(fDs.bodies[0]).toMatchObject({ max_tokens: 2048, reasoning_effort: 'none', thinking: { type: 'disabled' } });
+
+  // OpenAI o4-mini without a disable level falls back to low effort and widens default summary budget to 4096
+  const fOai = fixture();
+  fOai.spec.reasoningEffort = 'high';
+  fOai.provider.getModelCapabilities = () => ({
+    model: 'chat-model', contextWindowTokens: 32768, maxOutputTokens: 100000, preferredOutputTokens: 4096,
+    reasoning: { protocol: 'openai_effort', levels: ['low', 'medium', 'high'], defaultLevel: 'low' },
+    source: 'configuration', version: 'fixture',
+  });
+  await fOai.run();
+  expect(fOai.bodies[0]).toMatchObject({ max_tokens: 4096, reasoning_effort: 'low' });
+});

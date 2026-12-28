@@ -146,16 +146,26 @@ export class ChatDatabaseService {
     } catch (error) { rethrowAuthorityReadError(error); }
   }
 
-  async createSession(actor: ActorContext, input: { title?: string; instanceId?: number | null } = {}): Promise<ChatSessionRecord> {
+  async createSession(
+    actor: ActorContext,
+    input: { title?: string; instanceId?: number | null; metadata?: Record<string, unknown> | null } = {},
+  ): Promise<ChatSessionRecord> {
     const pool = this.getPool();
     await this.chatAccess.require(actor, toAuthExec(pool));
     const sessionId = randomUUID(), title = input.title?.trim() || '新会话', instanceId = input.instanceId ?? null;
-    const [result] = await pool.query<ResultSetHeader>(
-      `INSERT INTO chat_sessions (session_id, user_id, title, instance_id, message_count, last_message_at) VALUES (?, ?, ?, ?, 0, NOW())`,
-      [sessionId, actor.userId, title, instanceId],
-    );
+    const hasMeta = Boolean(input.metadata && Object.keys(input.metadata).length > 0);
+    const metaJson = hasMeta ? JSON.stringify(input.metadata) : null;
+    const [result] = hasMeta
+      ? await pool.query<ResultSetHeader>(
+        `INSERT INTO chat_sessions (session_id, user_id, title, instance_id, message_count, last_message_at, metadata) VALUES (?, ?, ?, ?, 0, NOW(), ?)`,
+        [sessionId, actor.userId, title, instanceId, metaJson],
+      )
+      : await pool.query<ResultSetHeader>(
+        `INSERT INTO chat_sessions (session_id, user_id, title, instance_id, message_count, last_message_at) VALUES (?, ?, ?, ?, 0, NOW())`,
+        [sessionId, actor.userId, title, instanceId],
+      );
     const now = new Date();
-    return { id: result.insertId, session_id: sessionId, user_id: actor.userId, title, instance_id: instanceId, message_count: 0, last_message_at: now, metadata: null, created_at: now, updated_at: now };
+    return { id: result.insertId, session_id: sessionId, user_id: actor.userId, title, instance_id: instanceId, message_count: 0, last_message_at: now, metadata: metaJson, created_at: now, updated_at: now };
   }
 
   async getSessions(actor: ActorContext, limit = 20): Promise<ChatSessionRecord[]> {

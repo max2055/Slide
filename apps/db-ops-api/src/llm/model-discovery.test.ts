@@ -31,6 +31,21 @@ describe('authenticated model discovery', () => {
       vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 'deepseek-flash', context_window: 1048576, max_output_tokens: 393216 }] }))));
     expect(result.models[0]).toMatchObject({ contextWindow: 1048576, maxTokens: 393216, supportsFunctionCall: true, supportsVision: true });
   });
+  it('auto-discovers DeepSeek official effort levels, default level, and image modalities', async () => {
+    const result = await discoverModels({ providerName: 'deepseek', baseURL: 'https://api.deepseek.com/v1', apiKey: 'key' },
+      vi.fn().mockResolvedValue(new Response(JSON.stringify({
+        data: [{
+          id: 'deepseek-flash', owned_by: 'deepseek', name: 'DeepSeek-V4.1-Flash',
+          context_window: 1048576, max_output_tokens: 393216,
+          input_modalities: ['text', 'image'],
+          effort: { supported_levels: ['low', 'high', 'max'], default_level: 'high' },
+        }],
+      }))));
+    expect(result.models[0]).toMatchObject({
+      id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', supportsVision: true, parameterSource: 'api',
+      reasoning: { protocol: 'deepseek_thinking', levels: ['none', 'low', 'high', 'max'], defaultLevel: 'low' },
+    });
+  });
   it('does not hide authentication errors or expose keys in errors', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response('draft-secret', { status: 401 }));
     await expect(discoverModels({ providerName: 'step', baseURL: 'https://api.stepfun.com/v1', apiKey: 'draft-secret' }, fetcher)).rejects.toThrow('MODEL_DISCOVERY_HTTP_401');

@@ -8,6 +8,8 @@ export const ChatSendV2 = Type.Object({
   messageId: Type.String({ minLength: 1, maxLength: 128 }),
   idempotencyKey: Type.String({ minLength: 16, maxLength: 128 }),
   sessionKey: Type.Optional(Type.String({ maxLength: 512 })),
+  thinkingLevel: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  model: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   message: Type.String({ minLength: 1, maxLength: 32_000 }),
   attachments: Type.Optional(Type.Array(Type.Never(), { maxItems: 0 })),
 });

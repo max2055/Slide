@@ -4,10 +4,25 @@ import type {
   SessionsPatchResultBase,
 } from "../src/shared/session-types.js";
 
+export type ModelReasoningProtocol =
+  | "none"
+  | "openai_effort"
+  | "deepseek_thinking"
+  | "enable_thinking"
+  | "chat_template_kwargs"
+  | "anthropic_thinking";
+
+export type ModelReasoningConfig = {
+  protocol: ModelReasoningProtocol;
+  levels?: string[];
+  defaultLevel?: string;
+};
+
 export type GatewaySessionsDefaults = {
   modelProvider: string | null;
   model: string | null;
   contextTokens: number | null;
+  reasoningProtocol?: ModelReasoningProtocol;
   thinkingLevels?: string[];
   thinkingOptions?: GatewayThinkingLevelOption[];
   thinkingDefault?: string;
@@ -138,6 +153,7 @@ export type ModelCatalogEntry = {
   alias?: string;
   contextWindow?: number;
   reasoning?: boolean;
+  reasoningConfig?: ModelReasoningConfig;
   input?: Array<"text" | "image" | "document">;
 };
 

@@ -1,6 +1,8 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
+import { isValidReasoningLevelToken, type ModelReasoningConfig } from '@slide/agent-core';
 import type { llmDatabaseService, ModelInfo } from '../llm-database-service.js';
 import { modelParameterCatalog, modelProviderId } from './model-parameters.js';
+import { sanitizeModelReasoning } from './reasoning-config.js';
 import { CredentialDestinationError, resolveTestCredential } from './credential-destination-policy.js';
 import { expensiveOperationRateLimitConfig } from '../security/http-security.js';
 
@@ -10,6 +12,40 @@ class DiscoveryError extends Error {
   constructor(message: string, readonly status = 502) { super(message); }
 }
 const positive = (value: unknown): number | undefined => Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : undefined;
+
+function extractApiReasoning(
+  row: Record<string, unknown>,
+  providerId: string,
+  knownReasoning?: ModelReasoningConfig,
+): ModelReasoningConfig | undefined {
+  const effort = row.effort;
+  if (effort && typeof effort === 'object' && !Array.isArray(effort)) {
+    const rawLevels = (effort as { supported_levels?: unknown }).supported_levels;
+    const rawDefault = (effort as { default_level?: unknown }).default_level;
+    const parsedLevels = Array.isArray(rawLevels)
+      ? rawLevels.filter(isValidReasoningLevelToken).map(v => v.trim().toLowerCase())
+      : [];
+    const defaultLevel = isValidReasoningLevelToken(rawDefault) ? rawDefault.trim().toLowerCase() : undefined;
+    if (parsedLevels.length) {
+      const isDeepSeek = providerId === 'deepseek' || String(row.owned_by ?? '').toLowerCase() === 'deepseek';
+      const protocol = knownReasoning?.protocol && knownReasoning.protocol !== 'none'
+        ? knownReasoning.protocol
+        : isDeepSeek ? 'deepseek_thinking' : 'openai_effort';
+      const levels = isDeepSeek && !parsedLevels.includes('none')
+        ? ['none', ...parsedLevels]
+        : parsedLevels;
+      const effectiveDefault = levels.includes('low') ? 'low' : defaultLevel;
+      return sanitizeModelReasoning({ protocol, levels, ...(effectiveDefault ? { defaultLevel: effectiveDefault } : {}) });
+    }
+  }
+  const supportedParams = Array.isArray(row.supported_parameters)
+    ? row.supported_parameters.filter((v): v is string => typeof v === 'string')
+    : [];
+  if (supportedParams.includes('reasoning') || supportedParams.includes('reasoning_effort')) {
+    return knownReasoning ?? { protocol: 'openai_effort', levels: ['low', 'medium', 'high'] };
+  }
+  return undefined;
+}
 
 export async function discoverModels(input: DiscoveryInput, fetcher: Fetcher = fetch): Promise<{ models: ModelInfo[]; source: 'api' | 'catalog'; warning?: string }> {
   let url: URL;
@@ -45,13 +81,16 @@ export async function discoverModels(input: DiscoveryInput, fetcher: Fetcher = f
     const contextWindow = positive(row.contextWindow ?? row.context_window ?? row.context_length ?? row.limit?.context);
     const maxTokens = positive(row.maxTokens ?? row.max_tokens ?? row.max_output_tokens ?? row.limit?.output);
     const tools = row.supportsFunctionCall ?? row.supports_function_call ?? row.tool_call;
-    const vision = row.supportsVision ?? row.supports_vision;
+    const vision = row.supportsVision ?? row.supports_vision
+      ?? (Array.isArray(row.input_modalities) ? row.input_modalities.includes('image') : undefined);
+    const apiReasoning = typeof row === 'object' && row ? extractApiReasoning(row as Record<string, unknown>, providerId, known?.reasoning) : undefined;
     models.set(id, { ...known, id, name: typeof row.name === 'string' ? row.name : known?.name ?? id,
       ...(contextWindow ? { contextWindow } : {}), ...(maxTokens ? { maxTokens } : {}),
       ...(typeof tools === 'boolean' ? { supportsFunctionCall: tools } : {}),
       ...(typeof vision === 'boolean' ? { supportsVision: vision } : {}),
+      ...(apiReasoning ? { reasoning: apiReasoning } : {}),
       parameterProvider: providerId,
-      parameterSource: contextWindow || maxTokens || typeof tools === 'boolean' ? 'api' : known ? 'catalog' : 'unknown',
+      parameterSource: contextWindow || maxTokens || typeof tools === 'boolean' || apiReasoning ? 'api' : known ? 'catalog' : 'unknown',
     });
   }
   return { models: [...models.values()], source: 'api', ...(!models.size ? { warning: '供应商返回空模型列表，请检查账户权限或手动填写模型。' } : {}) };

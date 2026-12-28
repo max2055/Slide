@@ -1,10 +1,10 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { normalizeProviderError, projectProviderMessages, hasMessageAttachments } from '@slide/agent-core';
+import { isDisableReasoningLevel, normalizeProviderError, projectProviderMessages, hasMessageAttachments } from '@slide/agent-core';
 import type { LLMProvider, Message, ToolSchema, LLMResponse, LLMCallOptions, StreamCallbacks, ModelCapabilities } from '@slide/agent-core';
 import type { ToolResultBlockParam, ToolUseBlock, Tool as AnthropicTool } from '@anthropic-ai/sdk/resources/messages';
 
 const MIN_ANTHROPIC_THINKING_BUDGET = 1024;
-const THINKING_BUDGETS: Record<string, number> = { minimal: 1024, low: 2048, medium: 4096, high: 8192 };
+const THINKING_BUDGETS: Record<string, number> = { minimal: 1024, low: 2048, medium: 4096, high: 8192, max: 16384 };
 
 function toAnthropicMessages(messages: Message[]): Anthropic.MessageParam[] {
   const out: Anthropic.MessageParam[] = [];
@@ -57,10 +57,13 @@ const toAnthropicTools = (tools: ToolSchema[]): AnthropicTool[] =>
 
 export function anthropicThinkingParams(
   reasoningEffort: string | undefined, maxTokens: number, modelMaxOutputTokens?: number,
-): { thinking?: { type: 'enabled'; budget_tokens: number }; max_tokens: number; temperature?: number } {
+): { thinking?: { type: 'enabled'; budget_tokens: number } | { type: 'adaptive' }; max_tokens: number; temperature?: number } {
   const hardCeiling = typeof modelMaxOutputTokens === 'number' && Number.isSafeInteger(modelMaxOutputTokens) && modelMaxOutputTokens > 0
     ? Math.min(maxTokens, modelMaxOutputTokens) : maxTokens;
-  const requested = reasoningEffort ? THINKING_BUDGETS[reasoningEffort] : undefined;
+  const level = reasoningEffort?.trim().toLowerCase();
+  if (!level || isDisableReasoningLevel(level)) return { max_tokens: hardCeiling };
+  if (level === 'adaptive') return { thinking: { type: 'adaptive' }, max_tokens: hardCeiling, temperature: 1 };
+  const requested = THINKING_BUDGETS[level];
   if (!requested) return { max_tokens: hardCeiling };
   if (hardCeiling <= MIN_ANTHROPIC_THINKING_BUDGET) {
     throw new Error(`ANTHROPIC_THINKING_BUDGET_EXCEEDS_MAX_TOKENS: max_tokens (${hardCeiling}) must exceed minimum thinking budget (${MIN_ANTHROPIC_THINKING_BUDGET})`);
@@ -118,7 +121,9 @@ export class AnthropicProvider implements LLMProvider {
     const media = hasMessageAttachments(messages);
     const model = options?.model || this.getDefaultModel();
     const projected = this.projectMessages(messages, model);
-    const thinking = anthropicThinkingParams(options?.reasoningEffort, options?.maxTokens || 4096, this.getModelCapabilities(model)?.maxOutputTokens);
+    const modelCapabilities = this.getModelCapabilities(model);
+    const effectiveEffort = modelCapabilities?.reasoning?.protocol === 'none' ? undefined : options?.reasoningEffort;
+    const thinking = anthropicThinkingParams(effectiveEffort, options?.maxTokens || 4096, modelCapabilities?.maxOutputTokens);
     return {
       media,
       params: {
@@ -128,7 +133,7 @@ export class AnthropicProvider implements LLMProvider {
         tools: tools.length > 0 ? toAnthropicTools(tools) : undefined,
         max_tokens: thinking.max_tokens,
         temperature: thinking.temperature ?? (options?.temperature ?? 0.0),
-        ...(thinking.thinking ? { thinking: thinking.thinking } : {}),
+        ...(thinking.thinking ? { thinking: thinking.thinking as any } : {}),
       },
     };
   }

@@ -82,7 +82,7 @@ export class ChatAcceptanceTimeoutError extends Error {
     readonly retry: () => Promise<void>,
     readonly getSessionKey: () => string | undefined,
   ) {
-    super("发送结果尚未确认。连接恢复后，可再次发送相同内容核对原请求，系统会沿用原请求标识。");
+    super("发送结果尚未确认。刚才的消息已发出但未收到服务端回执，系统未自动重发；连接恢复后可点击「重试发送」或再次发送原内容（不会重复执行）。");
     this.name = "ChatAcceptanceTimeoutError";
   }
 }
@@ -369,7 +369,12 @@ export class DirectGatewayClient {
       await this.sendChat(
         typeof p?.sessionKey === "string" && p.sessionKey.trim() ? p.sessionKey.trim() : undefined,
         (p?.message as string) || "",
-        { idempotencyKey: typeof p?.idempotencyKey === "string" ? p.idempotencyKey : undefined, attachments: Array.isArray(p?.attachments) ? p.attachments : undefined },
+        {
+          idempotencyKey: typeof p?.idempotencyKey === "string" ? p.idempotencyKey : undefined,
+          attachments: Array.isArray(p?.attachments) ? p.attachments : undefined,
+          thinkingLevel: typeof p?.thinkingLevel === "string" && p.thinkingLevel.trim() ? p.thinkingLevel.trim() : undefined,
+          model: typeof p?.model === "string" && p.model.trim() ? p.model.trim() : undefined,
+        },
       );
       return undefined as T;
     }
@@ -453,7 +458,11 @@ export class DirectGatewayClient {
     if (sessionKey) { this.deniedSessions.delete(sessionKey); this.watchSession(sessionKey); }
   }
 
-  sendChat(sessionKey: string | undefined, message: string, options?: { idempotencyKey?: string; attachments?: unknown[] }): Promise<void> {
+  sendChat(
+    sessionKey: string | undefined,
+    message: string,
+    options?: { idempotencyKey?: string; attachments?: unknown[]; thinkingLevel?: string; model?: string },
+  ): Promise<void> {
     const subscriptionId = this.streamSubscriptions.get(sessionKey ?? "") ?? generateUUID();
     if (sessionKey) this.streamSubscriptions.set(sessionKey, subscriptionId);
     return this.queueChat({
@@ -461,6 +470,8 @@ export class DirectGatewayClient {
       messageId: options?.idempotencyKey || generateUUID(),
       idempotencyKey: options?.idempotencyKey || generateUUID(),
       ...(sessionKey ? { sessionKey } : {}),
+      ...(options?.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
+      ...(options?.model ? { model: options.model } : {}),
       ...(options?.attachments ? { attachments: options.attachments } : {}),
       message,
     });
@@ -956,6 +967,15 @@ export function handleDirectAdapterEvent(host: Record<string, unknown>, event: A
 function applyDirectSessionKey(host: Record<string, unknown>, rawSessionKey: string): string {
   const sessionKey = rawSessionKey.trim();
   if (!sessionKey) return "";
+  const prevKey = typeof host.sessionKey === "string" ? host.sessionKey : "";
+  if (!prevKey.trim() && host.chatModelOverrides && typeof host.chatModelOverrides === "object") {
+    const overrides = host.chatModelOverrides as Record<string, unknown>;
+    if (Object.hasOwn(overrides, prevKey)) {
+      const nextOverrides = { ...overrides, [sessionKey]: overrides[prevKey] };
+      delete nextOverrides[prevKey];
+      host.chatModelOverrides = nextOverrides;
+    }
+  }
   host.sessionKey = sessionKey;
   if (!isVisibleChatSession(host)) return sessionKey;
   const settings = host.settings as Record<string, unknown> | undefined;

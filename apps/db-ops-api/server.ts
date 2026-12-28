@@ -13,6 +13,7 @@ import { resolveEffectiveTargetDatabase } from './src/security/sql-target-bindin
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
 import { SystemEventWorkflow } from './src/investigations/system-event-workflow.js';
 import { registerResourceIdentityRoutes } from './src/resources/resource-identity-routes.js';
+import { registerServerCredentialRoutes } from './src/resources/server-credential-routes.js';
 import { registerHertzBeatMetricRoutes } from './src/monitoring/hertzbeat/routes.js';
 import { registerHertzBeatConfigRoutes } from './src/monitoring/hertzbeat/config-routes.js';
 import { registerRuntimeSettingsRoutes } from './src/platform/runtime-settings-routes.js';
@@ -53,7 +54,8 @@ import { registerLLMSceneRoutes } from './src/llm/scene-routes.js';
 import { resolveSceneModel } from './src/llm/scene-routing.js';
 import { registerModelDiscoveryRoutes } from './src/llm/model-discovery.js';
 import { registerConnectionTestRoutes } from './src/llm/connection-test-routes.js';
-import { publicLLMProvider } from './src/llm/public-provider.js';
+import { publicChatModels, publicLLMProvider } from './src/llm/public-provider.js';
+import { resolveModelReasoning } from './src/llm/reasoning-config.js';
 import { resolveProviderFromBaseUrl, getProvider } from './src/llm/provider-catalog.js';
 import { capacityInstanceIds } from './src/capacity-scope.js';
 import { reportAttachmentDisposition } from './src/report-download.js';
@@ -611,7 +613,7 @@ async function start() {
   fastify.get('/api/models', { preHandler: [verifyToken] }, async (_request, reply) => {
     try {
       const providers = await llmDatabaseService.getEnabledProviders();
-      return reply.send(providers.filter(p => p.default_model).map(p => ({ id: p.default_model!, name: p.default_model!, provider: p.name, contextWindow: p.context_window || undefined, reasoning: false })));
+      return reply.send(publicChatModels(providers));
     } catch (err: any) { return reply.code(500).send({ error: '获取模型列表失败：' + err.message }); }
   });
 
@@ -637,7 +639,19 @@ async function start() {
 
   await registerChatRoutes(fastify, {
     verifyToken, service: chatDatabaseService, handleChatSend, getGreeting: getAgentGreeting,
-    getModelDefaults: async () => { const { provider, model } = await resolveSceneModel(llmDatabaseService, 'chat', { requiresFunctionCall: true }); return { model, modelProvider: provider.name }; },
+    getModelDefaults: async () => {
+      const { provider, model } = await resolveSceneModel(llmDatabaseService, 'chat', { requiresFunctionCall: true });
+      const reasoning = resolveModelReasoning(provider, model);
+      return {
+        model,
+        modelProvider: provider.name,
+        ...(reasoning && reasoning.protocol !== 'none' ? {
+          reasoningProtocol: reasoning.protocol,
+          ...(reasoning.levels?.length ? { thinkingLevels: reasoning.levels } : {}),
+          ...(reasoning.defaultLevel ? { thinkingDefault: reasoning.defaultLevel } : {}),
+        } : {}),
+      };
+    },
   });
 
   const RESOURCE_TYPES = new Set(['instance', 'server', 'network_device']);
@@ -797,6 +811,7 @@ async function start() {
   });
 
   await registerResourceIdentityRoutes(fastify, verifyToken);
+  await registerServerCredentialRoutes(fastify, verifyToken);
 
   fastify.put('/api/database/instances/:id', { preHandler: [verifyToken, requirePermission('instance:update'), requireInstanceAccess('read-write')] }, async (request, reply) => {
     try {

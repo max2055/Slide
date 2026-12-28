@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { sendChatMessage, type ChatState } from './chat.ts';
+import { dismissUnconfirmedChat, retryUnconfirmedChat, sendChatMessage, type ChatState } from './chat.ts';
 import { ChatAcceptanceTimeoutError, handleDirectAdapterEvent } from '../direct-gateway.ts';
 import { deferred, makeChatHost } from '../../../testing/test-harness.ts';
 
@@ -70,5 +70,21 @@ describe('unconfirmed chat UI', () => {
     handleDirectAdapterEvent(h6 as any, { type: 'session.created', messageId: 'message-1', sessionKey: 'assigned' });
     handleDirectAdapterEvent(h6 as any, { type: 'run.started', messageId: 'message-1', sessionKey: 'assigned', runId: 'old-run' });
     expect([h6.sessionKey, h6.chatRunId]).toEqual(['other', null]);
+  });
+
+  it('supports direct banner retry (even after draft edits) and explicit dismiss', async () => {
+    const retry = vi.fn().mockResolvedValueOnce(undefined);
+    const hRetry = state(vi.fn().mockRejectedValueOnce(new ChatAcceptanceTimeoutError('message-1', retry, () => '')));
+    await sendChatMessage(hRetry, 'hello');
+    hRetry.chatMessage = 'edited draft text';
+    expect(hRetry.chatReceiptNotice).toContain('发送结果尚未确认');
+    const res = await retryUnconfirmedChat(hRetry);
+    expect([Boolean(res?.runId), retry.mock.calls.length, hRetry.chatReceiptNotice]).toEqual([true, 1, null]);
+
+    const hDismiss = state(vi.fn().mockRejectedValueOnce(new ChatAcceptanceTimeoutError('message-2', vi.fn(), () => '')));
+    await sendChatMessage(hDismiss, 'hello');
+    expect(hDismiss.chatReceiptNotice).toContain('发送结果尚未确认');
+    dismissUnconfirmedChat(hDismiss);
+    expect(hDismiss.chatReceiptNotice).toBeNull();
   });
 });

@@ -10,6 +10,9 @@ describe('model configuration input validation', () => {
     { contextWindow: 4096, maxTokens: 4096 },
     { modelsSupported: [{ id: 'known', contextWindow: -1 }] },
     { modelsSupported: [{ id: 'known', maxTokens: -1 }] },
+    { modelsSupported: [{ id: 'known', reasoning: { protocol: 'unsupported' } }] },
+    { modelsSupported: [{ id: 'known', reasoning: { protocol: 'openai_effort', levels: ['bad level!'] } }] },
+    { modelsSupported: [{ id: 'known', reasoning: { protocol: 'openai_effort', extra: true } }] },
   ])('rejects invalid limits before writing %j', async patch => {
     const execute = vi.fn().mockResolvedValue([[]]);
     vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as any);
