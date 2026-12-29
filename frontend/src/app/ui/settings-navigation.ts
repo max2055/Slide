@@ -4,18 +4,15 @@ export type SettingsView = { id: string; label: string; requiredPermission?: str
 export type SettingsItem = { id: SettingsPageId; label: string; path: string; icon: IconName; requiredPermission?: string; views?: readonly SettingsView[]; requiredPermissions?: readonly string[] };
 export type SettingsGroup = { id: string; label: string; items: readonly SettingsItem[] };
 export type SettingsPageId =
-  | "source" | "branding" | "notifications" | "analysis" | "hertzbeat" | "models" | "profiles"
+  | "source" | "branding" | "notifications" | "hertzbeat" | "models" | "profiles"
   | "policies" | "budget" | "usage" | "sessions" | "runtime" | "capabilities" | "security" | "users" | "login";
 
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { id: "platform", label: "平台设置", items: [
     { id: "branding", label: "品牌", path: "/settings/platform/branding", icon: "palette" },
+    { id: "hertzbeat", label: "HertzBeat 集成", path: "/settings/platform/hertzbeat", icon: "heart-pulse", requiredPermissions: ["config:view"] },
     { id: "source", label: "源码仓库", path: "/settings/platform/source", icon: "code", requiredPermission: "config:view" },
     { id: "notifications", label: "通知通道", path: "/settings/platform/notifications", icon: "bell", requiredPermission: "admin:*" },
-  ] },
-  { id: "monitoring", label: "监控与分析", items: [
-    { id: "analysis", label: "评分权重", path: "/settings/monitoring/analysis", icon: "bar-chart", requiredPermission: "scoring:view" },
-    { id: "hertzbeat", label: "HertzBeat 集成", path: "/settings/monitoring/hertzbeat", icon: "heart-pulse", requiredPermissions: ["config:view"] },
   ] },
   { id: "ai", label: "AI 与 Agent", items: [
     { id: "models", label: "模型配置", path: "/settings/ai/models", icon: "brain", requiredPermission: "llm:view", views: [{ id: "providers", label: "模型配置", requiredPermission: "llm:view" }, { id: "scenes", label: "场景分配", requiredPermission: "llm:view" }] },
@@ -37,13 +34,15 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
 export const SETTINGS_ITEMS = SETTINGS_GROUPS.flatMap((group) => group.items);
 type LegacySettingsTarget = { pageId: SettingsPageId; view?: string };
 
+// COMPAT(settings-cleanup): 保留历史书签与外部链接重定向；监控与评分权重旧路径统一跳转至平台设置下的 HertzBeat 集成页。
 export const LEGACY_SETTINGS_PATHS: Readonly<Record<string, LegacySettingsTarget>> = {
-  "/system": { pageId: "branding" }, "/scoring-settings": { pageId: "analysis" }, "/llm-config": { pageId: "models" },
+  "/system": { pageId: "branding" }, "/scoring-settings": { pageId: "hertzbeat" }, "/llm-config": { pageId: "models" },
   "/agent-sessions": { pageId: "sessions" }, "/agent-skills": { pageId: "capabilities", view: "skills" },
   "/agent-tools": { pageId: "capabilities", view: "tools" }, "/agent-security-policy": { pageId: "security", view: "policy" },
   "/agent-sandbox": { pageId: "security", view: "sandbox" }, "/users": { pageId: "users", view: "accounts" }, "/rbac": { pageId: "users", view: "roles" },
   "/settings/branding": { pageId: "branding" }, "/settings/feishu-notification": { pageId: "notifications" },
-  "/settings/scoring-settings": { pageId: "analysis" }, "/settings/llm-config": { pageId: "models" },
+  "/settings/monitoring/hertzbeat": { pageId: "hertzbeat" }, "/settings/monitoring/analysis": { pageId: "hertzbeat" },
+  "/settings/scoring-settings": { pageId: "hertzbeat" }, "/settings/llm-config": { pageId: "models" },
   "/settings/agent-sessions": { pageId: "sessions" }, "/settings/agent-skills": { pageId: "capabilities", view: "skills" },
   "/settings/agent-tools": { pageId: "capabilities", view: "tools" }, "/settings/agent-security-policy": { pageId: "security", view: "policy" },
   "/settings/agent-sandbox": { pageId: "security", view: "sandbox" }, "/settings/users": { pageId: "users", view: "accounts" },

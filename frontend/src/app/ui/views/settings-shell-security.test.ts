@@ -81,20 +81,23 @@ describe('settings navigation and routing', () => {
     expect(e2.shadowRoot!.querySelector('agent-security-policy-page')).toBeNull();
   });
 
-  it('renders 4 non-clickable groups, redirects root & legacy routes, filters tabs/groups, gates profiles, and syncs popstate', async () => {
+  it('renders 3 non-clickable groups, redirects root & legacy routes, filters tabs/groups, gates profiles, and syncs popstate', async () => {
     const e1 = await renderAt('/settings?source=menu', ['*']);
-    expect([...e1.shadowRoot!.querySelectorAll('.settings-group__label')].map(n => n.textContent)).toEqual(['平台设置', '监控与分析', 'AI 与 Agent', '用户与权限']);
+    expect([...e1.shadowRoot!.querySelectorAll('.settings-group__label')].map(n => n.textContent)).toEqual(['平台设置', 'AI 与 Agent', '用户与权限']);
     expect([e1.shadowRoot!.querySelectorAll('.settings-group__label button').length, location.pathname, new URL(location.href).searchParams.get('source')]).toEqual([0, '/settings/platform/branding', 'menu']);
+    expect(e1.shadowRoot!.querySelector('nav')!.textContent).toContain('HertzBeat 集成');
+    expect(e1.shadowRoot!.querySelector('nav')!.textContent).not.toContain('评分权重');
     e1.remove();
 
-    const e2 = await renderAt('/settings/monitoring/analysis', ['metric:view', 'scoring:view']);
-    expect(e2.shadowRoot!.querySelector('nav')!.textContent).toContain('评分权重');
-    expect(e2.shadowRoot!.querySelector('nav')!.textContent).not.toContain('监控模板');
-    expect(e2.shadowRoot!.querySelector('metric-settings, template-library')).toBeNull();
+    const e2 = await renderAt('/settings/monitoring/hertzbeat', ['config:view']);
+    expect(location.pathname).toBe('/settings/platform/hertzbeat');
+    expect(e2.shadowRoot!.querySelector('nav')!.textContent).toContain('HertzBeat 集成');
+    expect(e2.shadowRoot!.querySelector('nav')!.textContent).not.toMatch(/评分权重|监控模板/);
+    expect(e2.shadowRoot!.querySelector('scoring-settings-page, metric-settings, template-library')).toBeNull();
     e2.remove();
 
-    const e3 = await renderAt('/scoring-settings?instance=42', ['scoring:view']);
-    expect([location.pathname, new URL(location.href).searchParams.get('instance'), new URL(location.href).searchParams.get('view')]).toEqual(['/settings/monitoring/analysis', '42', null]);
+    const e3 = await renderAt('/scoring-settings?instance=42', ['config:view']);
+    expect([location.pathname, new URL(location.href).searchParams.get('instance'), new URL(location.href).searchParams.get('view')]).toEqual(['/settings/platform/hertzbeat', '42', null]);
     e3.remove();
 
     const e4 = await renderAt('/agent-sessions?source=legacy', ['ai:view']);

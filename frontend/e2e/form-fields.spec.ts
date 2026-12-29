@@ -5,8 +5,6 @@ import { createDeferred, expectNoOverflow, mountHarness, setupMockedShell } from
 const harness = (page: Page, body: string, modules = 'components/app-form-field') =>
   mountHarness(page, '/form-field-harness', body, modules, { stylesCss: false, head: '<link rel="stylesheet" href="/src/app/styles/tokens.css">' });
 
-const WEIGHTS = { availability: 0.4, performance: 0.3, capacity: 0.2, security: 0.1 };
-
 test('native accessible names, isolated labels, keyboard and changing error descriptions', async ({ page }, info) => {
   await harness(page, '<app-form-field label="用户名" hint="输入登录名"><input></app-form-field><app-form-field label="用户名"><input></app-form-field>');
   const fields = page.locator('app-form-field');
@@ -69,128 +67,6 @@ for (const status of [200, 403, 500]) {
     await page.screenshot({ path: info.outputPath(`audit-${status}.png`), fullPage: true });
   });
 }
-
-for (const state of ['failed', 'forbidden', 'unknown']) {
-  test(`scoring ${state} keeps names and loading state honest (controlled API)`, async ({ page }) => {
-    const gate = createDeferred();
-    await page.route('**/api/scoring/config', async (route) => {
-      await gate.promise;
-      if (route.request().method() === 'PUT') return route.fulfill({ status: state === 'forbidden' ? 403 : 500, json: { error: '受控保存失败' } });
-      return route.fulfill({ json: state === 'unknown' ? null : WEIGHTS });
-    });
-    await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
-    await expect(page.getByRole('status', { name: '正在加载评分权重' })).toBeVisible();
-    await expect(page.getByRole('slider')).toHaveCount(0);
-    gate.resolve();
-    if (state === 'unknown') {
-      await expect(page.getByRole('alert')).toContainText('未读取到评分权重配置');
-      await expect(page.getByRole('slider')).toHaveCount(0);
-    } else {
-      await expect(page.getByRole('slider', { name: '可用性', exact: true })).toBeVisible();
-      await page.getByRole('button', { name: '保存配置' }).click();
-      await expect(page.getByText('受控保存失败')).toBeVisible();
-      await expect(page.getByRole('slider', { name: '可用性', exact: true })).toHaveAccessibleName('可用性');
-    }
-  });
-}
-
-test('scoring sliders have names, native click focus and percentage values', async ({ page }) => {
-  await page.route('**/api/scoring/config', (r) => r.fulfill({ json: WEIGHTS }));
-  await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
-  for (const name of ['可用性', '性能', '容量', '安全性']) {
-    const slider = page.getByRole('slider', { name, exact: true });
-    await expect(slider).toBeVisible();
-    await page.locator('label').filter({ hasText: name }).click(); await expect(slider).toBeFocused();
-  }
-  const slider = page.getByRole('slider', { name: '可用性', exact: true });
-  await slider.focus(); await page.keyboard.press('ArrowRight');
-  await expect(slider).toHaveValue('0.45');
-  await expect(slider).toHaveAttribute('aria-valuetext', '45%');
-  await expect(slider).toHaveAccessibleDescription('实例在线时长与连接成功率 权重总和超过 100%，请减少 5%');
-});
-
-test('scoring total uses percent and keyboard errors remain associated until corrected', async ({ page }, info) => {
-  const weights = { availability: 0.35, performance: 0.35, capacity: 0.2, security: 0.1 };
-  let saved: unknown;
-  const saveGate = createDeferred();
-  await page.route('**/api/scoring/config', async (route) => {
-    if (route.request().method() === 'PUT') { await saveGate.promise; saved = route.request().postDataJSON(); }
-    await route.fulfill({ json: route.request().method() === 'PUT' ? { success: true } : weights });
-  });
-  await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
-  const view = page.locator('scoring-settings-page');
-  const available = view.getByRole('slider', { name: '可用性', exact: true });
-  const performance = view.getByRole('slider', { name: '性能', exact: true });
-  const save = view.getByRole('button', { name: '保存配置' });
-  await page.screenshot({ path: info.outputPath('scoring-loaded.png'), fullPage: true });
-  await expect(view.locator('.total-value')).toHaveText('100% ✓');
-  await view.locator('label').filter({ hasText: '可用性' }).click();
-  await expect(available).toBeFocused();
-  await page.keyboard.press('ArrowRight');
-  await expect(view.locator('.total-value')).toHaveText('105%');
-  await expect(available).toHaveAccessibleDescription('实例在线时长与连接成功率 权重总和超过 100%，请减少 5%');
-  await expect(available).toHaveAttribute('aria-invalid', 'true');
-  await expect(save).toBeDisabled();
-  await page.screenshot({ path: info.outputPath('scoring-over.png'), fullPage: true });
-  await page.keyboard.press('ArrowLeft'); await page.keyboard.press('ArrowLeft');
-  await expect(view.locator('.total-value')).toHaveText('95%');
-  await expect(available).toHaveAccessibleDescription('实例在线时长与连接成功率 权重总和不足 100%，请增加 5%');
-  await page.screenshot({ path: info.outputPath('scoring-under.png'), fullPage: true });
-  await page.keyboard.press('Tab'); await expect(performance).toBeFocused();
-  await page.keyboard.press('ArrowRight');
-  await expect(view.locator('.total-value')).toHaveText('100% ✓');
-  await expect(available).not.toHaveAttribute('aria-invalid');
-  await expect(available).toHaveAccessibleDescription('实例在线时长与连接成功率');
-  await save.click();
-  try { await expect(view.getByRole('button', { name: '保存中...', exact: true })).toBeDisabled(); } finally { saveGate.resolve(); }
-  await expect(view.getByRole('status').filter({ hasText: '权重配置已保存' })).toBeVisible();
-  expect(saved).toEqual({ ...weights, availability: 0.3, performance: 0.4 });
-});
-
-for (const scenario of ['empty', 'partial', 'invalid', 'forbidden', 'failed']) {
-  test(`scoring ${scenario} response never fabricates valid weights (controlled API)`, async ({ page }, info) => {
-    const gate = createDeferred();
-    await page.route('**/api/scoring/config', async (route) => {
-      await gate.promise;
-      const status = scenario === 'forbidden' ? 403 : scenario === 'failed' ? 500 : 200;
-      const json = scenario === 'empty' ? null : scenario === 'partial' ? {} : scenario === 'invalid'
-        ? { ...WEIGHTS, security: '0.1' } : { error: scenario === 'forbidden' ? '无权限查看评分权重' : '加载评分权重失败' };
-      await route.fulfill({ status, json });
-    });
-    await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
-    await expect(page.getByRole('status', { name: '正在加载评分权重' })).toBeVisible();
-    await expect(page.getByRole('slider')).toHaveCount(0);
-    gate.resolve();
-    await expect(page.getByRole('alert')).toContainText(scenario === 'empty' ? '未读取到评分权重配置'
-      : scenario === 'forbidden' ? '无权限查看评分权重' : scenario === 'failed' ? '加载评分权重失败' : '评分权重配置不完整或无效');
-    await expect(page.getByRole('slider')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: '保存配置' })).toHaveCount(0);
-    await page.screenshot({ path: info.outputPath(`scoring-${scenario}.png`), fullPage: true });
-  });
-}
-
-for (const mode of [{ theme: 'light', width: 1440 }, { theme: 'light', width: 1280 }, { theme: 'dark', width: 390 }]) {
-  const tag = mode.width === 1440 ? [] : ['@visual-compat'];
-  test(`scoring percentages and validation remain readable ${mode.theme} ${mode.width}`, { tag }, async ({ page }, info) => {
-    await page.setViewportSize({ width: mode.width, height: 800 });
-    await page.route('**/api/scoring/config', (r) => r.fulfill({ json: { availability: 0.345, performance: 0.35, capacity: 0.2, security: 0.1 } }));
-    await harness(page, '<scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
-    await page.evaluate((t) => { document.documentElement.dataset.themeMode = t; }, mode.theme);
-    await expect(page.locator('.total-value')).toHaveText('99.5%');
-    await expect(page.getByRole('button', { name: '保存配置' })).toBeDisabled();
-    await expectNoOverflow(page);
-    await page.screenshot({ path: info.outputPath('scoring-theme.png'), fullPage: true });
-  });
-}
-
-test('same-name scoring forms remain isolated in their existing shadow roots', async ({ page }) => {
-  await page.route('**/api/scoring/config', (r) => r.fulfill({ json: WEIGHTS }));
-  await harness(page, '<scoring-settings-page></scoring-settings-page><scoring-settings-page></scoring-settings-page>', 'views/scoring-settings');
-  const forms = page.locator('scoring-settings-page');
-  await forms.nth(1).locator('label').filter({ hasText: '可用性' }).click();
-  await expect(forms.nth(1).getByRole('slider', { name: '可用性', exact: true })).toBeFocused();
-  await expect(forms.nth(0).getByRole('slider', { name: '可用性', exact: true })).not.toBeFocused();
-});
 
 for (const mode of [{ theme: 'light', width: 1440 }, { theme: 'light', width: 1280 }, { theme: 'dark', width: 390 }]) {
   const tag = mode.width === 1440 ? [] : ['@visual-compat'];

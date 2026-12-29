@@ -604,7 +604,12 @@ function renderGroupedMessage(
     typeof m.toolCallId === "string" || typeof m.tool_call_id === "string";
 
   const showTools = opts.showToolCalls ?? true;
-  const toolCards = showTools ? extractToolCards(message, messageKey) : [];
+  const extractedToolCards = extractToolCards(message, messageKey);
+  const toolCards = showTools
+    ? extractedToolCards
+    : extractedToolCards.filter((card) =>
+        Boolean(card.outputText && (card.outputText.includes("APPROVAL_REQUIRED") || card.outputText.includes("APPROVAL_PENDING"))),
+      );
   const hasToolCards = toolCards.length > 0;
   const normalizedMessage = normalizeMessage(message);
   const normalizedText = joinMessageText(normalizedMessage.content);
