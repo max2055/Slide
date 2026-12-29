@@ -21,19 +21,13 @@ Slide 详情页原生渲染核心 KPI 摘要，并提供跳转链接在新标签
 - 已存在于 HertzBeat 的监控任务可在 **「系统设置 → HertzBeat 集成 → 未纳管监控导入」** 进行新建认领、关联认领（关联瞬间不覆盖远端密码）或清理远端残留任务。
 - 支持的 9 类 HertzBeat 应用模板：`mysql`、`postgresql`、`oracle`、`dm`、`linux`、`ubuntu`、`centos`、`huawei_switch`、`snmp_if_mib`。
 
-## 告警规则绑定
+## 告警自动关联
 
-HertzBeat 实时告警规则与 Slide 监控任务/指标的显式映射通过管理接口保存在 MySQL `system_config`（键 `hertzbeat.alert_rule_bindings`），支持热生效，无需重启 Slide API：
+Slide 自动将 HertzBeat 同步过来的告警关联到已纳管或已认领的资源，无需再手工维护告警规则绑定（旧版 `hertzbeat.alert_rule_bindings` 接口、配置页与 `SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS` 环境变量已退役移除）：
 
-- `GET /api/monitoring/hertzbeat/alert-rule-bindings`（`config:view`）
-- `PUT /api/monitoring/hertzbeat/alert-rule-bindings`（`config:manage`，请求体 `{"items":[{"ruleId":1,"monitorId":42,"metricId":"...","verifiedFromMs":1700000000000}]}`；提交空数组 `{"items":[]}` 会显式清空并覆盖环境变量回退）
-- `DELETE /api/monitoring/hertzbeat/alert-rule-bindings`（`config:manage`，删除数据库覆盖并回退到环境变量或空集合）
-
-仅当 `system_config` 中不存在该键时，才回退读取可选环境变量 `SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS`。批准的原生实时规则应限定应用、指标组及任务 ID：
-
-```text
-equals(__app__,"postgresql") && equals(__metrics__,"connection") && equals(__instance__,"<native-monitor-id>") && active > <threshold>
-```
+- **匹配顺序**：同步服务先通过监控任务与告警标签中的 `slide_owner` 唯一归属键精确匹配，其次回退到 `__monitor_id__`，最后对多目标全局规则或 PromQL 周期规则回退到唯一的 `(app, instance)` 映射（仅当能唯一命中受检的 Slide 已绑定资源时才入库为已关联告警；多资源歧义、来源规则校验不通过或非纳管资源的告警进入「待关联告警」或按异常隔离）。
+- **支持的原生规则**：支持 HertzBeat 实时规则（`realtime_metric`，含单任务规则及跨同类资源的多目标全局规则）与周期规则（`periodic_metric`，PromQL，拒绝含标签重写/注入或 `vector()` 的规则）。
+- **历史回填**：升级或认领资源后，既有未关联告警会在下一轮同步（默认 30 秒，或通过下方 Webhook 唤醒）自动回填到对应资源的活动告警与事件视图；被安全校验隔离的告警不会自动提升。
 
 同步保存页进度和发生周期，源端缺项或读失败按未知或待核对呈现。
 
