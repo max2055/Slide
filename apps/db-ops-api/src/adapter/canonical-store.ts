@@ -5,7 +5,7 @@ import type { TransactionConnection } from '../workflows/outbox-service.js';
 import { InvestigationAuthorization, type InvestigationAuthoritySnapshot } from '../investigations/authorization.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { memoryHash, readMessageParts, type MemoryInput, type SessionEntry, type MessagePart } from '@slide/agent-core';
-import { messageContentHash, persistedMessageParts, recordMessageParts } from './message-parts.js';
+import { messageContentHash, persistedMessageParts, recordMessageParts, sanitizePersistedCheckpoint, sanitizePersistedToolEntry } from './message-parts.js';
 
 interface Executor { query<T = any>(sql: string, values?: unknown[]): Promise<[T, unknown?]>; }
 interface Connection extends Executor { beginTransaction(): Promise<void>; commit(): Promise<void>; rollback(): Promise<void>; release(): void; }
@@ -78,8 +78,9 @@ export class CanonicalStore {
   private pool(): Pool { const pool = this.poolProvider(); if (!pool) throw new Error('Canonical database unavailable'); return pool; }
 
   private serializeCheckpoint(checkpoint: Record<string, unknown> | null): string {
+    const safeCheckpoint = checkpoint ? sanitizePersistedCheckpoint(checkpoint) : null;
     let json: string;
-    try { json = JSON.stringify(checkpoint); }
+    try { json = JSON.stringify(safeCheckpoint); }
     catch (error) { if (error instanceof RangeError) throw new Error('CANONICAL_CAPACITY_EXCEEDED'); throw error; }
     if (Buffer.byteLength(json) > MAX_FACT_BYTES) throw new Error('CANONICAL_CAPACITY_EXCEEDED');
     return json;
@@ -126,8 +127,9 @@ export class CanonicalStore {
   }
 
   private async writeCheckpoint(connection: Executor, sessionId: string, checkpoint: Record<string, unknown> | null, bounded = true): Promise<void> {
+    const safeCheckpoint = checkpoint ? sanitizePersistedCheckpoint(checkpoint) : null;
     await connection.query("UPDATE chat_sessions SET metadata = JSON_SET(COALESCE(metadata, JSON_OBJECT()), '$.canonicalRuntimeCheckpoint', CAST(? AS JSON)) WHERE session_id = ?",
-      [bounded ? this.serializeCheckpoint(checkpoint) : JSON.stringify(checkpoint), sessionId]);
+      [bounded ? this.serializeCheckpoint(safeCheckpoint) : JSON.stringify(safeCheckpoint), sessionId]);
   }
 
   private async writeToolFacts(connection: Executor, sessionId: string, userId: string, entries: SessionEntry[], iteration: number): Promise<void> {
@@ -136,14 +138,15 @@ export class CanonicalStore {
     if (!turns.length) throw new Error('CANONICAL_TURN_NOT_FOUND');
     const [counts] = await connection.query<any[]>('SELECT COUNT(*) AS total FROM agent_canonical_facts WHERE session_id = ?', [sessionId]);
     for (let index = 0; index < entries.length; index++) {
-      const supplied = entries[index].messageParts;
+      const sanitizedEntry = sanitizePersistedToolEntry(entries[index]);
+      const supplied = sanitizedEntry.messageParts;
       const badBoundary = (b: { status: string; durable?: { kind: string; reference: string } }) =>
-        b.status === 'failed' || b.status === 'discarded' || (b.durable && (b.durable.kind !== 'checkpoint' || b.durable.reference !== entries[index].id));
+        b.status === 'failed' || b.status === 'discarded' || (b.durable && (b.durable.kind !== 'checkpoint' || b.durable.reference !== sanitizedEntry.id));
       if (supplied && (badBoundary(supplied) || supplied.runTerminal !== undefined
-        || (supplied.contentHash !== undefined && supplied.contentHash !== messageContentHash(entries[index].content))
+        || (supplied.contentHash !== undefined && supplied.contentHash !== messageContentHash(sanitizedEntry.content))
         || supplied.parts?.some(badBoundary))) throw new Error('CANONICAL_ID_CONFLICT');
-      const pending = entries[index].tool_calls?.some(call => !entries.some(r => r.role === 'tool' && r.tool_call_id === call.id));
-      const entry = persistedMessageParts(entries[index], 'checkpoint', pending ? 'partial' : 'completed');
+      const pending = sanitizedEntry.tool_calls?.some(call => !entries.some(r => r.role === 'tool' && r.tool_call_id === call.id));
+      const entry = persistedMessageParts(sanitizedEntry, 'checkpoint', pending ? 'partial' : 'completed');
       if (!entry.id || (entry.source && entry.source !== 'fact') || !(entry.role === 'tool' || (entry.role === 'assistant' && entry.tool_calls?.length))) throw new Error('INVALID_CANONICAL_FACT');
       const json = JSON.stringify(entry);
       if (Buffer.byteLength(json) > MAX_FACT_BYTES) throw new Error('CANONICAL_CAPACITY_EXCEEDED');

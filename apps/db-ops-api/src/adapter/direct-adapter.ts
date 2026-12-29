@@ -21,7 +21,7 @@ import { DisplayStreamAuthority, type DisplayStreamLimits } from './display-stre
 import { AdapterMessageProjection } from './message-projection.js';
 import { investigationWatchFailure, type InvestigationWatchFailure, InvestigationWatchService } from '../investigations/stream.js';
 import { InvestigationWatchSchema, InvestigationUnwatchSchema } from '../investigations/observation-contracts.js';
-import { persistedMessageParts } from './message-parts.js';
+import { persistedMessageParts, sanitizePersistedCheckpoint, sanitizePersistedToolEntry } from './message-parts.js';
 import { redactSensitiveText } from '../security/log-redaction.js';
 import { redactSensitiveData } from '../security/sensitive-data.js';
 import { BoundedSocketWriter, type SocketWriteLimits } from './bounded-socket-writer.js';
@@ -1235,14 +1235,14 @@ export class DirectAdapter implements IAgentEngine {
     const checkpointCallback = async (payload: Record<string, unknown>) => {
       const streamState = payload.stream_state_v1 as import('@slide/agent-core').StreamSnapshot | undefined;
       if (streamState) streamState.sequence = Math.max(streamState.sequence, sequence);
-      const checkpoint: Record<string, unknown> = {
+      const checkpoint: Record<string, unknown> = sanitizePersistedCheckpoint({
         ...payload, canonical_run_id: runId, canonical_turn_id: userFactId, runtime_request_key: requestKey,
         ...(_actor ? { chat_authority_v1: { credentialRef: chatCredential(_actor)?.id, expiresAt: chatCredential(_actor)?.expiresAt, sessionVersion: _actor.sessionVersion, runId } } : {}),
         runtime_policy: { entry: policy.entry, source: policy.source, longChat: policy.longChat, maxIterations: policy.maxIterations, runTimeoutMs: policy.runTimeoutMs },
-      };
+      });
       const facts = checkpointFacts(checkpoint, runId).filter(m => m.role === 'tool' || m.tool_calls?.length).map(m => {
         const doc = projection.document(m.id!, { id: m.id, role: m.role, turnId: userFactId, source: m.source });
-        return { ...m, runId, turnId: userFactId, ...(doc.parts.length ? { messageParts: doc } : {}) };
+        return sanitizePersistedToolEntry({ ...m, runId, turnId: userFactId, ...(doc.parts.length ? { messageParts: doc } : {}) });
       });
       const documents = projectionDocuments(facts.map(m => persistedMessageParts(m, 'checkpoint',
         m.tool_calls?.some(call => !facts.some(r => r.tool_call_id === call.id)) ? 'partial' : 'completed').messageParts!));
@@ -1257,7 +1257,7 @@ export class DirectAdapter implements IAgentEngine {
       };
       checkpoint.message_projection_anchor_v1 = anchorState;
       const pendingCalls = checkpoint.pendingToolCalls ?? checkpoint.pending_tool_calls;
-      const persistedCheckpoint = _actor && facts.length && !(Array.isArray(pendingCalls) && pendingCalls.length)
+      const persistedCheckpoint = sanitizePersistedCheckpoint(_actor && facts.length && !(Array.isArray(pendingCalls) && pendingCalls.length)
         ? (() => {
           const compact: Record<string, unknown> = {
             ...checkpoint, completedToolResults: [],
@@ -1265,7 +1265,7 @@ export class DirectAdapter implements IAgentEngine {
           };
           delete compact.assistantMessage; delete compact.assistant_message; delete compact.completed_tool_results;
           return compact;
-        })() : checkpoint;
+        })() : checkpoint);
       if (_actor) {
         if (facts.length) await canonicalStore.appendToolFacts(_actor, sessionKey, userFactId, facts, Number(payload.iteration ?? 0), persistedCheckpoint);
         else await canonicalStore.saveCheckpoint(_actor, sessionKey, persistedCheckpoint);
@@ -1494,8 +1494,8 @@ export class DirectAdapter implements IAgentEngine {
         initialMessages: messages, tools: new ToolRegistry(), model: provider.getDefaultModel(), ...runtimeSpec(policy),
         onRuntimeEvent: recordRuntimeEvent, maxToolResultChars: 20000, temperature: 0.0, hook: invokeHook as any, runtimeRunId: invokeRunId,
         checkpointCallback: async payload => {
-          const cp = { ...payload, canonical_run_id: invokeRunId, canonical_turn_id: invokeRunId };
-          session.appendFacts(checkpointFacts(cp, invokeRunId).filter(m => m.role === 'tool' || m.tool_calls?.length));
+          const cp = sanitizePersistedCheckpoint({ ...payload, canonical_run_id: invokeRunId, canonical_turn_id: invokeRunId });
+          session.appendFacts(checkpointFacts(cp, invokeRunId).filter(m => m.role === 'tool' || m.tool_calls?.length).map(sanitizePersistedToolEntry));
           session.metadata.runtime_checkpoint = cp;
           await this.sessionManager.save(session);
         },

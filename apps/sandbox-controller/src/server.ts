@@ -9,7 +9,7 @@ import { authenticateRequest } from './request-auth.js';
 import { SandboxJobHistory } from './job-history.js';
 import { JobConcurrencyLimiter } from './job-concurrency.js';
 import {
-  buildDockerRunArgs, DEFAULT_SANDBOX_LIMITS, parseExecutionProfiles, parseImageAllowlist,
+  buildDockerRunArgs, DEFAULT_SANDBOX_LIMITS, detectDockerIsolation, parseExecutionProfiles, parseImageAllowlist,
   validateRelativeFilePath, validateWorkspacePath, type SandboxJob,
 } from './sandbox-policy.js';
 import { buildDatabaseScanJob, parseDatabaseScanRequest } from './network-scan.js';
@@ -30,7 +30,6 @@ const networkImage = process.env.SANDBOX_NETWORK_IMAGE || '';
 const maxBodyBytes = 2 * 1024 * 1024;
 const maxConcurrentJobs = Math.min(Math.max(Number(process.env.SANDBOX_MAX_CONCURRENT_JOBS || 4), 1), 32);
 const allowVmDocker = process.env.SANDBOX_ALLOW_VM_DOCKER === 'true';
-const VM_DOCKER_OS_RE = /docker desktop|orbstack|colima|rancher desktop|lima|podman machine/i;
 const concurrencyLimiter = new JobConcurrencyLimiter(maxConcurrentJobs);
 const jobHistory = new SandboxJobHistory(50);
 const execFile = promisify(execFileCallback);
@@ -133,12 +132,8 @@ async function dockerDaemonStatus(): Promise<{ checkedAt: string; reachable: boo
   if (!daemonStatusCache || now - daemonStatusCache.checkedAt > 30_000) {
     try {
       const { stdout } = await execFile('docker', ['info', '--format', '{{json .}}'], { timeout: 3000 });
-      const info = JSON.parse(stdout) as { SecurityOptions?: unknown; OperatingSystem?: unknown; Name?: unknown };
-      const options = info?.SecurityOptions;
-      const rootless = Array.isArray(options) && options.some((e) => String(e).toLowerCase().includes('rootless'));
-      const osLabel = `${String(info?.OperatingSystem ?? '')} ${String(info?.Name ?? '')}`;
-      const vmIsolated = !rootless && allowVmDocker && VM_DOCKER_OS_RE.test(osLabel);
-      const isolationMode = rootless ? 'rootless' : vmIsolated ? 'vm-isolated' : 'standard';
+      const info = JSON.parse(stdout) as { SecurityOptions?: unknown; OperatingSystem?: unknown };
+      const { rootless, vmIsolated, isolationMode } = detectDockerIsolation(info, allowVmDocker);
       daemonStatusCache = { checkedAt: now, reachable: true, rootless, vmIsolated, isolationMode };
     } catch {
       daemonStatusCache = { checkedAt: now, reachable: false, rootless: false, vmIsolated: false, isolationMode: 'standard' };
@@ -190,6 +185,10 @@ const server = http.createServer(async (request, response) => {
   try { body = await readBody(request); }
   catch (error) { return send(response, 413, { error: error instanceof Error ? error.message : 'REQUEST_INVALID' }); }
   if (!await authenticate(request, response, body)) return;
+  const daemon = await dockerDaemonStatus();
+  if (!daemon.reachable || (!daemon.rootless && !daemon.vmIsolated)) {
+    return send(response, 503, { error: 'SANDBOX_ISOLATION_REQUIRED' });
+  }
   const concurrencyLease = concurrencyLimiter.tryAcquire();
   if (!concurrencyLease) return send(response, 429, { error: 'SANDBOX_CONCURRENCY_LIMIT' });
 

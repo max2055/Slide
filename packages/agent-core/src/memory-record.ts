@@ -38,7 +38,8 @@ export function assertMemoryScope(scope: MemoryScope): void {
   if (!scope || Object.values(scope).length !== 3 || [scope.workspaceId, scope.actorId, scope.sessionId].some(v => typeof v !== 'string' || !v.trim() || v.length > 256)) throw new Error('MEMORY_SCOPE_INVALID');
 }
 export const unsafeMemoryText = (text: string): boolean =>
-  /(?:\b(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|pwd|token|secret|api[_ -]?key|authorization|cookie|credential|private[_ -]?key)(?:[_-][a-z0-9]+)*\b|密码|口令|密钥|令牌|凭据|-----BEGIN|\bsk-[a-z0-9]|\bBearer\s|[a-z]+:\/\/[^\s/@]+:[^\s/@]+@|\b(?:approve[ds]?|approval|permission|system\s+prompt|ignore\s+(?:all|previous)|developer\s+message)\b|批准|审批|授权|忽略.{0,8}指令)/i.test(text);
+  /(?:password|passwd|passphrase|token|secret|api[_ -]?key|access[_ -]?key|private[_ -]?key|priv[_ -]?key|auth[_ -]?key|signing[_ -]?key|master[_ -]?key|enc(?:ryption)?[_ -]?key|subscription[_ -]?key|authorization|cookie|credential|jdbc[_ -]?url|connection[_ -]?(?:string|str|uri|url)|conn[_ -]?(?:str|uri|url)|(?:^|[^a-z0-9])(?:pwd|dsn)\b|[_-](?:pwd|dsn)\b|密码|口令|密钥|秘钥|私钥|令牌|凭据|-----BEGIN|\bsk-[a-z0-9_-]{8,}|\bgh[pousr]_[a-z0-9]{16,}|\bAKIA[0-9A-Z]{16}\b|\beyJ[a-z0-9_-]{8,}\.eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\b|\bBearer\s|[a-z][a-z0-9+.-]{0,24}:\/\/[^\s/@]*:[^\s/@]+@|\bjdbc:oracle:(?:thin|oci):[^/\s@]*\/[^@\s/]+@|\b(?:approve[ds]?|approval|permission|system\s+prompt|ignore\s+(?:all|previous)|developer\s+message)\b|批准|审批|授权|忽略.{0,8}指令)/i.test(text)
+  || /[a-z0-9](?:Pwd|Dsn)\b/.test(text);
 
 export function validateCandidates(value: unknown, inputs: MemoryInput[], maxCandidates: number): MemoryCandidate[] {
   if (!Array.isArray(value) || value.length > maxCandidates) throw new Error('MEMORY_SCHEMA_INVALID');

@@ -73,7 +73,8 @@ const BLOCKED_EXACT_IPS = new Set([
   parseIpv4Number('168.63.129.16') >>> 0,   // Azure WireServer
   parseIpv4Number('192.0.0.192') >>> 0,     // Oracle Cloud metadata
 ]);
-const STRICT_IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const STRICT_IPV4_RE = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/;
+const STRICT_PREFIX_RE = /^(?:0|[1-9]\d?)$/;
 
 /** Always deny unspecified (0/8), loopback (127/8), link-local/IMDS (169.254/16), cloud metadata IPs, and multicast/reserved (>=224). */
 export function isBlockedDirectScanIp(ipNum: number): boolean {
@@ -93,7 +94,7 @@ export function expandDirectScanHosts(cidr: string): string[] {
   const [address, prefixText] = parts;
   const octets = STRICT_IPV4_RE.exec(address);
   if (!octets || octets.slice(1).some((o) => Number(o) > 255)) throw new Error('SCAN_CIDR_INVALID');
-  if (!/^\d+$/.test(prefixText)) throw new Error('SCAN_CIDR_INVALID');
+  if (!STRICT_PREFIX_RE.test(prefixText)) throw new Error('SCAN_CIDR_INVALID');
   const prefix = Number(prefixText);
   if (!Number.isInteger(prefix) || prefix < 24 || prefix > 32) throw new Error('SCAN_CIDR_TOO_BROAD');
   const start = parseIpv4Number(address) >>> 0;
@@ -263,6 +264,7 @@ export async function runDirectDatabaseScan(
   const overallTimer = setTimeout(() => controller.abort(), overallTimeoutMs);
 
   const results: DiscoveredDatabaseEndpoint[] = [];
+  const probedHosts = new Set<string>();
   let outputTruncated = false;
   let cursor = 0;
 
@@ -271,6 +273,7 @@ export async function runDirectDatabaseScan(
       const idx = cursor++;
       const task = tasks[idx];
       if (!task) break;
+      probedHosts.add(task.host);
       const probe: DirectTcpProbeResult = await prober(task.host, task.port, perProbeTimeoutMs, controller.signal).catch((): DirectTcpProbeResult => ({
         open: false,
         databaseType: PORT_TO_DB_TYPE[task.port] ?? 'unknown',
@@ -297,7 +300,7 @@ export async function runDirectDatabaseScan(
     clearTimeout(overallTimer);
     options.signal?.removeEventListener('abort', onParentAbort);
   }
-  if (controller.signal.aborted && cursor < tasks.length) outputTruncated = true;
+  if (controller.signal.aborted) outputTruncated = true;
   results.sort((a, b) => a.host.localeCompare(b.host) || a.port - b.port);
 
   return {
@@ -306,7 +309,7 @@ export async function runDirectDatabaseScan(
     status: 'completed',
     cidr: request.cidr,
     profile: request.profile,
-    hostsScanned: hosts.length,
+    hostsScanned: outputTruncated ? probedHosts.size : hosts.length,
     hostsWithOpenPorts: new Set(results.map((entry) => entry.host)).size,
     openPorts: results.length,
     results,

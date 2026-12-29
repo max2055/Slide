@@ -224,4 +224,41 @@ describe('log redaction', () => {
     }
     expect(redactSensitiveText(`api_key=synthetic${nl}token=hello world${nl}status=ok`)).toBe(`api_key=[REDACTED]${nl}token=[REDACTED]${nl}status=ok`);
   });
+
+  it('redacts prefixed snake_case/camelCase keys, extended JSON keys, escaped JSON, empty-user/Oracle/DM URIs, and Chinese labels (B2)', () => {
+    const redisUri = ['redis://', ':', 'RedisSecret1', '@10.0.0.1:6379/0'].join('');
+    const dmUri = ['dm://', 'SYSDBA', ':', 'DmSecret2', '@10.0.0.2:5236'].join('');
+    const oracleThin = ['jdbc:oracle:thin:', 'sys', '/', 'OraSecret3', '@10.0.0.3:1521/ORCL'].join('');
+    const cases: Array<[string, string]> = [
+      ['db_password=SecretA1', 'SecretA1'],
+      ['DB_PASSWORD=SecretA2', 'SecretA2'],
+      ['rootPassword=SecretA3', 'SecretA3'],
+      ['clientSecret=SecretA4', 'SecretA4'],
+      ['accessToken=SecretA5', 'SecretA5'],
+      ['refresh_token=SecretA6', 'SecretA6'],
+      ['ssh_private_key=SecretA7', 'SecretA7'],
+      ['my_api_key=SecretA8', 'SecretA8'],
+      ['db_dsn=SecretA9', 'SecretA9'],
+      ['myDsn=SecretA10', 'SecretA10'],
+      ['{"priv_key":"SecretB1","master_key":"SecretB2","enc_key":"SecretB3","conn_url":"SecretB4","db_dsn":"SecretB5"}', 'SecretB'],
+      [`{"wrapped":"{\\"${['pass', 'word'].join('')}\\":\\"SecretC1\\",\\"ok\\":true}"}`, 'SecretC1'],
+      [redisUri, 'RedisSecret1'],
+      [dmUri, 'DmSecret2'],
+      [oracleThin, 'OraSecret3'],
+      ['凭据：SecretD1', 'SecretD1'],
+    ];
+    for (const [input, leaked] of cases) {
+      const out = redactSensitiveText(input);
+      expect(out, `failed on ${input}`).not.toContain(leaked);
+      expect(out, `missing marker on ${input}`).toContain('[REDACTED]');
+    }
+    // Non-sensitive words containing `pass` must not be false-positived.
+    expect(redactSensitiveText('bypass=true compass=north status=ok')).toBe('bypass=true compass=north status=ok');
+
+    // Linear-time ReDoS guard on large underscore/identifier-heavy payloads.
+    const largeNonSecret = 'metric_name_value_0123456789_'.repeat(4000);
+    const t0 = Date.now();
+    expect(redactSensitiveText(largeNonSecret)).toBe(largeNonSecret);
+    expect(Date.now() - t0).toBeLessThan(250);
+  });
 });

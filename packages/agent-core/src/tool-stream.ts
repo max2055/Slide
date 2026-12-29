@@ -24,7 +24,9 @@ const outcomes: ToolOutcome[] = ['ok', 'error', 'cancelled', 'unknown'];
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const identity = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= 512;
 const time = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
-const sensitiveKey = /password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|credential|connection[_-]?string|private[_-]?key/i;
+const sensitiveKey = /password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|priv[_-]?key|auth[_-]?key|signing[_-]?key|master[_-]?key|enc(?:ryption)?[_-]?key|subscription[_-]?key|authorization|cookie|credential|community|webhook|connection[_-]?(?:string|str|uri|url)|conn[_-]?(?:str|uri|url)|jdbc[_-]?url|(?:^|[_-])(?:pwd|dsn)\b/i;
+const sensitiveCamelShortKey = /[a-z0-9](?:Pwd|Dsn)\b/;
+const isSensitiveKey = (key: string, keys = sensitiveKey): boolean => keys.test(key) || (keys === sensitiveKey && sensitiveCamelShortKey.test(key));
 
 export function isToolWireEvent(value: unknown): value is ToolWireEvent {
   if (!record(value) || !identity(value.toolCallId) || !identity(value.toolName) || !time(value.occurredAt)) return false;
@@ -60,7 +62,10 @@ export function normalizeToolEvent(value: unknown): NormalizedToolEvent | null {
   };
 }
 
-export function redactJsonSensitiveValues(text: string, keys = sensitiveKey): string {
+const ESCAPED_JSON_PAIR_RE = /(?<!\\)\\"([A-Za-z0-9_.-]{1,64})\\"(\s*:\s*)(?:\\"(?:[^"\\]|\\\\(?:[^"\\]|\\")|\\[^"\\])*\\"|(?:-?\d+(?:\.\d+)?|true|false|null)(?=[,\s}\\]|$))/g;
+
+export function redactJsonSensitiveValues(text: string, keys: RegExp | ((key: string) => boolean) = isSensitiveKey): string {
+  const matchesKey = typeof keys === 'function' ? keys : (key: string) => keys.test(key);
   const strings = /"(?:\\[\s\S]|[^"\\])*"/g, colon = /\s*:\s*/y;
   let output = '', cursor = 0, match: RegExpExecArray | null;
   while ((match = strings.exec(text))) {
@@ -69,7 +74,7 @@ export function redactJsonSensitiveValues(text: string, keys = sensitiveKey): st
     if (!sep) continue;
     let key: string;
     try { key = JSON.parse(match[0]) as string; } catch { continue; }
-    if (!keys.test(key)) continue;
+    if (!matchesKey(key)) continue;
     const start = strings.lastIndex + sep[0].length;
     let end = start, depth = 0, quoted = false;
     for (; end < text.length; end++) {
@@ -86,13 +91,37 @@ export function redactJsonSensitiveValues(text: string, keys = sensitiveKey): st
     output += text.slice(cursor, start) + '"[REDACTED]"';
     cursor = end; strings.lastIndex = end;
   }
-  return output + text.slice(cursor);
+  const pass1 = output + text.slice(cursor);
+  if (!pass1.includes('\\"')) return pass1;
+  return pass1.replace(ESCAPED_JSON_PAIR_RE, (full, key: string, sep: string) =>
+    matchesKey(key) ? `\\"${key}\\"${sep}\\"[REDACTED]\\"` : full,
+  );
 }
 
+const TOOL_LONG_ASSIGNMENT_KEY = 'password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|priv[_-]?key|auth[_-]?key|signing[_-]?key|master[_-]?key|enc(?:ryption)?[_-]?key|subscription[_-]?key|credential|community|jdbc[_-]?url|connection[_-]?(?:string|str|uri|url)|conn[_-]?(?:str|uri|url)';
+const TOOL_SHORT_ASSIGNMENT_KEY = '(?:[_-](?:pwd|dsn)|\\b(?:pwd|pass|dsn))';
+const TOOL_REDACTED_BOUNDARY = '(?!\\[REDACTED\\](?:$|[\\s,;]|(?:["}\\]]{1,8}|\\\\[nrt])(?:$|[\\s,;]|[a-zA-Z0-9_-]{1,48}[ \\t]*[=:])))';
+const TOOL_SPACED_VALUE = `(?:(?!\\\\[nrt](?:$|[a-zA-Z0-9_-]{1,48}[ \\t]*[=:]))[^\\s,;\\r\\n])+(?:[^\\S\\r\\n]+(?![a-zA-Z0-9_-]{1,48}[^\\S\\r\\n]*[=:](?![=\\s,;}\\]\\r\\n]|$))(?:(?!\\\\[nrt](?:$|[a-zA-Z0-9_-]{1,48}[ \\t]*[=:]))[^\\s,;\\r\\n])+)*`;
+const TOOL_LONG_ASSIGNMENT_RE = new RegExp(`((?:${TOOL_LONG_ASSIGNMENT_KEY})[^\\S\\r\\n]*[=:][^\\S\\r\\n]*)${TOOL_REDACTED_BOUNDARY}${TOOL_SPACED_VALUE}`, 'gi');
+const TOOL_SHORT_ASSIGNMENT_RE = new RegExp(`(${TOOL_SHORT_ASSIGNMENT_KEY}[^\\S\\r\\n]*[=:][^\\S\\r\\n]*)${TOOL_REDACTED_BOUNDARY}${TOOL_SPACED_VALUE}`, 'gi');
+const TOOL_CAMEL_SHORT_ASSIGNMENT_RE = new RegExp(`([a-z0-9](?:Pwd|Dsn)[^\\S\\r\\n]*[=:][^\\S\\r\\n]*)${TOOL_REDACTED_BOUNDARY}${TOOL_SPACED_VALUE}`, 'g');
+const TOOL_COOKIE_AUTH_ASSIGNMENT_RE = new RegExp(`(\\b(?:cookie|authorization)[^\\S\\r\\n]*=[^\\S\\r\\n]*)${TOOL_REDACTED_BOUNDARY}${TOOL_SPACED_VALUE}`, 'gi');
+
 const redactText = (text: string) => redactJsonSensitiveValues(text)
+  .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+  .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*/g, '[REDACTED_PRIVATE_KEY]')
+  .replace(/\b((?:mysql|postgres|postgresql|mongodb|mongodb\+srv|redis|rediss|dm|oracle|mssql|sqlserver|http|https|ssh|sftp|ftp|amqp|amqps|jdbc:[a-z0-9+.-]+):\/\/)[^:\s/@]*:[^@\s/]+@/gi, '$1[REDACTED]@')
+  .replace(/\b(jdbc:oracle:(?:thin|oci):)[^/\s@]*\/[^@\s/]+@/gi, '$1[REDACTED]@')
   .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]')
-  .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
-  .replace(/((?:password|passwd|secret|token|api[_-]?key|authorization)\s*[=:]\s*)(?!\[REDACTED\](?:$|[\s,;]|(?:["}\]]{1,8}|\\[nrt])(?:$|[\s,;])))[^\s,;]+/gi, '$1[REDACTED]');
+  .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+  .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED]')
+  .replace(/(\bauthorization[ \t]*:[ \t]*)(?!\[REDACTED\](?:$|[\r\n]|["}\]]{1,8}(?:$|[\s,}\]\r\n])|\\[nrt]))[^\r\n]+/gi, '$1[REDACTED]')
+  .replace(/(\b(?:set-)?cookie[ \t]*:[ \t]*)(?!\[REDACTED\](?:$|[\r\n]|["}\]]{1,8}(?:$|[\s,}\]\r\n])|\\[nrt]))[^\r\n]+/gi, '$1[REDACTED]')
+  .replace(TOOL_COOKIE_AUTH_ASSIGNMENT_RE, '$1[REDACTED]')
+  .replace(TOOL_LONG_ASSIGNMENT_RE, '$1[REDACTED]')
+  .replace(TOOL_SHORT_ASSIGNMENT_RE, '$1[REDACTED]')
+  .replace(TOOL_CAMEL_SHORT_ASSIGNMENT_RE, '$1[REDACTED]')
+  .replace(/((?:密码|口令|密钥|秘钥|令牌|私钥|凭据)[^\S\r\n]*[：:=][^\S\r\n]*)(?!\[REDACTED\](?:$|[\s,;，；。\r\n]))[^\s,;，；。\r\n]+/g, '$1[REDACTED]');
 
 export function boundedToolValue(value: unknown, redact = redactText): unknown {
   let entries = 160, chars = TOOL_PREVIEW_LIMIT;
@@ -116,7 +145,7 @@ export function boundedToolValue(value: unknown, redact = redactText): unknown {
     for (const key in v) {
       if (!Object.prototype.hasOwnProperty.call(v, key)) continue;
       if (--entries < 0) { out.__truncated = true; break; }
-      out[key.slice(0, 128)] = sensitiveKey.test(key) ? '[REDACTED]' : visit((v as Record<string, unknown>)[key], depth + 1);
+      out[key.slice(0, 128)] = isSensitiveKey(key) ? '[REDACTED]' : visit((v as Record<string, unknown>)[key], depth + 1);
     }
     return out;
   };

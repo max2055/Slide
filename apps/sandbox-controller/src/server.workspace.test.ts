@@ -9,8 +9,22 @@ import { spawn } from 'node:child_process';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { signRequest } from './request-auth.js';
 
+const childProcessMocks = vi.hoisted(() => ({
+  daemonInfo: { SecurityOptions: ['name=rootless'], OperatingSystem: 'Ubuntu 24.04' } as Record<string, unknown>,
+}));
+
 vi.mock('./nonce-store.js', () => ({ MySqlNonceStore: { fromEnvironment: () => ({ claim: async () => true, cleanup: async () => {} }) } }));
-vi.mock('node:child_process', async (importOriginal) => ({ ...await importOriginal<typeof import('node:child_process')>(), spawn: vi.fn() }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const { promisify } = await import('node:util');
+  const execFile = Object.assign(
+    vi.fn((_cmd: string, _args: string[], _opts: unknown, cb?: (err: Error | null, stdout: string, stderr: string) => void) => {
+      const callback = typeof _opts === 'function' ? (_opts as (err: Error | null, stdout: string, stderr: string) => void) : cb;
+      callback?.(null, JSON.stringify(childProcessMocks.daemonInfo), '');
+    }),
+    { [promisify.custom]: async () => ({ stdout: JSON.stringify(childProcessMocks.daemonInfo), stderr: '' }) },
+  );
+  return { ...await importOriginal<typeof import('node:child_process')>(), spawn: vi.fn(), execFile };
+});
 
 const secret = 'test-controller-secret'.repeat(2);
 const file = (name: string, content = 'ok') => ({ path: name, contentBase64: Buffer.from(content).toString('base64') });
@@ -149,5 +163,19 @@ describe('MAX-461 / #401 controller workspace failure recovery', () => {
     expect(await fs.readFile(path.join(workspace, 'main.mjs'), 'utf8')).toBe('ok');
     children[0].emit('close', 0, null); expect((await first).status).toBe(200);
     await expectClean();
+  });
+
+  it('rejects job execution with 503 SANDBOX_ISOLATION_REQUIRED when daemon is neither rootless nor vmIsolated', async () => {
+    childProcessMocks.daemonInfo = { SecurityOptions: [], OperatingSystem: 'Ubuntu 22.04 LTS', Name: 'prod-climate-01' };
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    try {
+      const res = await submit([file('main.mjs')]);
+      expect(res.status).toBe(503);
+      expect(res.body.error).toBe('SANDBOX_ISOLATION_REQUIRED');
+      expect(spawn).not.toHaveBeenCalled();
+      await expectClean();
+    } finally {
+      childProcessMocks.daemonInfo = { SecurityOptions: ['name=rootless'], OperatingSystem: 'Ubuntu 24.04' };
+    }
   });
 });

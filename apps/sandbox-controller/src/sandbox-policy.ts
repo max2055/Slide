@@ -11,6 +11,20 @@ export const DEFAULT_SANDBOX_LIMITS: SandboxLimits = Object.freeze({
 });
 
 const DIGEST_RE = /@sha256:[a-f0-9]{64}$/;
+const VM_DOCKER_OS_RE = /\b(?:docker desktop|orbstack|colima|rancher desktop|lima|podman machine)\b/i;
+
+export function detectDockerIsolation(
+  info: { SecurityOptions?: unknown; OperatingSystem?: unknown } | null | undefined,
+  allowVm: boolean,
+): { rootless: boolean; vmIsolated: boolean; isolationMode: 'rootless' | 'vm-isolated' | 'standard' } {
+  const options = info?.SecurityOptions;
+  const rootless = Array.isArray(options) && options.some((e) => /(?:^|,)name=rootless(?:,|$)/i.test(String(e)));
+  // Match strictly against OperatingSystem (never arbitrary hostname `info.Name`).
+  const osLabel = typeof info?.OperatingSystem === 'string' ? info.OperatingSystem : '';
+  const vmIsolated = !rootless && allowVm && VM_DOCKER_OS_RE.test(osLabel);
+  const isolationMode = rootless ? 'rootless' : vmIsolated ? 'vm-isolated' : 'standard';
+  return { rootless, vmIsolated, isolationMode };
+}
 
 export function parseImageAllowlist(raw = process.env.SANDBOX_IMAGES || '{}'): Readonly<Record<string, string>> {
   const parsed = JSON.parse(raw) as Record<string, unknown>;
