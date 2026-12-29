@@ -35,9 +35,6 @@ Never claim confirmed healthy/recovered/root-cause-resolved/auto-close;never mas
 Gaps->unresolvedQuestions;no proof:empty arrays,例「证据不足」「请补充时间范围」。
 Final schema (extra keys reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
 
-export const MODEL_ANALYSIS_POLICY = `
-1st:current values:query_metrics(1 ID;FS used+size,narrow win,no series_index)|get_resource_observations(limit:4);discover=defs;follow omitted pages.${MODEL_OUTPUT_POLICY}`;
-
 export const MONITORING_ANALYSIS_POLICY = `
 Read current values via get_resource_observations or discover the available monitoring IDs with query_metrics before querying one. Use explicit ID, dimension, unit and time in numeric claims. Discovery supplies definitions only. Preserve unsupported, stale and incomplete evidence. Published alert counts cover confirmed, authorized records.${MODEL_OUTPUT_POLICY}`;
 

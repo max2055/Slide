@@ -48,7 +48,6 @@ COPY --from=dependencies /workspace/packages/agent-core/node_modules ./packages/
 COPY package.json pnpm-workspace.yaml ./
 COPY apps/db-ops-api ./apps/db-ops-api
 COPY packages/agent-core ./packages/agent-core
-COPY apps/db-ops-skills ./apps/db-ops-skills
 
 ENV NODE_ENV=production
 ENV SLIDE_ORACLE_JDBC_JAVA_BIN=/opt/oracle-bridge/jre/bin/java

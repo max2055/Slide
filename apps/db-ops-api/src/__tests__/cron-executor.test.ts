@@ -53,6 +53,30 @@ describe('CronHook & CronExecutor', () => {
     } as any).execute(17, 'inspect', 60);
     expect(runSpy).toHaveBeenCalledWith(expect.objectContaining({ contextWindowTokens: 4096, maxTokens: 3071 }));
   });
+
+  it('scopes outputSchema field notes to declared properties and includes untrusted-data / gap redlines', async () => {
+    const run = vi.fn(async () => ({ stopReason: 'completed', messages: [], toolEvents: [], toolsUsed: [], usage: {}, finalContent: 'ok' }));
+    const executor = new CronExecutor({ run } as any, new ToolRegistry(), { getDefaultModel: () => 'fixture' } as any);
+
+    await executor.execute(18, '检查慢查询', 60, {
+      type: 'object',
+      properties: { summary: { type: 'string' }, slow_queries: { type: 'array' } },
+    });
+    const customPrompt = String((run.mock.calls[0] as any[])[0].initialMessages[0].content);
+    expect(customPrompt).toContain('不可信数据');
+    expect(customPrompt).toContain('严禁推断为健康');
+    expect(customPrompt).not.toContain('`coverage_rate`');
+    expect(customPrompt).not.toContain('`instances`');
+
+    await executor.execute(19, '实例覆盖巡检', 60, {
+      type: 'object',
+      properties: { instances: { type: 'object' }, failures: { type: 'array' }, coverage_rate: { type: 'number' } },
+    });
+    const patrolPrompt = String((run.mock.calls[1] as any[])[0].initialMessages[0].content);
+    expect(patrolPrompt).toContain('`instances`');
+    expect(patrolPrompt).toContain('`failures`');
+    expect(patrolPrompt).toContain('`coverage_rate`');
+  });
 });
 
 describe('slide_complete_cron tool', () => {

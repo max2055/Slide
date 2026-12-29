@@ -18,6 +18,7 @@ import { assertChatCredential, assertChatPermission, ChatForbiddenError } from '
 import { carryChatCredential, chatCredential } from '../auth/chat-credential.js';
 import { ActorAuthenticationError, actorContextService, type ActorContext, type ActorContextService } from '../auth/actor-context.js';
 import { DisplayStreamAuthority, type DisplayStreamLimits } from './display-stream.js';
+import { SLIDE_CHAT_SYSTEM_PROMPT } from './chat-system-prompt.js';
 import { AdapterMessageProjection } from './message-projection.js';
 import { investigationWatchFailure, type InvestigationWatchFailure, InvestigationWatchService } from '../investigations/stream.js';
 import { InvestigationWatchSchema, InvestigationUnwatchSchema } from '../investigations/observation-contracts.js';
@@ -201,6 +202,7 @@ export interface DirectAdapterOptions {
   workspace?: string;
   sessionManager?: SessionStore;
   contextBuilder?: ContextBuilder;
+  systemPrompt?: string;
   skillsLoader?: SkillsLoader;
   actorContextService?: Pick<ActorContextService, 'authenticateAccessToken' | 'revalidateActor'>;
   heartbeatIntervalMs?: number;
@@ -225,6 +227,7 @@ export class DirectAdapter implements IAgentEngine {
   private readonly explicitMemoryWorkspaceId?: string;
   private readonly explicitMemoryLimits?: Partial<import('@slide/agent-core').MemoryRetrievalLimits>;
   private readonly hasCustomContextBuilder: boolean;
+  private readonly systemPrompt: string;
   private readonly memoryProvider: () => Promise<import('@slide/agent-core').LLMProvider>;
   private memoryOverrideActive = false;
   private memorySettingsKey = '';
@@ -281,13 +284,14 @@ export class DirectAdapter implements IAgentEngine {
     this.explicitMemoryWorkspaceId = opts.memoryWorkspaceId;
     this.explicitMemoryLimits = opts.memoryRetrievalLimits;
     this.hasCustomContextBuilder = Boolean(opts.contextBuilder);
+    this.systemPrompt = opts.systemPrompt?.trim() || SLIDE_CHAT_SYSTEM_PROMPT;
     this.memoryProvider = async () => guardedChatProvider(this.providerForPurpose ? await this.providerForPurpose('memory') : this.provider);
     const initialWorkspace = opts.memoryWorkspaceId ?? process.env.SLIDE_MEMORY_WORKSPACE_ID;
     this.memoryPipelineWorkspace = initialWorkspace ?? '';
     this.businessMemory = new BusinessMemoryService(workspace, initialWorkspace, this.memoryProvider, opts.memoryPipeline, opts.memoryRetrievalLimits);
     this.skillsLoader = opts.skillsLoader || new SkillsLoader(workspace);
     this.sessionManager = opts.sessionManager || new InMemorySessionStore();
-    this.contextBuilder = opts.contextBuilder || new ContextBuilder(workspace, { skillsLoader: this.skillsLoader, memoryRetrievalLimits: this.businessMemory.retriever.limits });
+    this.contextBuilder = opts.contextBuilder || new ContextBuilder(workspace, { systemPrompt: this.systemPrompt, skillsLoader: this.skillsLoader, memoryRetrievalLimits: this.businessMemory.retriever.limits });
   }
 
   configureInvestigationExecutor(executor: import('../investigations/executor.js').InvestigationExecutor): void {
@@ -346,7 +350,7 @@ export class DirectAdapter implements IAgentEngine {
       const reusePipeline = nextEnabled === previous.pipeline.enabled && (workspaceId ?? '') === this.memoryPipelineWorkspace;
       const next = new BusinessMemoryService(this.workspace, workspaceId, this.memoryProvider, reusePipeline ? previous.pipeline : undefined, limits, hasDbOverride ? enabled : undefined);
       this.businessMemory = next; this.memoryOverrideActive = hasDbOverride; this.memorySettingsKey = key; this.memoryPipelineWorkspace = workspaceId ?? '';
-      if (!this.hasCustomContextBuilder) this.contextBuilder = new ContextBuilder(this.workspace, { skillsLoader: this.skillsLoader, memoryRetrievalLimits: next.retriever.limits });
+      if (!this.hasCustomContextBuilder) this.contextBuilder = new ContextBuilder(this.workspace, { systemPrompt: this.systemPrompt, skillsLoader: this.skillsLoader, memoryRetrievalLimits: next.retriever.limits });
       if (!reusePipeline) {
         const closing = previous.close().catch(() => undefined).finally(() => this.retiredMemoryCloses.delete(closing));
         this.retiredMemoryCloses.add(closing);
@@ -1459,7 +1463,7 @@ export class DirectAdapter implements IAgentEngine {
     const session = this.sessionManager.getOrCreate(sessionKey);
     const messages: Message[] = !systemPrompt && this.contextBuilder
       ? await this.contextBuilder.buildMessages([], message) as Message[]
-      : [{ role: 'system', content: systemPrompt ?? 'You are a helpful database operations assistant.' }, { role: 'user', content: message }];
+      : [{ role: 'system', content: systemPrompt ?? this.systemPrompt }, { role: 'user', content: message }];
     const invokeRunId = options?.runtimeRunId ?? randomUUID();
     session.addMessage('user', message, { runId: invokeRunId, turnId: invokeRunId });
 

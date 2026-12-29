@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
-import { MODEL_ANALYSIS_POLICY, modelAnalysis } from './model-analysis.js';
+import { MONITORING_ANALYSIS_POLICY, modelAnalysis } from './model-analysis.js';
 import { executionSummary } from './execution-summary.js';
 
 const b8 = JSON.parse(readFileSync(new URL('./fixtures/ops-final-b8-20261022.json', import.meta.url), 'utf8'));
@@ -56,7 +56,7 @@ describe('strict final output contract and original B8 rejection', () => {
   });
 
   it('advertises the actual strict schema and routes gaps into unresolvedQuestions, with executable limits', () => {
-    const validate = new Ajv2020({ strict: false }).compile(JSON.parse(MODEL_ANALYSIS_POLICY.split('analysis): ')[1]));
+    const validate = new Ajv2020({ strict: false }).compile(JSON.parse(MONITORING_ANALYSIS_POLICY.split('analysis): ')[1]));
     const answer = { analysisVersion: 1, summary: '网络来源未核验。', claims: [], hypotheses: [], unresolvedQuestions: ['缺少可信接口生命周期。'], recommendations: [] };
     expect(validate(answer)).toBe(true);
     expect(modelAnalysis(JSON.stringify(answer), [])).not.toBeNull();
@@ -67,7 +67,7 @@ describe('strict final output contract and original B8 rejection', () => {
 });
 
 it('bounds the advertised final analysis so the 8192 shared reasoning/output budget is not a 128k JSON target', () => {
-  const validate = new Ajv2020({ strict: false }).compile(JSON.parse(MODEL_ANALYSIS_POLICY.split('analysis): ')[1]));
+  const validate = new Ajv2020({ strict: false }).compile(JSON.parse(MONITORING_ANALYSIS_POLICY.split('analysis): ')[1]));
   const answer = {
     analysisVersion: 1, summary: '部分证据已读取，不能确认根因。',
     claims: [{ statement: '当前依据仅支持单点观察。', supportingToolCallIds: ['a'], contradictingToolCallIds: [] }],
