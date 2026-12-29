@@ -50,14 +50,12 @@ describe('DELETE /api/database/instances/:id production security & contract (#11
       expect(res.body).not.toContain('internal-detail-should-not-leak'); expect(res.body).not.toContain(rawTok);
     }
 
-    for (const [dbState, errorCode] of [['available', 'HERTZBEAT_ALERT_RULE_BOUND'], ['deleting', 'HERTZBEAT_ALERT_RULE_BOUND'], ['available', 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE'], ['available', 'HERTZBEAT_REMOTE_DELETE_FAILED']] as const) {
+    for (const [dbState, errorCode] of [['available', 'HERTZBEAT_REMOTE_DELETE_FAILED'], ['deleting', 'HERTZBEAT_REMOTE_DELETE_FAILED']] as const) {
       const pool = { execute: vi.fn(async (sql: string) => {
         if (sql.includes('SELECT id, lifecycle_state')) return [[{ id: 12, lifecycle_state: dbState, hertzbeat_monitor_id: 77 }], []];
-        if (errorCode === 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' && sql.includes('FROM system_config')) throw new Error('system_config unreadable');
         return [[], []];
       }) } as unknown as Pool;
-      const env = errorCode === 'HERTZBEAT_ALERT_RULE_BOUND' ? { SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: JSON.stringify([{ ruleId: 1, monitorId: 77, metricId: 'mysql.availability', verifiedFromMs: 1 }]) } : {};
-      const inventory = new ManagedInventoryService({ resolve: async () => ({ mode: 'db', client: { getMonitor: vi.fn(async () => ({ kind: 'upstream_unavailable' as const, reason: 'HTTP_503' })), deleteMonitors: vi.fn() } } as never), inspectConfigState: async () => 'enabled' }, () => pool, () => env);
+      const inventory = new ManagedInventoryService({ resolve: async () => ({ mode: 'db', client: { getMonitor: vi.fn(async () => ({ kind: 'upstream_unavailable' as const, reason: 'HTTP_503' })), deleteMonitors: vi.fn() } } as never), inspectConfigState: async () => 'enabled' }, () => pool, () => ({}));
       const deleteLocal = vi.fn(async () => ({ success: true, state: 'deleted' as const }));
       const res = await (await createApp(12, inventory, deleteLocal)).inject({ method: 'DELETE', url: '/api/database/instances/12' });
       expect([res.statusCode, res.json(), Value.Check(InstanceRemovalResponseSchema, res.json()), deleteLocal.mock.calls.length]).toEqual([409, { error: errorCode, lifecycle_state: dbState, reasons: [errorCode] }, true, 0]);

@@ -78,7 +78,6 @@ describe('instances-page HertzBeat v3 integration', () => {
       ['DATABASE_PASSWORD_TOO_LONG', '90 字节'], ['DB_TARGET_DENIED', 'host.docker.internal'],
       ['MONITOR_UNSUPPORTED_OR_INCOMPLETE', '不受支持'], ['CREDENTIAL_REQUIRED_FOR_MONITOR', '缺少可用的监控凭据'],
       ['HUAWEI_SWITCH_V3_REQUIRES_AUTHPRIV', 'authPriv'], ['SNMP_IF_MIB_REQUIRES_V3_AUTHPRIV_SHA_AES', 'authPriv'],
-      ['HERTZBEAT_ALERT_RULE_CONFIG_INVALID', 'JSON'],
     ] as const) expect(formatHertzBeatSyncError(code)).toContain(sub);
   });
 

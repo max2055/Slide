@@ -3,7 +3,7 @@ import { redactSensitiveText } from '../../security/log-redaction.js';
 
 export const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/gu;
 
-export const COMPACT_SENSITIVE_CORE_RE = /password|passwd|passphrase|credential|secret|token|apikey|accesskey|privatekey|secretkey|clientsecret|subscriptionkey|subscription|authorization|cookie|community|webhook|connectionstring|connstr|bearer|sessionid|sessionkey|signature/iu;
+export const COMPACT_SENSITIVE_CORE_RE = /password|passwd|passphrase|credential|secret|token|apikey|accesskey|privatekey|secretkey|clientsecret|subscriptionkey|subscription|authorization|cookie|community|webhook|connectionstring|connstr|bearer|sessionid|sessionkey|signature|slideowner/iu;
 const COMPACT_SENSITIVE_LABEL_EXTRA_RE = /private|pem|ssh|cert|dsn|url|uri|session/iu;
 
 export const SENSITIVE_KV_TOKENS = new Set(['pwd', 'pass', 'jwt', 'dsn', 'auth', 'sig', 'cert', 'bearer', 'salt', 'hash']);

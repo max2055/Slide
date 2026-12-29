@@ -96,16 +96,16 @@ describe('hertzbeat-adopt-dialog', () => {
     expect([el.shadowRoot?.textContent?.includes('keep-db'), closed.mock.calls.length]).toEqual([true, 0]);
     el.remove(); showToast.mockReset();
 
-    // 409 alert rule bound
+    // 409 non-deletable app
     authFetch.mockImplementation(async (u: string, i?: RequestInit) => u === '/api/monitoring/hertzbeat/unclaimed/55' && i?.method === 'DELETE'
-      ? jsonResponse({ error: 'HERTZBEAT_ALERT_RULE_BOUND' }, 409)
+      ? jsonResponse({ error: 'HERTZBEAT_APP_NOT_DELETABLE' }, 409)
       : u.startsWith('/api/monitoring/hertzbeat/unclaimed') ? jsonResponse({ items: [{ monitorId: 55, app: 'linux', resourceKind: 'server', name: 'busy-srv', instance: '10.0.0.5:22', status: 1, intervals: 60, candidates: [] }] }) : jsonResponse({}, 404));
     const el2 = openDialog('server'); const del2 = vi.fn(); el2.addEventListener('unclaimed-deleted', del2);
     await vi.waitFor(() => expect(el2.shadowRoot?.textContent).toContain('busy-srv'));
     el2.shadowRoot!.querySelector<HTMLButtonElement>('button.monitor-delete-btn')!.click(); await el2.updateComplete;
     const dlg2 = el2.shadowRoot!.querySelector('app-dialog[data-testid="hertzbeat-delete-unclaimed-dialog"]')!;
     [...dlg2.querySelectorAll('button')].find(b => b.textContent?.includes('确认删除远端'))!.click();
-    await vi.waitFor(() => expect(dlg2.querySelector('[role="alert"]')?.textContent).toContain('告警规则绑定'));
+    await vi.waitFor(() => expect(dlg2.querySelector('[role="alert"]')?.textContent).toContain('允许自动删除'));
     expect([del2.mock.calls.length, showToast.mock.calls.length]).toEqual([0, 0]);
   });
 });

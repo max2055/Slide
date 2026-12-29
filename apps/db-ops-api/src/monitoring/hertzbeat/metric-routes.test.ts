@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'mysql2/promise';
 import { createTestActor } from '../../../tests/helpers/index.js';
 import type { HertzBeatBinding } from './bindings.js';
+import { resourceBindingKey } from './events-source.js';
 import { registerHertzBeatMetricRoutes } from './routes.js';
 import type { HertzBeatEventOptions } from './events-sync.js';
 import { registerHertzBeatMonitoringSummary } from './monitoring-summary.js';
@@ -293,7 +294,7 @@ describe('HertzBeat monitoring summary', () => {
   });
 
   it('exposes only the presence of a resource-scoped current alert to actors with alert permissions', async () => {
-    const key = Buffer.alloc(32, 6);
+    const key = resourceBindingKey(bindings[0]);
     const execute = vi.fn(async (sql: string, args: unknown[]) => {
       if (sql.includes('hertzbeat_alert_sync')) return syncRows();
       expect(args.slice(2)).toEqual([sourceId, key]);
@@ -301,7 +302,6 @@ describe('HertzBeat monitoring summary', () => {
     });
     const { app, grant } = fixture(sourceId, {
       sourceId, bindings, pool: () => ({ execute }) as unknown as Pool, reader: { read: vi.fn() },
-      rules: [{ key, ruleId: 19, binding: bindings[0], metricId: 'postgresql.connections.total', metricLabel: 'private-alert-label', metricGroup: 'connection', verifiedFromMs }],
     });
     const request = () => app.inject({ method: 'POST', url: summaryPath, headers, payload: { ids: [resourceId] } });
     expect((await request()).json().items[0].alert).toBe('unknown');
@@ -309,7 +309,6 @@ describe('HertzBeat monitoring summary', () => {
     grant.permissions.push('alert:view');
     const authorized = await request();
     expect(authorized.json().items[0].alert).toBe('firing');
-    expect(authorized.body).not.toContain('private-alert-label');
     expect(execute).toHaveBeenCalledTimes(2);
   });
 
@@ -329,18 +328,24 @@ describe('HertzBeat monitoring summary', () => {
 });
 
 it('aggregates confirmed individual occurrences once, retaining unmapped and pending states', async () => {
-  const [first, second] = [Buffer.alloc(32, 6), Buffer.alloc(32, 7)];
+  const first = resourceBindingKey(bindings[0]);
+  const second = resourceBindingKey(bindings[1]);
   const execute = vi.fn(async (sql: string, args: unknown[]) => {
     if (sql.includes('hertzbeat_alert_sync')) return syncRows();
-    expect(args.slice(2)).toEqual([sourceId, first, second]);
     expect(sql).toContain('a.ended_ms IS NULL');
     expect(sql).toContain("a.source_status = 'firing'");
     expect(sql).not.toContain('hertzbeat_alert_groups');
-    return [[{ binding_key: first, firing_count: '1', open_count: 2, firing_id: 814, severity_rank: 2 }, { binding_key: second, firing_count: '1', open_count: 1, firing_id: 815, severity_rank: 1 }]];
+    if (args.length === 5) {
+      expect(args.slice(2)).toEqual([sourceId, first, second]);
+      return [[{ binding_key: first, firing_count: '2', open_count: 3, firing_id: 815, severity_rank: 1 }]];
+    }
+    if (args.length === 4 && Buffer.isBuffer(args[3]) && args[3].equals(first)) {
+      return [[{ binding_key: first, firing_count: '1', open_count: 1, firing_id: 815, severity_rank: 1 }]];
+    }
+    return [[]];
   });
   const { app, fetch, grant, readOverview } = fixture(sourceId, {
     sourceId, bindings, reader: { read: vi.fn() }, pool: () => ({ execute }) as unknown as Pool,
-    rules: [first, second].map((key, i) => ({ key, ruleId: 19 + i, binding: bindings[0], metricId: 'postgresql.connections.total', metricLabel: 'fixture', metricGroup: 'connection', verifiedFromMs })),
   });
   const actor = createTestActor({ userId: 1, username: 'fixture', roles: [], permissions: ['instance:view', 'servers:view', 'alert:view'], requestId: 'fixture', instanceScopes: { [resourceId]: 'read-only', 31: 'read-only' } });
   const refs = [{ type: 'instance', id: resourceId }, { type: 'instance', id: 31 }, { type: 'server', id: resourceId }] as const;
@@ -353,7 +358,7 @@ it('aggregates confirmed individual occurrences once, retaining unmapped and pen
 
   execute.mockClear();
   expect((await readOverview(actor, [refs[2]])).get('server:10')?.alertCount).toBe(0);
-  expect(execute).toHaveBeenCalledTimes(1);
+  expect(execute).toHaveBeenCalledTimes(2);
   grant.available = false;
   expect((await readOverview(actor, [refs[2]])).get('server:10')?.alertCount).toBeNull();
   grant.available = true;
@@ -408,19 +413,19 @@ function mkDegradedSummaryTest(execute: ReturnType<typeof vi.fn>, env?: Record<s
   return { read, readSnapshot, actor, refs: [{ type: 'server', id: bindings[1].resourceId }, { type: 'server', id: 999 }] as const };
 }
 
-it('preserves metric snapshots and degrades alert counts to unknown when alert rule bindings reject', async () => {
-  const { read, actor, refs } = mkDegradedSummaryTest(vi.fn(async () => [[], []]), { SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: '{malformed-json' });
+it('preserves metric snapshots and degrades alert counts to unknown when platform alert config rejects', async () => {
+  const { read, actor, refs } = mkDegradedSummaryTest(vi.fn(async () => [[], []]), { SLIDE_HERTZBEAT_PLATFORM_ALERTS: '{malformed-json' });
   const overview = await read(actor, refs);
   expect(overview.get(`server:${bindings[1].resourceId}`)).toEqual({ task: 'up', sample: 'fresh', sampleAt: time, alertCount: null, alertSeverity: null, alertId: null });
   expect(overview.get('server:999')).toEqual({ task: 'unbound', sample: 'empty', sampleAt: null, alertCount: null, alertSeverity: null, alertId: null });
 });
 
-it('preserves metric snapshots without querying alert sync when configuredRules() DB lookup rejects', async () => {
-  const execute = vi.fn().mockRejectedValueOnce(new Error('system_config unavailable')).mockResolvedValue(syncRows());
+it('preserves metric snapshots when alert sync status DB lookup rejects', async () => {
+  const execute = vi.fn().mockRejectedValueOnce(new Error('hertzbeat_alert_sync unavailable')).mockResolvedValue(syncRows());
   const { read, readSnapshot, actor, refs } = mkDegradedSummaryTest(execute);
   const overview = await read(actor, refs);
   expect(execute).toHaveBeenCalledTimes(1);
-  expect(String(execute.mock.calls[0]?.[0])).toContain('system_config');
+  expect(String(execute.mock.calls[0]?.[0])).toContain('hertzbeat_alert_sync');
   expect(readSnapshot).toHaveBeenCalledTimes(1);
   expect(overview.get(`server:${bindings[1].resourceId}`)).toEqual({ task: 'up', sample: 'fresh', sampleAt: time, alertCount: null, alertSeverity: null, alertId: null });
   expect(overview.get('server:999')).toEqual({ task: 'unbound', sample: 'empty', sampleAt: null, alertCount: null, alertSeverity: null, alertId: null });

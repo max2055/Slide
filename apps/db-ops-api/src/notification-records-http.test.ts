@@ -78,10 +78,10 @@ describe('MAX-595 / #541 production notification records HTTP registration', () 
     const key10 = Buffer.alloc(32, 0x10), key20 = Buffer.alloc(32, 0x20);
     const op10 = createTestActor({ userId: 610, username: 'op10', roles: [], permissions: ['notification:view'], instanceScopes: { 10: 'read-only' }, requestId: 'p1-3' });
     live.mockResolvedValue(op10);
-    vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-main', bindings: [], rules: [] } as any);
-    vi.spyOn(eventsSync, 'configuredRules').mockResolvedValue([
-      { key: key10, binding: { sourceId: 'hb-main', monitorId: 10, app: 'mysql', resourceKind: 'instance', resourceId: 10 } },
-      { key: key20, binding: { sourceId: 'hb-main', monitorId: 20, app: 'mysql', resourceKind: 'instance', resourceId: 20 } },
+    vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-main', bindings: [] } as any);
+    vi.spyOn(eventsSync, 'configuredAlertBindings').mockReturnValue([
+      { kind: 'resource', key: key10, binding: { sourceId: 'hb-main', monitorId: 10, app: 'mysql', resourceKind: 'instance', resourceId: 10 } },
+      { kind: 'resource', key: key20, binding: { sourceId: 'hb-main', monitorId: 20, app: 'mysql', resourceKind: 'instance', resourceId: 20 } },
     ] as any);
     const hbRows = [
       { alert_id: 10, binding_key: key10, attempt_id: 'att-4', channel: 'webhook', observed_ms: 4000, outcome: 'accepted', http_status: 200, provider_code: null },
@@ -133,10 +133,10 @@ it.skipIf(!process.env.NOTIFICATION_RECORDS_TEST_MYSQL_PORT)('migrated notificat
 
     // P1-3 & P1-2 live MySQL 8.4 HertzBeat receipt pagination & ID collision
     const key10 = Buffer.alloc(32, 0x10), key20 = Buffer.alloc(32, 0x20), fp = Buffer.alloc(32, 0xaa), ph = Buffer.alloc(32, 0xbb);
-    vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-mysql84', bindings: [], rules: [] } as any);
-    vi.spyOn(eventsSync, 'configuredRules').mockResolvedValue([
-      { key: key10, ruleId: 10, metricId: 'mysql.threads.connected', metricLabel: 'Threads', metricGroup: 'threads', verifiedFromMs: 1, binding: { sourceId: 'hb-mysql84', monitorId: 510, app: 'mysql', resourceKind: 'instance', resourceId: 10 } },
-      { key: key20, ruleId: 20, metricId: 'mysql.threads.connected', metricLabel: 'Threads', metricGroup: 'threads', verifiedFromMs: 1, binding: { sourceId: 'hb-mysql84', monitorId: 520, app: 'mysql', resourceKind: 'instance', resourceId: 20 } },
+    vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-mysql84', bindings: [] } as any);
+    vi.spyOn(eventsSync, 'configuredAlertBindings').mockReturnValue([
+      { kind: 'resource', key: key10, binding: { sourceId: 'hb-mysql84', monitorId: 510, app: 'mysql', resourceKind: 'instance', resourceId: 10 } },
+      { kind: 'resource', key: key20, binding: { sourceId: 'hb-mysql84', monitorId: 520, app: 'mysql', resourceKind: 'instance', resourceId: 20 } },
     ] as any);
     await pool.execute("INSERT INTO hertzbeat_alert_occurrences (id, source_id, upstream_id, started_ms, fingerprint_hash, source_status, severity, rule_id, binding_key, checked_ms, seen_generation, verification_pending) VALUES (1, 'hb-mysql84', 1001, 1700000001000, ?, 'firing', 'critical', 20, ?, 1700000001000, 1, 0), (2, 'hb-mysql84', 1002, 1700000002000, ?, 'firing', 'warning', 10, ?, 1700000002000, 1, 0)", [fp, key20, fp, key10]);
     for (const [att, up, st, obs, out, code] of [

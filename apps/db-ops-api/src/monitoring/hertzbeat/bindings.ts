@@ -26,6 +26,7 @@ export interface HertzBeatBinding {
   readonly database?: string;
   readonly historyFromMs?: number;
   readonly managed?: true;
+  readonly ownerKey?: string;
 }
 
 export function unbracketHost(host: string): string {

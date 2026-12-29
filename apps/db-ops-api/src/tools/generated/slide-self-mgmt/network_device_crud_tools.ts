@@ -91,7 +91,7 @@ export const deleteNetworkDeviceTool: AnyAgentTool = createDeleteResourceTool({
       next_actions: [outcome.forceLocalAllowed
         ? 'HertzBeat 远端监控删除失败；若确认远端不可达且可接受手工清理远端任务，可由人工重新审批后以 force_local=true 强制仅删本地记录'
         : outcome.error === 'NETWORK_DEVICE_HAS_RELATIONS' ? '该网络设备仍存在有效拓扑关联关系，请先解除关联后再删除'
-          : outcome.error === 'HERTZBEAT_ALERT_RULE_BOUND' ? '该监控任务仍绑定了告警规则，请先解绑对应告警规则后再删除' : '核对网络设备状态与关联关系后再操作'],
+          : '核对网络设备状态与关联关系后再操作'],
     },
   ),
 });

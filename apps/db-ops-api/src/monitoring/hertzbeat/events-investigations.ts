@@ -12,12 +12,13 @@ import { createHertzBeatMetricReader, HertzBeatAccessChanged } from './metrics.j
 import { canReadHertzBeatResource } from './resource-access.js';
 import type { HertzBeatEventItem } from './events-contract.js';
 import { canReadEvent, eventExecutor, eventInvestigationBlock, eventResource, eventRows, linkKeys, readLinkedInvestigation, type EventProfile, type ManagedEventResource } from './events-read.js';
-import { assertAlertRule, digest } from './events-source.js';
+import { digest, readVerifiedAlertRule, type VerifiedNativeAlertRule } from './events-source.js';
 import type { HertzBeatEventOptions } from './events-sync.js';
+import { findHertzBeatAlertMetric } from './metric-catalog.js';
 
 type MetricReader = ReturnType<typeof createHertzBeatMetricReader>;
 type ExternalEvidence = NonNullable<Awaited<ReturnType<MetricReader['evidence']>>>;
-type EvidenceGap = { status: 'unavailable' | 'unsupported'; reason: 'HERTZBEAT_WINDOW_READ_FAILED' | 'HERTZBEAT_ALERT_DIMENSION_UNVERIFIED'; metricId: string; startMs: number; endMs: number };
+type EvidenceGap = { status: 'unavailable' | 'unsupported'; reason: 'HERTZBEAT_WINDOW_READ_FAILED' | 'HERTZBEAT_ALERT_DIMENSION_UNVERIFIED' | 'HERTZBEAT_ALERT_METRIC_UNMAPPED'; metricId: string; startMs: number; endMs: number };
 type EvidenceSeries = ExternalEvidence['series'];
 type HistoricalEvidence = (Omit<ExternalEvidence, 'series'> | EvidenceGap) & { series?: EvidenceSeries; samplesOmitted?: boolean; samplesExpired?: boolean; samplesRetained?: boolean };
 
@@ -79,42 +80,55 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
   const bridge = new InvestigationSessionBridge(options.pool), metrics = createHertzBeatMetricReader(options.reader, options.now), now = options.now ?? Date.now;
 
   async function snapshot(actor: ActorContext, profile: EventProfile): Promise<HertzBeatInvestigationSource> {
-    const capturedAt = now(), members = [], monitorChecks = new Map<number, Promise<void>>(), ruleChecks = new Map<string, Promise<void>>();
+    const capturedAt = now(), members = [], monitorChecks = new Map<number, Promise<void>>(), ruleChecks = new Map<number, Promise<VerifiedNativeAlertRule | null>>();
     const authorize = async (binding: HertzBeatBinding) => {
       const live = await actorContextService.revalidateActor(actor, actor.requestId);
       return canReadEvent(live) && canReadEvent(live, 'chat:view') && await canReadHertzBeatResource(live, binding);
     };
-    for (const { row, rule } of profile.members) {
-      const { binding } = rule, startedAt = Number(row.started_ms);
-      if (binding.resourceKind === 'platform' || startedAt > capturedAt) throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
+    for (const { row, association } of profile.members) {
+      if (association.kind === 'platform') throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
+      const { binding } = association, startedAt = Number(row.started_ms);
+      if (startedAt > capturedAt) throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
       const startMs = Math.max(1, startedAt - sourceWindowMs), endMs = Math.min(capturedAt, startedAt + sourceWindowMs);
       if (!await authorize(binding)) throw hidden();
       let check = monitorChecks.get(binding.monitorId);
       if (!check) { check = Promise.all([metrics.assertBoundMonitor(binding), metrics.assertExclusiveHistoryKey(binding)]).then(() => undefined); monitorChecks.set(binding.monitorId, check); }
-      const ruleKey = rule.key.toString('hex');
-      let ruleCheck = ruleChecks.get(ruleKey);
-      if (!ruleCheck) { ruleCheck = assertAlertRule(options.reader, rule); ruleChecks.set(ruleKey, ruleCheck); }
-      await Promise.all([check, ruleCheck]);
+      const ruleId = row.rule_id === null ? null : Number(row.rule_id);
+      if (ruleId === null) throw new Error('HERTZBEAT_ALERT_RULE_UNVERIFIED');
+      let ruleCheck = ruleChecks.get(ruleId);
+      if (!ruleCheck) { ruleCheck = readVerifiedAlertRule(options.reader, ruleId); ruleChecks.set(ruleId, ruleCheck); }
+      const [, verifiedRule] = await Promise.all([check, ruleCheck]);
+      if (!verifiedRule || verifiedRule.ruleType === 'platform'
+        || (verifiedRule.app !== null && verifiedRule.app !== binding.app)
+        || (verifiedRule.monitorId !== null && verifiedRule.monitorId !== binding.monitorId)) {
+        throw new Error('HERTZBEAT_ALERT_RULE_UNVERIFIED');
+      }
 
+      const metricId = row.metric_id ?? verifiedRule.metricId;
+      const metric = metricId ? findHertzBeatAlertMetric(binding.app, metricId) : undefined;
       let historical: ExternalEvidence | EvidenceGap;
-      const dimensionId = rule.dimension?.dimension?.id;
-      try {
-        const evidence = await metrics.evidence(binding, rule.metricId, startMs, endMs, () => authorize(binding));
-        if (!evidence) throw new Error('HERTZBEAT_EVIDENCE_INVALID');
-        if (!dimensionId || evidence.status === 'unsupported') historical = evidence;
-        else {
-          const series = row.dimension_key ? evidence.series.filter(({ dimension }) => dimension !== null && digest([dimensionId, dimension]).equals(row.dimension_key!)) : [];
-          const hasValues = series.some((e) => e.points.some((p) => p.value !== null));
-          historical = series.length === 1 ? { ...evidence, series, status: evidence.coverage === 'partial' ? 'partial' : hasValues ? 'available' : 'empty' }
-            : { status: 'unsupported', reason: 'HERTZBEAT_ALERT_DIMENSION_UNVERIFIED', metricId: rule.metricId, startMs, endMs };
+      if (!metric) {
+        historical = { status: 'unsupported', reason: 'HERTZBEAT_ALERT_METRIC_UNMAPPED', metricId: metricId ?? 'unmapped', startMs, endMs };
+      } else {
+        const dimensionId = metric.dimension?.id;
+        try {
+          const evidence = await metrics.evidence(binding, metric.id, startMs, endMs, () => authorize(binding));
+          if (!evidence) throw new Error('HERTZBEAT_EVIDENCE_INVALID');
+          if (!dimensionId || evidence.status === 'unsupported') historical = evidence;
+          else {
+            const series = row.dimension_key ? evidence.series.filter(({ dimension }) => dimension !== null && digest([dimensionId, dimension]).equals(row.dimension_key!)) : [];
+            const hasValues = series.some((e) => e.points.some((p) => p.value !== null));
+            historical = series.length === 1 ? { ...evidence, series, status: evidence.coverage === 'partial' ? 'partial' : hasValues ? 'available' : 'empty' }
+              : { status: 'unsupported', reason: 'HERTZBEAT_ALERT_DIMENSION_UNVERIFIED', metricId: metric.id, startMs, endMs };
+          }
+        } catch (error) {
+          if (error instanceof HertzBeatAccessChanged || !await authorize(binding)) throw hidden();
+          historical = { status: 'unavailable', reason: 'HERTZBEAT_WINDOW_READ_FAILED', metricId: metric.id, startMs, endMs };
         }
-      } catch (error) {
-        if (error instanceof HertzBeatAccessChanged || !await authorize(binding)) throw hidden();
-        historical = { status: 'unavailable', reason: 'HERTZBEAT_WINDOW_READ_FAILED', metricId: rule.metricId, startMs, endMs };
       }
       members.push({
         eventId: Number(row.id), upstreamId: Number(row.upstream_id), fingerprintHash: row.fingerprint_hash.toString('hex'),
-        ruleId: rule.ruleId, monitorId: binding.monitorId, monitorRevision: binding.monitorRevision, bindingVerifiedFromMs: binding.verifiedFromMs,
+        ruleId, monitorId: binding.monitorId, monitorRevision: binding.monitorRevision, bindingVerifiedFromMs: binding.verifiedFromMs,
         resource: eventResource(binding), startedAt, activeAt: row.active_ms === null ? null : Number(row.active_ms),
         endedAt: row.ended_ms === null ? null : Number(row.ended_ms), sourceStatus: row.source_status, sourceCheckedAt: Number(row.checked_ms), historical,
       });
@@ -139,9 +153,9 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
       if (!frozen) throw hidden();
       const [claimed] = await eventRows<RowDataPacket>(conn, `SELECT investigation_id FROM hertzbeat_alert_investigations WHERE source_id = ? AND kind = ? AND event_id = ? AND member_snapshot_hash = ? AND owner_id = ? FOR UPDATE`, keys);
       if (claimed.investigation_id) throw hidden();
-      const unique = new Map(current.members.map(({ rule }) => {
-        if (rule.binding.resourceKind === 'platform') throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
-        const r = eventResource(rule.binding);
+      const unique = new Map(current.members.map(({ association }) => {
+        if (association.kind === 'platform') throw new InvestigationStoreError('INVESTIGATION_INPUT_INVALID');
+        const r = eventResource(association.binding);
         return [`${r.type}:${r.id}`, r];
       }));
       const resources = [...unique.values()].map((r, i) => ({ ...r, role: i === 0 ? 'primary' as const : 'related' as const })), primary = resources[0];
@@ -149,8 +163,8 @@ export function createHertzBeatEventInvestigation(options: HertzBeatEventOptions
       const from = Math.min(...frozen.members.map((m) => m.historical.startMs)), to = Math.max(...frozen.members.map((m) => m.historical.endMs));
       const key = `hertzbeat:${options.sourceId}:${profile.item.kind}:${profile.item.id}:${current.snapshotKey.toString('hex')}`;
       const message = '从 HertzBeat 触发的只读调查。先用 get_resource_observations(hertzBeatSnapshot=true) 核对按资源冻结的告警发生记录与绝对时间窗口，再独立读取获准的现场证据。使用获准工具核对事实，清楚区分触发窗口与现在；保留不可用证据和原因未确认项。';
-      const memberApps = new Set<string>([...current.members.map(({ rule }) => rule.binding.app).filter(Boolean), ...(primaryApp ? [primaryApp] : [])]);
-      const hasManagedPgRule = current.members.some(({ rule }) => rule.binding.app === 'postgresql' && 'managed' in rule.binding && rule.binding.managed === true);
+      const memberApps = new Set<string>([...current.members.map(({ association }) => association.binding.app).filter(Boolean), ...(primaryApp ? [primaryApp] : [])]);
+      const hasManagedPgRule = current.members.some(({ association }) => association.binding.app === 'postgresql' && 'managed' in association.binding && association.binding.managed === true);
       const result = await bridge.createOnConnection(actor, conn, append, {
         title: `HertzBeat ${profile.item.kind === 'alert' ? '告警' : '聚合告警'}调查 #${profile.item.id}`,
         goal: message, profileId: 'ops', profileVersion: selectHertzBeatInvestigationProfileVersion({ memberApps, primaryApp, hasManagedPgRule }),

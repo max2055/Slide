@@ -1,14 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from '../../../auth/actor-context.js';
-import { ALERT_RULE_BINDINGS_CONFIG_KEY, AlertRuleBindingsError } from '../../../monitoring/hertzbeat/alert-rule-bindings-service.js';
 import { HertzBeatConfigError } from '../../../monitoring/hertzbeat/config-service.js';
 import { InventoryActionError } from '../../../monitoring/hertzbeat/inventory-service.js';
 import { createTestActor } from '../../../../tests/helpers/index.js';
 
 const mocks = vi.hoisted(() => ({
   listUnclaimed: vi.fn(), getUnclaimedCounts: vi.fn(), adoptMonitor: vi.fn(), deleteUnclaimedMonitor: vi.fn(),
-  syncResource: vi.fn(), rebuildResource: vi.fn(), getPublicConfig: vi.fn(), getPublicBindings: vi.fn(),
-  saveBindings: vi.fn(), logConfigChange: vi.fn(), checkHertzBeatHealth: vi.fn(), reconcileHertzBeatInventory: vi.fn(), approvalEnabled: { current: false },
+  syncResource: vi.fn(), rebuildResource: vi.fn(), getPublicConfig: vi.fn(),
+  checkHertzBeatHealth: vi.fn(), reconcileHertzBeatInventory: vi.fn(), approvalEnabled: { current: false },
 }));
 
 vi.mock('../../../monitoring/hertzbeat/inventory-service.js', async () => {
@@ -19,11 +18,6 @@ vi.mock('../../../monitoring/hertzbeat/config-service.js', async () => {
   const actual = await vi.importActual<typeof import('../../../monitoring/hertzbeat/config-service.js')>('../../../monitoring/hertzbeat/config-service.js');
   return { ...actual, hertzBeatConfigService: Object.assign(Object.create(Object.getPrototypeOf(actual.hertzBeatConfigService)), actual.hertzBeatConfigService, { getPublic: mocks.getPublicConfig }) };
 });
-vi.mock('../../../monitoring/hertzbeat/alert-rule-bindings-service.js', async () => {
-  const actual = await vi.importActual<typeof import('../../../monitoring/hertzbeat/alert-rule-bindings-service.js')>('../../../monitoring/hertzbeat/alert-rule-bindings-service.js');
-  return { ...actual, alertRuleBindingsService: Object.assign(Object.create(Object.getPrototypeOf(actual.alertRuleBindingsService)), actual.alertRuleBindingsService, { getPublic: mocks.getPublicBindings, save: mocks.saveBindings }) };
-});
-vi.mock('../../../audit/audit-log.js', () => ({ auditLogManager: { logConfigChange: mocks.logConfigChange } }));
 vi.mock('../../../monitoring/hertzbeat/inventory-diagnostics.js', async () => {
   const actual = await vi.importActual<typeof import('../../../monitoring/hertzbeat/inventory-diagnostics.js')>('../../../monitoring/hertzbeat/inventory-diagnostics.js');
   return { ...actual, checkHertzBeatHealth: mocks.checkHertzBeatHealth, reconcileHertzBeatInventory: mocks.reconcileHertzBeatInventory };
@@ -31,8 +25,8 @@ vi.mock('../../../monitoring/hertzbeat/inventory-diagnostics.js', async () => {
 vi.mock('../../../security/agent-execution-config-service.js', () => ({ agentExecutionConfigService: { get: async () => ({ approvalEnabled: mocks.approvalEnabled.current }) } }));
 
 import {
-  adoptMonitorTool, checkHertzBeatHealthTool, deleteUnclaimedMonitorTool, getAlertRuleBindingsTool, getHertzBeatConfigTool,
-  hertzbeatTools, listUnclaimedMonitorsTool, reconcileHertzBeatInventoryTool, rebuildMonitorTool, syncMonitorTool, updateAlertRuleBindingsTool,
+  adoptMonitorTool, checkHertzBeatHealthTool, deleteUnclaimedMonitorTool, getHertzBeatConfigTool,
+  hertzbeatTools, listUnclaimedMonitorsTool, reconcileHertzBeatInventoryTool, rebuildMonitorTool, syncMonitorTool,
 } from './hertzbeat_tools.js';
 import { canActorDiscoverTool, decideToolPolicy, executeToolWithPolicy } from '../../policy.js';
 import { createCronToolRegistry } from '../../../adapter/get-agent-engine.js';
@@ -44,10 +38,9 @@ const viewerActor = createTestActor({ userId: 12, username: 'viewer', roles: ['v
 const mkUnclaimed = (o: Record<string, unknown> = {}) => ({
   monitorId: 101, app: 'mysql', resourceKind: 'instance', name: 'orders-mysql', instance: '10.0.0.10:3306', status: 1, intervals: 60, hasSlideOwner: false, candidates: [], ...o,
 });
-const sampleBinding = { ruleId: 10, monitorId: 200, metricId: 'mysql.connections', verifiedFromMs: 1700000000000 };
 
-describe('HertzBeat inventory lifecycle & alert-rule-binding Agent tools', () => {
-  beforeEach(() => { vi.clearAllMocks(); mocks.approvalEnabled.current = false; mocks.logConfigChange.mockResolvedValue(undefined); });
+describe('HertzBeat inventory lifecycle Agent tools', () => {
+  beforeEach(() => { vi.clearAllMocks(); mocks.approvalEnabled.current = false; });
   afterEach(() => vi.restoreAllMocks());
 
   it('blocks service actors, resourceBoundary sessions, and credential parameters across all 8 tools', async () => {
@@ -68,7 +61,7 @@ describe('HertzBeat inventory lifecycle & alert-rule-binding Agent tools', () =>
       expect(canActorDiscoverTool(viewerActor, tool), `viewer:${tool.name}`).toBe(false);
     }
     for (const t of [listUnclaimedMonitorsTool, adoptMonitorTool, deleteUnclaimedMonitorTool, syncMonitorTool, rebuildMonitorTool]) expect(canActorDiscoverTool(serverOperator, t)).toBe(true);
-    for (const t of [getHertzBeatConfigTool, getAlertRuleBindingsTool, updateAlertRuleBindingsTool]) expect(canActorDiscoverTool(serverOperator, t)).toBe(false);
+    expect(canActorDiscoverTool(serverOperator, getHertzBeatConfigTool)).toBe(false);
 
     const manageOnly: ActorContext = { ...viewerActor, permissions: ['instance:manage'] };
     expect(canActorDiscoverTool(manageOnly, syncMonitorTool)).toBe(false);
@@ -88,8 +81,6 @@ describe('HertzBeat inventory lifecycle & alert-rule-binding Agent tools', () =>
       ['adopt:link_net_missing_resourceId', adoptMonitorTool, { monitorId: 10, mode: 'link', resourceKind: 'network-device' }],
       ['sync:unknown_key', syncMonitorTool, { resourceType: 'server', resourceId: 1, extra: 1 }],
       ['rebuild:invalid_id', rebuildMonitorTool, { resourceType: 'server', resourceId: 0 }],
-      ['bindings:reset_key', updateAlertRuleBindingsTool, { items: [], reset: true }],
-      ['bindings:too_many_items', updateAlertRuleBindingsTool, { items: Array.from({ length: 101 }, (_, i) => ({ ...sampleBinding, ruleId: i + 1 })) }],
     ];
     for (const [label, tool, args] of invalidCases) {
       const { decision } = await executeToolWithPolicy(adminActor, tool, args, undefined, { consume: async () => false }, { record: async () => {} }, undefined, { approvalRequester: { submit } });
@@ -215,8 +206,8 @@ describe('HertzBeat inventory lifecycle & alert-rule-binding Agent tools', () =>
       expect(submit).toHaveBeenCalledWith(adminActor, deleteUnclaimedMonitorTool, { monitorId: 301 }, { type: 'none' }, expect.objectContaining({ scope: 'once', riskLevel: 'high' }));
     });
 
-    it('reuses deleteUnclaimedMonitor guards (already bound, alert rule bound, 9-app whitelist) and succeeds on orphan', async () => {
-      for (const code of ['MONITOR_ALREADY_BOUND', 'HERTZBEAT_ALERT_RULE_BOUND', 'HERTZBEAT_APP_NOT_DELETABLE'] as const) {
+    it('reuses deleteUnclaimedMonitor guards (already bound, 9-app whitelist) and succeeds on orphan', async () => {
+      for (const code of ['MONITOR_ALREADY_BOUND', 'HERTZBEAT_APP_NOT_DELETABLE'] as const) {
         mocks.deleteUnclaimedMonitor.mockRejectedValueOnce(new InventoryActionError(409, code));
         expect(await deleteUnclaimedMonitorTool.handler({ monitorId: 301 }, { actor: adminActor })).toMatchObject({ success: false, errorCode: code });
       }
@@ -270,7 +261,7 @@ describe('HertzBeat inventory lifecycle & alert-rule-binding Agent tools', () =>
     });
   });
 
-  describe('slide_get_hertzbeat_config & alert rule bindings tools', () => {
+  describe('slide_get_hertzbeat_config', () => {
     it('projects only redacted public config fields and strips any secret fields', async () => {
       mocks.getPublicConfig.mockResolvedValue({
         enabled: true, sourceId: 'default', apiOrigin: 'http://hertzbeat.internal:1157', uiOrigin: 'http://hertzbeat.internal:1157',
@@ -284,33 +275,6 @@ describe('HertzBeat inventory lifecycle & alert-rule-binding Agent tools', () =>
 
       mocks.getPublicConfig.mockRejectedValueOnce(new HertzBeatConfigError('HERTZBEAT_CONFIG_UNAVAILABLE', 503));
       expect(await getHertzBeatConfigTool.handler({}, { actor: adminActor })).toMatchObject({ success: false, errorCode: 'HERTZBEAT_CONFIG_UNAVAILABLE' });
-    });
-
-    it('reads alert rule bindings with filter & pagination and audits updates', async () => {
-      mocks.getPublicBindings.mockResolvedValue({ items: [sampleBinding, { ruleId: 11, monitorId: 201, metricId: 'linux.cpu', verifiedFromMs: 1700000000000 }], source: 'db', hasDbOverride: true });
-      expect(await getAlertRuleBindingsTool.handler({ monitor_id: 200, limit: 10, offset: 0 }, { actor: adminActor })).toMatchObject({
-        success: true, data: { total: 1, totalAll: 2, hasMore: false, source: 'db', items: [sampleBinding] },
-      });
-
-      mocks.saveBindings.mockResolvedValueOnce({ bindings: { items: [sampleBinding], source: 'db', hasDbOverride: true }, changed: true, count: 1 });
-      expect(await updateAlertRuleBindingsTool.handler({ items: [sampleBinding] }, { actor: adminActor })).toMatchObject({ success: true, data: { changed: true, count: 1 } });
-      expect(mocks.saveBindings).toHaveBeenCalledWith({ items: [sampleBinding] }, 7);
-      expect(mocks.logConfigChange).toHaveBeenCalledWith(expect.objectContaining({ userId: '7', username: 'ops-admin', configKey: ALERT_RULE_BINDINGS_CONFIG_KEY, newValue: { count: 1 }, clientIp: 'agent-tool' }));
-
-      mocks.saveBindings.mockRejectedValueOnce(new AlertRuleBindingsError('HERTZBEAT_ALERT_RULE_METRIC_INVALID', 400));
-      expect(await updateAlertRuleBindingsTool.handler({ items: [{ ...sampleBinding, metricId: 'bad.metric' }] }, { actor: adminActor })).toMatchObject({ success: false, errorCode: 'HERTZBEAT_ALERT_RULE_METRIC_INVALID' });
-      expect(mocks.logConfigChange).toHaveBeenLastCalledWith(expect.objectContaining({ configKey: ALERT_RULE_BINDINGS_CONFIG_KEY, result: 'failure', errorMessage: 'HERTZBEAT_ALERT_RULE_METRIC_INVALID' }));
-
-      mocks.saveBindings.mockClear();
-      for (const bad of [{ items: [], reset: true }, { items: [{ ...sampleBinding, extra: 1 }] }, { items: Array.from({ length: 101 }, (_, i) => ({ ...sampleBinding, ruleId: i + 1 })) }]) {
-        expect(await updateAlertRuleBindingsTool.handler(bad, { actor: adminActor })).toMatchObject({ success: false, errorCode: 'HERTZBEAT_ALERT_RULE_BINDINGS_INVALID' });
-      }
-      expect(mocks.saveBindings).not.toHaveBeenCalled();
-
-      mocks.logConfigChange.mockClear();
-      mocks.saveBindings.mockResolvedValueOnce({ bindings: { items: [], source: 'db', hasDbOverride: true }, changed: false, count: 0 });
-      expect(await updateAlertRuleBindingsTool.handler({ items: [] }, { actor: adminActor })).toMatchObject({ success: true, data: { changed: false, count: 0 } });
-      expect(mocks.logConfigChange).not.toHaveBeenCalled();
     });
   });
 

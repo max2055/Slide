@@ -1,18 +1,18 @@
 import { createHash } from 'node:crypto';
 import { unbracketHost, type HertzBeatBinding, type HertzBeatMetricApp } from './bindings.js';
-import { catalogApp, isAllowedHertzBeatApp, isServerApp } from './app-profiles.js';
+import { catalogApp, isAllowedHertzBeatApp, isNetworkApp, isServerApp } from './app-profiles.js';
 import { isSafeHertzBeatAppName, type HertzBeatClient, type HertzBeatMonitorDetail, type HertzBeatResult } from './client.js';
 import { hertzBeatMetricRanges, type HertzBeatMetricRange, type HertzBeatMonitorCard } from './contract.js';
-import { readAlertRuleBindings, type AlertRuleBinding } from './events-source.js';
 import { describeHertzBeatMetrics, findHertzBeatAlertMetric, findHertzBeatMetric, type MetricDefinition } from './metric-catalog.js';
 import { displayId, nativeDisplayGroupIdPattern, nativeDisplayMetricIdPattern, nativeDisplayTemplate, nativeMetricId, type NativeColumn, type NativeGroup } from './native-display-catalog.js';
 import { platformAlertExpression, readHertzBeatPlatformBindings, type HertzBeatPlatformBinding } from './platform-alerts.js';
+import { hasSafeAlertRuleLabels, MAX_ALERT_RULE_EXPR_LENGTH, splitTopLevelConjunction } from './tier2-alert-resolver.js';
 import { object, type HertzBeatOperation, type HertzBeatReadArguments, type HertzBeatReader } from './transport.js';
 import { readThroughTtlCache, type TtlEntry } from './ttl-cache.js';
 
 const RETAINED_MONITOR_FIELDS = ['id', 'app', 'instance', 'intervals', 'status', 'scheduleType', 'scrape', 'type', 'jobId', 'gmtCreate', 'gmtUpdate'] as const;
 const RETAINED_PARAMS = new Set(['host', 'port', 'database', 'enableSshTunnel', 'useProxy', 'contextName', 'url']);
-const RETAINED_ALERT_LABELS = ['defineid', 'instance', 'severity', 'alertname', 'db_name', 'state', 'mounted', 'descr', 'ifIndex', '__monitor_id__', '__app__'] as const;
+const RETAINED_ALERT_LABELS = ['defineid', 'instance', 'severity', 'alertname', 'db_name', 'state', 'mounted', 'descr', 'ifIndex', '__monitor_id__', '__app__', 'slide_owner'] as const;
 const RETAINED_NATIVE_ALERTS = ['id', 'fingerprint', 'status', 'startAt', 'activeAt', 'endAt'] as const;
 const DAY_MS = 24 * 60 * 60_000, RAW_HISTORY_LIMIT = 20_000, DUCKDB_ROLLUP_TARGET_POINTS = 800;
 export const APP_DEFINE_CACHE_TTL_MS = 60_000;
@@ -95,41 +95,112 @@ export function displayDimension(group: NativeGroup, labels: Record<string, unkn
   return values.length && values.every((v) => v && v !== '&nbsp;') ? values.join(' · ') : null;
 }
 
-const noIdentityOverrides = (raw: unknown): boolean => {
-  if (raw == null) return true;
-  const names = Array.isArray(raw) ? raw.map((e) => object(e).name ?? object(e).key) : Object.keys(object(raw));
-  return !names.some((name) => ['defineid', 'instance', '__monitor_id__'].includes(String(name)));
-};
+const EXACT_APP_CLAUSE_RE = /^(?:equals\(\s*__app__\s*,\s*(?:"([^"\\]{1,64})"|'([^'\\]{1,64})')\s*\)|__app__\s*==\s*(?:"([^"\\]{1,64})"|'([^'\\]{1,64})'))$/u;
+const EXACT_METRICS_CLAUSE_RE = /^(?:equals\(\s*__metrics__\s*,\s*(?:"([a-zA-Z0-9_]{1,64})"|'([a-zA-Z0-9_]{1,64})')\s*\)|__metrics__\s*==\s*(?:"([a-zA-Z0-9_]{1,64})"|'([a-zA-Z0-9_]{1,64})'))$/u;
+const EXACT_INSTANCE_CLAUSE_RE = /^(?:equals\(\s*__instance__\s*,\s*(?:"([1-9]\d{0,15})"|'([1-9]\d{0,15})')\s*\)|__instance__\s*==\s*(?:"([1-9]\d{0,15})"|'([1-9]\d{0,15})'))$/u;
+const CONTROL_CHARS_EXPR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u;
+const UNSAFE_JEXL_EXPR_RE = /__labels__|[`\\#@{};]|\/\*|\*\/|\/\/|->|\b(?:if|else|for|while|do|return|var|let|const|function|try|catch|finally|throw|new|break|continue|switch|case)\b/iu;
+const FORBIDDEN_PROMQL_FUNCTIONS: ReadonlySet<string> = new Set([
+  'label_replace', 'label_join', 'label_set', 'label_copy', 'label_move',
+  'label_map', 'label_transform', 'label_graphite_group', 'label_del', 'alias', 'vector',
+]);
 
-function approvesThreshold(tail: string, metric: MetricDefinition): boolean {
-  if (metric.field === '__available__') return tail.trim() === 'equals(__available__,"down")';
-  const parts = tail.trim().split(/\s*&&\s*/u);
-  if (parts.length > 2) return false;
-  const numeric = /^([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:[<>]=?|[!=]=)\s*-?\d+(?:\.\d+)?$/u.exec(parts[0]);
-  const state = /^equals\(([a-zA-Z_][a-zA-Z0-9_]*),\s*"([^"\\]{1,64})"\)$/u.exec(parts[0]);
-  if (!(numeric?.[1] === metric.field || (state?.[1] === metric.field && metric.valueType === 'state'))) return false;
-  if (parts.length === 1) return true;
-  const label = /^equals\(([a-zA-Z_][a-zA-Z0-9_]*),\s*"([^"\\]{1,256})"\)$/u.exec(parts[1]);
-  return Boolean(label && label[1] === metric.dimension?.id && metric.readDimension?.(label[2]));
+function skipPromqlTrivia(expr: string, index: number): number {
+  let i = index;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { i++; continue; }
+    if (ch === '#') { while (i < expr.length && expr[i] !== '\n') i++; continue; }
+    break;
+  }
+  return i;
+}
+
+function hasUnsafePeriodicExpr(expr: string): boolean {
+  if (CONTROL_CHARS_EXPR_RE.test(expr)) return true;
+  let quote: '"' | "'" | '`' | null = null;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quote !== null) {
+      if (quote !== '`' && ch === '\\') { if (++i >= expr.length) return true; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+    if (ch === '#') { while (i < expr.length && expr[i] !== '\n') i++; continue; }
+    if (/[A-Za-z_]/u.test(ch)) {
+      let end = i + 1;
+      while (end < expr.length && /[A-Za-z0-9_]/u.test(expr[end])) end++;
+      const ident = expr.slice(i, end).toLowerCase();
+      if (FORBIDDEN_PROMQL_FUNCTIONS.has(ident)) {
+        const next = skipPromqlTrivia(expr, end);
+        if (next < expr.length && expr[next] === '(') return true;
+      }
+      i = end - 1;
+    }
+  }
+  return quote !== null;
+}
+
+function stripQuotedLiterals(clause: string): string {
+  let out = '', quote: '"' | "'" | null = null;
+  for (let i = 0; i < clause.length; i++) {
+    const ch = clause[i];
+    if (quote !== null) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) { quote = null; out += ' '; }
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; out += ' '; continue; }
+    out += ch;
+  }
+  return out;
+}
+
+function hasUnsafeRealtimeAssignment(expr: string): boolean {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quote !== null) {
+      if (ch === '\r' || ch === '\n') return true;
+      if (ch === '\\') { if (++i >= expr.length) return true; }
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '=') {
+      const prev = i > 0 ? expr[i - 1] : '', next = i + 1 < expr.length ? expr[i + 1] : '';
+      if (next === '=') { if (/[+\-*/%&|^!<>~=]/u.test(prev) || expr[i + 2] === '=') return true; i++; continue; }
+      if (next === '~' || next === '^' || next === '$') { if (/[+\-*/%&|^!<>~=]/u.test(prev)) return true; i++; continue; }
+      const prev2 = i > 1 ? expr[i - 2] : '';
+      if (prev === '!' || (prev === '<' && prev2 !== '<') || (prev === '>' && prev2 !== '>')) continue;
+      return true;
+    }
+  }
+  return quote !== null;
 }
 
 function projectAlert(raw: unknown): Record<string, unknown> {
   const source = object(raw), rawLabels = source.labels == null ? {} : object(source.labels);
-  const labels = Object.hasOwn(rawLabels, '__source__') ? {} : pick(rawLabels, RETAINED_ALERT_LABELS);
+  const hasExternalSource = Object.keys(rawLabels).some((k) => k.trim().toLowerCase() === '__source__');
+  const labels = hasExternalSource ? {} : pick(rawLabels, RETAINED_ALERT_LABELS);
   return {
     ...pick(raw, RETAINED_NATIVE_ALERTS),
     labels: Object.fromEntries(Object.entries(labels).flatMap(([k, v]) => {
       const text = textValue(v, 240);
       if (text !== undefined) return [[k, text]];
-      return k === '__monitor_id__' ? [[k, 'invalid']] : k === '__app__' ? [[k, '!invalid']] : [];
+      return k === '__monitor_id__' ? [[k, 'invalid']] : k === '__app__' || k === 'slide_owner' ? [[k, '!invalid']] : [];
     })),
   };
 }
 
 function projectMonitorCard(raw: unknown, binding: HertzBeatBinding): HertzBeatMonitorCard {
   const monitor = object(raw), rawName = textValue(monitor.name, 100)?.trim() ?? null;
-  const hasBoundEndpoint = Boolean(rawName && [binding.monitorHost, binding.resourceHost, binding.monitorInstance].some((t) => rawName.toLowerCase().includes(unbracketHost(t).toLowerCase())));
-  const safeName = rawName && !hasBoundEndpoint && !/password|passphrase|credential|private.?key|secret|token/iu.test(rawName) ? rawName : null;
+  const lowerName = rawName?.toLowerCase() ?? '';
+  const hasBoundEndpoint = Boolean(rawName && [binding.monitorHost, binding.resourceHost, binding.monitorInstance].some((t) => lowerName.includes(unbracketHost(t).toLowerCase())));
+  const ownerTokens = binding.ownerKey ? [binding.ownerKey.toLowerCase(), ...(binding.ownerKey.length >= 12 ? [binding.ownerKey.slice(0, 12).toLowerCase()] : [])] : [];
+  const hasOwnerKey = Boolean(rawName && ownerTokens.some((t) => lowerName.includes(t)));
+  const safeName = rawName && !hasBoundEndpoint && !hasOwnerKey && !/password|passphrase|credential|private.?key|secret|token/iu.test(rawName) ? rawName : null;
   const schedule = monitor.scheduleType, intervals = monitor.intervals;
   return {
     id: binding.monitorId, name: safeName,
@@ -293,7 +364,6 @@ function unwrap<T>(result: HertzBeatResult<T>, onNotFound?: () => void): T {
 export interface DirectHertzBeatReaderOptions {
   client: HertzBeatClient; sourceId: string; bindings: () => Promise<readonly HertzBeatBinding[]> | readonly HertzBeatBinding[];
   signal?: AbortSignal; now?: () => number; allowMappedAlerts?: boolean; onMonitorNotFound?: (monitorId: number) => void;
-  readAlertRules?: (bindings: readonly HertzBeatBinding[]) => Promise<readonly AlertRuleBinding[]>;
   env?: NodeJS.ProcessEnv; cache?: DirectHertzBeatReaderCache; defineCacheTtlMs?: number; monitorDetailCacheTtlMs?: number;
 }
 
@@ -517,35 +587,81 @@ export function createDirectHertzBeatReader(options: DirectHertzBeatReaderOption
           case 'alertRule': {
             const { ruleId } = args as HertzBeatReadArguments['alertRule'];
             if (!options.allowMappedAlerts) throw new Error('HERTZBEAT_READ_INVALID');
-            const bindings = await currentBindings();
-            const rules = options.readAlertRules ? await options.readAlertRules(bindings) : readAlertRuleBindings(sourceId, bindings, env);
-            const approved = rules.filter((r) => r.ruleId === ruleId);
-            if (!approved.length) throw new Error('HERTZBEAT_READ_INVALID');
             const native = object(unwrap(await client.getAlertRule(ruleId, signal)));
-            if (native.id !== ruleId || native.type !== 'realtime_metric' || typeof native.expr !== 'string' || !noIdentityOverrides(native.labels)) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+            if (native.id !== ruleId || typeof native.expr !== 'string' || !native.expr.length || native.expr.length > MAX_ALERT_RULE_EXPR_LENGTH
+              || !hasSafeAlertRuleLabels(native.labels)) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
             const expr = native.expr;
-            const platform = approved.find((e) => e.binding.resourceKind === 'platform')?.binding;
-            if (platform?.resourceKind === 'platform') {
-              if (expr.trim() !== platformAlertExpression(platform.monitorId)) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+            const platform = readHertzBeatPlatformBindings(sourceId, env).find((p) => p.ruleId === ruleId);
+            if (platform) {
+              if (native.type !== 'realtime_metric' || expr.trim() !== platformAlertExpression(platform.monitorId)) {
+                throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+              }
               verifyPlatformTask(unwrap(await client.getMonitor(platform.monitorId, signal)), platform);
-              return { id: ruleId, monitorId: platform.monitorId, app: platform.app, group: 'summary' };
+              return { id: ruleId, ruleType: 'platform', monitorId: platform.monitorId, app: platform.app, group: 'summary', metricId: 'slide.platform.availability' };
             }
-            const head = /^\s*equals\(__app__,"([a-z0-9_]+)"\)\s*&&\s*equals\(__metrics__,"([a-zA-Z0-9_]+)"\)\s*&&\s*equals\(__instance__,\s*"([1-9]\d*)"\)\s*&&/u.exec(expr);
-            if (!head || /__instance__|__app__|__metrics__|__labels__/u.test(expr.slice(head[0].length))) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
-            const candidate = approved.find((e) => {
-              if (e.binding.resourceKind === 'platform' || e.binding.monitorId !== Number(head[3]) || e.binding.app !== head[1]) return false;
-              const metric = findHertzBeatAlertMetric(e.binding.app, e.metricId);
-              return metric?.group === head[2] && approvesThreshold(expr.slice(head[0].length), metric);
-            });
-            if (!candidate) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
-            if (candidate.metricId === `${candidate.binding.app}.availability`) {
-              if (!isAllowedHertzBeatApp(candidate.binding.app)) throw new Error('HERTZBEAT_READ_INVALID');
-              const define = object(unwrap(await client.getAppDefine(candidate.binding.app, signal)));
-              const expectedProtocol = isServerApp(candidate.binding.app) ? 'ssh' : candidate.binding.resourceKind === 'network-device' ? 'snmp' : 'jdbc';
-              const groups = list(define.metrics ?? []).map(object).filter((g) => g.name === head[2]);
-              if (define.app !== candidate.binding.app || groups.length !== 1 || groups[0].priority !== 0 || groups[0].protocol !== expectedProtocol) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+            if (native.type === 'periodic_metric') {
+              if (hasUnsafePeriodicExpr(expr)) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+              return { id: ruleId, ruleType: 'periodic_metric', app: null, monitorId: null, group: null, metricId: null };
             }
-            return { id: ruleId, monitorId: candidate.binding.monitorId, app: candidate.binding.app, group: head[2] };
+            if (native.type !== 'realtime_metric') throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+            if (CONTROL_CHARS_EXPR_RE.test(expr) || UNSAFE_JEXL_EXPR_RE.test(expr) || hasUnsafeRealtimeAssignment(expr)) {
+              throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+            }
+            const clauses = splitTopLevelConjunction(expr);
+            if (!clauses) {
+              return { id: ruleId, ruleType: 'realtime_metric', app: null, monitorId: null, group: null, metricId: null };
+            }
+            const apps = new Set<string>(), groups = new Set<string>(), monitorIds = new Set<number>(), remaining: string[] = [];
+            let appAmbiguous = false, groupAmbiguous = false, monitorAmbiguous = false;
+            for (const clause of clauses) {
+              const appMatch = EXACT_APP_CLAUSE_RE.exec(clause);
+              if (appMatch) {
+                const candidate = (appMatch[1] ?? appMatch[2] ?? appMatch[3] ?? appMatch[4] ?? '').trim().toLowerCase();
+                if (!isSafeHertzBeatAppName(candidate)) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+                apps.add(candidate); continue;
+              }
+              const metricMatch = EXACT_METRICS_CLAUSE_RE.exec(clause);
+              if (metricMatch) {
+                groups.add(metricMatch[1] ?? metricMatch[2] ?? metricMatch[3] ?? metricMatch[4] ?? ''); continue;
+              }
+              const instMatch = EXACT_INSTANCE_CLAUSE_RE.exec(clause);
+              if (instMatch) {
+                const num = Number(instMatch[1] ?? instMatch[2] ?? instMatch[3] ?? instMatch[4]);
+                if (!Number.isSafeInteger(num) || num <= 0) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+                monitorIds.add(num); continue;
+              }
+              if (/__app__/u.test(clause)) appAmbiguous = true;
+              if (/__metrics__/u.test(clause)) groupAmbiguous = true;
+              if (/__instance__/u.test(clause)) monitorAmbiguous = true;
+              remaining.push(clause);
+            }
+            if (apps.size > 1 || monitorIds.size > 1) throw new Error('HERTZBEAT_ALERT_RULE_SCOPE_CHANGED');
+            const app = !appAmbiguous && apps.size === 1 ? [...apps][0] : null;
+            const monitorId = !monitorAmbiguous && monitorIds.size === 1 ? [...monitorIds][0] : null;
+            const group = !groupAmbiguous && groups.size === 1 ? [...groups][0] : null;
+            let metricId: string | null = null;
+            if (app && isAllowedHertzBeatApp(app) && group && remaining.length) {
+              const strippedRemaining = remaining.map(stripQuotedLiterals);
+              const metricApp = app as HertzBeatMetricApp;
+              const avail = findHertzBeatAlertMetric(metricApp, `${metricApp}.availability`);
+              if (avail && group === avail.group && strippedRemaining.some((c) => /(?<![A-Za-z0-9_])__available__(?![A-Za-z0-9_])/u.test(c))) {
+                try {
+                  const define = object(unwrap(await client.getAppDefine(metricApp, signal)));
+                  const expectedProtocol = isServerApp(metricApp) ? 'ssh' : isNetworkApp(metricApp) ? 'snmp' : 'jdbc';
+                  const defs = list(define.metrics ?? []).map(object).filter((g) => g.name === group);
+                  if (define.app === metricApp && defs.length === 1 && defs[0].priority === 0 && defs[0].protocol === expectedProtocol) {
+                    metricId = avail.id;
+                  }
+                } catch { /* leave metricId null; resource association still stands */ }
+              } else {
+                const matches = appMetrics(metricApp, group).filter((m) => {
+                  const re = new RegExp(`(?<![A-Za-z0-9_])${m.field}(?![A-Za-z0-9_])`, 'u');
+                  return strippedRemaining.some((c) => re.test(c));
+                });
+                if (matches.length === 1) metricId = matches[0].id;
+              }
+            }
+            return { id: ruleId, ruleType: 'realtime_metric', app, monitorId, group, metricId };
           }
           case 'platformProbe': {
             const uri = (args as HertzBeatReadArguments['platformProbe']).probe === 'liveness' ? '/api/health' : '/api/health/ready';

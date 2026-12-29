@@ -18,8 +18,6 @@ export {
   getHertzBeatConfigTool,
   checkHertzBeatHealthTool,
   reconcileHertzBeatInventoryTool,
-  getAlertRuleBindingsTool,
-  updateAlertRuleBindingsTool,
   hertzbeatTools,
 } from './hertzbeat_tools.js';
 export {

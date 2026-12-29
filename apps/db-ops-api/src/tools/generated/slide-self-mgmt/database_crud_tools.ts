@@ -143,7 +143,7 @@ export const deleteDatabaseTool: AnyAgentTool = createDeleteResourceTool({
     details: { instanceId, statusCode: outcome.statusCode, lifecycleState: outcome.state, reasons: outcome.reasons, forceLocalAllowed: Boolean(outcome.forceLocalAllowed) },
     next_actions: [outcome.forceLocalAllowed
       ? 'HertzBeat 远端监控删除失败；若确认远端不可达且可接受后续手工清理远端任务，可由人工重新审批后以 force_local=true 强制仅删本地记录'
-      : outcome.error === 'HERTZBEAT_ALERT_RULE_BOUND' ? '该监控任务仍绑定了告警规则，请先解绑对应告警规则后再删除' : '核对实例当前状态与依赖关系后再决定后续操作'],
+      : '核对实例当前状态与依赖关系后再决定后续操作'],
   }),
 });
 

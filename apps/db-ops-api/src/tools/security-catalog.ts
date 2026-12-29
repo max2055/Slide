@@ -49,8 +49,6 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   slide_get_hertzbeat_config: def('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),
   slide_check_hertzbeat_health: def('actor', 'read', 'none', [], 'never', 'internal', 'none', { anyPermissions: Object.freeze(['config:view', 'metric:view', 'admin:*']) }),
   slide_reconcile_hertzbeat_inventory: def('actor', 'read', 'none', [], 'never', 'internal', 'none', { anyPermissions: MANAGE_ANY }),
-  slide_get_alert_rule_bindings: def('actor', 'read', 'none', ['config:view'], 'never', 'none', 'none'),
-  slide_update_alert_rule_bindings: def('actor', 'write', 'none', ['config:manage'], 'always', 'internal', 'none'),
   slide_get_hertzbeat_template: def('actor', 'read', 'none', ['config:view'], 'never', 'internal', 'none'),
   slide_preview_hertzbeat_template_change: def('actor', 'read', 'none', ['config:view'], 'never', 'internal', 'none'),
   slide_apply_hertzbeat_template: def('actor', 'write', 'none', ['config:manage'], 'always', 'internal', 'none'),

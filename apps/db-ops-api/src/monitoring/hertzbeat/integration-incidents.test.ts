@@ -165,7 +165,7 @@ describe('HertzBeat integration incidents: debounce, dedup, auto-resolution, and
       }),
     };
     const mkSync = () => createHertzBeatEventSync({
-      sourceId: 'hb-main', reader: reader as any, bindings: [], rules: [], pool: () => pool, now: () => clock,
+      sourceId: 'hb-main', reader: reader as any, bindings: [], pool: () => pool, now: () => clock,
       incidentTracker: createHertzBeatIntegrationIncidentTracker({ upstreamFailureThreshold: 3 }),
     });
     const sync = mkSync();
@@ -325,7 +325,7 @@ describe('GET /api/monitoring/hertzbeat/integration-incidents route security & c
     registerHertzBeatEventRoutes(
       app,
       async (req: any) => { if (options.actor) req.user = options.actor; },
-      options.enabled === false ? async () => undefined : { sourceId: 'hb-route', reader: { read: vi.fn() }, bindings: [], rules: [], pool: poolProvider },
+      options.enabled === false ? async () => undefined : { sourceId: 'hb-route', reader: { read: vi.fn() }, bindings: [], pool: poolProvider },
       access, undefined, false, poolProvider,
     );
     try { return await fn({ app, pool, rows }); } finally { await app.close(); }

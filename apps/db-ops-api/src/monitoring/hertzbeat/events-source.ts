@@ -1,9 +1,7 @@
 import { createHash } from 'node:crypto';
-import { Value } from '@sinclair/typebox/value';
-import { Type } from '@sinclair/typebox';
 import type { HertzBeatBinding } from './bindings.js';
 import { isSafeHertzBeatAppName } from './client.js';
-import { findHertzBeatAlertMetric, type MetricDefinition } from './metric-catalog.js';
+import type { MetricDefinition } from './metric-catalog.js';
 import type { HertzBeatReader } from './transport.js';
 import { readHertzBeatPlatformBindings, type HertzBeatPlatformBinding } from './platform-alerts.js';
 import { sanitizeTier2DisplayText } from './tier2-redaction.js';
@@ -16,19 +14,44 @@ export const maxEventPage = 10_000;
 export const eventPollIntervalMs = 30_000;
 export const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest();
 const allowedSeverities = ['emergency', 'critical', 'warning', 'info'] as const;
+const allowedRuleTypes = ['platform', 'realtime_metric', 'periodic_metric'] as const;
+const safeOwnerPattern = /^[A-Za-z0-9_-]{1,64}$/u;
+const safeMetricIdPattern = /^[a-z][a-z0-9_.-]{0,127}$/u;
 
 export interface SourceOccurrence { upstreamId: number; fingerprint: string; startedAt: number; }
 export interface SourceAlert extends SourceOccurrence {
   activeAt: number | null; endedAt: number | null; sourceStatus: SourceStatus; severity: typeof allowedSeverities[number] | null;
   ruleId: number | null; monitorId: number | null; app: string | null; appLabel: string | null;
+  slideOwner: string | null; slideOwnerLabel: string | null;
   alertName: string | null; instance: string | null; monitorLabel: string | null; dimensions: Readonly<Record<string, string>>;
 }
 export interface SourceGroup { upstreamId: number; members: SourceOccurrence[]; }
 export type EventPage<T> = { items: T[]; last: boolean; count: number; idsHash: Buffer; firstId: number | null; lastId: number | null };
-export interface AlertRuleBindingInput { ruleId: number; monitorId: number; metricId: string; verifiedFromMs: number; }
-export interface AlertRuleBinding {
-  key: Buffer; ruleId: number; metricId: string; metricLabel: string; metricGroup: string;
-  dimension?: Pick<MetricDefinition, 'dimension' | 'readDimension'>; verifiedFromMs: number; binding: HertzBeatBinding | HertzBeatPlatformBinding;
+
+export interface ResourceAlertBinding {
+  readonly kind: 'resource';
+  readonly key: Buffer;
+  readonly binding: HertzBeatBinding;
+}
+export interface PlatformAlertBinding {
+  readonly kind: 'platform';
+  readonly key: Buffer;
+  readonly ruleId: number;
+  readonly metricId: 'slide.platform.availability';
+  readonly metricLabel: string;
+  readonly metricGroup: 'summary';
+  readonly verifiedFromMs: number;
+  readonly binding: HertzBeatPlatformBinding;
+}
+export type AlertAssociationBinding = ResourceAlertBinding | PlatformAlertBinding;
+
+export interface VerifiedNativeAlertRule {
+  readonly id: number;
+  readonly ruleType: typeof allowedRuleTypes[number];
+  readonly app: string | null;
+  readonly monitorId: number | null;
+  readonly group: string | null;
+  readonly metricId: string | null;
 }
 
 const object = (v: unknown): Record<string, unknown> | null => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
@@ -46,7 +69,9 @@ function alert(value: unknown, now: number): SourceAlert | null {
   const sourceStatus = row.status === 'firing' || row.status === 'resolved' ? row.status : 'unknown';
   const monitorLabel = labels && Object.hasOwn(labels, '__monitor_id__') ? (typeof labels.__monitor_id__ === 'string' ? labels.__monitor_id__ : '') : null;
   const appLabel = labels && Object.hasOwn(labels, '__app__') ? (typeof labels.__app__ === 'string' ? labels.__app__ : '') : null;
+  const slideOwnerLabel = labels && Object.hasOwn(labels, 'slide_owner') ? (typeof labels.slide_owner === 'string' ? labels.slide_owner : '') : null;
   const rawApp = appLabel !== null ? appLabel.trim().toLowerCase() : '';
+  const rawOwner = slideOwnerLabel !== null ? slideOwnerLabel.trim() : '';
   return {
     upstreamId, startedAt, fingerprint: row.fingerprint, sourceStatus, activeAt: validActiveAt,
     endedAt: sourceStatus === 'resolved' && end && end >= (validActiveAt ?? startedAt) ? end : null,
@@ -54,6 +79,7 @@ function alert(value: unknown, now: number): SourceAlert | null {
     ruleId: typeof labels?.defineid === 'string' && /^[1-9]\d{0,15}$/.test(labels.defineid) ? positive(Number(labels.defineid)) : null,
     monitorId: monitorLabel !== null && /^[1-9]\d{0,15}$/.test(monitorLabel) ? positive(Number(monitorLabel)) : null,
     app: rawApp && isSafeHertzBeatAppName(rawApp) ? rawApp : null, appLabel,
+    slideOwner: rawOwner && safeOwnerPattern.test(rawOwner) ? rawOwner : null, slideOwnerLabel,
     alertName: (typeof labels?.alertname === 'string' ? sanitizeTier2DisplayText(labels.alertname, 128) : '') || null,
     instance: safeText(labels?.instance, 100) ? labels.instance : null, monitorLabel,
     dimensions: Object.fromEntries(['db_name', 'state', 'mounted', 'descr', 'ifIndex'].flatMap((k) => { const v = labels?.[k]; return safeText(v, 1024) ? [[k, v]] : []; })),
@@ -100,59 +126,120 @@ export function parseEventPage(kind: EventKind, value: unknown, page: number, no
   };
 }
 
-export const alertRuleBindingInputSchema = Type.Object({
-  ruleId: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
-  monitorId: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
-  metricId: Type.String({ pattern: '^[a-z][a-z0-9_.-]{0,127}$' }),
-  verifiedFromMs: Type.Integer({ minimum: 1, maximum: 8_640_000_000_000_000 }),
-}, { additionalProperties: false });
-
-export function parseAlertRuleBindingInputs(value: unknown): AlertRuleBindingInput[] {
-  if (!Value.Check(Type.Array(alertRuleBindingInputSchema, { maxItems: 100 }), value)) throw new Error('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID');
-  return value.map(({ ruleId, monitorId, metricId, verifiedFromMs }) => ({ ruleId, monitorId, metricId, verifiedFromMs }));
+export function resourceBindingKey(binding: HertzBeatBinding): Buffer {
+  return digest([
+    'resource',
+    binding.sourceId,
+    binding.monitorId,
+    binding.app,
+    binding.monitorInstance,
+    binding.monitorHost,
+    binding.monitorPort,
+    binding.managed ? null : binding.monitorRevision,
+    binding.historyFromMs && binding.managed ? binding.historyFromMs : binding.verifiedFromMs,
+    binding.resourceKind,
+    binding.resourceId,
+    binding.resourceHost,
+    binding.resourcePort,
+    binding.database ?? null,
+  ]);
 }
 
-export function resolveAlertRuleBindings(sourceId: string, bindings: readonly HertzBeatBinding[], entries: readonly AlertRuleBindingInput[], env: NodeJS.ProcessEnv = process.env): readonly AlertRuleBinding[] {
+export function resolveAlertBindings(
+  sourceId: string,
+  bindings: readonly HertzBeatBinding[],
+  env: NodeJS.ProcessEnv = process.env,
+): readonly AlertAssociationBinding[] {
   const platforms = readHertzBeatPlatformBindings(sourceId, env);
-  try {
-    const rules: AlertRuleBinding[] = [];
-    for (const { ruleId, monitorId, metricId, verifiedFromMs } of parseAlertRuleBindingInputs(entries)) {
-      const binding = bindings.find((c) => c.sourceId === sourceId && c.monitorId === monitorId);
-      if (!binding) { console.warn('[HertzBeat] Skipping alert rule binding for missing monitor binding', { ruleId, monitorId }); continue; }
-      const metric = findHertzBeatAlertMetric(binding.app, metricId);
-      if (!metric) throw new Error();
-      const identity = [sourceId, ruleId, monitorId, metricId, verifiedFromMs, binding.app, binding.monitorInstance, binding.monitorHost, binding.monitorPort, binding.managed ? null : binding.monitorRevision, binding.historyFromMs && binding.managed ? binding.historyFromMs : binding.verifiedFromMs, binding.resourceKind, binding.resourceId, binding.resourceHost, binding.resourcePort, binding.database ?? null];
-      rules.push({ key: digest(identity), ruleId, metricId, verifiedFromMs, binding, metricLabel: metric.label, metricGroup: metric.group, ...(metric.dimension ? { dimension: { dimension: metric.dimension, readDimension: metric.readDimension } } : {}) });
-    }
-    for (const binding of platforms) {
-      if (bindings.some((r) => r.sourceId === sourceId && r.monitorId === binding.monitorId) || rules.some((r) => r.ruleId === binding.ruleId)) throw new Error();
-      rules.push({ key: digest(binding), ruleId: binding.ruleId, metricId: 'slide.platform.availability', metricLabel: binding.label, metricGroup: 'summary', verifiedFromMs: binding.verifiedFromMs, binding });
-    }
-    if (new Set(rules.map(({ ruleId, binding }) => `${ruleId}:${binding.monitorInstance}`)).size !== rules.length) throw new Error();
-    return rules;
-  } catch { throw new Error('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID'); }
+  const resolved: AlertAssociationBinding[] = [];
+  const seenMonitors = new Set<number>();
+  for (const binding of bindings) {
+    if (binding.sourceId !== sourceId || seenMonitors.has(binding.monitorId)) continue;
+    seenMonitors.add(binding.monitorId);
+    resolved.push({ kind: 'resource', key: resourceBindingKey(binding), binding });
+  }
+  for (const binding of platforms) {
+    if (seenMonitors.has(binding.monitorId)) throw new Error('HERTZBEAT_PLATFORM_ALERT_BINDINGS_INVALID');
+    resolved.push({
+      kind: 'platform', key: digest(binding), ruleId: binding.ruleId,
+      metricId: 'slide.platform.availability', metricLabel: binding.label, metricGroup: 'summary',
+      verifiedFromMs: binding.verifiedFromMs, binding,
+    });
+  }
+  return resolved;
 }
 
-export function readAlertRuleBindings(sourceId: string, bindings: readonly HertzBeatBinding[], env: NodeJS.ProcessEnv = process.env): readonly AlertRuleBinding[] {
-  const raw = env.SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS?.trim();
-  let entries: AlertRuleBindingInput[] = [];
-  if (raw) { try { entries = parseAlertRuleBindingInputs(JSON.parse(raw)); } catch { throw new Error('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID'); } }
-  return resolveAlertRuleBindings(sourceId, bindings, entries, env);
+export function matchPlatformAlert(item: SourceAlert, platforms: readonly PlatformAlertBinding[]): PlatformAlertBinding | undefined {
+  if (item.slideOwnerLabel !== null || (item.monitorLabel !== null && item.monitorId === null) || (item.appLabel !== null && item.app === null)) return undefined;
+  return platforms.find((p) => p.ruleId === item.ruleId && item.instance === p.binding.monitorInstance
+    && item.startedAt >= p.verifiedFromMs
+    && (item.monitorLabel === null || item.monitorLabel === String(p.binding.monitorId))
+    && (item.appLabel === null || item.app === p.binding.app));
 }
 
-export const matchAlertRule = (item: SourceAlert, rules: readonly AlertRuleBinding[]): AlertRuleBinding | undefined =>
-  rules.find((r) => r.ruleId === item.ruleId && item.instance === r.binding.monitorInstance
-    && item.startedAt >= Math.max(r.verifiedFromMs, ('managed' in r.binding && r.binding.managed ? r.binding.historyFromMs : undefined) ?? r.binding.verifiedFromMs)
-    && (item.monitorLabel === null || item.monitorLabel === String(r.binding.monitorId)));
+export function matchResourceAlert(
+  item: SourceAlert,
+  resources: readonly ResourceAlertBinding[],
+  nativeRule?: VerifiedNativeAlertRule,
+): ResourceAlertBinding | undefined {
+  if (!item.instance) return undefined;
+  if (item.monitorLabel !== null && item.monitorId === null) return undefined;
+  if (item.appLabel !== null && item.app === null) return undefined;
+  if (item.slideOwnerLabel !== null && item.slideOwner === null) return undefined;
 
-export function alertDimensionKey(item: SourceAlert, rule: AlertRuleBinding | undefined): Buffer | null {
-  const metric = rule?.dimension, id = metric?.dimension?.id, val = id ? item.dimensions[id] : undefined;
+  const fits = (entry: ResourceAlertBinding): boolean => {
+    const b = entry.binding;
+    if (b.monitorInstance !== item.instance) return false;
+    if (item.monitorId !== null && item.monitorId !== b.monitorId) return false;
+    if (item.app !== null && item.app !== b.app) return false;
+    if (item.slideOwner !== null && b.ownerKey !== item.slideOwner) return false;
+    const boundFromMs = (b.managed ? b.historyFromMs : undefined) ?? b.verifiedFromMs;
+    if (item.startedAt < boundFromMs) return false;
+    if (nativeRule) {
+      if (nativeRule.ruleType === 'platform') return false;
+      if (nativeRule.app !== null && nativeRule.app !== b.app) return false;
+      if (nativeRule.monitorId !== null && nativeRule.monitorId !== b.monitorId) return false;
+    }
+    return true;
+  };
+
+  if (item.slideOwnerLabel !== null) {
+    const matches = resources.filter((r) => r.binding.ownerKey === item.slideOwner && fits(r));
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  if (item.monitorId !== null) {
+    const matches = resources.filter((r) => r.binding.monitorId === item.monitorId && fits(r));
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  if (!nativeRule || nativeRule.ruleType === 'platform') return undefined;
+  if (nativeRule.monitorId !== null) {
+    const matches = resources.filter((r) => r.binding.monitorId === nativeRule.monitorId && fits(r));
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  const effectiveApp = item.app ?? nativeRule.app;
+  if (!effectiveApp || (item.app !== null && nativeRule.app !== null && item.app !== nativeRule.app)) return undefined;
+  const matches = resources.filter((r) => r.binding.app === effectiveApp && r.binding.monitorInstance === item.instance && fits(r));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function alertDimensionKeyForMetric(item: SourceAlert, metric: MetricDefinition | undefined): Buffer | null {
+  const id = metric?.dimension?.id, val = id ? item.dimensions[id] : undefined;
   return id && val && metric?.readDimension?.(val) ? digest([id, val]) : null;
 }
 
-export async function assertAlertRule(reader: HertzBeatReader, rule: AlertRuleBinding): Promise<void> {
-  const value = object(await reader.read('alertRule', { ruleId: rule.ruleId }));
-  if (!value || value.id !== rule.ruleId || value.monitorId !== rule.binding.monitorId || value.app !== rule.binding.app || value.group !== rule.metricGroup) {
-    throw new Error('HERTZBEAT_ALERT_RULE_UNVERIFIED');
+export async function readVerifiedAlertRule(reader: HertzBeatReader, ruleId: number): Promise<VerifiedNativeAlertRule | null> {
+  try {
+    const value = object(await reader.read('alertRule', { ruleId }));
+    if (!value || value.id !== ruleId || !allowedRuleTypes.includes(value.ruleType as typeof allowedRuleTypes[number])) return null;
+    const app = value.app == null ? null : (typeof value.app === 'string' && isSafeHertzBeatAppName(value.app) ? value.app : undefined);
+    const monitorId = value.monitorId == null ? null : (positive(value.monitorId) ?? undefined);
+    const group = value.group == null ? null : (safeText(value.group, 64) ? value.group : undefined);
+    const metricId = value.metricId == null ? null : (typeof value.metricId === 'string' && safeMetricIdPattern.test(value.metricId) ? value.metricId : undefined);
+    if (app === undefined || monitorId === undefined || group === undefined || metricId === undefined) return null;
+    return { id: ruleId, ruleType: value.ruleType as typeof allowedRuleTypes[number], app, monitorId, group, metricId };
+  } catch {
+    return null;
   }
 }

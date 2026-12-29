@@ -13,8 +13,6 @@ import { authorizeDatabaseTarget } from '../../security/database-target-policy.j
 import { authorizeNetworkDeviceTarget } from '../../security/network-device-target-policy.js';
 import { authorizeServerTarget } from '../../security/server-target-policy.js';
 import { revokeServerSshSessions, SERVER_HAS_HISTORICAL_REPORTS, serverDatabaseService } from '../../server-database-service.js';
-import type { HertzBeatConfigExecutor } from './config-service.js';
-import { alertRuleBindingsService, type AlertRuleBindingsService } from './alert-rule-bindings-service.js';
 import {
   ALLOWED_HERTZBEAT_APPS, appResourceKind, buildDatabaseMonitorParams, buildNetworkMonitorParams, buildServerMonitorParams,
   databaseTypeForApp, DEFAULT_COLLECTION_INTERVAL, DEFAULT_ONLY_MONITOR_PARAM_FIELDS, extractAdoptableMonitorInfo,
@@ -155,7 +153,6 @@ export class ManagedInventoryService {
     private readonly poolProvider: () => Pool | null = () => dbConnection.getPool(),
     private readonly envProvider: () => NodeJS.ProcessEnv = () => process.env,
     private readonly now: () => number = Date.now,
-    private readonly alertRuleBindings: Pick<AlertRuleBindingsService, 'readBoundMonitorIdsStrict'> = alertRuleBindingsService,
   ) {
     this.runtimeManager.onChange?.(() => this.invalidateUnclaimedCountsCache());
   }
@@ -229,12 +226,6 @@ export class ManagedInventoryService {
       try { const creds = await networkDeviceDatabaseService.getCredentials(deviceId, proto); if (creds) return creds; } catch { /* Rotated/unusable key. */ }
     }
     return null;
-  }
-
-  private async checkAlertRuleBindingError(pool: Pool, monitorId: number): Promise<string | null> {
-    const bound = await this.alertRuleBindings.readBoundMonitorIdsStrict(pool as unknown as HertzBeatConfigExecutor, this.envProvider());
-    if (!bound.ok) return bound.reason === 'unavailable' ? 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' : 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID';
-    return bound.ids.has(monitorId) ? 'HERTZBEAT_ALERT_RULE_BOUND' : null;
   }
 
   private async pushCreateOrDedup(
@@ -544,8 +535,6 @@ export class ManagedInventoryService {
   > {
     const forceLocal = options.forceLocal === true;
     if (monitorId === null || options.deleteRemote === false) return { ok: true, deletedRemote: false };
-    const bindingErr = await this.checkAlertRuleBindingError(pool, monitorId);
-    if (bindingErr) return { ok: false, statusCode: 409, error: bindingErr };
     const remoteFail = () => forceLocal
       ? ({ ok: true as const, deletedRemote: false })
       : ({ ok: false as const, statusCode: 409, error: 'HERTZBEAT_REMOTE_DELETE_FAILED', forceLocalAllowed: true });
@@ -840,8 +829,6 @@ export class ManagedInventoryService {
       const resourceKind = appResourceKind(monitor.app);
       if (!this.canManageKind(actor, resourceKind)) throw new InventoryActionError(403, 'FORBIDDEN');
       if (await this.isMonitorBoundAnywhere(pool, monitorId)) throw new InventoryActionError(409, 'MONITOR_ALREADY_BOUND');
-      const bindingErr = await this.checkAlertRuleBindingError(pool, monitorId);
-      if (bindingErr) throw new InventoryActionError(409, bindingErr);
 
       let deleted: Awaited<ReturnType<HertzBeatClient['deleteMonitors']>>;
       try { deleted = await runtime.client.deleteMonitors([monitorId]); }

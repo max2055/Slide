@@ -4,8 +4,8 @@ import { isAbsolute } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import type { TransactionConnection } from '../../workflows/outbox-service.js';
-import { eventRows } from './events-read.js';
-import { alertAssociationBlocked, digest, type AlertRuleBinding } from './events-source.js';
+import { eventAlertTitle, eventRows } from './events-read.js';
+import { alertAssociationBlocked, digest, type AlertAssociationBinding } from './events-source.js';
 import { credential } from './transport.js';
 
 export const hertzBeatReceiptsPath = '/api/monitoring/hertzbeat/delivery-receipts';
@@ -143,22 +143,23 @@ export function registerHertzBeatReceiptIngest(app: FastifyInstance, sourceId: s
 }
 
 interface VisibleReceipt extends RowDataPacket {
-  alert_id: number | string; started_ms: number | string; binding_key: Buffer; attempt_id: string;
-  channel: string; observed_ms: number | string; outcome: Outcome; http_status: number | null; provider_code: number | null;
+  alert_id: number | string; started_ms: number | string; binding_key: Buffer; alert_name: string | null; metric_id: string | null;
+  attempt_id: string; channel: string; observed_ms: number | string; outcome: Outcome; http_status: number | null; provider_code: number | null;
 }
 
 export async function readVisibleHertzBeatReceipts(connection: Pick<TransactionConnection, 'execute'>, sourceId: string,
-  rules: readonly AlertRuleBinding[], offset: number, limit: number, channels?: ReceiptConfig['channelSettings']) {
-  if (!rules.length) return [];
-  const ruleLabels = new Map(rules.map(rule => [rule.key.toString('hex'), rule.metricLabel]));
-  const rows = await eventRows<VisibleReceipt>(connection, `SELECT a.id AS alert_id, a.started_ms, a.binding_key, r.attempt_id, r.channel, r.observed_ms, r.outcome, r.http_status, r.provider_code
+  bindings: readonly AlertAssociationBinding[], offset: number, limit: number, channels?: ReceiptConfig['channelSettings']) {
+  if (!bindings.length) return [];
+  const bindingMap = new Map(bindings.map((b) => [b.key.toString('hex'), b]));
+  const rows = await eventRows<VisibleReceipt>(connection, `SELECT a.id AS alert_id, a.started_ms, a.binding_key, a.alert_name, a.metric_id, r.attempt_id, r.channel, r.observed_ms, r.outcome, r.http_status, r.provider_code
     FROM hertzbeat_delivery_receipts r JOIN hertzbeat_delivery_receipt_members m ON m.source_id = r.source_id AND m.attempt_id = r.attempt_id
     JOIN hertzbeat_alert_occurrences a ON a.source_id = m.source_id AND a.upstream_id = m.upstream_id AND a.started_ms = m.started_ms AND a.fingerprint_hash = m.fingerprint_hash
-    WHERE r.source_id = ? AND a.verification_pending <> ? AND a.binding_key IN (${rules.map(() => '?').join(', ')})
+    WHERE r.source_id = ? AND a.verification_pending <> ? AND a.binding_key IN (${bindings.map(() => '?').join(', ')})
     ORDER BY r.observed_ms DESC, r.attempt_id DESC, a.id DESC LIMIT ? OFFSET ? FOR SHARE`,
-  [sourceId, alertAssociationBlocked, ...rules.map(rule => rule.key), limit, offset]);
-  return rows.map(row => ({
-    alertId: Number(row.alert_id), alertTitle: ruleLabels.get(row.binding_key.toString('hex'))!,
+  [sourceId, alertAssociationBlocked, ...bindings.map((b) => b.key), limit, offset]);
+  return rows.map((row) => ({
+    alertId: Number(row.alert_id),
+    alertTitle: eventAlertTitle(bindingMap.get(row.binding_key.toString('hex'))!, row.alert_name, row.metric_id),
     startedAt: Number(row.started_ms), attemptId: row.attempt_id, channel: row.channel,
     ...(channels?.has(row.channel) ? { channelLabel: channels.get(row.channel)!.label } : {}),
     ...(row.provider_code !== null ? { providerCode: row.provider_code } : {}),

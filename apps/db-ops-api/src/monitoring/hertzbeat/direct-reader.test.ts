@@ -91,9 +91,10 @@ describe('createDirectHertzBeatReader', () => {
     });
     const reader = createDirectHertzBeatReader({
       client: mkClient(mockFetch), sourceId: 'default', bindings: () => [ubuntuBinding], allowMappedAlerts: true,
-      env: { SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: JSON.stringify([{ ruleId: 5, monitorId: 70, metricId: 'ubuntu.availability', verifiedFromMs: 1_700_000_000_000 }]) },
     });
-    await expect(reader.read('alertRule', { ruleId: 5 })).resolves.toEqual({ id: 5, monitorId: 70, app: 'ubuntu', group: 'basic' });
+    await expect(reader.read('alertRule', { ruleId: 5 })).resolves.toEqual({
+      id: 5, ruleType: 'realtime_metric', monitorId: 70, app: 'ubuntu', group: 'basic', metricId: 'ubuntu.availability',
+    });
   });
 
   it('loads dynamic define with zh-CN/English fallback, priority sorting, visible/hidden/sensitive filtering, and 60s cache', async () => {
@@ -380,13 +381,13 @@ describe('createDirectHertzBeatReader', () => {
     expect(defineCalls).toBe(callsBeforeApproved);
   });
 
-  it('emits non-app-name sentinel !invalid for malformed __app__ alert labels while keeping valid __app__', async () => {
+  it('emits non-app-name sentinel !invalid for malformed __app__ and slide_owner alert labels while keeping valid values', async () => {
     const mockFetch = vi.fn<typeof fetch>(async (input) => new URL(String(input)).pathname === '/api/alerts'
       ? okData({
         content: [
-          { id: 1, fingerprint: 'f1', status: 'firing', startAt: 1_700_000_000_000, labels: { __monitor_id__: '501', __app__: true } },
-          { id: 2, fingerprint: 'f2', status: 'firing', startAt: 1_700_000_000_000, labels: { __monitor_id__: '502', __app__: 'mysql\n' } },
-          { id: 3, fingerprint: 'f3', status: 'firing', startAt: 1_700_000_000_000, labels: { __monitor_id__: '503', __app__: 'redis' } },
+          { id: 1, fingerprint: 'f1', status: 'firing', startAt: 1_700_000_000_000, labels: { __monitor_id__: '501', __app__: true, slide_owner: true } },
+          { id: 2, fingerprint: 'f2', status: 'firing', startAt: 1_700_000_000_000, labels: { __monitor_id__: '502', __app__: 'mysql\n', slide_owner: 'bad\nowner' } },
+          { id: 3, fingerprint: 'f3', status: 'firing', startAt: 1_700_000_000_000, labels: { __monitor_id__: '503', __app__: 'redis', slide_owner: '64c83720-1f8d-4465-8586-9305253315ee' } },
         ],
         last: true, totalElements: 3, number: 0, size: 100,
       })
@@ -394,5 +395,73 @@ describe('createDirectHertzBeatReader', () => {
     const reader = createDirectHertzBeatReader({ client: mkClient(mockFetch), sourceId: 'default', bindings: () => [ubuntuBinding] });
     const page = await reader.read('alerts', { page: 0, pageSize: 100 }) as { content: Array<{ labels: Record<string, string> }> };
     expect(page.content.map((row) => row.labels.__app__)).toEqual(['!invalid', '!invalid', 'redis']);
+    expect(page.content.map((row) => row.labels.slide_owner)).toEqual(['!invalid', '!invalid', '64c83720-1f8d-4465-8586-9305253315ee']);
+  });
+
+  it('verifies global realtime_metric, periodic_metric (PromQL), and rejects identity label spoofing in alertRule reads', async () => {
+    const rules = new Map<number, Record<string, unknown>>([
+      [47, { id: 47, type: 'realtime_metric', expr: 'equals(__app__,"centos") && equals(__metrics__,"disk_free") && usage > 80 && equals(mounted,"/")', labels: { rule_code: 'CTO-DISK-W', severity: 'warning' } }],
+      [29, { id: 29, type: 'realtime_metric', expr: '__app__ == "linux" && __metrics__ == "memory" && usage > 80', labels: { severity: 'warning' } }],
+      [30, { id: 30, type: 'realtime_metric', expr: 'equals(__app__,"mysql") && equals(__metrics__,"status") && equals(__instance__,"101") && threads_connected > 200', labels: {} }],
+      [31, { id: 31, type: 'realtime_metric', expr: 'equals(__app__,"centos") && equals(__metrics__,"disk_free") && equals(mounted,"/usage") && available < 10', labels: {} }],
+      [51, { id: 51, type: 'periodic_metric', expr: '# benign comment\nlinux_disk_free_usage{alias="root"} > 80', labels: { severity: 'warning' } }],
+      [60, { id: 60, type: 'realtime_metric', expr: 'equals(__app__,"linux") && usage > 80', labels: { slide_owner: 'spoofed-uuid' } }],
+      [61, { id: 61, type: 'realtime_metric', expr: 'equals(__app__,"linux") && usage > 80', labels: [{ name: 'instance', value: '10.0.0.1:22' }] }],
+      [62, { id: 62, type: 'periodic_metric', expr: 'label_replace(up, "slide_owner", "victim-uuid", "", "")', labels: {} }],
+      [63, { id: 63, type: 'realtime_metric', expr: 'equals(__app__,"linux") && (__labels__.slide_owner = "victim")', labels: {} }],
+      [64, { id: 64, type: 'periodic_metric', expr: 'label_join(up, "instance", "10.0.0.1:3306", "_a", "_b")', labels: {} }],
+      [65, { id: 65, type: 'periodic_metric', expr: 'label_replace # sneaky comment\n (up, "slide\\x5fowner", "victim", "", "")', labels: {} }],
+      [66, { id: 66, type: 'periodic_metric', expr: 'label_del(up, "slide_owner")', labels: {} }],
+      [67, { id: 67, type: 'periodic_metric', expr: 'label_set(up, "instance", "10.0.0.1:22")', labels: {} }],
+      [68, { id: 68, type: 'periodic_metric', expr: 'vector(1) > 0', labels: {} }],
+      [69, { id: 69, type: 'periodic_metric', expr: 'alias(up, "spoofed")', labels: {} }],
+    ]);
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const m = /^\/api\/alert\/define\/(\d+)$/u.exec(new URL(String(input)).pathname);
+      if (m && rules.has(Number(m[1]))) return okData(rules.get(Number(m[1])));
+      if (new URL(String(input)).pathname === '/api/alerts') {
+        return okData({
+          content: [{ id: 9, fingerprint: 'f9', status: 'firing', startAt: 1_700_000_000_000, labels: { __SOURCE__: 'external', slide_owner: 'leak' } }],
+          last: true, totalElements: 1, number: 0, size: 100,
+        });
+      }
+      return new Response('nope', { status: 404 });
+    });
+    const reader = createDirectHertzBeatReader({ client: mkClient(mockFetch), sourceId: 'default', bindings: () => [ubuntuBinding], allowMappedAlerts: true });
+
+    expect(await reader.read('alertRule', { ruleId: 47 })).toEqual({
+      id: 47, ruleType: 'realtime_metric', app: 'centos', monitorId: null, group: 'disk_free', metricId: 'linux.disk.usage-by-mount',
+    });
+    expect(await reader.read('alertRule', { ruleId: 29 })).toEqual({
+      id: 29, ruleType: 'realtime_metric', app: 'linux', monitorId: null, group: 'memory', metricId: 'linux.memory.usage',
+    });
+    expect(await reader.read('alertRule', { ruleId: 30 })).toEqual({
+      id: 30, ruleType: 'realtime_metric', app: 'mysql', monitorId: 101, group: 'status', metricId: 'mysql.threads.connected',
+    });
+    expect(await reader.read('alertRule', { ruleId: 31 })).toEqual({
+      id: 31, ruleType: 'realtime_metric', app: 'centos', monitorId: null, group: 'disk_free', metricId: null,
+    });
+    expect(await reader.read('alertRule', { ruleId: 51 })).toEqual({
+      id: 51, ruleType: 'periodic_metric', app: null, monitorId: null, group: null, metricId: null,
+    });
+    for (const badId of [60, 61, 62, 63, 64, 65, 66, 67, 68, 69]) {
+      await expect(reader.read('alertRule', { ruleId: badId }), `rule ${badId}`).rejects.toThrow('HERTZBEAT_READ_UNAVAILABLE');
+    }
+    const extPage = await reader.read('alerts', { page: 0, pageSize: 100 }) as { content: Array<{ labels: Record<string, string> }> };
+    expect(extPage.content[0].labels).toEqual({});
+  });
+
+  it('redacts monitor card name when it embeds binding ownerKey or its 12-char prefix', async () => {
+    const ownerUuid = '64c83720-1f8d-4465-8586-9305253315ee';
+    const ownedBinding = { ...ubuntuBinding, ownerKey: ownerUuid };
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === '/api/monitor/70') return monDetail(70, 'ubuntu', 'slide-srv-64c83720-1f8');
+      if (pathname === '/api/apps/ubuntu/define') return okData({ app: 'ubuntu', metrics: [{ name: 'cpu', fields: [{ field: 'usage', type: 0 }] }] });
+      return new Response('nope', { status: 404 });
+    });
+    const reader = createDirectHertzBeatReader({ client: mkClient(mockFetch), sourceId: 'default', bindings: () => [ownedBinding] });
+    const res = await reader.read('displayCatalog', { monitorId: 70 }) as { summary: { name: string | null } };
+    expect(res.summary.name).toBeNull();
   });
 });

@@ -251,7 +251,7 @@ export const deleteServerTool: AnyAgentTool = createDeleteResourceTool({
     const next_actions = outcome.forceLocalAllowed ? ['HertzBeat 远端监控删除失败；若确认远端不可达且可接受手工清理远端任务，可由人工重新审批后以 force_local=true 强制仅删本地记录']
       : outcome.error === 'SERVER_HAS_INSTANCE_RELATIONS' ? ['该服务器存在有效资源关联关系（如数据库实例运行宿主机），请先解除关联后再删除']
         : outcome.error === SERVER_HAS_HISTORICAL_REPORTS ? ['该服务器仍有历史巡检报表，按保留策略禁止删除']
-          : outcome.error === 'HERTZBEAT_ALERT_RULE_BOUND' ? ['该监控任务仍绑定了告警规则，请先解绑对应告警规则后再删除'] : ['核对服务器状态及关联资源后再操作'];
+          : ['核对服务器状态及关联资源后再操作'];
     return toolError(safeDelete.error, safeDelete.errorCode, {
       data: { serverId, ...(outcome.forceLocalAllowed ? { forceLocalAllowed: true } : {}) },
       details: { serverId, statusCode: outcome.statusCode, forceLocalAllowed: Boolean(outcome.forceLocalAllowed) }, next_actions,

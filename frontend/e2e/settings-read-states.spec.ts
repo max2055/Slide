@@ -142,130 +142,17 @@ const sampleHertzBeatConfig = {
   enabled: true, sourceId: 'hertzbeat-local', apiOrigin: 'http://127.0.0.1:1157', uiOrigin: 'http://localhost:1157',
   authMode: 'password', username: 'admin', hasPassword: true, hasToken: false, passwordUnusable: false, tokenUnusable: false, allowedMonitorHosts: [], hasHistoricalEvents: false,
 };
-const envAlertBinding = { ruleId: 10, monitorId: 101, metricId: 'mysql.availability', verifiedFromMs: 1_700_000_000_000 };
 const setupHertzBeatShellRoutes = (page: Page, permissions: string[]) => setupMockedShell(page, {
-  token: 'controlled-hertzbeat-bindings', themeMode: 'light', permissions,
+  token: 'controlled-hertzbeat-config', themeMode: 'light', permissions,
   routes: { '/api/user/preferences': { preferences: {} }, '/api/monitoring/hertzbeat/config': sampleHertzBeatConfig },
 });
 
-test('hertzbeat alert rule bindings honors read failure states, keyboard retry, and config:view read-only boundary', async ({ page }) => {
+test('hertzbeat settings honors config:view read-only boundary and omits retired alert rule bindings section', async ({ page }) => {
   await setupHertzBeatShellRoutes(page, ['config:view']);
-  let resourceReads = 0;
-  for (const path of ['**/api/database/instances', '**/api/servers', '**/api/network-devices']) {
-    await page.route(path, (route) => { resourceReads += 1; return route.fulfill({ status: 403, json: { error: 'FORBIDDEN' } }); });
-  }
-  const firstRead = createDeferred();
-  let bindingResponse: { status: number; json: unknown } = { status: 503, json: { error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' } };
-  await page.route('**/api/monitoring/hertzbeat/alert-rule-bindings', async (route) => {
-    expect(route.request().method()).toBe('GET'); await firstRead.promise; await route.fulfill(bindingResponse);
-  });
   await page.goto('/settings/platform/hertzbeat');
-  const bindings = page.locator('hertzbeat-alert-rule-bindings');
-  await expectSkeleton(bindings.getByRole('status', { name: '正在加载告警规则绑定' }));
-  await expect(bindings.locator('app-empty-state')).toHaveCount(0);
-  firstRead.resolve();
-  await expect(bindings.getByRole('alert')).toContainText('无法访问告警规则绑定存储');
-  await expect(bindings.locator('app-empty-state')).toHaveCount(0);
-  await expect(bindings.getByRole('button', { name: /保存/ })).toHaveCount(0);
-  bindingResponse = { status: 200, json: { items: [envAlertBinding], source: 'env', hasDbOverride: false } };
-  await bindings.getByRole('button', { name: '重试', exact: true }).focus();
-  await page.keyboard.press('Enter');
-  await expect(bindings.locator('app-badge', { hasText: '环境变量回退' })).toBeVisible();
-  await expect(bindings.getByText('mysql.availability', { exact: true })).toBeVisible();
-  await expect(bindings.getByRole('button', { name: /新增绑定/ })).toHaveCount(0);
-  await expect(bindings.getByRole('button', { name: /保存/ })).toHaveCount(0);
-  await expect(bindings.getByRole('button', { name: '恢复环境变量回退', exact: true })).toHaveCount(0);
-  expect(resourceReads).toBe(0);
-});
-
-test('hertzbeat alert rule bindings desktop workflow, empty override, reset confirm and focus restoration across desktop sizes', async ({ page }, info) => {
-  await setupHertzBeatShellRoutes(page, ['*']);
-  await page.route('**/api/database/instances', (r) => r.fulfill({ json: [{ id: 1, name: 'prod-mysql', host: '10.0.0.1', port: 3306, hertzbeat: { monitorId: 101, app: 'mysql', syncStatus: 'synced' } }] }));
-  await page.route('**/api/servers', (r) => r.fulfill({ json: [{ id: 2, label: 'app-node-1', host: '10.0.0.2', port: 22, hertzbeat: { monitorId: 102, app: 'ubuntu', syncStatus: 'synced' } }] }));
-  await page.route('**/api/network-devices', (r) => r.fulfill({ json: [] }));
-
-  let state: { items: Array<typeof envAlertBinding>; source: 'db' | 'env' | 'none'; hasDbOverride: boolean } = { items: [envAlertBinding], source: 'env', hasDbOverride: false };
-  let failNextPut = true, deleteCalls = 0;
-  const putPayloads: unknown[] = [];
-  await page.route('**/api/monitoring/hertzbeat/alert-rule-bindings', async (route) => {
-    const method = route.request().method();
-    if (method === 'GET') return route.fulfill({ json: state });
-    if (method === 'PUT') {
-      const payload = route.request().postDataJSON(); putPayloads.push(payload);
-      if (failNextPut) { failNextPut = false; return route.fulfill({ status: 400, json: { error: 'HERTZBEAT_ALERT_RULE_METRIC_INVALID' } }); }
-      state = { items: payload.items, source: 'db', hasDbOverride: true };
-      return route.fulfill({ json: state });
-    }
-    if (method === 'DELETE') { deleteCalls += 1; state = { items: [envAlertBinding], source: 'env', hasDbOverride: false }; return route.fulfill({ json: state }); }
-    await route.fallback();
-  });
-
-  await page.goto('/settings/platform/hertzbeat');
-  const bindings = page.locator('hertzbeat-alert-rule-bindings');
-  await expect(bindings.locator('app-badge', { hasText: '环境变量回退' })).toBeVisible();
-  await expect(bindings.getByText(/prod-mysql/)).toBeVisible();
-
-  for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]] as const) {
-    await page.setViewportSize({ width, height });
-    const addBtn = bindings.getByRole('button', { name: /新增绑定/ }), saveBtn = bindings.getByRole('button', { name: /保存为数据库覆盖/ });
-    await addBtn.scrollIntoViewIfNeeded(); await expect(addBtn).toBeInViewport();
-    await saveBtn.scrollIntoViewIfNeeded(); await expect(saveBtn).toBeInViewport();
-    await expectNoOverflow(page);
-    await page.screenshot({ path: info.outputPath(`hertzbeat-bindings-${width}x${height}.png`) });
-  }
-
-  await page.setViewportSize({ width: 1366, height: 768 });
-  const addBtn = bindings.getByRole('button', { name: /新增绑定/ });
-  await addBtn.scrollIntoViewIfNeeded(); await addBtn.focus(); await page.keyboard.press('Enter');
-  const editorDialog = bindings.getByRole('dialog', { name: '新增告警规则绑定', exact: true });
-  await expect(editorDialog).toBeVisible();
-  await expect(bindings.getByRole('textbox', { name: '告警规则 ID', exact: true })).toBeFocused();
-  const dialogBox = (await editorDialog.locator('.dialog').boundingBox())!;
-  expect(dialogBox.y).toBeGreaterThanOrEqual(0); expect(dialogBox.x).toBeGreaterThanOrEqual(0);
-  expect(dialogBox.y + dialogBox.height).toBeLessThanOrEqual(768); expect(dialogBox.x + dialogBox.width).toBeLessThanOrEqual(1366);
-  await page.screenshot({ path: info.outputPath('hertzbeat-bindings-dialog-1366x768.png') });
-  await page.keyboard.press('Escape'); await expect(editorDialog).toBeHidden(); await expect(addBtn).toBeFocused();
-
-  await page.keyboard.press('Enter'); await expect(editorDialog).toBeVisible();
-  await bindings.getByRole('combobox', { name: '快捷选择监控任务', exact: true }).selectOption('102');
-  await expect(bindings.getByRole('textbox', { name: '监控任务 ID', exact: true })).toHaveValue('102');
-  await expect(bindings.getByRole('textbox', { name: '指标 ID', exact: true })).toHaveValue('ubuntu.availability');
-  await bindings.getByRole('textbox', { name: '告警规则 ID', exact: true }).fill('10');
-  await bindings.getByRole('textbox', { name: '监控任务 ID', exact: true }).fill('101');
-  await bindings.getByRole('button', { name: '添加到列表', exact: true }).click();
-  await expect(bindings.getByRole('alert')).toContainText('已存在相同的绑定组合');
-  await bindings.getByRole('textbox', { name: '告警规则 ID', exact: true }).fill('20');
-  await bindings.getByRole('textbox', { name: '监控任务 ID', exact: true }).fill('102');
-  await bindings.getByRole('button', { name: '填入当前时间', exact: true }).click();
-  await bindings.getByRole('button', { name: '添加到列表', exact: true }).click();
-  await expect(editorDialog).toBeHidden(); await expect(bindings.locator('tbody tr')).toHaveCount(2);
-
-  const saveBtn = bindings.getByRole('button', { name: /保存为数据库覆盖/ });
-  await saveBtn.click();
-  await expect(bindings.getByRole('alert')).toContainText('指标 ID 不适用于对应监控任务的应用类型');
-  await expect(bindings.locator('tbody tr')).toHaveCount(2);
-  await saveBtn.click();
-  await expect(bindings.locator('app-badge', { hasText: '数据库覆盖' })).toBeVisible();
-  await expect(bindings.getByRole('button', { name: '恢复环境变量回退', exact: true })).toBeEnabled();
-
-  await bindings.getByRole('button', { name: '清空列表', exact: true }).click();
-  await bindings.getByRole('button', { name: /保存空列表覆盖/ }).click();
-  expect(putPayloads.at(-1)).toEqual({ items: [] });
-  await expect(bindings.locator('app-badge', { hasText: '空列表覆盖' })).toBeVisible();
-  await expect(bindings.getByText('已配置数据库空列表覆盖', { exact: true })).toBeVisible();
-
-  const resetBtn = bindings.getByRole('button', { name: '恢复环境变量回退', exact: true });
-  await resetBtn.focus(); await page.keyboard.press('Enter');
-  const resetDialog = bindings.getByRole('dialog', { name: '确认恢复环境变量回退', exact: true });
-  await expect(resetDialog).toBeVisible();
-  await expect(bindings.getByRole('button', { name: '取消', exact: true })).toBeFocused();
-  await page.keyboard.press('Escape'); await expect(resetDialog).toBeHidden(); await expect(resetBtn).toBeFocused();
-  expect(deleteCalls).toBe(0);
-
-  await page.keyboard.press('Enter'); await expect(resetDialog).toBeVisible();
-  await bindings.getByRole('button', { name: '确认恢复', exact: true }).click();
-  await expect(resetDialog).toBeHidden(); expect(deleteCalls).toBe(1);
-  await expect(bindings.locator('app-badge', { hasText: '环境变量回退' })).toBeVisible();
-  await expect(bindings.locator('tbody tr')).toHaveCount(1);
-  await expect(resetBtn).toBeDisabled();
+  const settings = page.locator('hertzbeat-settings-page');
+  await expect(settings.getByRole('heading', { name: 'HertzBeat 集成' })).toBeVisible();
+  await expect(settings.getByText(/仅具查看权限/)).toBeVisible();
+  await expect(settings.locator('hertzbeat-alert-rule-bindings')).toHaveCount(0);
+  await expect(settings.getByRole('button', { name: /保存配置/ })).toHaveCount(0);
 });

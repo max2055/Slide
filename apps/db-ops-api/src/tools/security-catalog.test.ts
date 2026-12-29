@@ -48,8 +48,6 @@ describe('agent tool security catalog', () => {
       ['slide_preview_hertzbeat_template_change', def('read', 'none', ['config:view'], 'never', 'internal', 'none')],
       ['slide_apply_hertzbeat_template', def('write', 'none', ['config:manage'], 'always', 'internal', 'none')],
       ['slide_rollback_hertzbeat_template', def('write', 'none', ['config:manage'], 'always', 'internal', 'none')],
-      ['slide_get_alert_rule_bindings', def('read', 'none', ['config:view'], 'never', 'none', 'none')],
-      ['slide_update_alert_rule_bindings', def('write', 'none', ['config:manage'], 'always', 'internal', 'none')],
       ['execute_sql_readonly', def('execute', 'instance', ['instance:query'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-only' })],
       ['slide_explain_sql', def('execute', 'instance', ['instance:query'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-only' })],
       ['slide_get_schema_objects', def('execute', 'instance', ['instance:view'], 'never', 'registered-database', 'use', { requiredInstanceLevel: 'read-only' })],

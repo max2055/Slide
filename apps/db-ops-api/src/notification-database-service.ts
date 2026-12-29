@@ -2,7 +2,7 @@ import mysql from 'mysql2/promise';
 import { actorContextService, type ActorContext } from './auth/actor-context.js';
 import { canReadResource } from './resources/resource-service.js';
 import { boundMetricSource } from './monitoring/hertzbeat/bound-metrics.js';
-import { configuredRules } from './monitoring/hertzbeat/events-sync.js';
+import { configuredAlertBindings } from './monitoring/hertzbeat/events-sync.js';
 import { alertAssociationBlocked } from './monitoring/hertzbeat/events-source.js';
 import { eventResource } from './monitoring/hertzbeat/events-read.js';
 import { dbConnection, encryptData } from './db-connection';
@@ -271,14 +271,14 @@ class NotificationDatabaseService {
     const outcomeFilter = filters?.status === 'sent' ? 'accepted' : filters?.status === 'failed' ? 'failed' : filters?.status === 'pending' ? 'unknown' : undefined;
     try {
       const config = await boundMetricSource();
-      const rules = await configuredRules({ ...config, pool: () => pool });
-      const ruleByKey = new Map<string, { type: 'instance' | 'server' | 'network_device'; id: number }>(), allowedKeys: Buffer[] = [];
-      for (const rule of rules) {
-        if (rule.binding.resourceKind === 'platform') continue;
-        const ref = eventResource(rule.binding);
+      const configured = configuredAlertBindings(config);
+      const bindingByKey = new Map<string, { type: 'instance' | 'server' | 'network_device'; id: number }>(), allowedKeys: Buffer[] = [];
+      for (const entry of configured) {
+        if (entry.kind === 'platform') continue;
+        const ref = eventResource(entry.binding);
         if (live && !canReadResource(live, ref)) continue;
-        const hex = rule.key.toString('hex');
-        if (!ruleByKey.has(hex)) { ruleByKey.set(hex, ref); allowedKeys.push(rule.key); }
+        const hex = entry.key.toString('hex');
+        if (!bindingByKey.has(hex)) { bindingByKey.set(hex, ref); allowedKeys.push(entry.key); }
       }
       if (!allowedKeys.length) return [];
       let sql = `SELECT a.id AS alert_id, a.binding_key, r.attempt_id, r.channel, r.observed_ms, r.outcome, r.http_status, r.provider_code
@@ -297,7 +297,7 @@ class NotificationDatabaseService {
       for (const row of rows) {
         if (typeof row?.attempt_id !== 'string' || !row.binding_key) continue;
         const hex = (Buffer.isBuffer(row.binding_key) ? row.binding_key : Buffer.from(row.binding_key)).toString('hex');
-        const ref = ruleByKey.get(hex);
+        const ref = bindingByKey.get(hex);
         if (!ref) continue;
         const observed = new Date(Number(row.observed_ms));
         const status = statusMap[String(row.outcome)] ?? 'pending';

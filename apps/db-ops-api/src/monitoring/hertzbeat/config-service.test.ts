@@ -366,7 +366,7 @@ describe('registerHertzBeatConfigRoutes', () => {
     let configState: 'enabled' | 'disabled' | 'unusable' | 'absent' | 'error' = 'disabled';
     const app = Fastify();
     await registerHttpSecurity(app, { NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
-    registerHertzBeatConfigRoutes(app, async (req) => { (req as any).user = currentActor; }, undefined, undefined, {
+    registerHertzBeatConfigRoutes(app, async (req) => { (req as any).user = currentActor; }, undefined, {
       resolve: async () => { if (runtimeError) throw runtimeError; return runtimeValue; },
       inspectConfigState: async () => configState,
     });
@@ -453,7 +453,7 @@ describe('registerHertzBeatConfigRoutes', () => {
   it('closes runtime dispatchers on Fastify app shutdown (#1237)', async () => {
     const closeSpy = vi.fn(async () => undefined);
     const app = Fastify();
-    registerHertzBeatConfigRoutes(app, async () => {}, undefined, undefined, { resolve: async () => null, close: closeSpy });
+    registerHertzBeatConfigRoutes(app, async () => {}, undefined, { resolve: async () => null, close: closeSpy });
     await app.close();
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });

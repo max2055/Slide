@@ -1,8 +1,6 @@
 /** HertzBeat Inventory Lifecycle & Alert-Rule-Binding Agent Tools */
-import { auditLogManager } from '../../../audit/audit-log.js';
 import type { ActorContext } from '../../../auth/actor-context.js';
 import { hasPermission } from '../../../auth/require-permission.js';
-import { ALERT_RULE_BINDINGS_CONFIG_KEY, AlertRuleBindingsError, alertRuleBindingsService } from '../../../monitoring/hertzbeat/alert-rule-bindings-service.js';
 import type { HertzBeatResourceKind } from '../../../monitoring/hertzbeat/bindings.js';
 import { HertzBeatConfigError, hertzBeatConfigService, type PublicHertzBeatConfig } from '../../../monitoring/hertzbeat/config-service.js';
 import { InventoryActionError, managedInventoryService, type AdoptMonitorInput, type SyncOutcome, type UnclaimedCounts, type UnclaimedMonitorItem } from '../../../monitoring/hertzbeat/inventory-service.js';
@@ -11,7 +9,7 @@ import { redactSensitiveData } from '../../../security/sensitive-data.js';
 import { toolCatalog } from '../../catalog.js';
 import {
   ALLOWED_HERTZBEAT_RESOURCE_KINDS, isNonNegativeSafeInt, isPositiveSafeInt,
-  validateAdoptMonitorArgs, validateDeleteUnclaimedMonitorArgs, validateSyncOrRebuildMonitorArgs, validateUpdateAlertRuleBindingsArgs,
+  validateAdoptMonitorArgs, validateDeleteUnclaimedMonitorArgs, validateSyncOrRebuildMonitorArgs,
 } from '../../hertzbeat-tool-validation.js';
 import type { AnyAgentTool, ToolExecutionContext, ToolParameterProperty, ToolResult } from '../../types.js';
 import { guardCrudActor, invalidArg, toolError } from './crud-tool-helpers.js';
@@ -21,7 +19,6 @@ const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{1,64}$/;
 const INVENTORY_ERROR_NEXT_ACTIONS: Record<string, string> = {
   HERTZBEAT_NOT_ENABLED: '请先在监控集成配置页面启用并配置 HertzBeat',
   MONITOR_ALREADY_BOUND: '该监控任务已绑定 Slide 资源，不能重复认领或作为未认领任务删除',
-  HERTZBEAT_ALERT_RULE_BOUND: '该监控任务仍绑定告警规则，请先解绑告警规则后再删除',
   HERTZBEAT_APP_NOT_DELETABLE: '仅支持删除 Slide 纳管的 9 类 Tier 1 监控任务，不支持删除 Tier 2/通用监控任务',
   REBUILD_REQUIRES_REMOTE_MISSING: '重建仅适用于 syncStatus=remote_missing 的资源；请先执行 slide_sync_monitor 检查同步状态',
   CREDENTIAL_REQUIRED_FOR_REBUILD: '重建监控任务需要先为对应资源补全有效凭据',
@@ -184,7 +181,7 @@ export const adoptMonitorTool: AnyAgentTool = {
 
 export const deleteUnclaimedMonitorTool: AnyAgentTool = {
   name: 'slide_delete_unclaimed_monitor',
-  description: '不可逆删除 HertzBeat 中未认领的孤儿 Tier 1 监控任务（强制人工单次审批，自动拦截已绑定资源、已绑定告警规则及非 9 类 Tier 1 白名单任务）',
+  description: '不可逆删除 HertzBeat 中未认领的孤儿 Tier 1 监控任务（强制人工单次审批，自动拦截已绑定资源及非 9 类 Tier 1 白名单任务）',
   parameters: {
     type: 'object',
     properties: { monitorId: { type: 'number', description: '待删除的未认领 HertzBeat 监控任务 ID' }, approvalId: { type: 'string', description: '可选：经审批通过后服务端签发的审批 ID' } },
@@ -297,95 +294,6 @@ export const getHertzBeatConfigTool: AnyAgentTool = {
   },
 };
 
-export const getAlertRuleBindingsTool: AnyAgentTool = {
-  name: 'slide_get_alert_rule_bindings',
-  description: '只读查询 HertzBeat 告警规则与监控任务/指标的显式绑定列表（支持按 monitor_id/rule_id 过滤及分页预算控制）',
-  parameters: {
-    type: 'object',
-    properties: {
-      monitor_id: { type: 'number', description: '可选：仅返回指定 monitorId 的绑定条目' },
-      rule_id: { type: 'number', description: '可选：仅返回指定 ruleId 的绑定条目' },
-      limit: { type: 'number', description: '返回条数上限，默认 50，范围 1-100', default: 50 },
-      offset: { type: 'number', description: '分页偏移量，默认 0', default: 0 },
-    },
-    required: [],
-  },
-  group: 'db_ops', requiresApproval: false, dangerLevel: 1, requiredPermissions: ['config:view'],
-  handler: async (args, context): Promise<ToolResult> => {
-    const guarded = guardHumanUnboundedActor(args, context);
-    if ('error' in guarded) return guarded.error;
-    if (args.monitor_id !== undefined && !isPositiveSafeInt(args.monitor_id)) return invalidArg('monitor_id 必须为正整数');
-    if (args.rule_id !== undefined && !isPositiveSafeInt(args.rule_id)) return invalidArg('rule_id 必须为正整数');
-    const limit = args.limit === undefined ? 50 : args.limit, offset = args.offset === undefined ? 0 : args.offset;
-    if (!isPositiveSafeInt(limit) || limit > 100) return invalidArg('limit 必须为 1-100 之间的整数');
-    if (!isNonNegativeSafeInt(offset)) return invalidArg('offset 必须为非负整数');
-    try {
-      const pub = await alertRuleBindingsService.getPublic();
-      const filtered = pub.items.filter((i) => (args.monitor_id === undefined || i.monitorId === args.monitor_id) && (args.rule_id === undefined || i.ruleId === args.rule_id));
-      const sliced = filtered.slice(offset, offset + limit).map(({ ruleId, monitorId, metricId, verifiedFromMs }) => ({ ruleId, monitorId, metricId, verifiedFromMs }));
-      return {
-        success: true, status: 'success',
-        data: { items: sliced, total: filtered.length, totalAll: pub.items.length, limit, offset, hasMore: offset + sliced.length < filtered.length, source: pub.source, hasDbOverride: pub.hasDbOverride },
-        summary: `查询到 ${filtered.length} 条告警规则绑定（来源：${pub.source}，当前返回 ${sliced.length} 条）`,
-        details: { total: filtered.length, returned: sliced.length, source: pub.source }, next_actions: [],
-      };
-    } catch (error) { return mapCodedServiceError(error, AlertRuleBindingsError, 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE', '查询告警规则绑定', '检查告警规则绑定配置与平台数据库连接后重试'); }
-  },
-};
-
-export const updateAlertRuleBindingsTool: AnyAgentTool = {
-  name: 'slide_update_alert_rule_bindings',
-  description: '保存 HertzBeat 告警规则与监控任务/指标的显式绑定列表（全量覆盖保存，需 config:manage 权限与审批，并写入配置变更审计日志）',
-  parameters: {
-    type: 'object',
-    properties: {
-      items: {
-        type: 'array', description: '完整的告警规则绑定条目数组（最多 100 项，每项包含 ruleId、monitorId、metricId、verifiedFromMs）',
-        items: {
-          type: 'object',
-          properties: {
-            ruleId: { type: 'number', description: 'HertzBeat 告警规则 ID（正整数）' },
-            monitorId: { type: 'number', description: 'HertzBeat 监控任务 ID（正整数）' },
-            metricId: { type: 'string', description: 'Slide 指标目录中已定义的告警指标 ID' },
-            verifiedFromMs: { type: 'number', description: '绑定生效起始时间戳（毫秒，正整数）' },
-          },
-          required: ['ruleId', 'monitorId', 'metricId', 'verifiedFromMs'],
-        },
-      },
-      approvalId: { type: 'string', description: '可选：经审批通过后服务端签发的审批 ID' },
-    },
-    required: ['items'],
-  },
-  group: 'db_ops', requiresApproval: true, dangerLevel: 3, requiredPermissions: ['config:manage'],
-  handler: async (args, context): Promise<ToolResult> => {
-    const guarded = guardHumanUnboundedActor(args, context);
-    if ('error' in guarded) return guarded.error;
-    const validated = validateUpdateAlertRuleBindingsArgs(args);
-    if ('errorCode' in validated) return toolError(validated.message, validated.errorCode);
-    try {
-      const { bindings, changed, count } = await alertRuleBindingsService.save({ items: validated.value }, guarded.actor.userId);
-      if (changed) {
-        await auditLogManager.logConfigChange({
-          userId: String(guarded.actor.userId), username: guarded.actor.username, configKey: ALERT_RULE_BINDINGS_CONFIG_KEY,
-          oldValue: null, newValue: { count }, clientIp: AGENT_TOOL_CLIENT_IP,
-        }).catch(() => console.error('[HertzBeatTools] Failed to persist alert rule bindings audit', { reasonCode: 'HERTZBEAT_ALERT_RULE_BINDINGS_AUDIT_FAILED' }));
-      }
-      return {
-        success: true, status: 'success', data: { bindings, changed, count },
-        summary: changed ? `✅ 已保存 ${count} 条 HertzBeat 告警规则绑定` : `告警规则绑定无变化（共 ${count} 条）`,
-        details: { changed, count, source: bindings.source }, next_actions: [],
-      };
-    } catch (error) {
-      const mapped = mapCodedServiceError(error, AlertRuleBindingsError, 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE', '保存告警规则绑定', '核对 ruleId、monitorId、metricId（须属于对应 app 指标目录）及冲突后重试');
-      await auditLogManager.logConfigChange({
-        userId: String(guarded.actor.userId), username: guarded.actor.username, configKey: ALERT_RULE_BINDINGS_CONFIG_KEY,
-        oldValue: null, newValue: null, clientIp: AGENT_TOOL_CLIENT_IP, result: 'failure', errorMessage: mapped.errorCode,
-      }).catch(() => undefined);
-      return mapped;
-    }
-  },
-};
-
 export const checkHertzBeatHealthTool: AnyAgentTool = {
   name: 'slide_check_hertzbeat_health',
   description: '只读实时检查 HertzBeat 监控组件连通性、认证状态、时序存储可用性、各类型监控任务在线/离线汇总及告警事件同步状态（零凭据泄露，免审批）',
@@ -480,6 +388,5 @@ export const reconcileHertzBeatInventoryTool: AnyAgentTool = {
 export const hertzbeatTools = [
   listUnclaimedMonitorsTool, adoptMonitorTool, deleteUnclaimedMonitorTool, syncMonitorTool,
   rebuildMonitorTool, getHertzBeatConfigTool, checkHertzBeatHealthTool, reconcileHertzBeatInventoryTool,
-  getAlertRuleBindingsTool, updateAlertRuleBindingsTool,
 ];
 toolCatalog.registerAll(hertzbeatTools);
