@@ -2,9 +2,11 @@
 import { inventoryMutations } from '../../../monitoring/hertzbeat/inventory-mutations.js';
 import { managedInventoryService } from '../../../monitoring/hertzbeat/inventory-service.js';
 import { credentialReferenceService } from '../../../security/credential-reference-service.js';
-import { bootstrapServerReadonlyUser, validateBootstrapUsername, validateReadonlyUsername } from '../../../server-bootstrap-service.js';
+import { DEFAULT_AGENT_ID } from '../../../security/agent-security-policy-service.js';
+import { bootstrapServerReadonlyUser, prevalidateBootstrapTarget, validateBootstrapUsername, validateReadonlyUsername } from '../../../server-bootstrap-service.js';
 import { SERVER_ADDRESS_ALREADY_MANAGED, SERVER_HAS_HISTORICAL_REPORTS, SERVER_HISTORICAL_REPORT_DELETE_ERROR, serverDatabaseService } from '../../../server-database-service.js';
 import { toolCatalog } from '../../catalog.js';
+import { executeToolWithPolicy } from '../../policy.js';
 import type { AnyAgentTool, ToolParameterProperty, ToolResult } from '../../types.js';
 import {
   MONITOR_OVERRIDE_SCHEMA_PROPS, STANDARD_ENVIRONMENTS, createDeleteResourceTool, extractCredentialInput, guardCrudActor,
@@ -351,7 +353,7 @@ export const bootstrapServerReadonlyUserTool: AnyAgentTool = {
       summary: `✅ 已在 ${result.host}:${result.port}（${result.osType}）完成只读用户 ${result.readonlyUsername} 初始化与 SSH 验证，并自动纳管服务器 (ID: ${result.serverId})，HertzBeat 同步状态：${result.hertzbeat?.syncStatus ?? 'none'}`,
       details: {
         serverId: result.serverId, osType: result.osType, readonlyUsername: result.readonlyUsername,
-        userCreated: result.userCreated, sshVerified: result.sshVerified, credentialConsumed: cred.kind === 'ref',
+        userCreated: result.userCreated, sshVerified: result.sshVerified, credentialConsumed: result.credentialConsumed ?? (cred.kind === 'ref'),
       },
       next_actions: ['现在可直接对该服务器调用 execute_ssh_readonly、collect_server_diagnostics 或 slide_discover_host_databases'],
     };
@@ -485,26 +487,69 @@ export const batchBootstrapServersReadonlyUserTool: AnyAgentTool = {
       });
     }
 
-    let activeSecret: string | undefined;
-    if (cred.kind === 'ref') {
-      let consumed: string | null;
-      try {
-        consumed = await credentialReferenceService.consume(cred.ref, actor.userId, batchBootstrapServersReadonlyUserTool.name);
-      } catch {
-        return toolError('凭据引用服务暂不可用，请稍后重试', 'CREDENTIAL_REFERENCE_UNAVAILABLE');
-      }
-      if (consumed === null) {
-        return toolError('凭据引用无效、已过期或已消费', 'INVALID_CREDENTIAL_REF', {
-          details: { retryable: false, credentialConsumed: 'unknown' },
-          next_actions: ['不要复用该引用；请在 Chat 安全弹窗重新为 slide_batch_bootstrap_servers_readonly_user 签发 credential_ref'],
+    const preExistingByEndpoint = new Map<string, number>();
+    for (let index = 0; index < validatedTargets.length; index++) {
+      const target = validatedTargets[index];
+      const precheck = await prevalidateBootstrapTarget(
+        {
+          host: target.host,
+          port: target.port,
+          bootstrapUsername: bootstrapUsername.trim(),
+          bootstrapAuthType,
+          readonlyUsername: target.readonlyUsername,
+          osType: target.osType,
+          hostKeyFingerprint: target.hostKeyFingerprint,
+          sshTrustMode: target.sshTrustMode,
+        },
+        { allowExisting: skipExisting },
+      );
+      if (!precheck.ok) {
+        return toolError(`targets[${index}]（${target.host}:${target.port}）预检失败：${precheck.error ?? '预检未通过'}`, precheck.errorCode ?? 'BOOTSTRAP_PRECHECK_FAILED', {
+          data: {
+            host: target.host,
+            port: target.port,
+            ...(precheck.existingServerId !== undefined ? { existingServerId: precheck.existingServerId } : {}),
+          },
+          details: { credentialConsumed: false, retryable: true },
+          next_actions: ['修正对应目标参数、SSH 主机信任配置或地址策略后重试（原 credential_ref 未消费）'],
         });
       }
-      if (!consumed.trim()) {
-        return toolError('批量引导失败：EMPTY_CREDENTIAL', 'EMPTY_CREDENTIAL', { details: { retryable: false, credentialConsumed: true } });
+      if (precheck.existingServerId !== undefined) {
+        preExistingByEndpoint.set(`${target.host.toLowerCase()}:${target.port}`, precheck.existingServerId);
       }
-      activeSecret = consumed;
-    } else {
-      activeSecret = cred.secret;
+    }
+
+    const targetsNeedingBootstrap = validatedTargets.filter(
+      (target) => !preExistingByEndpoint.has(`${target.host.toLowerCase()}:${target.port}`),
+    );
+
+    let activeSecret: string | undefined;
+    let credentialConsumed = false;
+    if (targetsNeedingBootstrap.length > 0) {
+      if (cred.kind === 'ref') {
+        let consumed: string | null;
+        try {
+          consumed = await credentialReferenceService.consume(cred.ref, actor.userId, batchBootstrapServersReadonlyUserTool.name);
+        } catch {
+          return toolError('凭据引用消费回执未知，请先核对状态并按需重新签发，不要盲目重放', 'CREDENTIAL_REFERENCE_UNAVAILABLE', {
+            details: { credentialConsumed: 'unknown', retryable: false },
+            next_actions: ['凭据引用消费回执未知，请先核对状态并按需重新签发，不要盲目重放'],
+          });
+        }
+        if (consumed === null) {
+          return toolError('凭据引用无效、已过期或已消费', 'INVALID_CREDENTIAL_REF', {
+            details: { retryable: false, credentialConsumed: 'unknown' },
+            next_actions: ['不要复用该引用；请在 Chat 安全弹窗重新为 slide_batch_bootstrap_servers_readonly_user 签发 credential_ref'],
+          });
+        }
+        credentialConsumed = true;
+        if (!consumed.trim()) {
+          return toolError('批量引导失败：EMPTY_CREDENTIAL', 'EMPTY_CREDENTIAL', { details: { retryable: false, credentialConsumed: true } });
+        }
+        activeSecret = consumed;
+      } else {
+        activeSecret = cred.secret;
+      }
     }
 
     const bootstrapped: Array<Record<string, unknown>> = [];
@@ -514,7 +559,16 @@ export const batchBootstrapServersReadonlyUserTool: AnyAgentTool = {
 
     const runHostDbDiscovery = async (serverId: number, host: string): Promise<Record<string, unknown>> => {
       try {
-        const res = await discoverHostDatabasesTool.handler({ serverId }, { actor, signal: context?.signal });
+        const { result: res } = await executeToolWithPolicy(
+          actor,
+          discoverHostDatabasesTool,
+          { serverId },
+          async () => ({ type: 'server', serverId }),
+          undefined,
+          undefined,
+          DEFAULT_AGENT_ID,
+          { sessionKey: context?.sessionId, signal: context?.signal },
+        );
         if (!res.success || !res.data || typeof res.data !== 'object') {
           return { attempted: true, success: false, errorCode: res.errorCode ?? 'HOST_DB_DISCOVERY_FAILED' };
         }
@@ -540,6 +594,20 @@ export const batchBootstrapServersReadonlyUserTool: AnyAgentTool = {
       for (const target of validatedTargets) {
         if (context?.signal?.aborted) {
           failed.push({ host: target.host, port: target.port, errorCode: 'TOOL_EXECUTION_CANCELLED', error: '批量引导已取消' });
+          continue;
+        }
+        const preExistingId = preExistingByEndpoint.get(`${target.host.toLowerCase()}:${target.port}`);
+        if (preExistingId !== undefined && skipExisting) {
+          const hostDiscovery = discoverDatabases
+            ? await runHostDbDiscovery(preExistingId, target.host)
+            : undefined;
+          skippedExisting.push({
+            host: target.host,
+            port: target.port,
+            existingServerId: preExistingId,
+            reason: 'SERVER_EXISTS',
+            ...(hostDiscovery ? { hostDatabaseDiscovery: hostDiscovery } : {}),
+          });
           continue;
         }
         const res = await bootstrapServerReadonlyUser({
@@ -636,7 +704,7 @@ export const batchBootstrapServersReadonlyUserTool: AnyAgentTool = {
         failedCount: failed.length,
         discoveredDatabaseCount: discoveredDatabases.length,
         unmanagedDatabaseCount: unmanagedDbs.length,
-        credentialConsumed: cred.kind === 'ref',
+        credentialConsumed,
       },
       next_actions: nextActions,
     };

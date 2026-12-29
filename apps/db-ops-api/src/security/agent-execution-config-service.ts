@@ -1,4 +1,5 @@
 import { dbConnection } from '../db-connection.js';
+import { isBlockedScanIp } from './database-network-scan-policy.js';
 
 export const AGENT_EXECUTION_CONFIG_KEYS = Object.freeze({
   approvalEnabled: 'agent_tool_approval_enabled',
@@ -15,7 +16,7 @@ const DESCRIPTIONS = Object.freeze({
 });
 
 const MAX_DIRECT_SCAN_CIDRS = 32;
-const IPV4_CIDR_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d|[12]\d|3[0-2])$/;
+const IPV4_CIDR_RE = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\/(0|[1-9]\d?)$/;
 
 export function normalizeDirectScanCidr(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -24,11 +25,15 @@ export function normalizeDirectScanCidr(raw: unknown): string | null {
   if (!match) return null;
   const octets = match.slice(1, 5).map(Number);
   const prefix = Number(match[5]);
+  if (prefix < 8 || prefix > 32) return null;
   if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
   const ip = ((((octets[0] * 256) + octets[1]) * 256 + octets[2]) * 256 + octets[3]) >>> 0;
   const blockSize = 2 ** (32 - prefix);
   const start = Math.floor(ip / blockSize) * blockSize;
   if (start !== ip) return null;
+  const end = (start + blockSize - 1) >>> 0;
+  // Reject allowlists that exclusively target blocked ranges (0/8, 127/8, 169.254/16, cloud IMDS, >=224).
+  if (isBlockedScanIp(start) && isBlockedScanIp(end)) return null;
   return `${octets.join('.')}/${prefix}`;
 }
 
@@ -106,8 +111,8 @@ export class AgentExecutionConfigService {
         return {
           approvalEnabled: approvalEnabled ?? true,
           restrictedNetworkEnabled: restrictedNetworkEnabled ?? false,
-          allowPlaintextCredentials,
-          directScanAllowedCidrs,
+          allowPlaintextCredentials: false,
+          directScanAllowedCidrs: [],
           reasonCode: 'EXECUTION_CONFIG_UNAVAILABLE',
         };
       }

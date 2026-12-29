@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildDockerRunArgs, parseExecutionProfiles, parseImageAllowlist, validateRelativeFilePath } from './sandbox-policy.js';
+import { buildDockerRunArgs, detectDockerIsolation, parseExecutionProfiles, parseImageAllowlist, validateRelativeFilePath } from './sandbox-policy.js';
 
 describe('rootless Docker sandbox policy', () => {
   const images = { node: 'node:22-alpine@sha256:' + 'a'.repeat(64) };
@@ -40,5 +40,19 @@ describe('rootless Docker sandbox policy', () => {
     });
     expect(args).toContain('nmap@sha256:' + 'b'.repeat(64)); expect(args).not.toContain('node@sha256:' + 'a'.repeat(64));
     expect(() => parseExecutionProfiles('{"database-network-scan":"nmap:latest"}')).toThrow('SANDBOX_EXECUTION_PROFILES_INVALID');
+  });
+
+  it('detects VM Docker isolation strictly from OperatingSystem with word boundaries and never hostname', () => {
+    expect(detectDockerIsolation({ SecurityOptions: ['name=rootless'], OperatingSystem: 'Ubuntu 24.04' }, false))
+      .toEqual({ rootless: true, vmIsolated: false, isolationMode: 'rootless' });
+    expect(detectDockerIsolation({ SecurityOptions: [], OperatingSystem: 'OrbStack' }, true))
+      .toEqual({ rootless: false, vmIsolated: true, isolationMode: 'vm-isolated' });
+    expect(detectDockerIsolation({ SecurityOptions: [], OperatingSystem: 'OrbStack' }, false))
+      .toEqual({ rootless: false, vmIsolated: false, isolationMode: 'standard' });
+    // Hostname `Name` and substring matches like `climate` must NEVER qualify as vmIsolated.
+    expect(detectDockerIsolation({ SecurityOptions: [], OperatingSystem: 'Ubuntu 22.04 LTS', Name: 'orbstack-host' } as any, true))
+      .toEqual({ rootless: false, vmIsolated: false, isolationMode: 'standard' });
+    expect(detectDockerIsolation({ SecurityOptions: [], OperatingSystem: 'ClimateOS Linux 1.0' }, true))
+      .toEqual({ rootless: false, vmIsolated: false, isolationMode: 'standard' });
   });
 });

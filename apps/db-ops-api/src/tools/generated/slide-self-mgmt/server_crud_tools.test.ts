@@ -4,7 +4,8 @@ import { createTestActor } from '../../../../tests/helpers/index.js';
 
 const mocks = vi.hoisted(() => ({
   createServer: vi.fn(), updateServer: vi.fn(), deleteServerInventory: vi.fn(), deleteServerDb: vi.fn(),
-  bootstrapServer: vi.fn(), discoverHostDbs: vi.fn(), consumeCredential: vi.fn(),
+  bootstrapServer: vi.fn(), prevalidateTarget: vi.fn(), discoverHostDbs: vi.fn(), consumeCredential: vi.fn(),
+  auditRecord: vi.fn(),
   approvalEnabled: { current: false }, allowPlaintextCredentials: { current: false },
 }));
 
@@ -16,10 +17,13 @@ vi.mock('../../../server-database-service.js', async () => {
 });
 vi.mock('../../../server-bootstrap-service.js', async () => {
   const actual = await vi.importActual<typeof import('../../../server-bootstrap-service.js')>('../../../server-bootstrap-service.js');
-  return { ...actual, bootstrapServerReadonlyUser: mocks.bootstrapServer };
+  return { ...actual, bootstrapServerReadonlyUser: mocks.bootstrapServer, prevalidateBootstrapTarget: mocks.prevalidateTarget };
 });
 vi.mock('../../../security/credential-reference-service.js', () => ({
   credentialReferenceService: { consume: mocks.consumeCredential },
+}));
+vi.mock('../../../security/agent-tool-audit-service.js', () => ({
+  agentToolAuditService: { record: mocks.auditRecord },
 }));
 vi.mock('./ssh_readonly_tools.js', async () => {
   const actual = await vi.importActual<typeof import('./ssh_readonly_tools.js')>('./ssh_readonly_tools.js');
@@ -39,11 +43,18 @@ vi.mock('../../../security/agent-execution-config-service.js', () => ({
 
 import { addServerTool, batchBootstrapServersReadonlyUserTool, bootstrapServerReadonlyUserTool, deleteServerTool, updateServerTool } from './server_crud_tools.js';
 import { executeToolWithPolicy } from '../../policy.js';
+import { agentSecurityPolicyService } from '../../../security/agent-security-policy-service.js';
 
 const adminActor = createTestActor({ userId: 7, username: 'ops-admin', roles: ['admin'], permissions: ['*'], requestId: 'req-srv-crud' });
 
 describe('Tier 1 server CRUD tools', () => {
-  beforeEach(() => { vi.clearAllMocks(); mocks.approvalEnabled.current = false; mocks.allowPlaintextCredentials.current = false; });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.approvalEnabled.current = false;
+    mocks.allowPlaintextCredentials.current = false;
+    mocks.auditRecord.mockResolvedValue(undefined);
+    mocks.prevalidateTarget.mockImplementation(async (input: { host: string }) => ({ ok: true, canonicalHost: input.host }));
+  });
   afterEach(() => vi.restoreAllMocks());
 
   describe('slide_add_server', () => {
@@ -183,6 +194,60 @@ describe('Tier 1 server CRUD tools', () => {
         },
       });
       expect(JSON.stringify(res)).not.toContain(sharedSecret);
+    });
+
+    it('prevalidates all targets BEFORE consuming credential_ref and enforces agentSecurityPolicyService on host DB discovery', async () => {
+      mocks.prevalidateTarget
+        .mockResolvedValueOnce({ ok: true, canonicalHost: '10.17.12.10' })
+        .mockResolvedValueOnce({ ok: false, errorCode: 'SSH_TRUST_CONFIRMATION_REQUIRED', error: 'pending denied' });
+      const blocked = await batchBootstrapServersReadonlyUserTool.handler(
+        {
+          targets: [{ host: '10.17.12.10' }, { host: '10.17.12.11', ssh_trust_mode: 'pending' }],
+          credential_ref: 'ref-batch-1',
+        },
+        { actor: adminActor },
+      );
+      expect(blocked).toMatchObject({ success: false, errorCode: 'SSH_TRUST_CONFIRMATION_REQUIRED', details: { credentialConsumed: false } });
+      expect(mocks.consumeCredential).not.toHaveBeenCalled();
+
+      // When agentSecurityPolicyService denies slide_discover_host_databases, nested discovery must fail closed.
+      mocks.prevalidateTarget.mockResolvedValueOnce({ ok: true, canonicalHost: '10.17.12.20', existingServerId: 61 });
+      vi.spyOn(agentSecurityPolicyService, 'evaluateTool').mockReturnValue({ allowed: false, reasonCode: 'AGENT_TOOL_DENIED' });
+      const res = await batchBootstrapServersReadonlyUserTool.handler(
+        {
+          targets: [{ host: '10.17.12.20' }],
+          credential_ref: 'ref-batch-all-existing',
+          discover_databases: true,
+        },
+        { actor: adminActor },
+      );
+      // All targets already existed -> credential_ref was not consumed and discovery respected policy.
+      expect(mocks.consumeCredential).not.toHaveBeenCalled();
+      expect(mocks.discoverHostDbs).not.toHaveBeenCalled();
+      expect(res).toMatchObject({
+        success: true,
+        details: { credentialConsumed: false },
+        data: {
+          skippedCount: 1,
+          skippedExisting: [{ existingServerId: 61, hostDatabaseDiscovery: { attempted: true, success: false, errorCode: 'AGENT_TOOL_DENIED' } }],
+        },
+      });
+
+      // When credentialReferenceService.consume throws, report unknown receipt and do not advise blind retry (B3).
+      mocks.prevalidateTarget.mockResolvedValueOnce({ ok: true, canonicalHost: '10.17.12.21' });
+      mocks.consumeCredential.mockRejectedValueOnce(new Error('db timeout'));
+      const unknownReceipt = await batchBootstrapServersReadonlyUserTool.handler(
+        {
+          targets: [{ host: '10.17.12.21' }],
+          credential_ref: 'ref-batch-unknown',
+        },
+        { actor: adminActor },
+      );
+      expect(unknownReceipt).toMatchObject({
+        success: false,
+        errorCode: 'CREDENTIAL_REFERENCE_UNAVAILABLE',
+        details: { credentialConsumed: 'unknown', retryable: false },
+      });
     });
   });
 });

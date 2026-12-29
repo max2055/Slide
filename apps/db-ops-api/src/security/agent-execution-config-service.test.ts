@@ -3,7 +3,11 @@ import { AgentExecutionConfigService } from './agent-execution-config-service.js
 
 describe('AgentExecutionConfigService', () => {
   it('reads execution controls and fails closed when a core value is missing', async () => {
-    const execute = vi.fn().mockResolvedValue([[{ config_key: 'agent_tool_approval_enabled', config_value: 'false' }]]);
+    const execute = vi.fn().mockResolvedValue([[
+      { config_key: 'agent_tool_approval_enabled', config_value: 'false' },
+      { config_key: 'agent_plaintext_credentials_enabled', config_value: 'true' },
+      { config_key: 'agent_direct_scan_allowed_cidrs', config_value: '10.0.0.0/8' },
+    ]]);
     const service = new AgentExecutionConfigService(() => ({ execute }));
 
     await expect(service.get()).resolves.toEqual({
@@ -64,6 +68,12 @@ describe('AgentExecutionConfigService', () => {
 
     await expect(service.set({ directScanAllowedCidrs: ['10.0.0.1/24'] }, 7)).rejects.toThrow('DIRECT_SCAN_CIDRS_INVALID');
     await expect(service.set({ directScanAllowedCidrs: ['not-a-cidr'] }, 7)).rejects.toThrow('DIRECT_SCAN_CIDRS_INVALID');
+    await expect(service.set({ directScanAllowedCidrs: ['0.0.0.0/0'] }, 7)).rejects.toThrow('DIRECT_SCAN_CIDRS_INVALID');
+    await expect(service.set({ directScanAllowedCidrs: ['10.0.0.0/7'] }, 7)).rejects.toThrow('DIRECT_SCAN_CIDRS_INVALID');
+    await expect(service.set({ directScanAllowedCidrs: ['127.0.0.0/8'] }, 7)).rejects.toThrow('DIRECT_SCAN_CIDRS_INVALID');
+    await expect(service.set({ directScanAllowedCidrs: ['169.254.0.0/16'] }, 7)).rejects.toThrow('DIRECT_SCAN_CIDRS_INVALID');
+    await expect(service.set({ directScanAllowedCidrs: ['010.0.0.0/24'] }, 7)).rejects.toThrow('DIRECT_SCAN_CIDRS_INVALID');
+    await expect(service.set({ directScanAllowedCidrs: ['10.0.0.0/024'] }, 7)).rejects.toThrow('DIRECT_SCAN_CIDRS_INVALID');
   });
 
   it('returns the stable error code when the atomic write fails', async () => {

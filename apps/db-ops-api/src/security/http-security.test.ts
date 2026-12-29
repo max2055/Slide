@@ -99,6 +99,35 @@ describe('HTTP security boundary', () => {
     }
   });
 
+  it('preserves PLATFORM_UNAVAILABLE through preSerialization->onSend and allowlists critical 5xx / unknown-receipt codes', async () => {
+    const fastify = await makeApp({ NODE_ENV: 'production', CORS_ORIGINS: 'https://slide.example.com' });
+    let degraded = false;
+    fastify.addHook('onSend', async (_req, reply, payload) => {
+      if (reply.statusCode === 503 && typeof payload === 'string' && payload.includes('PLATFORM_UNAVAILABLE')) degraded = true;
+      return payload;
+    });
+    fastify.get('/platform-down', async (_req, reply) => reply.code(503).send({ error: 'PLATFORM_UNAVAILABLE', message: 'secret detail' }));
+    fastify.get('/batch-unknown', async (_req, reply) => reply.code(503).send({ reasonCode: 'AGENT_APPROVAL_BATCH_REVIEW_OUTCOME_UNKNOWN', detail: 'secret' }));
+    fastify.get('/retry-unknown', async (_req, reply) => reply.code(503).send({ reasonCode: 'RETRY_OUTCOME_UNCONFIRMED', detail: 'secret' }));
+    fastify.get('/queue-down', async (_req, reply) => reply.code(503).send({ error: 'INVESTIGATION_QUEUE_UNAVAILABLE', detail: 'secret' }));
+    fastify.get('/ssh-audit-down', async (_req, reply) => reply.code(503).send({ error: 'SSH_TRUST_AUDIT_UNAVAILABLE', detail: 'secret' }));
+    fastify.get('/discovery-502', async (_req, reply) => reply.code(502).send({ error: 'MODEL_DISCOVERY_HTTP_502：加载模型失败，请检查认证、权限或供应商服务', detail: 'secret' }));
+    fastify.get('/discovery-forged', async (_req, reply) => reply.code(502).send({ error: 'MODEL_DISCOVERY_CONNECTION_FAILED：leaked secret', detail: 'secret' }));
+
+    const pDown = await fastify.inject({ method: 'GET', url: '/platform-down' });
+    expect(pDown.statusCode).toBe(503);
+    expect(pDown.json()).toEqual({ error: 'PLATFORM_UNAVAILABLE' });
+    expect(pDown.body).not.toContain('secret');
+    expect(degraded).toBe(true);
+
+    expect((await fastify.inject({ method: 'GET', url: '/batch-unknown' })).json()).toEqual({ reasonCode: 'AGENT_APPROVAL_BATCH_REVIEW_OUTCOME_UNKNOWN' });
+    expect((await fastify.inject({ method: 'GET', url: '/retry-unknown' })).json()).toEqual({ reasonCode: 'RETRY_OUTCOME_UNCONFIRMED' });
+    expect((await fastify.inject({ method: 'GET', url: '/queue-down' })).json()).toEqual({ error: 'INVESTIGATION_QUEUE_UNAVAILABLE' });
+    expect((await fastify.inject({ method: 'GET', url: '/ssh-audit-down' })).json()).toEqual({ error: 'SSH_TRUST_AUDIT_UNAVAILABLE' });
+    expect((await fastify.inject({ method: 'GET', url: '/discovery-502' })).json()).toEqual({ error: 'MODEL_DISCOVERY_HTTP_502：加载模型失败，请检查认证、权限或供应商服务' });
+    expect((await fastify.inject({ method: 'GET', url: '/discovery-forged' })).json()).toEqual({ error: 'INTERNAL_ERROR' });
+  });
+
   it('enforces the explicit body limit', async () => {
     const fastify = await makeApp();
     expect((await fastify.inject({ method: 'POST', url: '/echo', payload: { value: 'x'.repeat(API_BODY_LIMIT) } })).statusCode).toBe(413);

@@ -10,7 +10,7 @@ describe('server-bootstrap-service (Phase 3)', () => {
   it('validates readonly usernames strictly and rejects privileged/shell-unsafe names', () => {
     expect(validateReadonlyUsername('slide_ro')).toBe(true);
     expect(validateReadonlyUsername('ops-monitor_1')).toBe(true);
-    for (const bad of ['root', 'sudo', 'wheel', 'admin', 'sshd', 'mysql', 'kylin', 'centos', 'adm', 'chrony', 'nginx', 'SlideRo', 'a', 'ro;id', 'ro$(id)', 'ro user']) {
+    for (const bad of ['root', 'sudo', 'wheel', 'admin', 'sshd', 'mysql', 'kylin', 'centos', 'ubuntu', 'debian', 'rocky', 'almalinux', 'openeuler', 'anolis', 'adm', 'chrony', 'nginx', 'SlideRo', 'a', 'ro;id', 'ro$(id)', 'ro user']) {
       expect(validateReadonlyUsername(bad), `should reject ${bad}`).toBe(false);
     }
   });
@@ -264,5 +264,44 @@ describe('server-bootstrap-service (Phase 3)', () => {
       },
     );
     expect(privGroupRes).toMatchObject({ success: false, errorCode: 'READONLY_USER_PRIVILEGED' });
+  });
+
+  it('audits key+insecure bootstrap fail-closed and reports credentialConsumed=false on direct bootstrapSecret failures', async () => {
+    const consumeCredential = vi.fn();
+    const recordSshTrust = vi.fn().mockRejectedValueOnce(new Error('SSH_TRUST_AUDIT_UNAVAILABLE'));
+    const auditDenied = await bootstrapServerReadonlyUser(
+      {
+        host: '10.17.104.64', port: 22, bootstrapUsername: 'root', bootstrapAuthType: 'key',
+        credentialRef: 'ref-key-insecure', readonlyUsername: 'slide_ro', sshTrustMode: 'insecure',
+        actorUserId: 7, toolName: 'slide_bootstrap_server_readonly_user',
+      },
+      {
+        authorizeTarget: vi.fn().mockResolvedValue({ host: '10.17.104.64', address: '10.17.104.64', port: 22 } as any),
+        findExistingServer: vi.fn().mockResolvedValue(null),
+        consumeCredential,
+        recordSshTrust,
+      },
+    );
+    expect(auditDenied).toMatchObject({ success: false, errorCode: 'SSH_TRUST_AUDIT_UNAVAILABLE', credentialConsumed: false });
+    expect(recordSshTrust).toHaveBeenCalledWith(7, 'server_bootstrap', '10.17.104.64', 'insecure');
+    expect(consumeCredential).not.toHaveBeenCalled();
+
+    const directFail = await bootstrapServerReadonlyUser(
+      {
+        host: '10.17.104.64', port: 22, bootstrapUsername: 'root', bootstrapAuthType: 'password',
+        bootstrapSecret: 'direct-root-secret', readonlyUsername: 'slide_ro',
+        actorUserId: 7, toolName: 'slide_bootstrap_server_readonly_user',
+      },
+      {
+        authorizeTarget: vi.fn().mockResolvedValue({ host: '10.17.104.64', address: '10.17.104.64', port: 22 } as any),
+        findExistingServer: vi.fn().mockResolvedValue(null),
+        sshPool: {
+          getConnection: vi.fn().mockRejectedValue(new Error('SSH_CONNECT_FAILED')),
+          execCommands: vi.fn(),
+          closeConnection: vi.fn(),
+        },
+      },
+    );
+    expect(directFail).toMatchObject({ success: false, errorCode: 'SSH_CONNECT_FAILED', credentialConsumed: false });
   });
 });

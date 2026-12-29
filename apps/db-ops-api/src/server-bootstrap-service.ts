@@ -4,6 +4,7 @@ import { inventoryMutations } from './monitoring/hertzbeat/inventory-mutations.j
 import { credentialReferenceService } from './security/credential-reference-service.js';
 import { authorizeServerTarget } from './security/server-target-policy.js';
 import { createCredentialSshHostVerifier } from './security/ssh-host-key.js';
+import { recordSshTrustRequest } from './security/ssh-trust-audit.js';
 import { serverDatabaseService } from './server-database-service.js';
 import { normalizeServerOs, type SupportedServerOs } from './server-os-profile.js';
 import sshSessionPool, { type ExecCommandOptions, type ExecCommandResult } from './ssh-session-pool.js';
@@ -12,11 +13,13 @@ const BOOTSTRAP_USERNAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const READONLY_USERNAME_RE = /^[a-z_][a-z0-9_-]{1,31}$/;
 const MANAGED_READONLY_GECOS = 'slide-readonly-managed';
 const RESERVED_PRIVILEGED_USERNAMES = new Set([
-  'root', 'admin', 'administrator', 'sudo', 'wheel', 'daemon', 'bin', 'sys',
+  'root', 'toor', 'admin', 'administrator', 'sudo', 'wheel', 'daemon', 'bin', 'sys',
   'sync', 'games', 'man', 'lp', 'mail', 'news', 'uucp', 'proxy', 'www-data',
   'backup', 'list', 'irc', 'nobody', 'systemd-network', 'systemd-resolve',
   'sshd', 'polkitd', 'postfix', 'dbus', 'mysql', 'postgres', 'oracle', 'dmdba',
-  'kylin', 'centos', 'secadm', 'auditadm', 'sysadm', 'cloud-user', 'ec2-user',
+  'mongod', 'mongodb', 'elasticsearch',
+  'kylin', 'centos', 'ubuntu', 'debian', 'rocky', 'almalinux', 'openeuler', 'anolis',
+  'secadm', 'auditadm', 'sysadm', 'cloud-user', 'ec2-user', 'azureuser', 'opc', 'ecs-user',
   'adm', 'operator', 'shutdown', 'halt', 'ftp', 'chrony', 'tss', 'rpc',
   'nginx', 'apache', 'redis', 'docker', 'libvirt',
 ]);
@@ -86,6 +89,118 @@ export interface ServerBootstrapDeps {
   };
   createServer?: typeof inventoryMutations.createServer;
   generatePassword?: () => string;
+  recordSshTrust?: typeof recordSshTrustRequest;
+}
+
+export interface BootstrapTargetPrevalidationInput {
+  host: string;
+  port: number;
+  bootstrapUsername: string;
+  bootstrapAuthType: 'password' | 'key';
+  readonlyUsername: string;
+  osType?: string;
+  hostKeyFingerprint?: string;
+  sshTrustMode?: 'pinned' | 'insecure' | 'pending';
+}
+
+export interface BootstrapTargetPrevalidationResult {
+  ok: boolean;
+  canonicalHost?: string;
+  explicitOs?: SupportedServerOs;
+  existingServerId?: number;
+  errorCode?: string;
+  error?: string;
+}
+
+/**
+ * Validates OS profile, SSH host-key trust policy, server target policy, and
+ * existing inventory occupancy BEFORE consuming any single-use `credential_ref`.
+ */
+export async function prevalidateBootstrapTarget(
+  input: BootstrapTargetPrevalidationInput,
+  deps: Pick<ServerBootstrapDeps, 'authorizeTarget' | 'findExistingServer'> & { allowExisting?: boolean } = {},
+): Promise<BootstrapTargetPrevalidationResult> {
+  const host = input.host.trim();
+  const port = input.port;
+  const bootstrapUsername = input.bootstrapUsername.trim();
+  const readonlyUsername = input.readonlyUsername.trim();
+
+  if (!validateBootstrapUsername(bootstrapUsername)) {
+    return { ok: false, errorCode: 'INVALID_ARGUMENTS', error: 'bootstrap_username 格式无效' };
+  }
+  if (!validateReadonlyUsername(readonlyUsername)) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_ARGUMENTS',
+      error: 'readonly_username 必须为 2-32 位小写字母/数字/下划线/短横线，且不得为 root 或系统特权用户名',
+    };
+  }
+  let explicitOs: SupportedServerOs | undefined;
+  if (input.osType !== undefined) {
+    const normalized = normalizeServerOs(input.osType);
+    if (!normalized) {
+      return {
+        ok: false,
+        errorCode: 'HOST_OS_UNSUPPORTED',
+        error: 'os_type 仅支持 kylin、rhel、centos、ubuntu、debian、rocky、almalinux、openeuler 或 anolis',
+      };
+    }
+    explicitOs = normalized;
+  }
+
+  if (input.sshTrustMode === 'pending') {
+    return {
+      ok: false,
+      errorCode: 'SSH_TRUST_CONFIRMATION_REQUIRED',
+      error: 'ssh_trust_mode=pending 时无法使用高权引导凭据建立 SSH 连接，请提供已核验的 host_key_fingerprint（pinned）或显式指定 insecure',
+    };
+  }
+  if (input.sshTrustMode === 'pinned' && (!input.hostKeyFingerprint || !input.hostKeyFingerprint.trim())) {
+    return {
+      ok: false,
+      errorCode: 'SSH_HOST_KEY_FINGERPRINT_REQUIRED',
+      error: 'ssh_trust_mode=pinned 时必须提供合法的 SHA256:... host_key_fingerprint',
+    };
+  }
+  try {
+    createCredentialSshHostVerifier(input.bootstrapAuthType, input.hostKeyFingerprint, input.sshTrustMode);
+  } catch (error) {
+    const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'SSH_TRUST_MODE_INVALID';
+    return { ok: false, errorCode: code, error: `SSH 主机密钥信任配置无效：${code}` };
+  }
+
+  const authorizeTarget = deps.authorizeTarget ?? authorizeServerTarget;
+  let canonicalHost = host;
+  try {
+    const authorized = await authorizeTarget({ host, port }) as { hostname?: string; host?: string; address?: string } | undefined;
+    if (authorized && typeof authorized.hostname === 'string' && authorized.hostname.trim()) {
+      canonicalHost = authorized.hostname.trim();
+    } else if (authorized && typeof authorized.host === 'string' && authorized.host.trim()) {
+      canonicalHost = authorized.host.trim();
+    }
+  } catch (error) {
+    const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'SERVER_TARGET_DENIED';
+    return { ok: false, errorCode: code, error: `目标主机未通过地址策略校验：${code}` };
+  }
+
+  const findExistingServer = deps.findExistingServer ?? defaultFindExistingServer;
+  try {
+    const existing = (await findExistingServer(canonicalHost, port))
+      ?? (canonicalHost.toLowerCase() !== host.toLowerCase() ? await findExistingServer(host, port) : null);
+    if (existing) {
+      if (deps.allowExisting) return { ok: true, canonicalHost, explicitOs, existingServerId: existing.id };
+      return {
+        ok: false,
+        errorCode: 'SERVER_EXISTS',
+        error: `该地址和端口已被服务器 (ID: ${existing.id}) 纳管`,
+        existingServerId: existing.id,
+      };
+    }
+  } catch {
+    return { ok: false, errorCode: 'SERVER_LOOKUP_UNAVAILABLE', error: '无法核对服务器列表，已中止引导' };
+  }
+
+  return { ok: true, canonicalHost, explicitOs };
 }
 
 export function validateBootstrapUsername(value: unknown): value is string {
@@ -162,99 +277,37 @@ export async function bootstrapServerReadonlyUser(
   const bootstrapUsername = input.bootstrapUsername.trim();
   const readonlyUsername = input.readonlyUsername.trim();
 
-  if (!validateBootstrapUsername(bootstrapUsername)) {
-    return { success: false, errorCode: 'INVALID_ARGUMENTS', error: 'bootstrap_username 格式无效', host, port, readonlyUsername };
-  }
-  if (!validateReadonlyUsername(readonlyUsername)) {
+  const precheck = await prevalidateBootstrapTarget(input, deps);
+  if (!precheck.ok) {
     return {
       success: false,
-      errorCode: 'INVALID_ARGUMENTS',
-      error: 'readonly_username 必须为 2-32 位小写字母/数字/下划线/短横线，且不得为 root 或系统特权用户名',
-      host,
-      port,
-      readonlyUsername,
-    };
-  }
-  let explicitOs: SupportedServerOs | undefined;
-  if (input.osType !== undefined) {
-    const normalized = normalizeServerOs(input.osType);
-    if (!normalized) {
-      return { success: false, errorCode: 'HOST_OS_UNSUPPORTED', error: 'os_type 仅支持 kylin、rhel、centos、ubuntu、debian、rocky、almalinux、openeuler 或 anolis', host, port, readonlyUsername };
-    }
-    explicitOs = normalized;
-  }
-
-  // Validate SSH trust mode / host key fingerprint BEFORE consuming credential_ref.
-  if (input.sshTrustMode === 'pending') {
-    return {
-      success: false,
-      errorCode: 'SSH_TRUST_CONFIRMATION_REQUIRED',
-      error: 'ssh_trust_mode=pending 时无法使用高权引导凭据建立 SSH 连接，请提供已核验的 host_key_fingerprint（pinned）或显式指定 insecure',
+      errorCode: precheck.errorCode,
+      error: precheck.error,
+      ...(precheck.existingServerId !== undefined ? { existingServerId: precheck.existingServerId } : {}),
       host,
       port,
       readonlyUsername,
       credentialConsumed: false,
     };
   }
-  if (input.sshTrustMode === 'pinned' && (!input.hostKeyFingerprint || !input.hostKeyFingerprint.trim())) {
-    return {
-      success: false,
-      errorCode: 'SSH_HOST_KEY_FINGERPRINT_REQUIRED',
-      error: 'ssh_trust_mode=pinned 时必须提供合法的 SHA256:... host_key_fingerprint',
-      host,
-      port,
-      readonlyUsername,
-      credentialConsumed: false,
-    };
-  }
-  try {
-    createCredentialSshHostVerifier(input.bootstrapAuthType, input.hostKeyFingerprint, input.sshTrustMode);
-  } catch (error) {
-    const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'SSH_TRUST_MODE_INVALID';
-    return {
-      success: false,
-      errorCode: code,
-      error: `SSH 主机密钥信任配置无效：${code}`,
-      host,
-      port,
-      readonlyUsername,
-      credentialConsumed: false,
-    };
-  }
+  const explicitOs = precheck.explicitOs;
+  const canonicalHost = precheck.canonicalHost ?? host;
 
-  // Validate target policy and check existing inventory BEFORE consuming credential_ref.
-  const authorizeTarget = deps.authorizeTarget ?? authorizeServerTarget;
-  let canonicalHost = host;
-  try {
-    const authorized = await authorizeTarget({ host, port }) as { hostname?: string; host?: string; address?: string } | undefined;
-    if (authorized && typeof authorized.hostname === 'string' && authorized.hostname.trim()) {
-      canonicalHost = authorized.hostname.trim();
-    } else if (authorized && typeof authorized.host === 'string' && authorized.host.trim()) {
-      canonicalHost = authorized.host.trim();
-    }
-  } catch (error) {
-    const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'SERVER_TARGET_DENIED';
-    return { success: false, errorCode: code, error: `目标主机未通过地址策略校验：${code}`, host, port, readonlyUsername, credentialConsumed: false };
-  }
-
-  const findExistingServer = deps.findExistingServer ?? defaultFindExistingServer;
-  try {
-    const existing = (await findExistingServer(canonicalHost, port))
-      ?? (canonicalHost.toLowerCase() !== host.toLowerCase() ? await findExistingServer(host, port) : null);
-    if (existing) {
+  if (input.bootstrapAuthType === 'key' && input.sshTrustMode === 'insecure') {
+    const recordTrust = deps.recordSshTrust ?? recordSshTrustRequest;
+    try {
+      await recordTrust(input.actorUserId, 'server_bootstrap', canonicalHost, 'insecure');
+    } catch {
       return {
         success: false,
-        errorCode: 'SERVER_EXISTS',
-        error: `该地址和端口已被服务器 (ID: ${existing.id}) 纳管`,
-        existingServerId: existing.id,
+        errorCode: 'SSH_TRUST_AUDIT_UNAVAILABLE',
+        error: '无法记录不安全 SSH 主机密钥信任审计，已中止引导',
         host,
         port,
         readonlyUsername,
         credentialConsumed: false,
       };
     }
-  } catch {
-    return { success: false, errorCode: 'SERVER_LOOKUP_UNAVAILABLE', error: '无法核对服务器列表，已中止引导', host, port, readonlyUsername, credentialConsumed: false };
   }
 
   // Resolve temporary bootstrap credential (either direct in-memory secret or single-use credential_ref).
@@ -308,7 +361,7 @@ export async function bootstrapServerReadonlyUser(
       );
     } catch (error) {
       const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'SSH_BOOTSTRAP_CONNECT_FAILED';
-      return { success: false, errorCode: code, error: `使用临时引导账号 SSH 登录 ${host}:${port} 失败（${code}）`, host, port, readonlyUsername, credentialConsumed: true };
+      return { success: false, errorCode: code, error: `使用临时引导账号 SSH 登录 ${host}:${port} 失败（${code}）`, host, port, readonlyUsername, credentialConsumed };
     } finally {
       bootstrapSecret = null;
     }
@@ -319,7 +372,7 @@ export async function bootstrapServerReadonlyUser(
       [osRes] = await sshPool.execCommands(rootClient, ['LC_ALL=C LANG=C cat /etc/os-release'], { timeoutMs: 8_000, maxOutputBytes: 16 * 1024 });
     } catch (error) {
       const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'BOOTSTRAP_OS_DETECT_FAILED';
-      return { success: false, errorCode: code, error: `读取目标主机操作系统信息失败（${code}）`, host, port, readonlyUsername, credentialConsumed: true };
+      return { success: false, errorCode: code, error: `读取目标主机操作系统信息失败（${code}）`, host, port, readonlyUsername, credentialConsumed };
     }
     const detectedOs = osRes?.exitCode === 0 ? detectSupportedOsFromOsRelease(osRes.stdout) : null;
     if (explicitOs) {
@@ -344,7 +397,7 @@ export async function bootstrapServerReadonlyUser(
       [uidRes] = await sshPool.execCommands(rootClient, [`LC_ALL=C LANG=C id -u '${readonlyUsername}' 2>/dev/null || true`], { timeoutMs: 8_000, maxOutputBytes: 4096 });
     } catch (error) {
       const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'BOOTSTRAP_USER_CHECK_FAILED';
-      return { success: false, errorCode: code, error: `检查目标只读用户状态失败（${code}）`, host, port, osType: resolvedOs, readonlyUsername, credentialConsumed: true };
+      return { success: false, errorCode: code, error: `检查目标只读用户状态失败（${code}）`, host, port, osType: resolvedOs, readonlyUsername, credentialConsumed };
     }
     const existingUidText = (uidRes?.stdout ?? '').trim();
     if (existingUidText) {
@@ -358,7 +411,7 @@ export async function bootstrapServerReadonlyUser(
           port,
           osType: resolvedOs,
           readonlyUsername,
-          credentialConsumed: true,
+          credentialConsumed,
         };
       }
       let passwdRes: ExecCommandResult | undefined;
@@ -371,7 +424,7 @@ export async function bootstrapServerReadonlyUser(
         );
       } catch (error) {
         const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'BOOTSTRAP_USER_CHECK_FAILED';
-        return { success: false, errorCode: code, error: `核验既有账号 ${readonlyUsername} 属性失败（${code}）`, host, port, osType: resolvedOs, readonlyUsername, credentialConsumed: true };
+        return { success: false, errorCode: code, error: `核验既有账号 ${readonlyUsername} 属性失败（${code}）`, host, port, osType: resolvedOs, readonlyUsername, credentialConsumed };
       }
       const passwdLine = (passwdRes?.stdout ?? '').trim().split(/\r?\n/)[0] ?? '';
       const gecos = passwdLine.split(':')[4]?.trim() ?? '';
@@ -384,7 +437,7 @@ export async function bootstrapServerReadonlyUser(
           port,
           osType: resolvedOs,
           readonlyUsername,
-          credentialConsumed: true,
+          credentialConsumed,
         };
       }
       const groups = (groupsRes?.stdout ?? '').trim().split(/\s+/).filter(Boolean).map((g) => g.toLowerCase());
@@ -397,7 +450,7 @@ export async function bootstrapServerReadonlyUser(
           port,
           osType: resolvedOs,
           readonlyUsername,
-          credentialConsumed: true,
+          credentialConsumed,
         };
       }
     } else {
@@ -410,7 +463,7 @@ export async function bootstrapServerReadonlyUser(
         );
       } catch (error) {
         const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'BOOTSTRAP_USER_CREATE_FAILED';
-        return { success: false, errorCode: code, error: `在 ${host} 上创建只读用户 ${readonlyUsername} 失败（${code}）`, host, port, osType: resolvedOs, readonlyUsername, credentialConsumed: true };
+        return { success: false, errorCode: code, error: `在 ${host} 上创建只读用户 ${readonlyUsername} 失败（${code}）`, host, port, osType: resolvedOs, readonlyUsername, credentialConsumed };
       }
       if (!addRes || addRes.exitCode !== 0) {
         return {
@@ -421,7 +474,7 @@ export async function bootstrapServerReadonlyUser(
           port,
           osType: resolvedOs,
           readonlyUsername,
-          credentialConsumed: true,
+          credentialConsumed,
         };
       }
       userCreated = true;
@@ -454,7 +507,7 @@ export async function bootstrapServerReadonlyUser(
         osType: resolvedOs,
         readonlyUsername,
         userCreated,
-        credentialConsumed: true,
+        credentialConsumed,
       };
     }
     if (!passRes || passRes.exitCode !== 0) {
@@ -467,7 +520,7 @@ export async function bootstrapServerReadonlyUser(
         osType: resolvedOs,
         readonlyUsername,
         userCreated,
-        credentialConsumed: true,
+        credentialConsumed,
       };
     }
 
@@ -504,7 +557,7 @@ export async function bootstrapServerReadonlyUser(
           readonlyUsername,
           userCreated,
           sshVerified: false,
-          credentialConsumed: true,
+          credentialConsumed,
         };
       }
     } catch {
@@ -518,7 +571,7 @@ export async function bootstrapServerReadonlyUser(
         readonlyUsername,
         userCreated,
         sshVerified: false,
-        credentialConsumed: true,
+        credentialConsumed,
       };
     } finally {
       if (verifyClient) {
@@ -561,7 +614,7 @@ export async function bootstrapServerReadonlyUser(
         readonlyUsername,
         userCreated,
         sshVerified: true,
-        credentialConsumed: true,
+        credentialConsumed,
       };
     }
 
@@ -577,7 +630,7 @@ export async function bootstrapServerReadonlyUser(
         readonlyUsername,
         userCreated,
         sshVerified: true,
-        credentialConsumed: true,
+        credentialConsumed,
       };
     }
 
@@ -591,7 +644,7 @@ export async function bootstrapServerReadonlyUser(
       userCreated,
       sshVerified: true,
       hertzbeat: mutation.hertzbeat ?? { synced: false, syncStatus: 'none' },
-      credentialConsumed: true,
+      credentialConsumed,
     };
   } finally {
     bootstrapSecret = null;

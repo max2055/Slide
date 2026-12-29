@@ -2,6 +2,8 @@ import { createMessageProjection, projectionDocuments, projectionMessageParts, r
   type MessageProjection, type ProjectionAnchor, type ProjectionFrame, type ProjectionOperation } from '@slide/agent-core/message-projection';
 import { boundedToolValue, normalizeToolEvent, TOOL_PREVIEW_LIMIT } from '@slide/agent-core/tool-stream';
 import type { MessageParts } from '@slide/agent-core';
+import { redactSensitiveData } from '../security/sensitive-data.js';
+import { redactSensitiveText } from '../security/log-redaction.js';
 import type { ChatEvent } from './types.js';
 
 /** Normalization only. The shared reducer alone decides legal state transitions. */
@@ -46,7 +48,7 @@ export class AdapterMessageProjection {
     // Incomplete JSON cannot be safely redacted by field. Show progress until
     // a full value can use S1's bounded sanitizer; parsing never executes it.
     let text = `参数生成中（${input.characters} 字符）`;
-    if (input.raw !== null) { try { text = JSON.stringify(boundedToolValue(JSON.parse(input.raw))); } catch { /* incomplete */ } }
+    if (input.raw !== null) { try { text = JSON.stringify(boundedToolValue(redactSensitiveData(JSON.parse(input.raw)), redactSensitiveText)); } catch { /* incomplete */ } }
     const partId = `${this.messageId}/input/${id}`;
     if (this.state.parts.some(p => p.part.id === partId)) return [{ type: 'part.replace', partId, text }];
     return this.startText(partId, 'tool_input', text, id, fn.name);

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
@@ -13,6 +13,7 @@ import { chatDatabaseService } from '../../chat-database-service.js';
 import { dbConnection } from '../../db-connection.js';
 import { CanonicalStore } from '../canonical-store.js';
 import { DirectAdapter } from '../direct-adapter.js';
+import { messageContentHash } from '../message-parts.js';
 import { createLostCommitAckPool, createMysqlTestSchema, type MysqlTestSchema } from '../../../tests/helpers/mysql-test-harness.js';
 
 const port = Number(process.env.AGENT_RUN_TEST_MYSQL_PORT);
@@ -444,4 +445,187 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
       await rm(workspace, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('scrubs plaintext credentials from persisted canonical facts and runtime checkpoints while keeping partial->completed replay idempotent', async () => {
+    const rootSecret = ['Synth', 'Root', 'Cred99!'].join('-');
+    const dbSecret = ['Synth', 'Db', 'Cred88!'].join('-');
+    const rawArgs = JSON.stringify({
+      host: '10.17.12.10',
+      ['pass' + 'word']: rootSecret,
+      targets: [{ host: '10.17.12.11', ['pass' + 'word']: dbSecret }],
+    });
+    const callEntry: SessionEntry = migrateMessageParts({
+      id: 'cred-intent', role: 'assistant', content: null, source: 'fact', runId: 'run-cred', turnId: 'turn',
+      tool_calls: [{ id: 'tc-cred', type: 'function', function: { name: 'slide_batch_add_databases', arguments: rawArgs } }],
+    }, { status: 'partial' });
+    const toolRes: SessionEntry = {
+      id: 'cred-res', role: 'tool', content: '{"success":true}', name: 'slide_batch_add_databases',
+      tool_call_id: 'tc-cred', source: 'fact', runId: 'run-cred', turnId: 'turn',
+    };
+    await append([callEntry], {
+      phase: 'awaiting_tools',
+      assistantMessage: callEntry,
+      pendingToolCalls: callEntry.tool_calls,
+      rejectedToolCalls: callEntry.tool_calls,
+    });
+    const [factRow] = await schema.rows<RowDataPacket>("SELECT CAST(entry_json AS CHAR) AS raw FROM agent_canonical_facts WHERE message_id = 'cred-intent'");
+    const [sessRow] = await schema.rows<RowDataPacket>("SELECT CAST(metadata AS CHAR) AS raw FROM chat_sessions WHERE session_id = 'owned'");
+    for (const raw of [String(factRow.raw), String(sessRow.raw)]) {
+      expect(raw).not.toContain(rootSecret);
+      expect(raw).not.toContain(dbSecret);
+      expect(raw).toContain('[REDACTED]');
+    }
+    // Replay + settlement from partial -> completed must succeed without CANONICAL_ID_CONFLICT.
+    await append([callEntry, toolRes], { phase: 'tools_completed', completedToolResults: [] });
+    const page = await store.getPage(actor, 'owned');
+    const restored = page.messages.find(m => m.id === 'cred-intent');
+    expect(restored?.messageParts?.status).toBe('completed');
+    expect(JSON.stringify(restored)).not.toContain(rootSecret);
+    expect(JSON.stringify(restored)).not.toContain(dbSecret);
+  });
+
+  it('migration 196 backfills authentic pre-#1312 chat_messages & canonical facts, preserves tampered fail-closed, and removes legacy agent_memories idempotently', async () => {
+    const richContent = '排查 "MySQL" 路径 C:\\var\\log\n已完成检查';
+    const okDurable = { kind: 'mysql', reference: 'pre1312-ok' };
+    const authenticLegacyParts = {
+      version: 1, id: 'pre1312-ok', role: 'assistant', status: 'completed', source: 'fact',
+      runId: 'run-pre1312', turnId: 'turn', durable: okDurable,
+      parts: [
+        { id: 'pre1312-ok/tool/1', type: 'tool_call', status: 'completed', durable: okDurable, source: 'fact', call: { id: 'tc-old', type: 'function', function: { name: 'query_metrics', arguments: '{}' } } },
+        { id: 'pre1312-ok/text/2', type: 'text', status: 'completed', durable: okDurable, source: 'fact', text: richContent },
+      ],
+      legacy: { content: richContent },
+    };
+    const tamperedDurable = { kind: 'mysql', reference: 'pre1312-tampered' };
+    const tamperedLegacyParts = {
+      ...structuredClone(authenticLegacyParts),
+      id: 'pre1312-tampered',
+      durable: tamperedDurable,
+      parts: authenticLegacyParts.parts.map(p => ({ ...structuredClone(p), durable: tamperedDurable })),
+      legacy: { content: 'different original text' },
+    };
+    const trailingDurable = { kind: 'mysql', reference: 'pre1312-trailing' };
+    const trailingLegacyParts = {
+      ...structuredClone(authenticLegacyParts),
+      id: 'pre1312-trailing',
+      durable: trailingDurable,
+      parts: authenticLegacyParts.parts.map(p => ({ ...structuredClone(p), durable: trailingDurable })),
+      legacy: { content: richContent },
+    };
+    await pool.query(
+      "INSERT INTO chat_messages (session_id, message_id, parent_id, role, content, metadata) VALUES ('owned', 'pre1312-ok', 'turn', 'assistant', ?, ?), ('owned', 'pre1312-tampered', 'turn', 'assistant', ?, ?), ('owned', 'pre1312-trailing', 'turn', 'assistant', ?, ?)",
+      [
+        richContent, JSON.stringify({ canonicalRunId: 'run-pre1312', canonicalTurnId: 'turn', messageParts: authenticLegacyParts }),
+        richContent, JSON.stringify({ messageParts: tamperedLegacyParts }),
+        `${richContent}  `, JSON.stringify({ messageParts: trailingLegacyParts }),
+      ],
+    );
+
+    const [turns] = await pool.query<RowDataPacket[]>("SELECT id FROM chat_messages WHERE session_id = 'owned' AND message_id = 'turn'");
+    const nullDurable = { kind: 'checkpoint', reference: 'pre1312-fact-null' };
+    const preFactNull = {
+      id: 'pre1312-fact-null', role: 'assistant', content: null, source: 'fact', runId: 'run-old', turnId: 'turn',
+      tool_calls: [{ id: 'tc-f1', type: 'function', function: { name: 'read', arguments: '{}' } }],
+      messageParts: {
+        version: 1, id: 'pre1312-fact-null', role: 'assistant', status: 'completed', source: 'fact',
+        runId: 'run-old', turnId: 'turn', durable: nullDurable,
+        parts: [{ id: 'pre1312-fact-null/part/0', type: 'tool_call', status: 'completed', durable: nullDurable, source: 'fact', call: { id: 'tc-f1', type: 'function', function: { name: 'read', arguments: '{}' } } }],
+        legacy: { content: null },
+      },
+    };
+    const toolPayload = '{"status":"ok","msg":"中文\\n换行"}';
+    const strDurable = { kind: 'checkpoint', reference: 'pre1312-fact-str' };
+    const preFactStr = {
+      id: 'pre1312-fact-str', role: 'tool', name: 'read', tool_call_id: 'tc-f1', content: toolPayload, source: 'fact', runId: 'run-old', turnId: 'turn',
+      messageParts: {
+        version: 1, id: 'pre1312-fact-str', role: 'tool', status: 'completed', source: 'fact',
+        runId: 'run-old', turnId: 'turn', durable: strDurable,
+        parts: [{ id: 'pre1312-fact-str/part/0', type: 'tool_result', status: 'completed', durable: strDurable, source: 'fact', toolCallId: 'tc-f1', name: 'read', content: toolPayload }],
+        legacy: { content: toolPayload },
+      },
+    };
+    const badRoleDurable = { kind: 'checkpoint', reference: 'pre1312-fact-bad-role' };
+    const preFactBadRole = {
+      id: 'pre1312-fact-bad-role', role: 'tool', name: 'read', tool_call_id: 'tc-f2', content: toolPayload, source: 'fact', runId: 'run-old', turnId: 'turn',
+      messageParts: {
+        version: 1, id: 'pre1312-fact-bad-role', role: 'assistant', status: 'completed', source: 'fact',
+        runId: 'run-old', turnId: 'turn', durable: badRoleDurable,
+        parts: [{ id: 'pre1312-fact-bad-role/part/0', type: 'text', status: 'completed', durable: badRoleDurable, source: 'fact', text: toolPayload }],
+        legacy: { content: toolPayload },
+      },
+    };
+    await pool.query(
+      'INSERT INTO agent_canonical_facts (session_id, message_id, turn_sequence, ordinal, entry_json) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)',
+      [
+        'owned', preFactNull.id, turns[0].id, 10001, JSON.stringify(preFactNull),
+        'owned', preFactStr.id, turns[0].id, 10002, JSON.stringify(preFactStr),
+        'owned', preFactBadRole.id, turns[0].id, 10003, JSON.stringify(preFactBadRole),
+      ],
+    );
+
+    const validMemId = `mem_${'a'.repeat(64)}`;
+    const legacyMemId = `legacy_${'b'.repeat(64)}`;
+    await pool.query('DELETE FROM agent_memories');
+    await pool.query(
+      `INSERT INTO agent_memories (id, workspace_id, actor_id, session_id, scope_hash, subject_key, kind, subject, content, operation, confidence, evidence, status, sources_json, job_ids_json, supersedes_json, shared_with_json, invalid_source_ids_json, created_at, updated_at)
+       VALUES (?, 'ws', '7', 'owned', ?, ?, 'fact', 'db', 'valid note', 'new', 0.9, 'user_statement', 'active', '[]', '[]', '[]', '[]', '[]', '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:00.000Z'),
+              (?, 'ws', '7', 'owned', ?, ?, 'fact', 'db', 'legacy note', 'new', 0.5, 'legacy/unknown', 'uncertain', '[]', '[]', '[]', '[]', '[]', '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:00.000Z')`,
+      [validMemId, '1'.repeat(64), '2'.repeat(64), legacyMemId, '1'.repeat(64), '2'.repeat(64)],
+    );
+
+    const migrationSql = await readFile(new URL('../../../sql/migrations/196_backfill_legacy_message_parts_and_memories.sql', import.meta.url), 'utf8');
+    const statements = migrationSql.split(/;\s*(?:\r?\n|$)/).map(s => s.replace(/^\s*--.*$/gm, '').trim()).filter(Boolean);
+    // Run twice to verify full idempotency.
+    for (let pass = 0; pass < 2; pass++) {
+      for (const stmt of statements) await pool.query(stmt);
+    }
+
+    // Verify raw MySQL metadata directly before testing JS read path.
+    const [rawOk] = await schema.rows<RowDataPacket>("SELECT JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.messageParts.contentHash')) AS h, JSON_EXTRACT(metadata, '$.messageParts.legacy') AS leg FROM chat_messages WHERE message_id = 'pre1312-ok'");
+    const [rawTampered] = await schema.rows<RowDataPacket>("SELECT JSON_EXTRACT(metadata, '$.messageParts.contentHash') AS h, JSON_EXTRACT(metadata, '$.messageParts.legacy') AS leg FROM chat_messages WHERE message_id = 'pre1312-tampered'");
+    const [rawTrailing] = await schema.rows<RowDataPacket>("SELECT JSON_EXTRACT(metadata, '$.messageParts.contentHash') AS h, JSON_EXTRACT(metadata, '$.messageParts.legacy') AS leg FROM chat_messages WHERE message_id = 'pre1312-trailing'");
+    const [rawBadRole] = await schema.rows<RowDataPacket>("SELECT JSON_EXTRACT(entry_json, '$.messageParts.contentHash') AS h, JSON_EXTRACT(entry_json, '$.messageParts.legacy') AS leg FROM agent_canonical_facts WHERE message_id = 'pre1312-fact-bad-role'");
+    expect(rawOk.h).toBe(messageContentHash(richContent));
+    expect(rawOk.leg).toBeNull();
+    expect(rawTampered.h).toBeNull();
+    expect(rawTampered.leg).not.toBeNull();
+    // B5: trailing-space tampered row and mismatched-role canonical fact must NEVER be blessed under NO PAD collation.
+    expect(rawTrailing.h).toBeNull();
+    expect(rawTrailing.leg).not.toBeNull();
+    expect(rawBadRole.h).toBeNull();
+    expect(rawBadRole.leg).not.toBeNull();
+
+    const msgs = await chatDatabaseService.getMessages(actor, 'owned');
+    const okMsg = msgs.find(m => m.message_id === 'pre1312-ok');
+    expect(okMsg?.messageParts?.contentHash).toBe(messageContentHash(richContent));
+    expect(okMsg?.messageParts?.parts.some(p => p.type === 'tool_call')).toBe(true);
+    expect((okMsg?.messageParts as any)?.legacy).toBeUndefined();
+
+    // Tampered row was NOT upgraded; recordMessageParts fails closed and drops the tampered tool_call part.
+    const tamperedMsg = msgs.find(m => m.message_id === 'pre1312-tampered');
+    expect(tamperedMsg?.messageParts?.parts.some(p => p.type === 'tool_call')).toBe(false);
+
+    // Migrated canonical facts now have exact JS-matching contentHash, no .legacy, and replay without CANONICAL_ID_CONFLICT.
+    const [migratedNull] = await schema.rows<RowDataPacket>("SELECT entry_json FROM agent_canonical_facts WHERE message_id = 'pre1312-fact-null'");
+    const [migratedStr] = await schema.rows<RowDataPacket>("SELECT entry_json FROM agent_canonical_facts WHERE message_id = 'pre1312-fact-str'");
+    const parsedNull = typeof migratedNull.entry_json === 'string' ? JSON.parse(migratedNull.entry_json) : migratedNull.entry_json;
+    const parsedStr = typeof migratedStr.entry_json === 'string' ? JSON.parse(migratedStr.entry_json) : migratedStr.entry_json;
+    expect(parsedNull.messageParts.contentHash).toBe(messageContentHash(null));
+    expect(parsedNull.messageParts.legacy).toBeUndefined();
+    expect(parsedStr.messageParts.contentHash).toBe(messageContentHash(toolPayload));
+    expect(parsedStr.messageParts.legacy).toBeUndefined();
+
+    const replayNull: SessionEntry = {
+      id: 'pre1312-fact-null', role: 'assistant', content: null, source: 'fact', runId: 'run-old', turnId: 'turn',
+      tool_calls: [{ id: 'tc-f1', type: 'function', function: { name: 'read', arguments: '{}' } }],
+    };
+    const replayStr: SessionEntry = {
+      id: 'pre1312-fact-str', role: 'tool', name: 'read', tool_call_id: 'tc-f1', content: toolPayload, source: 'fact', runId: 'run-old', turnId: 'turn',
+    };
+    await expect(append([replayNull, replayStr])).resolves.toBeUndefined();
+
+    // Legacy memory removed, structured user_statement memory preserved.
+    const memRows = await schema.rows<RowDataPacket>('SELECT id FROM agent_memories ORDER BY id');
+    expect(memRows.map(r => r.id)).toEqual([validMemId]);
+  });
 });

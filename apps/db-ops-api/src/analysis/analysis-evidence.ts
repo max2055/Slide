@@ -28,7 +28,7 @@ export function redactEvidence(value: unknown, dialect = 'mysql'): unknown {
       if (redacted === null) gaps.push({ scope: key, code: plan ? 'EXPLAIN_REDACTION_UNAVAILABLE' : 'SQL_REDACTION_UNAVAILABLE' });
       return [key, redacted === null ? null : redactSensitiveData(redacted)];
     }
-    return [key, /(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|credential|connection[_-]?string|private[_-]?key)/i.test(key) ? '[REDACTED]' : redactEvidence(entry, currentDialect)];
+    return [key, /(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|authorization|cookie|credential|connection[_-]?(?:string|str|uri|url)|conn[_-]?(?:str|uri|url)|private[_-]?key|priv[_-]?key|auth[_-]?key|signing[_-]?key|master[_-]?key|enc(?:ryption)?[_-]?key|subscription[_-]?key|community|webhook|jdbc[_-]?url|(?:^|[_-])(?:pwd|dsn)\b)/i.test(key) || /[a-z0-9](?:Pwd|Dsn)\b/.test(key) ? '[REDACTED]' : redactEvidence(entry, currentDialect)];
   }));
   if (gaps.length) safe.gaps = [...(Array.isArray(safe.gaps) ? safe.gaps : []), ...gaps];
   return safe;
