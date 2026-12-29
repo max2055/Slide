@@ -3,7 +3,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTempDirTracker } from '../../tests/helpers/index.js';
 import { parseSkillFrontmatter, normalizeFrontmatter, extractSlideSkillMetadata } from './frontmatter.js';
-import { loadSkillFromFile, loadSkillsFromDirectory, PREDEFINED_SKILL_DIRS, skillRegistry } from './loader.js';
+import { loadSkillFromFile, loadSkillsFromDirectory, loadPredefinedSkills, PREDEFINED_SKILL_DIRS, skillRegistry } from './loader.js';
+import { loadPlatformTools } from '../adapter/get-agent-engine.js';
+import { getToolSecurityDefinition, isActorFacingTool } from '../tools/security-catalog.js';
 import type { SkillEntry } from './types.js';
 
 const tempDirs = createTempDirTracker('slide-skill-');
@@ -106,7 +108,9 @@ describe('Skill code isolation & #382 loader regressions', () => {
     await expect(loadSkillsFromDirectory(root, { source: 'bundled' })).resolves.toEqual([]);
 
     expect(PREDEFINED_SKILL_DIRS.some((d) => d.startsWith('~'))).toBe(false);
-    expect(fs.readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')).toContain('COPY apps/db-ops-skills ./apps/db-ops-skills');
+    const dockerfile = fs.readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
+    expect(dockerfile).toContain('COPY apps/db-ops-api ./apps/db-ops-api');
+    expect(dockerfile).not.toContain('apps/db-ops-skills');
   });
 
   it('loads multiline flow arrays, rejects unterminated arrays, and validates all checked-in and generated skills', async () => {
@@ -139,12 +143,26 @@ describe('Skill code isolation & #382 loader regressions', () => {
     const generatedRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'generated');
     const generated = await loadSkillsFromDirectory(generatedRoot, { source: 'bundled' });
     expect(generated.map((e) => e.skill.name).sort()).toEqual(['alert-rca', 'check_health', 'fault-diagnosis', 'topsql-analysis']);
-    const forbidden = [/\bcheck_health_health\b/, /\bcheck_health_metrics\b/, /\bcheck_health_instance\b/, /\bslide_complete_analysis\b/, /\bslow_queries\b/, /\bqps\b/i, /\bcpu_usage\b/];
-    for (const e of generated) {
+    const predefined = await loadPredefinedSkills();
+    expect(predefined.map((e) => e.skill.name).sort()).toEqual(['alert-rca', 'check_health', 'fault-diagnosis', 'topsql-analysis']);
+
+    // Drift guard: every tool referenced in Chat bundled skills must exist in Chat's Actor ToolRegistry.
+    const actorRegistry = await loadPlatformTools();
+    const actorToolNames = new Set(actorRegistry.toolNames);
+    const toolLikeBacktickRe = /`((?:slide|execute|query|list|get|diagnose|collect|analyze|read|db|search|discover)_[a-z0-9_]+)`/g;
+    const forbidden = [/\bcheck_health_health\b/, /\bcheck_health_metrics\b/, /\bcheck_health_instance\b/, /\bslide_complete_analysis\b/, /\bslow_queries\b/, /\bqps\b/i, /\bcpu_usage\b/, /\bread_mysql_activity\b/, /\bread_postgres_activity\b/];
+    for (const e of predefined) {
       const body = e.skill.source ?? '';
       expect(body).toContain('query_metrics');
       expect(body).toContain("mode='discover'");
       for (const pat of forbidden) expect(body, `${e.skill.name} must not match ${pat}`).not.toMatch(pat);
+      const referenced = [...body.matchAll(toolLikeBacktickRe)].map((m) => m[1]);
+      expect(referenced.length, `${e.skill.name} should reference at least one Actor tool`).toBeGreaterThan(0);
+      for (const toolName of referenced) {
+        expect(actorToolNames.has(toolName), `${e.skill.name} references non-Actor or non-existent tool: ${toolName}`).toBe(true);
+        expect(isActorFacingTool(toolName), `${toolName} must be actor-facing`).toBe(true);
+        expect(getToolSecurityDefinition(toolName)).toBeDefined();
+      }
     }
   });
 });

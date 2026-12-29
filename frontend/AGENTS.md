@@ -30,6 +30,8 @@
 - 保持组件现有 DOM 封装。`app-card`、`app-dialog` 等使用 Shadow DOM；`app-badge`、`app-data-table`、`app-empty-state` 使用 Light DOM，不为统一形式迁移现有组件。
 - Shadow DOM 组件沿用已有样式机制（如 render 内 `<style>` 或 `static styles`）。Light DOM 组件不能依赖 Lit 的 `static styles` 自动应用；视图子组件按现有模式在 render 开头注入 `<style>`，选择器限定组件范围。
 - 自定义组件 Boolean property 用 `.open=${value}` 等 property binding；布尔 attribute 用 `?disabled=${value}` 等 boolean attribute binding。不要用 `open=${false}` 生成字符串属性；原生 `disabled` 也可通过 `.disabled` 绑定 DOM property。
+- 异步提交中的 `<app-dialog>` 须绑定 `.closable=${!busy}` 防止中途误关，并在每次打开或关闭时重置局部报错状态，避免残留上次失败提示。
+- Flex/Grid 子容器展示长路径、SQL、指标 ID 或错误堆栈时显式设置 `min-width: 0; overflow-wrap: anywhere`，防止撑爆水平布局；跨页签共享设置变更时通过既有状态刷新同步。
 - 表单字段需提供可访问名称；保留弹窗焦点管理、键盘操作与关闭后焦点恢复。检查实际语义，不仅检查属性是否有 `.` 前缀。
 
 ## 验证

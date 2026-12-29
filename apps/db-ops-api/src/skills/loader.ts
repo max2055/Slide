@@ -115,7 +115,6 @@ export const skillRegistry = new SkillRegistry();
 
 export const PREDEFINED_SKILL_DIRS = [
   path.resolve(path.dirname(fileURLToPath(import.meta.url))),
-  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../db-ops-skills'),
 ];
 
 export async function loadPredefinedSkills(): Promise<SkillEntry[]> {

@@ -11,7 +11,7 @@ vi.mock('../monitoring/hertzbeat/investigation-monitoring.js', () => monitoring)
 import { investigationContextMessages } from './executor.js';
 import { investigationPrompt, INVESTIGATION_PROFILES } from './profiles.js';
 import { investigationToolContract, investigationToolPolicy } from './tool-contract.js';
-import { MODEL_ANALYSIS_POLICY } from './model-analysis.js';
+import { MONITORING_ANALYSIS_POLICY } from './model-analysis.js';
 import { resolveInvestigationRuntime } from './runtime-configuration.js';
 import { toolCatalog } from '../tools/catalog.js';
 import '../tools/ops/index.js';
@@ -155,7 +155,7 @@ async function sdkReadableMetrics(states: string[], taskWindow?: number, taskOut
   const metricData = JSON.parse(retained.entries.find((m: any) => m.name === 'query_metrics' && m.role === 'tool').content).data;
   const { raw, spec } = setup(retained);
   const capability = { model: spec.model, contextWindowTokens: 1048576, maxOutputTokens: 393216, source: 'configuration' as const, version: 'offline-capability' };
-  if (taskWindow) { raw[0].content += MODEL_ANALYSIS_POLICY; Object.assign(spec, resolveInvestigationRuntime(capability, { contextWindowTokens: taskWindow, maxTokens: taskOutput })); spec.contextPolicy.summaryMaxTokens = spec.summaryMaxTokens; }
+  if (taskWindow) { raw[0].content += MONITORING_ANALYSIS_POLICY; Object.assign(spec, resolveInvestigationRuntime(capability, { contextWindowTokens: taskWindow, maxTokens: taskOutput })); spec.contextPolicy.summaryMaxTokens = spec.summaryMaxTokens; }
   const original = JSON.stringify(raw);
   await withLocalLlm({ goal: ['read observations'], constraints: ['read only'], done: [], pending: ['check source quality'], evidence: [], uncertain: ['unknown is not healthy; never replay'] }, 'offline only', capability, async (p, bodies) => {
     const manager = new ContextManager(spec, p), recovery = new RecoveryPolicy(), tracker = new RapidRefill(), saved: any[] = [];

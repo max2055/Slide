@@ -13,7 +13,7 @@
 | Actor 可见 `ToolRegistry`（`loadPlatformTools()` 后） | **60** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
 | 后台调查专用工具（不在 `toolCatalog`） | **7** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity`、`read_oracle_activity`、`read_dameng_activity`、`read_linux_diagnostics`、`read_network_device_status` |
 
-> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1186` PR 4 抽离共享 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`），新增 6 个受控只读 SQL/数据库诊断/白名单 SSH 工具并启用摘要型直连审计；`#1186` PR 5 落地前端 Chat 内联审批与安全 `credential_ref` 签发弹框；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`；2026-12-24 四阶段扩展新增 9 个运维闭环工具（`slide_check_hertzbeat_health`、`slide_reconcile_hertzbeat_inventory`、`slide_batch_add_databases`、`slide_bootstrap_server_readonly_user`、`slide_discover_host_databases` 及 4 个 HertzBeat 模板治理工具），并增强 `discover_database_endpoints` 白名单直连探测与前端一键签发并发送。
+> 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1186` PR 4 抽离共享 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`），新增 6 个受控只读 SQL/数据库诊断/白名单 SSH 工具并启用摘要型直连审计；`#1186` PR 5 落地前端 Chat 内联审批与安全 `credential_ref` 签发弹框；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`；2026-12-24 四阶段扩展新增 9 个运维闭环工具（`slide_check_hertzbeat_health`、`slide_reconcile_hertzbeat_inventory`、`slide_batch_add_databases`、`slide_bootstrap_server_readonly_user`、`slide_discover_host_databases` 及 4 个 HertzBeat 模板治理工具）；`#1315` 新增批量服务器只读引导工具 `slide_batch_bootstrap_servers_readonly_user`、将服务器引导与模板更新调整为受全局审批开关控制的 `always` 并引入可选可信内网直传凭据模式；`#1317` 新增超长工具输出分页读取工具 `slide_read_tool_output`；`#1321` 补齐明文模式下工具参数/输出/检查点全链路脱敏与扫描/沙箱安全护栏。
 
 ### 1.1 Actor 可见平台工具（60 项）
 
@@ -45,7 +45,8 @@
 | `slide_add_server` | `write` | `server` | `servers:manage` | `always` | `none` / `use` | `false` |
 | `slide_update_server` | `write` | `server` | `servers:manage` | `always` | `none` / `use` | `false` |
 | `slide_delete_server` | `write` | `server` | `servers:manage` | **`mandatory`** | `internal` / `none` | `false` |
-| `slide_bootstrap_server_readonly_user` | `execute` | `server` | `servers:manage` | **`mandatory`** | `restricted` / `use` | `false` |
+| `slide_bootstrap_server_readonly_user` | `execute` | `server` | `servers:manage` | `always` | `restricted` / `use` | `false` |
+| `slide_batch_bootstrap_servers_readonly_user` | `execute` | `server` | `servers:manage` | `always` | `restricted` / `use` | `false` |
 | `slide_add_network_device` | `write` | `network_device` | `network_devices:manage` | `always` | `none` / `none` | `false` |
 | `slide_update_network_device` | `write` | `network_device` | `network_devices:manage` | `always` | `none` / `none` | `false` |
 | `slide_delete_network_device` | `write` | `network_device` | `network_devices:manage` | **`mandatory`** | `internal` / `none` | `false` |
@@ -59,8 +60,8 @@
 | `slide_reconcile_hertzbeat_inventory` | `read` | `none` | `any(instance\|servers\|network_devices:manage)` | `never` | `internal` / `none` | `true` |
 | `slide_get_hertzbeat_template` | `read` | `none` | `config:view` | `never` | `internal` / `none` | `true` |
 | `slide_preview_hertzbeat_template_change` | `read` | `none` | `config:view` | `never` | `internal` / `none` | `true` |
-| `slide_apply_hertzbeat_template` | `write` | `none` | `config:manage` | **`mandatory`** | `internal` / `none` | `false` |
-| `slide_rollback_hertzbeat_template` | `write` | `none` | `config:manage` | **`mandatory`** | `internal` / `none` | `false` |
+| `slide_apply_hertzbeat_template` | `write` | `none` | `config:manage` | `always` | `internal` / `none` | `false` |
+| `slide_rollback_hertzbeat_template` | `write` | `none` | `config:manage` | `always` | `internal` / `none` | `false` |
 | `list_resources` | `read` | `none` | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_observations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
 | `get_resource_relations` | `read` | `none` *(跨资源)* | `[]` | `never` | `none` / `none` | `true` |
@@ -77,6 +78,7 @@
 | `slide_record_feedback` | `write` | `none` | `[]` | `never` | `none` / `none` | `false` |
 | `execute_code` | `execute` | `none` | `ai:execute` | `always` | `none` / `none` | `false` |
 | `discover_database_endpoints` | `execute` | `network-scan` | `network:discover` | `always` | `restricted` / `none` | `false` |
+| `slide_read_tool_output` | `read` | `none` | `[]` | `never` | `none` / `none` | `true` |
 
 ### 1.2 内部完成与调查专用工具（8 项）
 
@@ -87,14 +89,14 @@
 
 ## 2. 放权与护栏规则
 
-1. **零明文凭据边界**：
-   - 所有平台工具的 `parameters`（含嵌套字段）禁止暴露明文凭据参数名（由 [credential-bound-tools.test.ts](../../../apps/db-ops-api/src/tools/credential-bound-tools.test.ts) 在 `pnpm security:agent` / `pnpm security:test` 中全目录静态守卫）。
-   - 单密文写入统一通过 `POST /api/agent/credentials` 签发短期单次 `credential_ref`，并在 `credentialReferenceService.consumeInTransaction` 中与业务写库同事务原子提交；响应与审计严禁回显密文或原始驱动异常。
+1. **凭据边界与可选可信内网直传模式**：
+   - 默认模式（`agent_plaintext_credentials_enabled = false`）下，所有平台工具静态注册的 `parameters`（含嵌套字段）禁止暴露明文凭据参数名（由 [credential-bound-tools.test.ts](../../../apps/db-ops-api/src/tools/credential-bound-tools.test.ts) 在 `pnpm security:agent` / `pnpm security:test` 中全目录静态守卫）；单密文写入统一通过 `POST /api/agent/credentials` 签发短期单次 `credential_ref`，并在 `credentialReferenceService.consumeInTransaction` 中与业务写库同事务原子提交。
+   - 仅当管理员在「Agent 安全策略」显式开启「允许明文凭据直传」（`agent_plaintext_credentials_enabled = true`，限可信内网/本地模型）时，运行时 `createActorBoundToolRegistry` 为对应凭据工具动态放开明文参数；此时前端明确提示**用户对话原文按输入原样保存且不做脱敏**，而所有工具参数、工具输出、运行检查点（`checkpoint`）、流投影（`messageParts`）、审计日志、审批记录与提取记忆均执行全链路脱敏，且临时引导凭据绝不落库。
 2. **审批四级分层（`ToolApproval`）**：
    - `never`：只读查询、无破坏性探活与受强白名单/只读事务保护的只读诊断工具。
    - `on-risk`：沿用既有参数解耦审批语义（当前仅 `slide_check_status`）。
-   - `always`：资源增改与 HertzBeat 写操作，受全局开关 `agent_tool_approval_enabled` 控制。
-   - `mandatory`：不可逆删除类操作，**不可被 `agent_tool_approval_enabled = false` 绕过**，且固定锁定为高风险单次审批（`riskLevel: 'high', scope: 'once', max_uses: 1`）。
+   - `always`：资源增改、服务器只读用户引导、HertzBeat 写操作/模板热更新与代码/扫描执行，受全局开关 `agent_tool_approval_enabled` 控制。
+   - `mandatory`：不可逆删除类操作（`slide_delete_database`、`slide_delete_server`、`slide_delete_network_device`、`slide_delete_unclaimed_monitor`），**不可被 `agent_tool_approval_enabled = false` 绕过**，且固定锁定为高风险单次审批（`riskLevel: 'high', scope: 'once', max_uses: 1`）。
    - 所有 `approval !== 'never'` 的 Actor 工具必须在 `parameters.properties` 中声明可选 `approvalId`，且 `always` / `mandatory` 工具必须声明 `requiresApproval: true`。
 3. **实例访问级别与跨资源解析**：
    - `ToolSecurityDefinition.requiredInstanceLevel` 支持 `'read-only' | 'read-write' | 'admin'`（缺省：`effect === 'write'` 为 `'read-write'`，其余为 `'read-only'`）。

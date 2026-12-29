@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
-import { MODEL_ANALYSIS_POLICY, modelAnalysis } from './model-analysis.js';
+import { MONITORING_ANALYSIS_POLICY, modelAnalysis } from './model-analysis.js';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/ops-fs-final-20261024.json', import.meta.url), 'utf8'));
 const used = fixture.receipts.find((r: any) => r.arguments.metric_ids?.[0] === 'host.filesystem.used_bytes');
@@ -25,7 +25,7 @@ function positive() {
     }), hypotheses: [], unresolvedQuestions: ['network采集失败；QPS为null，不是零或健康。未验证生命周期来源。'],
     recommendations: [{ action: '核查网络采集失败及QPS缺失输入。', priority: 'medium' }] };
 }
-const validate = new Ajv2020({ strict: false }).compile(JSON.parse(MODEL_ANALYSIS_POLICY.split('analysis): ')[1]));
+const validate = new Ajv2020({ strict: false }).compile(JSON.parse(MONITORING_ANALYSIS_POLICY.split('analysis): ')[1]));
 describe('bounded complete FS presentation from actual final request', () => {
   it('retains the real final request, response, canonical contents and all eleven same-window identities', () => {
     expect(createHash('sha256').update(JSON.stringify([fixture.sent.messages, fixture.sent.tools])).digest('hex')).toBe(fixture.sent.requestHash);

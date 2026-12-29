@@ -203,7 +203,7 @@ export const previewHertzBeatTemplateChangeTool: AnyAgentTool = {
           errors: preview.errors,
         },
         next_actions: preview.valid
-          ? ['确认 Diff 与影响范围后，可携带相同的 edits（或 yaml）与 expected_yaml_hash=proposedHash 调用 slide_apply_hertzbeat_template（需强制单次审批）']
+          ? ['确认 Diff 与影响范围后，可携带相同的 edits（或 yaml）与 expected_yaml_hash=proposedHash 调用 slide_apply_hertzbeat_template（受全局审批策略控制，开启审批时需人工确认）']
           : ['请先修复上述契约错误后重新调用 slide_preview_hertzbeat_template_change'],
       };
     } catch (error) {
@@ -214,7 +214,7 @@ export const previewHertzBeatTemplateChangeTool: AnyAgentTool = {
 
 export const applyHertzBeatTemplateTool: AnyAgentTool = {
   name: 'slide_apply_hertzbeat_template',
-  description: '通过强制单次人工审批将经契约守卫校验的监控模板热更新至 HertzBeat（PUT /api/apps/define/yml）：支持传入与预览一致的 edits（大模板推荐）或完整 yaml，写入前自动备份当前远端模板快照供一键回滚、核对 expected_yaml_hash、成功后立即清理 Slide 模板缓存并写入审计日志（绝不删除模板）',
+  description: '将经契约守卫校验的监控模板热更新至 HertzBeat（PUT /api/apps/define/yml，受全局审批策略控制，开启审批时需人工确认）：支持传入与预览一致的 edits（大模板推荐）或完整 yaml，写入前自动备份当前远端模板快照供一键回滚、核对 expected_yaml_hash、成功后立即清理 Slide 模板缓存并写入审计日志（绝不删除模板）',
   parameters: {
     type: 'object',
     properties: {
@@ -235,7 +235,7 @@ export const applyHertzBeatTemplateTool: AnyAgentTool = {
       expected_yaml_hash: { type: 'string', description: '预览返回的 64 位 SHA-256 proposedHash，防止审批前后内容漂移' },
       expected_current_hash: { type: 'string', description: '可选：预览返回的 currentHash，用于并发乐观锁校验' },
       note: { type: 'string', description: '可选：变更说明（记录在备份快照与审计日志中）' },
-      approvalId: { type: 'string', description: '可选：经强制单次审批通过后服务端签发的审批 ID' },
+      approvalId: { type: 'string', description: '可选：审批通过后服务端签发的审批 ID' },
     },
     required: ['app', 'expected_yaml_hash'],
   },
@@ -293,13 +293,13 @@ export const applyHertzBeatTemplateTool: AnyAgentTool = {
 
 export const rollbackHertzBeatTemplateTool: AnyAgentTool = {
   name: 'slide_rollback_hertzbeat_template',
-  description: '通过强制单次人工审批按自动备份快照 ID 将 HertzBeat 监控模板热恢复到历史版本（恢复前同样留存当前快照并清理 Slide 缓存）',
+  description: '按自动备份快照 ID 将 HertzBeat 监控模板热恢复到历史版本（受全局审批策略控制，开启审批时需人工确认；恢复前同样留存当前快照并清理 Slide 缓存）',
   parameters: {
     type: 'object',
     properties: {
       app: { type: 'string', description: '目标 HertzBeat 应用模板标识' },
       snapshot_id: { type: 'string', description: '待恢复的模板备份快照 ID（可从 slide_get_hertzbeat_template 或上次应用回执获取）' },
-      approvalId: { type: 'string', description: '可选：经强制单次审批通过后服务端签发的审批 ID' },
+      approvalId: { type: 'string', description: '可选：审批通过后服务端签发的审批 ID' },
     },
     required: ['app', 'snapshot_id'],
   },
