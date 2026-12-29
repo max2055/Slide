@@ -28,35 +28,79 @@ describe('model loading and parameter selection', () => {
     put.mockResolvedValue({ success: true });
   });
 
-  it('loads using unsaved draft, selects effective limits, clears saved key, and persists manual custom proxy params', async () => {
+  it('loads using unsaved draft, omits provider-level Max Tokens, supports per-model lock/override & non-chat cleanup, and persists manual models', async () => {
     const el = await mountPage();
+    expect(el.shadowRoot.querySelector('input[aria-label="Max Tokens"]')).toBeNull();
+    expect(el.shadowRoot.querySelector('input[aria-label="上下文窗口"]')).toBeNull();
+    expect(el.shadowRoot.querySelector('select[aria-label="选择模型"]')).toBeNull();
+    expect(el.shadowRoot.querySelector('.advanced')).toBeNull();
+
     el.form = { ...el.form, api_base_url: 'https://api.stepfun.com/v1', api_key: 'draft-key' };
     await el.updateComplete;
     const load = el.shadowRoot.querySelector('[data-testid="load-models"]');
     expect(load).not.toBeNull();
-    load.click();
-    await vi.waitFor(() => expect(post).toHaveBeenCalled());
-    await vi.waitFor(() => expect(el.form.models).toHaveLength(1));
-    await el.updateComplete;
-    expect(post).toHaveBeenCalledWith('/llm/models', expect.objectContaining({ providerName: 'step', baseURL: 'https://api.stepfun.com/v1', apiKey: 'draft-key' }));
-    expect(el.form.api_key).toBe('draft-key');
+    post.mockResolvedValueOnce({
+      models: [model, { id: 'stepaudio-2.5-tts', name: 'stepaudio-2.5-tts', parameterSource: 'unknown' }],
+      source: 'api',
+    });
+    const notifySpy = vi.fn();
+    window.addEventListener('slide-llm-configs-updated', notifySpy);
+    try {
+      load.click();
+      await vi.waitFor(() => expect(post).toHaveBeenCalled());
+      await vi.waitFor(() => expect(el.form.models).toHaveLength(2));
+      await el.updateComplete;
+      expect(post).toHaveBeenCalledWith('/llm/models', expect.objectContaining({ providerName: 'step', baseURL: 'https://api.stepfun.com/v1', apiKey: 'draft-key' }));
+      expect(el.form.api_key).toBe('draft-key');
+      expect(el.shadowRoot.querySelector('.model-list').textContent).toContain('256,000');
+      expect(el.shadowRoot.querySelector('.model-list').textContent).toContain('工具调用');
 
-    const select = el.shadowRoot.querySelector('select[aria-label="选择模型"]');
-    select.value = model.id; select.dispatchEvent(new Event('change')); await el.updateComplete;
-    expect(el.shadowRoot.querySelector('input[aria-label="上下文窗口"]').value).toBe('256000');
-    expect(Number(el.shadowRoot.querySelector('input[aria-label="Max Tokens"]').value)).toBeLessThan(256000 - 1024);
-    expect(el.shadowRoot.querySelector('input[aria-label="支持工具调用"]').checked).toBe(true);
+      // Remove detected non-chat model with one click
+      const nonChatBtn = Array.from<HTMLButtonElement>(el.shadowRoot.querySelectorAll('button')).find(b => b.textContent?.includes('移除非对话模型'));
+      expect(nonChatBtn).toBeTruthy();
+      nonChatBtn!.click();
+      await el.updateComplete;
+      expect(el.form.models).toHaveLength(1);
 
-    await el._save();
-    expect(put).toHaveBeenCalledWith('/llm/configs/11', expect.objectContaining({ contextWindow: 256000, maxTokens: 4096, supportsFunctionCall: true, modelsSupported: [model], apiKey: 'draft-key' }));
-    expect(el.form.api_key).toBe('');
+      // Auto-synced model specs are locked read-only until explicit override, and can restore synced values
+      el.shadowRoot.querySelector('button[aria-label="编辑模型 Step 3.5 Flash 2603"]').click();
+      await el.updateComplete;
+      const ctxInput = el.shadowRoot.querySelector('input[aria-label="模型上下文窗口"]');
+      expect(ctxInput.disabled).toBe(true);
+      const unlockBtn = Array.from<HTMLButtonElement>(el.shadowRoot.querySelectorAll('button')).find(b => b.textContent?.trim() === '手动覆盖');
+      expect(unlockBtn).toBeTruthy();
+      unlockBtn!.click();
+      await el.updateComplete;
+      expect(el.shadowRoot.querySelector('input[aria-label="模型上下文窗口"]').disabled).toBe(false);
+      ctxInput.value = '128000';
+      ctxInput.dispatchEvent(new Event('input'));
+      await el.updateComplete;
+      expect(el.modelDraft.parameterSource).toBe('manual');
+      const restoreBtn = Array.from<HTMLButtonElement>(el.shadowRoot.querySelectorAll('button')).find(b => b.textContent?.trim() === '恢复同步值');
+      expect(restoreBtn).toBeTruthy();
+      restoreBtn!.click();
+      await el.updateComplete;
+      expect(el.modelDraft.contextWindow).toBe(256000);
+      expect(el.modelDraft.parameterSource).toBe('catalog');
+      el.modelDraft = null;
+      await el.updateComplete;
 
-    // Manual custom proxy params
-    el.form = { ...el.form, provider_type: 'mimo', default_model: 'custom-id', context_window: 64000, max_tokens: 2048, supports_function_call: true, models: [] };
-    await el._save();
-    expect(put).toHaveBeenLastCalledWith('/llm/configs/11', expect.objectContaining({
-      modelsSupported: [expect.objectContaining({ id: 'custom-id', contextWindow: 64000, supportsFunctionCall: true, parameterProvider: 'mimo', parameterSource: 'manual' })],
-    }));
+      await el._save();
+      const savePayload = put.mock.calls.at(-1)?.[1];
+      expect(savePayload).toMatchObject({ contextWindow: 256000, supportsFunctionCall: true, modelsSupported: [model], apiKey: 'draft-key' });
+      expect(savePayload).not.toHaveProperty('maxTokens');
+      expect(el.form.api_key).toBe('');
+      expect(notifySpy).toHaveBeenCalled();
+
+      // Manual custom proxy params via per-model list
+      el.form = { ...el.form, provider_type: 'mimo', default_model: 'custom-id', context_window: 64000, supports_function_call: true, models: [] };
+      await el._save();
+      expect(put).toHaveBeenLastCalledWith('/llm/configs/11', expect.objectContaining({
+        modelsSupported: [expect.objectContaining({ id: 'custom-id', contextWindow: 64000, supportsFunctionCall: true, parameterProvider: 'mimo', parameterSource: 'manual' })],
+      }));
+    } finally {
+      window.removeEventListener('slide-llm-configs-updated', notifySpy);
+    }
   });
 
   it.each(['名'.repeat(51), '名'.repeat(100), '😀'.repeat(100)])('#300 saves the full supported display name', async displayName => {
@@ -84,15 +128,12 @@ describe('model loading and parameter selection', () => {
     expect(el.shadowRoot.textContent).toContain('MODEL_DISCOVERY_HTTP_401');
     expect(el.form.models).toEqual([model]); expect(el.form.api_key).toBe('draft-key');
 
-    // Unknown model & invalid output reservation blocked
+    // Unknown model without contextWindow blocked
     el.form = { ...el.form, models: [{ id: 'unknown', parameterSource: 'unknown' }] };
     el._selectModel('unknown');
     await el._save(); await el.updateComplete;
     expect(put).not.toHaveBeenCalled();
     expect(el.shadowRoot.textContent).toContain('上下文窗口');
-    el.form = { ...el.form, context_window: 64000, max_tokens: 64000 };
-    await el._save();
-    expect(put).not.toHaveBeenCalled();
 
     // Late discovery response ignored after provider switch
     const d = deferred<any>();
@@ -343,7 +384,7 @@ describe('save outcome separates persistence from runtime application & refresh 
 
     // Create provider unapplied
     el._openCustomForm();
-    el.form = { ...el.form, name: 'new-provider', default_model: 'new-model', context_window: 64000, max_tokens: 2048 };
+    el.form = { ...el.form, name: 'new-provider', default_model: 'new-model', context_window: 64000 };
     post.mockResolvedValueOnce({ success: true, providerId: 12, applied: false, reloadError: 'LLM_CONFIGURATION_UNAVAILABLE' });
     await el._save(); await el.updateComplete;
     expect(post).toHaveBeenCalledWith('/llm/configs', expect.objectContaining({ name: 'new-provider' }));

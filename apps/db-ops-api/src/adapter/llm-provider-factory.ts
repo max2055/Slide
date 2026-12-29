@@ -30,14 +30,14 @@ export function configuredModelCapabilities(provider: LLMProvider, model: string
   const catalogs = getAllProviders();
   const catalog = catalogs.flatMap(p => p.models).find(m => m.id === model);
   const configured = provider.context_window;
-  if (configured !== undefined && (!Number.isSafeInteger(configured) || configured <= 0)) throw new Error('INVALID_MODEL_CONTEXT');
-  if ((provider.max_tokens !== undefined && (!Number.isSafeInteger(provider.max_tokens) || provider.max_tokens <= 0))
+  if (configured != null && (!Number.isSafeInteger(configured) || configured <= 0)) throw new Error('INVALID_MODEL_CONTEXT');
+  if ((provider.max_tokens != null && (!Number.isSafeInteger(provider.max_tokens) || provider.max_tokens <= 0))
     || (selected?.maxTokens !== undefined && (!Number.isSafeInteger(selected.maxTokens) || selected.maxTokens <= 0))) throw new Error('INVALID_MODEL_OUTPUT');
   const nativeCatalog = catalogs.find(p => {
     try { const actual = new URL(provider.api_base_url ?? ''); return actual.protocol === 'https:' && actual.hostname === new URL(p.baseUrl).hostname; } catch { return false; }
   })?.models.find(m => m.id === model);
-  const window = configured !== undefined ? Math.min(configured, catalog?.contextWindow ?? Infinity) : nativeCatalog?.contextWindow ?? UNKNOWN_CONTEXT_WINDOW;
-  const storedMax = selected?.maxTokens ?? provider.max_tokens;
+  const window = configured != null ? Math.min(configured, catalog?.contextWindow ?? Infinity) : nativeCatalog?.contextWindow ?? UNKNOWN_CONTEXT_WINDOW;
+  const storedMax = selected?.maxTokens ?? (provider.max_tokens ?? undefined);
   const maxOutputTokens = storedMax !== undefined && catalog?.maxTokens !== undefined ? Math.min(storedMax, catalog.maxTokens) : storedMax ?? catalog?.maxTokens;
   const reasoning = resolveModelReasoning(provider, model);
   const preferredTemperature = typeof provider.temperature === 'number' && Number.isFinite(provider.temperature) && provider.temperature >= 0 && provider.temperature <= 2
@@ -45,7 +45,7 @@ export function configuredModelCapabilities(provider: LLMProvider, model: string
   return {
     model, contextWindowTokens: window,
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
-    ...(provider.max_tokens !== undefined ? { preferredOutputTokens: Math.min(provider.max_tokens, selected?.maxTokens ?? catalog?.maxTokens ?? Infinity, window - 1025) } : {}),
+    ...(provider.max_tokens != null ? { preferredOutputTokens: Math.min(provider.max_tokens, selected?.maxTokens ?? catalog?.maxTokens ?? Infinity, window - 1025) } : {}),
     ...(preferredTemperature !== undefined ? { preferredTemperature } : {}),
     supportsTools: !!provider.supports_function_call,
     supportsVision: !!provider.supports_vision && (!catalog || catalog.input.includes('image')),

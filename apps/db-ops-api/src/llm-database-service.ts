@@ -123,11 +123,19 @@ class LLMDatabaseService {
       const existing = await this.getProviderByName(config.name);
       const selected = (config.modelsSupported ?? existing?.models_supported)?.find(m => m.id === (config.model ?? existing?.default_model));
       const win = selected?.contextWindow ?? config.contextWindow ?? existing?.context_window ?? 4096;
-      const out = config.maxTokens ?? existing?.max_tokens ?? 2048;
-      if (out + 1024 >= win || (selected?.maxTokens !== undefined && out > selected.maxTokens)) return invalid();
+      const derivedAutoMaxTokens = Math.min(4096, selected?.maxTokens ?? 4096, Math.max(1, win - 1025));
+      if (config.maxTokens !== undefined && (config.maxTokens + 1024 >= win || (selected?.maxTokens !== undefined && config.maxTokens > selected.maxTokens))) {
+        return invalid();
+      }
 
       if (existing) {
-        const { sets: updates, values } = buildUpdateSet(config as unknown as Record<string, unknown>, PROVIDER_UPDATE_COLUMNS as any);
+        const existingMaxOutOfRange = !pos(existing.max_tokens)
+          || existing.max_tokens + 1024 >= win
+          || (selected?.maxTokens !== undefined && existing.max_tokens > selected.maxTokens);
+        const effectiveConfig: LLMProviderConfig = config.maxTokens === undefined && existingMaxOutOfRange
+          ? { ...config, maxTokens: derivedAutoMaxTokens }
+          : config;
+        const { sets: updates, values } = buildUpdateSet(effectiveConfig as unknown as Record<string, unknown>, PROVIDER_UPDATE_COLUMNS as any);
         if (config.apiKey !== undefined && config.apiKey.trim() !== '') { updates.push('api_key_encrypted = ?'); values.push(encryptData(config.apiKey)); }
         if (config.modelsSupported !== undefined) {
           const normalizedModels = config.modelsSupported.map(m => m.reasoning === undefined ? m : { ...m, reasoning: sanitizeModelReasoning(m.reasoning) });
@@ -156,7 +164,7 @@ class LLMDatabaseService {
           config.apiKey ? encryptData(config.apiKey) : null, config.baseURL || null, config.model || null,
           config.modelsSupported ? JSON.stringify(config.modelsSupported.map(m => m.reasoning === undefined ? m : { ...m, reasoning: sanitizeModelReasoning(m.reasoning) })) : null, config.contextWindow || 4096,
           config.supportsFunctionCall ? 1 : 0, config.supportsVision ? 1 : 0, config.inputCostPer1k || 0, config.outputCostPer1k || 0,
-          config.enabled !== false ? 1 : 0, config.temperature ?? 0.7, config.maxTokens ?? 2048, config.timeoutMs ?? 30000,
+          config.enabled !== false ? 1 : 0, config.temperature ?? 0.7, config.maxTokens ?? derivedAutoMaxTokens, config.timeoutMs ?? 30000,
           config.rateLimitPerMinute ?? 60, config.dailyQuota ?? null, config.dailyQuotaAlertThreshold ?? 80,
         ],
       );

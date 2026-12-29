@@ -38,7 +38,7 @@ interface ModelConfig {
 interface FormData {
   name: string; display_name: string; api_base_url: string; default_model: string; deployment_type: string;
   api_format: string; api_key: string; enabled: boolean; is_default: boolean; models: ModelConfig[];
-  supports_function_call?: boolean; context_window?: number; max_tokens?: number; supports_vision?: boolean; provider_type?: string;
+  supports_function_call?: boolean; context_window?: number; supports_vision?: boolean; provider_type?: string;
 }
 interface ProviderTemplate {
   id: string; name: string; displayName: string; color: string; bg: string;
@@ -69,7 +69,25 @@ const PROVIDER_TEMPLATES: ProviderTemplate[] = [
 ];
 const SCENE_LABELS: Record<string, string> = { default: "全局默认", chat: "智能对话", sql_analysis: "SQL 分析", fault_diagnosis: "故障诊断", health_check: "健康检查" };
 const APPLY_ERROR_REASONS: Record<string, string> = { LLM_CONFIGURATION_UNAVAILABLE: "运行时未能建立可用的模型客户端，请检查凭据和模型配置；运行时继续使用上一份可用配置。" };
-const PARAM_SOURCE_LABELS: Record<string, string> = { api: "供应商 API", catalog: "参数目录", manual: "手动配置", unknown: "未知" };
+const PARAM_SOURCE_LABELS: Record<string, string> = { api: "供应商 API", catalog: "内置目录", manual: "手动覆盖", unknown: "未知" };
+const NON_CHAT_MODEL_RE = /(?:^|[-_./:])(tts|asr|whisper|realtime|embed|embedding|embeddings|rerank|reranker|moderation|image-edit|dall-e|sora|audio-preview|transcribe|speech)(?:$|[-_./:\d])/i;
+const isNonChatModel = (id: string): boolean => NON_CHAT_MODEL_RE.test(id.trim());
+const RECOGNIZED_PROVIDER_NAMES = new Set(["deepseek", "stepfun", "step", "mimo", "xiaomi", "xiaomimimo", "openai", "anthropic", "ollama"]);
+const RECOGNIZED_PROVIDER_HOSTS = new Set(["api.deepseek.com", "api.stepfun.com", "api.stepfun.ai", "api.xiaomimimo.com", "api.openai.com", "api.anthropic.com"]);
+function isRecognizedProvider(name: string, baseUrl: string): boolean {
+  if (RECOGNIZED_PROVIDER_NAMES.has(name.trim().toLowerCase())) return true;
+  try {
+    const host = new URL(baseUrl.trim()).hostname.toLowerCase();
+    return RECOGNIZED_PROVIDER_HOSTS.has(host) || /^token-plan-(cn|ams|sgp)\.xiaomimimo\.com$/.test(host);
+  } catch {
+    return false;
+  }
+}
+const LLM_CONFIGS_UPDATED_STORAGE_KEY = "slide:llm-configs-updated";
+function notifyLlmConfigsUpdated() {
+  try { localStorage.setItem(LLM_CONFIGS_UPDATED_STORAGE_KEY, String(Date.now())); } catch { /* ignore */ }
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("slide-llm-configs-updated"));
+}
 const REASONING_PROTOCOL_OPTIONS: ReadonlyArray<{ value: ModelReasoningProtocol; label: string }> = [
   { value: "none", label: "不控制（跟随模型 / 非推理模型）" },
   { value: "deepseek_thinking", label: "DeepSeek 推理（reasoning_effort + thinking）" },
@@ -120,12 +138,16 @@ export class LLMConfigPage extends LitElement {
   @state() private modelError = "";
   @state() private modelSaving = false;
   @state() private modelFeedback = "";
+  @state() private modelFilter = "";
+  @state() private modelOverrideUnlocked = false;
   @state() private discardOpen = false;
   @state() private advancedOpen = false;
 
   private pendingNavigation: (() => void) | null = null;
   private selectedTemplateId = "custom";
   private savedForm = "";
+  private modelSyncedOriginal: ModelConfig | null = null;
+  private _syncedModelSnapshots = new Map<string, ModelConfig>();
   private _modelRequestVersion = 0;
   private _loadRequestVersion = 0;
   private _sceneRequestVersion = 0;
@@ -158,10 +180,19 @@ export class LLMConfigPage extends LitElement {
     .model-toolbar .scope-hint { flex: 1 1 16rem; min-width: min(100%, 16rem); overflow-wrap: anywhere; }
     .model-toolbar-actions { display: flex; flex-wrap: wrap; gap: var(--space-sm); max-width: 100%; }
     .connection-card::part(header), .connection-card::part(footer) { display: none; }
-    .model-row { justify-content: space-between; padding: var(--space-md) 0; border-bottom: 1px solid var(--border); }
+    .model-row { justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: var(--space-sm) var(--space-md); padding: var(--space-md) 0; border-bottom: 1px solid var(--border); }
     .model-row:last-child { border-bottom: 0; }
+    .model-summary { flex: 1 1 16rem; }
+    .model-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); }
     .model-summary strong { font-size: var(--text-md); color: var(--text-strong); overflow-wrap: anywhere; }
     .model-summary p { margin: var(--space-xs) 0 0; font-size: var(--text-sm); line-height: 1.6; color: var(--muted); overflow-wrap: anywhere; }
+    .model-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); flex-shrink: 0; }
+    .local-no-key-toggle { display: inline-flex; align-items: center; gap: var(--space-xs); margin-top: var(--space-xs); font-size: var(--text-sm); color: var(--text); cursor: pointer; }
+    .model-filter-row { margin: var(--space-sm) 0; }
+    .model-filter-row .form-input { max-width: 24rem; }
+    .nonchat-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-sm); margin: var(--space-sm) 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); font-size: var(--text-sm); color: var(--text); }
+    .spec-lock-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-sm); margin: var(--space-md) 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); font-size: var(--text-sm); color: var(--text); }
+    .spec-lock-bar--warn { background: var(--warn-subtle, rgba(180,83,9,0.08)); border-color: color-mix(in srgb, var(--warn, #b45309) 28%, transparent); }
     .model-list { max-height: 26rem; overflow-y: auto; scrollbar-gutter: stable; }
     .advanced summary, .model-advanced summary { cursor: pointer; font-size: var(--text-md); color: var(--text); padding: var(--space-xs) 0; }
     .advanced-body { padding-top: var(--space-lg); }
@@ -185,13 +216,14 @@ export class LLMConfigPage extends LitElement {
     .form-input:focus, .form-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle); }
     .form-input:disabled { opacity: 0.5; background: var(--bg-elevated); cursor: not-allowed; }
     .form-hint { font-size: var(--text-xs); color: var(--muted); margin-top: 2px; }
-    .model-controls { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-md); margin-bottom: var(--space-md); }
-    .model-controls app-form-field { flex: 1; min-width: 180px; }
+    .model-controls { display: flex; flex-wrap: wrap; align-items: start; gap: var(--space-md); margin-bottom: var(--space-md); }
+    .model-controls app-form-field { flex: 1; min-width: 180px; margin: 0; }
     .key-wrapper { position: relative; }
     .key-wrapper .form-input { padding-right: 34px; }
     .key-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 24px; height: 24px; padding: 0; border: none; background: transparent; color: var(--muted); cursor: pointer; display: flex; align-items: center; justify-content: center; }
     .actions-bar { display: flex; flex-wrap: wrap; gap: var(--space-sm); align-items: center; margin-top: var(--space-lg); padding-top: var(--space-md); border-top: 1px solid var(--border); }
     .actions-bar .spacer { flex: 1; }
+    .test-result-region { margin-top: var(--space-sm); scroll-margin-bottom: var(--space-xl); }
     .toggle-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-md); margin: var(--space-md) 0; }
     .toggle-switch { width: 36px; height: 20px; border-radius: 999px; background: var(--border); position: relative; transition: background 0.2s; flex-shrink: 0; }
     .toggle-switch.on { background: #22c55e; }
@@ -249,18 +281,24 @@ export class LLMConfigPage extends LitElement {
   }
 
   _selectProvider(p: LLMProvider) {
-    this.modelDraft = null; this.modelFeedback = "";
+    this.modelDraft = null; this.modelFeedback = ""; this.modelFilter = ""; this._syncedModelSnapshots.clear();
     this._beginMutation(); this._resetTest(); this._resetDiscovery();
-    const sel = p.models_supported?.find((m) => m.id === p.default_model);
+    const models = (p.models_supported || [])
+      .filter((m: any) => Boolean(m && typeof m.id === "string" && m.id.trim()))
+      .map((m: any) => ({ ...m, id: m.id.trim(), name: m.name || "", contextWindow: m.contextWindow || m.context_window, maxTokens: m.maxTokens || m.max_tokens, cost: m.cost || undefined }));
+    for (const m of models) {
+      if (m.parameterSource === "api" || m.parameterSource === "catalog") this._syncedModelSnapshots.set(m.id, structuredClone(m));
+    }
+    const sel = models.find((m) => m.id === p.default_model);
     this.selectedId = p.id; this.editing = p;
     this.form = {
       name: p.name, display_name: p.display_name || "", api_base_url: p.api_base_url || "", default_model: p.default_model || "",
       deployment_type: p.deployment_type || "api", api_format: p.api_format || "", api_key: "",
       enabled: p.enabled, is_default: p.is_default,
       supports_function_call: sel?.supportsFunctionCall ?? Boolean(p.supports_function_call),
-      context_window: sel?.contextWindow ?? p.context_window, max_tokens: p.max_tokens ?? 4096,
+      context_window: sel?.contextWindow ?? p.context_window,
       supports_vision: sel?.supportsVision ?? Boolean(p.supports_vision), provider_type: sel?.parameterProvider,
-      models: (p.models_supported || []).map((m: any) => ({ ...m, id: m.id || "", name: m.name || "", contextWindow: m.contextWindow || m.context_window, maxTokens: m.maxTokens || m.max_tokens, cost: m.cost || undefined })),
+      models,
     };
     this.viewMode = "form"; this.formMsg = null; this.testResult = null; this.showKey = false;
     this.modelSuggestions = this.form.models.map((m) => m.id);
@@ -268,7 +306,7 @@ export class LLMConfigPage extends LitElement {
   }
 
   _openAddPicker() {
-    this.modelDraft = null; this.modelFeedback = "";
+    this.modelDraft = null; this.modelFeedback = ""; this.modelFilter = ""; this._syncedModelSnapshots.clear();
     this._beginMutation(); this._resetDiscovery(); this._resetTest();
     this.selectedId = null; this.editing = null; this.viewMode = "picker"; this.formMsg = null; this.testResult = null;
   }
@@ -280,12 +318,13 @@ export class LLMConfigPage extends LitElement {
   private async _returnToPicker() { this._openAddPicker(); await this._focusElement(`#provider-template-${this.selectedTemplateId}`); }
 
   _selectTemplate(tpl: ProviderTemplate) {
+    this.modelFilter = ""; this._syncedModelSnapshots.clear();
     this._beginMutation(); this._resetTest(); this._resetDiscovery();
     this.editing = null;
     this.form = {
       name: tpl.name, display_name: tpl.displayName, api_base_url: tpl.baseUrl, default_model: tpl.defaultModel,
       deployment_type: tpl.deploymentType, api_format: "", api_key: "", enabled: true, is_default: !this.providers.length,
-      models: [], max_tokens: 4096, provider_type: ["deepseek", "stepfun", "mimo"].includes(tpl.id) ? tpl.id : undefined,
+      models: [], provider_type: ["deepseek", "stepfun", "mimo"].includes(tpl.id) ? tpl.id : undefined,
     };
     this.modelSuggestions = tpl.models; this.viewMode = "form"; this.formMsg = null; this.testResult = null; this.showKey = false;
     this.selectedTemplateId = tpl.id;
@@ -293,6 +332,7 @@ export class LLMConfigPage extends LitElement {
   }
 
   _openCustomForm() {
+    this.modelFilter = ""; this._syncedModelSnapshots.clear();
     this._resetTest(); this._resetDiscovery();
     this.editing = null;
     this.form = { ...blankForm(), is_default: !this.providers.length };
@@ -337,31 +377,33 @@ export class LLMConfigPage extends LitElement {
     try {
       if (!API_FORMATS.some((f) => f.value === this.form.api_format)) throw new Error("LLM_API_FORMAT_UNSUPPORTED：此历史协议不受支持，请迁移到服务商支持的协议及对应端点后保存");
       if ([...this.form.display_name].length > 100) throw new Error("显示名称最多 100 个字符");
-      const win = this.form.context_window, out = this.form.max_tokens;
       const selected = this.form.models.find((m) => m.id === this.form.default_model);
-      if (!this.form.default_model.trim()) throw new Error("请选择或填写模型 ID。");
-      if (!Number.isSafeInteger(win) || !win || win <= 1025) throw new Error("请填写有效的上下文窗口，未知模型需要手动配置。");
-      if (!Number.isSafeInteger(out) || !out || out <= 0 || out + 1024 >= win) throw new Error("Max Tokens 必须大于 0，并为输入保留空间（Max Tokens + 1024 < 上下文窗口）。");
-      if (selected?.maxTokens !== undefined && out > selected.maxTokens) throw new Error("Max Tokens 超过所选模型的最大输出限制。");
+      if (!this.form.default_model.trim()) throw new Error("请先加载或添加模型，并设置默认模型。");
+      const win = selected?.contextWindow ?? this.form.context_window;
+      if (!Number.isSafeInteger(win) || !win || win <= 1025) {
+        throw new Error(`默认模型「${this.form.default_model}」缺少有效的上下文窗口，请点击该模型的「编辑」补充上下文窗口后保存。`);
+      }
+      const supportsFunctionCall = selected?.supportsFunctionCall ?? Boolean(this.form.supports_function_call);
+      const supportsVision = selected?.supportsVision ?? Boolean(this.form.supports_vision);
       const models = selected ? this.form.models : [...this.form.models, {
         id: this.form.default_model, name: this.form.default_model, contextWindow: win,
-        supportsFunctionCall: Boolean(this.form.supports_function_call), supportsVision: Boolean(this.form.supports_vision),
+        supportsFunctionCall, supportsVision,
         parameterProvider: this.form.provider_type || undefined, parameterSource: "manual" as const,
       }];
       const body: Record<string, unknown> = {
         name: this.form.name, displayName: this.form.display_name, deploymentType: this.form.deployment_type,
         apiFormat: this.form.api_format, baseURL: this.form.api_base_url || undefined, model: this.form.default_model || undefined,
-        enabled: this.form.enabled, supportsFunctionCall: Boolean(this.form.supports_function_call),
-        supportsVision: Boolean(this.form.supports_vision), contextWindow: win, maxTokens: out, modelsSupported: models,
+        enabled: this.form.enabled, supportsFunctionCall, supportsVision, contextWindow: win, modelsSupported: models,
         ...(this.form.api_key ? { apiKey: this.form.api_key } : {}),
       };
       const result = this.editing
         ? await apiClient.put<LLMConfigMutationResult>(`/llm/configs/${this.editing.id}`, body)
         : await apiClient.post<LLMConfigMutationResult>("/llm/configs", body);
       if (result?.success === false) throw new Error(result.error || "保存失败");
-      this.form = { ...this.form, api_key: "", models };
+      this.form = { ...this.form, api_key: "", context_window: win, supports_function_call: supportsFunctionCall, supports_vision: supportsVision, models };
       this.savedForm = JSON.stringify(this.form);
       this._resetTest();
+      notifyLlmConfigsUpdated();
       const unapplied = this._reportApplyOutcome("配置已保存", result ?? {}, () => this._save());
       this.savedOk = !unapplied;
       if (!unapplied) this._savedOkTimer = setTimeout(() => { this.savedOk = false; }, 2500);
@@ -388,6 +430,7 @@ export class LLMConfigPage extends LitElement {
         const fresh = this.providers.find((prov) => prov.id === p.id);
         if (fresh) { this.editing = fresh; this.form = { ...this.form, enabled: fresh.enabled, is_default: fresh.is_default }; }
       }
+      notifyLlmConfigsUpdated();
       if (!this._reportApplyOutcome(savedLabel, result ?? {}, () => this._retryRuntime(savedLabel))) this.mutationOk = okMessage;
     } catch (e: any) { this.formMsg = e.message || (isDelete ? "删除失败" : "操作失败"); }
   }
@@ -403,14 +446,33 @@ export class LLMConfigPage extends LitElement {
   private _editModel(index: number) {
     this.modelIndex = index;
     const draft = index < 0 ? { id: "" } : structuredClone(this.form.models[index]);
+    const isAutoSynced = index >= 0 && (draft.parameterSource === "api" || draft.parameterSource === "catalog");
+    const cachedSync = index >= 0 ? this._syncedModelSnapshots.get(draft.id) : undefined;
+    this.modelSyncedOriginal = isAutoSynced ? structuredClone(draft) : cachedSync ? structuredClone(cachedSync) : null;
+    this.modelOverrideUnlocked = !isAutoSynced;
     this.modelDraft = draft;
     this.modelLevelsText = draft.reasoning?.levels?.join(", ") ?? "";
     this.modelError = "";
   }
+  private _restoreSyncedModelSpecs() {
+    if (!this.modelDraft || !this.modelSyncedOriginal) return;
+    const orig = this.modelSyncedOriginal;
+    this.modelDraft = {
+      ...this.modelDraft,
+      contextWindow: orig.contextWindow,
+      maxTokens: orig.maxTokens,
+      supportsFunctionCall: orig.supportsFunctionCall,
+      supportsVision: orig.supportsVision,
+      parameterSource: orig.parameterSource,
+      parameterProvider: orig.parameterProvider,
+    };
+    this.modelOverrideUnlocked = false;
+  }
   private _patchModel(patch: Partial<ModelConfig>) {
+    const editedSpec = Object.keys(patch).some((k) => ["contextWindow", "maxTokens", "supportsFunctionCall", "supportsVision"].includes(k));
     this.modelDraft = {
       ...this.modelDraft!, ...patch,
-      ...(Object.keys(patch).some((k) => ["contextWindow", "maxTokens", "supportsFunctionCall", "supportsVision", "reasoning"].includes(k)) ? { parameterSource: "manual" as const } : {}),
+      ...(editedSpec ? { parameterSource: "manual" as const } : {}),
     };
   }
   private _setModelReasoningProtocol(protocol: ModelReasoningProtocol) {
@@ -470,12 +532,8 @@ export class LLMConfigPage extends LitElement {
         this.modelSaving = true;
         const models = apply(this.editing.models_supported || []);
         const body: Record<string, unknown> = { modelsSupported: models };
-        const isDefault = original?.id === this.editing.default_model || model.id === this.editing.default_model;
+        const isDefault = original?.id === this.editing.default_model || model.id === this.editing.default_model || !this.editing.default_model;
         if (isDefault) {
-          const win = model.contextWindow ?? this.editing.context_window, out = this.editing.max_tokens ?? 4096;
-          if ((win !== undefined && out + 1024 >= win) || (model.maxTokens !== undefined && out > model.maxTokens)) {
-            throw new Error("模型限制小于当前每次请求输出预留，请先在连接高级项调整 Max Tokens 并保存配置。");
-          }
           body.model = model.id;
           if (model.contextWindow !== undefined) body.contextWindow = model.contextWindow;
           if (model.supportsFunctionCall !== undefined) body.supportsFunctionCall = model.supportsFunctionCall;
@@ -491,15 +549,24 @@ export class LLMConfigPage extends LitElement {
         this.providers = this.providers.map((p) => (p.id === fresh.id ? fresh : p));
         const saved = JSON.parse(this.savedForm) as FormData;
         saved.models = apply(saved.models);
-        if (saved.default_model === original?.id) {
+        if (saved.default_model === original?.id || !saved.default_model) {
           Object.assign(saved, { default_model: model.id, context_window: model.contextWindow ?? saved.context_window, supports_function_call: model.supportsFunctionCall ?? saved.supports_function_call, supports_vision: model.supportsVision ?? saved.supports_vision });
         }
         this.savedForm = JSON.stringify(saved);
+        notifyLlmConfigsUpdated();
       }
-      this.form = { ...this.form, models: apply(this.form.models) };
-      if (this.form.default_model === original?.id) {
-        this.form = { ...this.form, default_model: model.id, context_window: model.contextWindow ?? this.form.context_window, supports_function_call: model.supportsFunctionCall ?? this.form.supports_function_call, supports_vision: model.supportsVision ?? this.form.supports_vision };
-      }
+      const nextModels = apply(this.form.models);
+      const shouldUpdateDefault = this.form.default_model === original?.id || !this.form.default_model.trim();
+      this.form = {
+        ...this.form,
+        models: nextModels,
+        ...(shouldUpdateDefault ? {
+          default_model: model.id,
+          context_window: model.contextWindow ?? this.form.context_window,
+          supports_function_call: model.supportsFunctionCall ?? this.form.supports_function_call,
+          supports_vision: model.supportsVision ?? this.form.supports_vision,
+        } : {}),
+      };
       this.modelFeedback = this.editing ? `模型「${model.name || model.id}」已保存；连接草稿未提交。` : "模型已加入待保存配置，请保存配置后生效。";
       this.modelDraft = null;
       this._resetTest();
@@ -508,8 +575,39 @@ export class LLMConfigPage extends LitElement {
   }
 
   _removeModel(idx: number) {
-    this.form = { ...this.form, models: this.form.models.filter((_, i) => i !== idx) };
+    const removed = this.form.models[idx];
+    const nextModels = this.form.models.filter((_, i) => i !== idx);
+    if (removed && removed.id === this.form.default_model) {
+      const fallback = nextModels.find((m) => !isNonChatModel(m.id)) ?? nextModels[0];
+      this.form = {
+        ...this.form,
+        models: nextModels,
+        default_model: fallback?.id ?? "",
+        context_window: fallback?.contextWindow,
+        supports_function_call: fallback?.supportsFunctionCall ?? false,
+        supports_vision: fallback?.supportsVision ?? false,
+      };
+    } else {
+      this.form = { ...this.form, models: nextModels };
+    }
     this.modelFeedback = "模型移除尚未保存，保存配置后生效；场景引用请在场景分配中核对。";
+  }
+
+  private _removeNonChatModels() {
+    const removedCount = this.form.models.filter((m) => isNonChatModel(m.id)).length;
+    if (!removedCount) return;
+    const nextModels = this.form.models.filter((m) => !isNonChatModel(m.id));
+    const defaultKept = nextModels.some((m) => m.id === this.form.default_model);
+    const fallback = defaultKept ? nextModels.find((m) => m.id === this.form.default_model) : nextModels[0];
+    this.form = {
+      ...this.form,
+      models: nextModels,
+      default_model: fallback?.id ?? "",
+      context_window: fallback?.contextWindow,
+      supports_function_call: fallback?.supportsFunctionCall ?? false,
+      supports_vision: fallback?.supportsVision ?? false,
+    };
+    this.modelsMessage = `已移除 ${removedCount} 个非对话模型，点击「保存配置」后生效。`;
   }
 
   _updateModel(idx: number, patch: Partial<ModelConfig>) {
@@ -520,26 +618,21 @@ export class LLMConfigPage extends LitElement {
   private _resetDiscovery() { this._modelRequestVersion++; this.modelsLoading = false; this.modelsMessage = ""; this.modelSuggestions = []; }
   private _resetTest() { this._testRequestVersion++; this.testing = false; this.testResult = null; }
 
-  private _selectModel(id: string) {
+  _selectModel(id: string) {
     this._resetTest();
     const sel = this.form.models.find((m) => m.id === id);
     this.form = {
-      ...this.form, default_model: id, context_window: sel?.contextWindow,
-      max_tokens: Math.min(4096, sel?.maxTokens ?? 4096, Math.max(1, (sel?.contextWindow ?? 8192) - 1025)),
-      supports_function_call: sel?.supportsFunctionCall ?? false, supports_vision: sel?.supportsVision ?? false,
+      ...this.form,
+      default_model: id,
+      context_window: sel?.contextWindow,
+      supports_function_call: sel?.supportsFunctionCall ?? false,
+      supports_vision: sel?.supportsVision ?? false,
     };
-    this.modelsMessage = sel?.contextWindow ? "已应用所选模型参数，可按需要修改后保存。" : "未知模型参数，请手动填写上下文窗口、Max Tokens 和工具调用能力。";
-  }
-
-  private _setSelectedParameters(patch: Partial<FormData>) {
-    const models = this.form.models.map((m) => (m.id !== this.form.default_model ? m : {
-      ...m,
-      ...(patch.context_window !== undefined ? { contextWindow: patch.context_window } : {}),
-      ...(patch.supports_function_call !== undefined ? { supportsFunctionCall: patch.supports_function_call } : {}),
-      ...(patch.supports_vision !== undefined ? { supportsVision: patch.supports_vision } : {}),
-      parameterSource: "manual" as const,
-    }));
-    this.form = { ...this.form, ...patch, models };
+    this.modelsMessage = sel?.contextWindow
+      ? `已将「${sel.name || sel.id}」设为默认模型，点击「保存配置」后生效。`
+      : id
+        ? `模型「${id}」参数未知，请点击该模型的「编辑」补充上下文窗口后保存。`
+        : "";
   }
 
   private async _fetchModels() {
@@ -554,10 +647,21 @@ export class LLMConfigPage extends LitElement {
       });
       if (version !== this._modelRequestVersion || this.form.name !== name || this.form.api_base_url.trim() !== url || this.form.provider_type !== type) return;
       if (!Array.isArray(res?.models)) throw new Error("供应商未返回有效模型列表");
+      this._syncedModelSnapshots.clear();
+      for (const m of res.models) {
+        if (m.parameterSource === "api" || m.parameterSource === "catalog") this._syncedModelSnapshots.set(m.id, structuredClone(m));
+      }
+      this.modelFilter = "";
       this.form = { ...this.form, models: res.models };
       this.modelSuggestions = res.models.map((m) => m.id);
-      if (res.models.some((m) => m.id === this.form.default_model)) this._selectModel(this.form.default_model);
-      this.modelsMessage = res.warning || `已加载 ${res.models.length} 个模型，请选择模型以应用参数。`;
+      if (res.models.some((m) => m.id === this.form.default_model)) {
+        this._selectModel(this.form.default_model);
+      } else if (!this.form.default_model && res.models.length) {
+        const autoDefault = res.models.find((m) => !isNonChatModel(m.id)) ?? res.models[0];
+        this._selectModel(autoDefault.id);
+      }
+      const nonChatCount = res.models.filter((m) => isNonChatModel(m.id)).length;
+      this.modelsMessage = res.warning || `已加载 ${res.models.length} 个模型${nonChatCount ? `（含 ${nonChatCount} 个非对话模型）` : ""}，请确认默认模型后保存配置。`;
     } catch (e: any) { if (version === this._modelRequestVersion) this.modelsMessage = `加载模型失败：${e.message}`; }
     finally { if (version === this._modelRequestVersion) this.modelsLoading = false; }
   }
@@ -621,7 +725,7 @@ export class LLMConfigPage extends LitElement {
       <div class="page-header">
         <div>
           <h1>${scenes ? "场景分配" : "模型配置"}</h1>
-          <p>${scenes ? "为不同场景分配提供商和模型，未单独分配时跟随全局默认" : "先配置连接，再管理模型与高级参数"}</p>
+          <p>${scenes ? "为不同场景分配提供商和模型，未单独分配时跟随全局默认" : "配置提供商连接并统一在模型清单中管理模型规格与默认模型"}</p>
         </div>
         <slot name="page-tabs"></slot>
       </div>
@@ -682,7 +786,7 @@ export class LLMConfigPage extends LitElement {
         ${this.providers.map((p) => html`<option value=${String(p.id)} .selected=${this.selectedId === p.id}>${p.display_name || p.name}${p.is_default ? " · 默认" : ""}${p.enabled ? "" : " · 已禁用"}</option>`)}
       </select>
       <span class="provider-count">共 ${this.providers.length} 个</span>
-      ${this.viewMode === "form" ? html`<app-badge variant=${this.connectionDirty ? "warning" : "muted"}>${this.connectionDirty ? "未保存修改" : this.editing ? "已保存配置" : "新建配置"}</app-badge>` : ""}
+      ${this.viewMode === "form" ? html`<app-badge variant=${this.connectionDirty ? "warn" : "muted"}>${this.connectionDirty ? "未保存修改" : this.editing ? "已保存配置" : "新建配置"}</app-badge>` : ""}
       <button class="btn add-btn" @click=${() => this._navigate(() => this._openAddPicker())}>+ 添加提供商</button>
     </div>`;
   }
@@ -726,14 +830,44 @@ export class LLMConfigPage extends LitElement {
     `;
   }
 
+  private _renderModelSourceBadge(m: ModelConfig) {
+    if (m.contextWindow === undefined || m.parameterSource === "unknown") {
+      return html`<app-badge variant="warn">参数待补充</app-badge>`;
+    }
+    if (m.parameterSource === "api") return html`<app-badge variant="ok">API 同步</app-badge>`;
+    if (m.parameterSource === "catalog") return html`<app-badge variant="muted">内置目录</app-badge>`;
+    if (m.parameterSource === "manual") return html`<app-badge variant="warn">手动覆盖</app-badge>`;
+    return "";
+  }
+
+  private _formatModelMeta(m: ModelConfig): string {
+    const parts: string[] = [m.id];
+    parts.push(`上下文 ${m.contextWindow === undefined ? "未知" : m.contextWindow.toLocaleString()}`);
+    if (m.maxTokens !== undefined) parts.push(`最大输出 ${m.maxTokens.toLocaleString()}`);
+    if (m.supportsFunctionCall === true) parts.push("工具调用");
+    else if (m.supportsFunctionCall === false) parts.push("无工具");
+    if (m.supportsVision === true) parts.push("视觉");
+    if (m.reasoning && m.reasoning.protocol !== "none" && m.reasoning.levels?.length) {
+      parts.push(`推理 ${m.reasoning.levels.join("/")}`);
+    }
+    return parts.join(" · ");
+  }
+
   _renderForm() {
     const isEdit = Boolean(this.editing);
     const apiFormatSupported = API_FORMATS.some((f) => f.value === this.form.api_format);
     const activeModel = this.form.models.find((m) => m.id === this.form.default_model);
+    const recognizedProvider = isRecognizedProvider(this.form.name, this.form.api_base_url);
+    const showLocalToggle = recognizedProvider && (this.form.name.trim().toLowerCase() === "ollama" || this.form.api_format === "ollama" || this.form.deployment_type === "local");
+    const nonChatCount = this.form.models.filter((m) => isNonChatModel(m.id)).length;
+    const filterTerm = this.modelFilter.trim().toLowerCase();
+    const visibleModels = this.form.models
+      .map((m, index) => ({ m, index }))
+      .filter(({ m }) => !filterTerm || m.id.toLowerCase().includes(filterTerm) || (m.name || "").toLowerCase().includes(filterTerm));
     return html`<app-card class="connection-card">
       <section class="config-section">
         <div class="section-intro connection-intro">
-          <h2>基础连接</h2><p>先配置供应商，再管理模型与高级参数。</p>
+          <h2>基础连接</h2><p>先配置供应商连接，再在模型清单管理默认模型与规格。</p>
           <button class="btn-primary ${this.savedOk ? "btn-success" : ""}" @click=${this._save} ?disabled=${this.saving || this.modelSaving || !this.form.name}>${this.savedOk ? "✓ 已保存配置" : this.saving ? "保存中..." : "保存配置"}</button>
         </div>
         ${this._renderMutationOutcome()}
@@ -761,55 +895,63 @@ export class LLMConfigPage extends LitElement {
               <button class="key-toggle" type="button" @click=${() => { this.showKey = !this.showKey; }} title=${this.showKey ? "隐藏 API Key" : "显示 API Key"}>${this.showKey ? icons["eye-off"] : icons.eye}</button>
             </div>
             <span class="form-hint">Key 将加密存储到数据库${isEdit ? " · 留空则不修改" : ""}</span>
+            ${showLocalToggle ? html`<label class="local-no-key-toggle"><input type="checkbox" .checked=${this.form.deployment_type === "local"} @change=${(e: Event) => { this.form = { ...this.form, deployment_type: (e.target as HTMLInputElement).checked ? "local" : "api" }; }} /><span>本地部署（允许无 API Key 连接）</span></label>` : ""}
           </div>
         </div>
       </section>
 
       <section class="config-section"><div class="section-body">
         <div class="model-toolbar">
-          <h2>模型清单</h2><span class="scope-hint">${this.form.models.length} 个模型 · 默认 ${this.form.default_model || "未选择"}</span>
+          <h2>模型清单</h2>
+          <span class="scope-hint">${this.form.models.length} 个模型 · 默认 ${activeModel ? (activeModel.name && activeModel.name !== activeModel.id ? `${activeModel.name}（${activeModel.id}）` : activeModel.id) : this.form.default_model || "未选择"}</span>
           <div class="model-toolbar-actions">
             <button class="btn" data-testid="load-models" .disabled=${this.modelsLoading || !this.form.name.trim() || !this.form.api_base_url.trim()} @click=${this._fetchModels}>${this.modelsLoading ? "加载中…" : "加载模型"}</button>
             <button class="btn" @click=${this._addModel}>+ 添加模型</button>
           </div>
         </div>
         ${this.modelsMessage ? html`<p class="form-hint" role="status" aria-live="polite">${this.modelsMessage}</p>` : ""}
+        ${nonChatCount > 0 ? html`<div class="nonchat-banner" role="status">
+          <span>检测到 ${nonChatCount} 个非对话模型（如语音、生图或向量模型），可一键移除避免出现在对话列表。</span>
+          <button type="button" class="btn btn-sm" @click=${this._removeNonChatModels}>移除非对话模型</button>
+        </div>` : ""}
+        ${this.form.models.length > 6 ? html`<div class="model-filter-row">
+          <input class="form-input" type="search" aria-label="筛选模型" placeholder="按模型名称或 ID 筛选…" .value=${this.modelFilter} @input=${(e: Event) => { this.modelFilter = (e.target as HTMLInputElement).value; }} />
+        </div>` : ""}
         <div class="model-list" aria-label="模型清单">
-          ${this.form.models.length ? this.form.models.map((m, i) => html`<div class="model-row">
-            <div class="model-summary"><strong>${m.name || m.id}</strong>${m.id === this.form.default_model ? html` <app-badge variant="muted">默认</app-badge>` : ""}<p>${m.id} · 上下文 ${m.contextWindow === undefined ? "未知" : m.contextWindow.toLocaleString()}${m.reasoning && m.reasoning.protocol !== "none" && m.reasoning.levels?.length ? ` · 推理 ${m.reasoning.levels.join("/")}` : ""} · 价格与能力见编辑</p></div>
-            <button class="btn" @click=${() => this._editModel(i)} aria-label=${`编辑模型 ${m.name || m.id}`}>编辑</button>
-          </div>`) : html`<p class="scope-hint">尚无模型清单。可加载模型或手动添加；默认模型也可在连接高级项配置。</p>`}
+          ${visibleModels.length ? visibleModels.map(({ m, index }) => html`<div class="model-row">
+            <div class="model-summary">
+              <div class="model-title-line">
+                <strong>${m.name || m.id}</strong>
+                ${m.id === this.form.default_model ? html`<app-badge variant="info">默认</app-badge>` : ""}
+                ${this._renderModelSourceBadge(m)}
+                ${isNonChatModel(m.id) ? html`<app-badge variant="muted">非对话</app-badge>` : ""}
+              </div>
+              <p>${this._formatModelMeta(m)}</p>
+            </div>
+            <div class="model-row-actions">
+              ${m.id !== this.form.default_model ? html`<button type="button" class="btn btn-sm" @click=${() => this._selectModel(m.id)} aria-label=${`将 ${m.name || m.id} 设为默认模型`}>设为默认</button>` : ""}
+              <button type="button" class="btn btn-sm" @click=${() => this._editModel(index)} aria-label=${`编辑模型 ${m.name || m.id}`}>编辑</button>
+              <button type="button" class="btn btn-sm" @click=${() => this._removeModel(index)} aria-label=${`移除模型 ${m.name || m.id}`}>移除</button>
+            </div>
+          </div>`) : this.form.models.length ? html`<p class="scope-hint">没有匹配「${this.modelFilter}」的模型。</p>` : html`<p class="scope-hint">${this.form.default_model ? `当前默认模型为 ${this.form.default_model}（历史配置），建议点击「加载模型」同步完整规格，或点击「+ 添加模型」手动补充。` : "尚无模型清单。请点击「加载模型」从供应商同步，或点击「+ 添加模型」手动添加。"}</p>`}
         </div>
-        <p class="scope-hint">加载与移除后需保存配置；编辑仅保存当前模型。</p>
+        <p class="scope-hint">${isEdit ? "加载、移除或切换默认模型后需保存配置；编辑单个模型会立即保存。" : "新连接：所有改动需点击「保存配置」后生效。"}</p>
         ${this.modelFeedback ? html`<p class="model-feedback" role="status">${this.modelFeedback}</p>` : ""}
       </div></section>
 
-      <section class="config-section">
-        <div class="section-intro"><h2>连接高级项</h2><p>保留默认模型、输出预留与兼容参数，按需调整。</p></div>
-        <div class="section-body"><details class="advanced" .open=${this.advancedOpen || (Boolean(this.formMsg) && /上下文|Max Tokens/.test(this.formMsg!))} @toggle=${(e: Event) => { this.advancedOpen = (e.target as HTMLDetailsElement).open; }}>
-          <summary>默认模型、输出与兼容参数</summary>
+      ${!recognizedProvider ? html`<section class="config-section">
+        <div class="section-intro"><h2>连接高级项</h2><p>自定义代理或本地服务可按需调整部署方式与参数目录；官方提供商自动识别，无需配置。</p></div>
+        <div class="section-body"><details class="advanced" .open=${this.advancedOpen} @toggle=${(e: Event) => { this.advancedOpen = (e.target as HTMLDetailsElement).open; }}>
+          <summary>部署类型与参数目录</summary>
           <div class="advanced-body">
-            <div class="form-group"><label class="form-label" for="deployment">部署类型</label><select id="deployment" class="form-select" .value=${this.form.deployment_type} @change=${(e: any) => { this.form.deployment_type = e.target.value; }}>${DEPLOY_TYPES.map((d) => html`<option value=${d.value} .selected=${d.value === this.form.deployment_type}>${d.label}</option>`)}</select></div>
-            <app-form-field label="供应商参数目录" hint="自动识别官方地址；自定义代理可指定供应商。"><select class="form-select" aria-label="供应商参数目录" .value=${this.form.provider_type || ""} @change=${(e: Event) => { this._resetDiscovery(); this.form = { ...this.form, provider_type: (e.target as HTMLSelectElement).value }; }}><option value="">自动识别 / 其他</option><option value="deepseek">DeepSeek</option><option value="stepfun">StepFun 阶跃星辰</option><option value="mimo">Xiaomi MiMo</option></select></app-form-field>
             <div class="model-controls">
-              <app-form-field label="选择模型" hint="选择后自动应用参数，保存后生效。"><select class="form-select" aria-label="选择模型" .value=${this.form.default_model} .disabled=${this.modelsLoading} @change=${(e: Event) => this._selectModel((e.target as HTMLSelectElement).value)}>
-                <option value="">请选择模型</option>
-                ${this.form.default_model && !this.form.models.some((m) => m.id === this.form.default_model) ? html`<option value=${this.form.default_model} .selected=${true}>${this.form.default_model}（手动配置）</option>` : ""}
-                ${this.form.models.filter((m) => m.id).map((m) => html`<option value=${m.id} .selected=${m.id === this.form.default_model}>${m.name && m.name !== m.id ? `${m.name} · ${m.id}` : m.id}</option>`)}
-              </select></app-form-field>
-              <app-form-field label="手动模型 ID" hint="列表中没有的模型仍可手动添加。"><input class="form-input" aria-label="手动模型 ID" .value=${this.form.default_model} @change=${(e: Event) => this._selectModel((e.target as HTMLInputElement).value.trim())} list="model-suggestions" autocomplete="off" /><datalist id="model-suggestions">${this.modelSuggestions.map((m) => html`<option value=${m} />`)}</datalist></app-form-field>
+              <app-form-field label="部署类型" hint="云端官方 API、本地 Ollama/vLLM 或代理服务。"><select id="deployment" class="form-select" aria-label="部署类型" .value=${this.form.deployment_type} @change=${(e: any) => { this.form.deployment_type = e.target.value; }}>${DEPLOY_TYPES.map((d) => html`<option value=${d.value} .selected=${d.value === this.form.deployment_type}>${d.label}</option>`)}</select></app-form-field>
+              <app-form-field label="供应商参数目录" hint="自定义代理可指定供应商以匹配内置参数目录。"><select class="form-select" aria-label="供应商参数目录" .value=${this.form.provider_type || ""} @change=${(e: Event) => { this._resetDiscovery(); this.form = { ...this.form, provider_type: (e.target as HTMLSelectElement).value }; }}><option value="">自动识别 / 其他</option><option value="deepseek">DeepSeek</option><option value="stepfun">StepFun 阶跃星辰</option><option value="mimo">Xiaomi MiMo</option></select></app-form-field>
             </div>
-            <div class="model-controls">
-              <app-form-field label="上下文窗口" hint="输入、系统提示词、工具定义和输出共享此窗口。"><input class="form-input" aria-label="上下文窗口" type="number" min="1026" step="1" .value=${this.form.context_window !== undefined ? String(this.form.context_window) : ""} @input=${(e: Event) => this._setSelectedParameters({ context_window: Number((e.target as HTMLInputElement).value) })} /></app-form-field>
-              <app-form-field label="Max Tokens（每次请求输出）" hint="默认预留 4096，需小于上下文窗口；不是模型总容量。"><input class="form-input" aria-label="Max Tokens" type="number" min="1" step="1" .value=${this.form.max_tokens !== undefined ? String(this.form.max_tokens) : ""} @input=${(e: Event) => { this.form = { ...this.form, max_tokens: Number((e.target as HTMLInputElement).value) }; }} /></app-form-field>
-            </div>
-            ${activeModel?.maxTokens ? html`<p class="form-hint">模型最大输出：${activeModel.maxTokens} tokens · 参数来源：${PARAM_SOURCE_LABELS[activeModel.parameterSource || "manual"]}</p>` : ""}
-            <app-form-field label="工具调用能力" hint="仅在提供商及所用模型支持工具调用时启用；智能对话和后台分析需要此能力。"><input type="checkbox" aria-label="支持工具调用" .checked=${Boolean(this.form.supports_function_call)} @change=${(e: Event) => this._setSelectedParameters({ supports_function_call: (e.target as HTMLInputElement).checked })} /></app-form-field>
-            <app-form-field label="视觉能力"><input type="checkbox" aria-label="支持视觉" .checked=${Boolean(this.form.supports_vision)} @change=${(e: Event) => this._setSelectedParameters({ supports_vision: (e.target as HTMLInputElement).checked })} /></app-form-field>
           </div>
         </details></div>
-      </section>
-      <p class="scope-hint">保存配置会提交此连接的基础项、默认模型、高级项与待保存模型清单。启停、设为默认和删除即时生效。</p>
+      </section>` : ""}
+      <p class="scope-hint">保存配置会提交此连接的基础项、默认模型与待保存模型清单。启停、设为默认提供商和删除即时生效。</p>
       ${isEdit ? html`<div class="toggle-row">
         <button class="btn" @click=${() => this._toggle(this.editing!)}><div class="toggle-switch ${this.editing!.enabled ? "on" : ""}"></div><span>${this.editing!.enabled ? "已启用" : "已禁用"}</span></button>
         ${this.editing!.is_default ? html`<span style="font-size:var(--text-xs);color:var(--accent-text);font-weight:500">★ 默认提供商</span>` : html`<button class="btn" style="font-size:var(--text-xs);padding:var(--space-xs) var(--space-md)" ?disabled=${!this.editing!.enabled} @click=${() => this._setDefault(this.editing!)}>设为默认</button>`}
@@ -819,27 +961,41 @@ export class LLMConfigPage extends LitElement {
         <span class="spacer"></span>
         ${isEdit ? html`<button class="btn-danger-outline" @click=${() => this._delete(this.editing!)}>删除</button>` : html`<button class="btn" @click=${() => this._navigate(() => void this._returnToPicker())}>返回模板</button>`}
       </div>
-      ${isEdit ? html`<div role="status" aria-live="polite" aria-atomic="true" aria-label="连接测试结果">${this.testing || this.testResult ? html`<app-notice severity=${this.testResult?.startsWith("❌") ? "error" : "info"}>${this.testing ? "正在测试连接…" : this.testResult}</app-notice>` : ""}</div>` : ""}
+      ${isEdit ? html`<div class="test-result-region" role="status" aria-live="polite" aria-atomic="true" aria-label="连接测试结果">${this.testing || this.testResult ? html`<app-notice severity=${this.testResult?.startsWith("❌") ? "error" : "info"}>${this.testing ? "正在测试连接…" : this.testResult}</app-notice>` : ""}</div>` : ""}
     </app-card>`;
   }
 
   private _renderModelDialog() {
     const m = this.modelDraft;
-    const numberField = (label: string, value: number | undefined, update: (n: number | undefined) => void, min = 0, step = "1") => html`
-      <app-form-field label=${label} hint="留空表示未知"><input class="form-input" aria-label=${label} type="number" min=${min} step=${step} .value=${value === undefined ? "" : String(value)} @input=${(e: Event) => { const v = (e.target as HTMLInputElement).value; update(v === "" ? undefined : Number(v)); }} /></app-form-field>`;
-    const capability = (label: string, key: "supportsFunctionCall" | "supportsVision") => html`
-      <app-form-field label=${label}><select class="form-select" aria-label=${label} .value=${m?.[key] === undefined ? "" : String(m[key])} @change=${(e: Event) => { const v = (e.target as HTMLSelectElement).value; this._patchModel({ [key]: v === "" ? undefined : v === "true" }); }}>
+    const isAdd = this.modelIndex < 0;
+    const specsLocked = !this.modelOverrideUnlocked;
+    const hasSyncedSnapshot = Boolean(this.modelSyncedOriginal);
+    const numberField = (label: string, value: number | undefined, update: (n: number | undefined) => void, min = 0, step = "1", disabled = false, hint = "留空表示未知") => html`
+      <app-form-field label=${label} hint=${hint}><input class="form-input" aria-label=${label} type="number" min=${min} step=${step} ?disabled=${disabled} .value=${value === undefined ? "" : String(value)} @input=${(e: Event) => { const v = (e.target as HTMLInputElement).value; update(v === "" ? undefined : Number(v)); }} /></app-form-field>`;
+    const capability = (label: string, key: "supportsFunctionCall" | "supportsVision", disabled = false) => html`
+      <app-form-field label=${label}><select class="form-select" aria-label=${label} ?disabled=${disabled} .value=${m?.[key] === undefined ? "" : String(m[key])} @change=${(e: Event) => { const v = (e.target as HTMLSelectElement).value; this._patchModel({ [key]: v === "" ? undefined : v === "true" }); }}>
         <option value="" .selected=${m?.[key] === undefined}>未知</option><option value="true" .selected=${m?.[key] === true}>支持</option><option value="false" .selected=${m?.[key] === false}>不支持</option>
       </select></app-form-field>`;
-    return html`<app-dialog .open=${Boolean(m)} title="编辑模型" size="lg" .closable=${!this.modelSaving} .closeOnOverlay=${false} @app-dialog-close=${() => { this.modelDraft = null; }}>
+    return html`<app-dialog .open=${Boolean(m)} title=${isAdd ? "添加模型" : "编辑模型"} size="lg" .closable=${!this.modelSaving} .closeOnOverlay=${false} @app-dialog-close=${() => { this.modelDraft = null; }}>
       ${m ? html`
         <p class="scope-hint">${this.editing ? "保存仅更新当前模型及其默认参数，不提交连接草稿。" : "新连接：应用后仍需保存配置。"}取消或 Esc 放弃本次编辑。</p>
         <fieldset ?disabled=${this.modelSaving} style="border:0;padding:0;margin:0;min-width:0">
           <div class="model-fields">
-            <app-form-field label="模型 ID"><input class="form-input" aria-label="模型 ID" .value=${m.id} @input=${(e: Event) => this._patchModel({ id: (e.target as HTMLInputElement).value })} /></app-form-field>
+            <app-form-field label="模型 ID"><input class="form-input" aria-label="模型 ID" .value=${m.id} list="model-suggestions" autocomplete="off" @input=${(e: Event) => this._patchModel({ id: (e.target as HTMLInputElement).value })} /><datalist id="model-suggestions">${this.modelSuggestions.map((item) => html`<option value=${item} />`)}</datalist></app-form-field>
             <app-form-field label="显示名称"><input class="form-input" aria-label="模型显示名称" .value=${m.name || ""} @input=${(e: Event) => this._patchModel({ name: (e.target as HTMLInputElement).value || undefined })} /></app-form-field>
-            ${numberField("模型上下文窗口", m.contextWindow, (n) => this._patchModel({ contextWindow: n }), 1026)}
-            ${numberField("最大输出限制", m.maxTokens, (n) => this._patchModel({ maxTokens: n }), 1)}
+          </div>
+          ${specsLocked ? html`<div class="spec-lock-bar" role="status">
+            <span>参数由「${PARAM_SOURCE_LABELS[m.parameterSource || "api"]}」自动同步，默认锁定以防与真实规格不一致。</span>
+            <button type="button" class="btn btn-sm" @click=${() => { this.modelOverrideUnlocked = true; }}>手动覆盖</button>
+          </div>` : hasSyncedSnapshot ? html`<div class="spec-lock-bar spec-lock-bar--warn" role="status">
+            <span>当前处于手动覆盖模式，修改规格后将标记为「手动覆盖」。</span>
+            <button type="button" class="btn btn-sm" @click=${this._restoreSyncedModelSpecs}>恢复同步值</button>
+          </div>` : ""}
+          <div class="model-fields">
+            ${numberField("模型上下文窗口", m.contextWindow, (n) => this._patchModel({ contextWindow: n }), 1026, "1", specsLocked, specsLocked ? "自动同步（锁定）" : "输入、系统提示词、工具和输出共享此窗口")}
+            ${numberField("最大输出限制", m.maxTokens, (n) => this._patchModel({ maxTokens: n }), 1, "1", specsLocked, specsLocked ? "自动同步（锁定）" : "模型单次最大输出上限；留空表示未知")}
+            ${capability("模型工具调用能力", "supportsFunctionCall", specsLocked)}
+            ${capability("模型视觉能力", "supportsVision", specsLocked)}
           </div>
           <div class="model-fields">
             <app-form-field label="推理控制协议" hint="对话选「默认」时使用下方默认档位；留空则不传参数、跟随模型默认。">
@@ -861,14 +1017,11 @@ export class LLMConfigPage extends LitElement {
               </app-form-field>
             ` : ""}
           </div>
-          <details class="model-advanced"><summary>计价、能力与参数来源</summary>
+          <details class="model-advanced"><summary>计价与原始参数</summary>
             <div class="model-fields">
               ${numberField("输入价格（$/1M tokens）", m.cost?.input, (n) => this._patchModel({ cost: { ...m.cost, input: n } }), 0, "any")}
               ${numberField("输出价格（$/1M tokens）", m.cost?.output, (n) => this._patchModel({ cost: { ...m.cost, output: n } }), 0, "any")}
-              ${capability("模型工具调用能力", "supportsFunctionCall")}${capability("模型视觉能力", "supportsVision")}
-              <app-form-field label="参数来源"><select class="form-select" aria-label="参数来源" .value=${m.parameterSource || ""} @change=${(e: Event) => this._patchModel({ parameterSource: ((e.target as HTMLSelectElement).value as ModelConfig["parameterSource"]) || undefined })}>
-                ${[["", "未标注"], ["unknown", "未知"], ["api", "供应商 API"], ["catalog", "参数目录"], ["manual", "手动配置"]].map(([v, l]) => html`<option value=${v} .selected=${(m.parameterSource || "") === v}>${l}</option>`)}
-              </select></app-form-field>
+              <app-form-field label="参数来源"><input class="form-input" aria-label="参数来源" disabled .value=${PARAM_SOURCE_LABELS[m.parameterSource || "unknown"] || m.parameterSource || "未知"} /></app-form-field>
               <app-form-field label="参数供应商"><input class="form-input" aria-label="参数供应商" .value=${m.parameterProvider || ""} @input=${(e: Event) => this._patchModel({ parameterProvider: (e.target as HTMLInputElement).value || undefined })} /></app-form-field>
             </div>
             <details><summary>原始参数（包含保留的扩展字段）</summary><pre class="raw-parameters">${JSON.stringify(m, null, 2)}</pre></details>

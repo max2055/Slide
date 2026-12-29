@@ -32,7 +32,7 @@ for (const [name, modelId] of [['deepseek', 'deepseek-flash'], ['stepfun', 'step
       const testResult = page.getByRole('status', { name: '连接测试结果' });
       await expect(key).toHaveValue('');
       await loadBtn.click();
-      await expect(page.getByLabel('选择模型', { exact: true })).toContainText(modelId);
+      await expect(page.getByLabel('模型清单', { exact: true })).toContainText(modelId);
       await testBtn.click();
       await expect(testResult).toContainText('连接成功');
       expect(fixture.keyReads()).toBe(2);
@@ -79,36 +79,45 @@ for (const width of [390, 1280]) test(`loads models, applies parameters and save
     }
     if (route.request().method() === 'PUT') {
       const body = route.request().postDataJSON(); writes.push(body);
-      Object.assign(provider, { context_window: body.contextWindow, max_tokens: body.maxTokens, default_model: body.model, supports_function_call: body.supportsFunctionCall, models_supported: body.modelsSupported });
+      Object.assign(provider, { context_window: body.contextWindow, default_model: body.model, supports_function_call: body.supportsFunctionCall, models_supported: body.modelsSupported });
       return route.fulfill({ json: { success: true } });
     }
     return route.fulfill({ json: path.endsWith('/configs') ? [provider] : [] });
   });
   await openModels(page);
-  await page.locator('llm-config-page .advanced summary').click();
-  const ctxInput = page.getByLabel('上下文窗口', { exact: true });
-  await expect(ctxInput).toHaveValue('4096');
+  await expect(page.locator('llm-config-page .advanced')).toHaveCount(0);
+  await expect(page.getByLabel('Max Tokens', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('上下文窗口', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('供应商参数目录', { exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: '加载模型', exact: true }).click();
-  await expect(page.getByLabel('选择模型', { exact: true })).toContainText(model.name);
-  await page.getByLabel('选择模型', { exact: true }).selectOption(model.id);
-  await expect(ctxInput).toHaveValue('256000');
-  await expect(page.getByLabel('Max Tokens', { exact: true })).toHaveValue('4096');
-  await expect(page.getByLabel('支持工具调用', { exact: true })).toBeChecked();
+  const modelList = page.getByLabel('模型清单', { exact: true });
+  await expect(modelList).toContainText(model.name);
+  await expect(modelList).toContainText('256,000');
+  await expect(modelList).toContainText('工具调用');
   await page.screenshot({ path: testInfo.outputPath('model-parameters.png'), fullPage: true });
-  const contextBox = await ctxInput.boundingBox(), panelBox = await page.locator('llm-config-page').boundingBox();
-  expect(contextBox!.x + contextBox!.width).toBeLessThanOrEqual(panelBox!.x + panelBox!.width + 1);
+  const listBox = await modelList.boundingBox(), panelBox = await page.locator('llm-config-page').boundingBox();
+  expect(listBox!.x + listBox!.width).toBeLessThanOrEqual(panelBox!.x + panelBox!.width + 1);
+
+  // Synced model specs stay locked until explicit manual override
+  await page.getByRole('button', { name: `编辑模型 ${model.name}`, exact: true }).click();
+  await expect(page.getByLabel('模型上下文窗口', { exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: '手动覆盖', exact: true }).click();
+  await expect(page.getByLabel('模型上下文窗口', { exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: '恢复同步值', exact: true }).click();
+  await expect(page.getByLabel('模型上下文窗口', { exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+
   await page.getByRole('button', { name: '保存配置', exact: true }).click();
   await expect(page.getByRole('button', { name: '✓ 已保存配置' })).toBeVisible();
-  expect(writes.at(-1)).toMatchObject({ contextWindow: 256000, maxTokens: 4096, supportsFunctionCall: true, model: model.id });
+  expect(writes.at(-1)).toMatchObject({ contextWindow: 256000, supportsFunctionCall: true, model: model.id });
+  expect(writes.at(-1)).not.toHaveProperty('maxTokens');
   await page.reload();
-  await expect(ctxInput).toHaveValue('256000');
-  await page.locator('llm-config-page .advanced summary').click();
+  await expect(page.getByLabel('模型清单', { exact: true })).toContainText('256,000');
   fail = true;
   await page.getByRole('button', { name: '加载模型', exact: true }).click();
   await expect(page.locator('.form-hint[role="status"]')).toContainText('MODEL_DISCOVERY_HTTP_401');
-  await expect(page.getByLabel('选择模型', { exact: true })).toHaveValue(model.id);
-  await page.getByLabel('选择模型', { exact: true }).selectOption('unknown-next');
-  await expect(page.locator('.form-hint[role="status"]')).toContainText('未知模型参数');
+  await page.getByRole('button', { name: '将 unknown-next 设为默认模型', exact: true }).click();
+  await expect(page.locator('.form-hint[role="status"]')).toContainText('参数未知');
   await page.getByRole('button', { name: '保存配置', exact: true }).click();
   await expect(page.locator('.msg-err')).toContainText('上下文窗口');
   expect(writes).toHaveLength(1);
@@ -138,13 +147,13 @@ for (const width of [390, 1280]) test(`scene assignments persist and report inva
   await openModels(page);
   const sceneTab = page.getByRole('tab', { name: '场景分配', exact: true });
   await expect(page.getByRole('tab', { name: '模型配置', exact: true })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('input[list="model-suggestions"]')).toHaveValue('base');
-  await page.locator('llm-config-page .advanced summary').click();
-  await page.locator('input[list="model-suggestions"]').fill('draft');
+  const displayInput = page.getByLabel('显示名称', { exact: true });
+  await expect(displayInput).toHaveValue('Primary');
+  await displayInput.fill('Primary Draft');
   await sceneTab.click();
   await expect(page.locator('.sidebar')).toHaveCount(0);
   await page.getByRole('tab', { name: '模型配置', exact: true }).click();
-  await expect(page.locator('input[list="model-suggestions"]')).toHaveValue('draft');
+  await expect(displayInput).toHaveValue('Primary Draft');
   await page.screenshot({ path: testInfo.outputPath('models.png'), fullPage: true });
   await sceneTab.click();
   const chat = page.locator('app-card').filter({ has: page.getByText('智能对话', { exact: true }) });

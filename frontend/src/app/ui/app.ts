@@ -3,7 +3,7 @@ import { clearChatViewCaches } from "./views/chat.ts";
 import { LitElement, type PropertyValues } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { i18n, I18nController, isSupportedLocale } from "../i18n/index.ts";
-import { handleAbortChat as handleAbortChatInternal, handleSendChat as handleSendChatInternal, removeQueuedMessage as removeQueuedMessageInternal } from "./app-chat.ts";
+import { handleAbortChat as handleAbortChatInternal, handleSendChat as handleSendChatInternal, refreshChatModels as refreshChatModelsInternal, removeQueuedMessage as removeQueuedMessageInternal } from "./app-chat.ts";
 import type { EventLogEntry } from "./app-events.ts";
 import { clearExpiredChatState, initChatClient, type DirectGatewayClient } from "./direct-gateway.ts";
 import { handleConnected, handleDisconnected, handleFirstUpdated, handleUpdated } from "./app-lifecycle.ts";
@@ -150,6 +150,14 @@ export class SlideApp extends LitElement {
     const detail = (event as CustomEvent).detail;
     if (detail && typeof detail === 'object') this.applySettings({ ...this.settings, ...detail });
   };
+  private readonly llmConfigsUpdatedHandler = () => {
+    if (this.connected) void refreshChatModelsInternal(this as unknown as Parameters<typeof refreshChatModelsInternal>[0]);
+  };
+  private readonly llmStorageSyncHandler = (event: StorageEvent) => {
+    if (event.key === "slide:llm-configs-updated" && this.connected) {
+      void refreshChatModelsInternal(this as unknown as Parameters<typeof refreshChatModelsInternal>[0]);
+    }
+  };
   private readonly navigateHandler = (e: Event) => {
     const connectionGeneration = this.connectGeneration;
     const { tab, id, session, serverId, networkDeviceId, monitorId, returnTo, investigationId, editResourceId, alertId, reportId } = (e as CustomEvent).detail;
@@ -182,6 +190,8 @@ export class SlideApp extends LitElement {
     window.addEventListener("slide-navigate", this.navigateHandler);
     window.addEventListener("slide-permissions-loaded", this.permissionsLoadedHandler);
     window.addEventListener("slide-settings-change", this.settingsChangeHandler);
+    window.addEventListener("slide-llm-configs-updated", this.llmConfigsUpdatedHandler);
+    window.addEventListener("storage", this.llmStorageSyncHandler);
     window.addEventListener(SESSION_EXPIRED_EVENT, this.sessionExpiredHandler);
     if (isSessionExpiryInProgress()) this.lastError = '登录已超时，请重新登录。';
     try { if (!apiClient.getToken()) localStorage.removeItem('slide.control.session_token.v1'); } catch { /* ignore */ }
@@ -213,6 +223,8 @@ export class SlideApp extends LitElement {
     window.removeEventListener("slide-navigate", this.navigateHandler);
     window.removeEventListener("slide-permissions-loaded", this.permissionsLoadedHandler);
     window.removeEventListener("slide-settings-change", this.settingsChangeHandler);
+    window.removeEventListener("slide-llm-configs-updated", this.llmConfigsUpdatedHandler);
+    window.removeEventListener("storage", this.llmStorageSyncHandler);
     window.removeEventListener(SESSION_EXPIRED_EVENT, this.sessionExpiredHandler);
     handleDisconnected(this as unknown as Parameters<typeof handleDisconnected>[0]);
     super.disconnectedCallback();
