@@ -73,9 +73,12 @@ describe('MAX-178 model editing boundary', () => {
     view._editModel(0); view._patchModel(patch); await view._saveModel();
     expect(put).not.toHaveBeenCalled(); expect(view.modelError).not.toBe('');
   });
-  it('blocks incompatible default output limits without changing the saved reservation', async () => {
+  it('saves smaller per-model output limits without legacy provider Max Tokens blocking', async () => {
     view._editModel(0); view._patchModel({ maxTokens: 1000 }); await view._saveModel();
-    expect(put).not.toHaveBeenCalled(); expect(view.modelError).toContain('Max Tokens');
+    expect(put).toHaveBeenCalledWith('/llm/configs/178', expect.objectContaining({
+      modelsSupported: [expect.objectContaining({ id: 'first', maxTokens: 1000 }), second],
+    }));
+    expect(view.modelError).toBe('');
   });
   it('stages new-provider models and cancellations without sending a premature provider write', async () => {
     view._openCustomForm(); view._addModel(); view._patchModel({ id: 'new-unknown' }); await view._saveModel();

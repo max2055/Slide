@@ -53,4 +53,25 @@ describe('model configuration input validation', () => {
     });
     expect(execute).toHaveBeenCalledTimes(2);
   });
+
+  it('auto-clamps legacy provider max_tokens when request omits maxTokens for a smaller model', async () => {
+    const execute = vi.fn<(sql: string, values: unknown[]) => Promise<unknown>>().mockResolvedValue([{ affectedRows: 1 }]);
+    vi.spyOn(dbConnection, 'getPool').mockReturnValue({ execute } as any);
+    const provider = {
+      id: 2, name: 'small-prov', default_model: 'large', context_window: 128000, max_tokens: 4096,
+      models_supported: [{ id: 'large', contextWindow: 128000, maxTokens: 32768 }],
+    } as unknown as LLMProvider;
+    vi.spyOn(llmDatabaseService, 'getProviderByName').mockResolvedValue(provider);
+
+    const res = await llmDatabaseService.configureProvider({
+      name: 'small-prov',
+      model: 'tiny',
+      contextWindow: 4096,
+      modelsSupported: [{ id: 'tiny', name: 'Tiny', contextWindow: 4096, maxTokens: 1024, supportsFunctionCall: true }],
+    });
+    expect(res).toMatchObject({ success: true, providerId: 2 });
+    const [sql, values] = execute.mock.calls[0];
+    expect(sql).toContain('max_tokens = ?');
+    expect(values).toContain(1024);
+  });
 });

@@ -343,7 +343,7 @@ export async function refreshChat(host: ChatHost, opts?: { scheduleScroll?: bool
   if (opts?.scheduleScroll !== false) scheduleChatScroll(host as unknown as Parameters<typeof scheduleChatScroll>[0]);
 }
 
-async function refreshChatModels(host: ChatHost) {
+export async function refreshChatModels(host: ChatHost) {
   if (!host.client || !host.connected) { host.chatModelsLoading = false; host.chatModelCatalog = []; return; }
   host.chatModelsLoading = true;
   try {
