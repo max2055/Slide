@@ -17,11 +17,11 @@ export type Tab =
   | "investigations" | "cron-jobs" | "health-center" | "feedback" | "dashboard" | "docs" | "instances-db"
   | "servers" | "server-detail" | "network-devices" | "network-device-detail" | "more-monitors" | "more-monitor-detail"
   | "alerts" | "indexes" | "reports" | "events" | "users" | "llm-config" | "rbac" | "sql-console" | "approval"
-  | "audit-center" | "instance-detail" | "scoring-settings" | "settings";
+  | "audit-center" | "instance-detail" | "settings";
 
 const TAB_PATHS: Record<Tab, string> = {
   "operations-knowledge": "/operations-knowledge", "agent-sessions": "/agent-sessions", "agent-skills": "/agent-skills",
-  "agent-tools": "/agent-tools", "scoring-settings": "/scoring-settings", "server-detail": "/server-detail",
+  "agent-tools": "/agent-tools", "server-detail": "/server-detail",
   "network-devices": "/network-devices", "network-device-detail": "/network-device-detail",
   "more-monitors": "/more-monitors", "more-monitor-detail": "/more-monitor-detail", chat: "/chat", attention: "/attention",
   investigations: "/workbench", "cron-jobs": "/cron-jobs", "health-center": "/health", feedback: "/feedback",
@@ -51,7 +51,7 @@ export const TAB_REQUIRED_PERMISSIONS: Partial<Record<Tab, string>> = {
   servers: "servers:view", "network-devices": "network_devices:view", "network-device-detail": "network_devices:view",
   "more-monitors": "metric:view", "more-monitor-detail": "metric:view", "sql-console": "instance:query",
   approval: "approval:view", "audit-center": "audit:view", "cron-jobs": "cron:view",
-  "health-center": "config:view", "scoring-settings": "scoring:view",
+  "health-center": "config:view",
 };
 
 const TAB_ICONS: Partial<Record<Tab, IconName>> = {

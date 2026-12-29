@@ -1,7 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { createDeferred, expectNoOverflow, mountHarness, setupMockedShell } from './fixtures/app-fixture.ts';
 
-const weights = { availability: 0.35, performance: 0.35, capacity: 0.2, security: 0.1 };
 const job = { id: 7, name: '巡检任务', task_type: 'agent', cron_expr: '0 0 * * *', enabled: false };
 const approval = (status: string) => ({ id: 5, kind: 'sql', instance_id: 7, sql_text: 'SELECT 1', risk_level: 'low', status, created_at: '2026-11-22T00:00:00.000Z' });
 
@@ -16,26 +15,6 @@ async function expectSkeleton(skeleton: Locator) {
 }
 
 test.use({ viewport: { width: 1440, height: 900 } });
-
-test('scoring retries missing, invalid and failed reads without exposing a fallback form', async ({ page }) => {
-  let response = { json: null as unknown, status: 200 };
-  const firstRead = createDeferred();
-  await page.route('**/api/scoring/config', async (route) => { expect(route.request().method()).toBe('GET'); await firstRead.promise; await route.fulfill(response); });
-  const view = await mount(page, 'scoring-settings-page', 'scoring-settings');
-  const save = view.getByRole('button', { name: '保存配置' }), alert = view.getByRole('alert'), retry = view.getByRole('button', { name: '重试', exact: true });
-  await expectSkeleton(view.getByRole('status', { name: '正在加载评分权重' }));
-  await expect(save).toHaveCount(0);
-  firstRead.resolve();
-  await expect(alert).toContainText('未读取到评分权重配置'); await expect(view.getByRole('slider')).toHaveCount(0);
-  response = { json: { ...weights, security: '0.1' }, status: 200 };
-  await retry.press('Enter'); await expect(alert).toContainText('不完整或无效'); await expect(save).toHaveCount(0);
-  response = { json: { error: '读取暂不可用' }, status: 503 };
-  await retry.click(); await expect(alert).toContainText('读取暂不可用'); await expect(save).toHaveCount(0);
-  response = { json: weights, status: 200 };
-  await retry.click();
-  await expect(view.getByRole('slider', { name: '可用性' })).toHaveAttribute('aria-valuetext', '35%');
-  await expect(save).toBeEnabled(); await expect(alert).toHaveCount(0);
-});
 
 test('cron distinguishes an empty list from a filter with no matches and restores focus', async ({ page }) => {
   let response = { status: 503, json: {} as unknown };
@@ -102,7 +81,6 @@ test('approval retries the current tab and shows empty results only after a vali
 
 const retryPages = [
   { path: '/cron-jobs', tag: 'cron-jobs-settings', api: '/api/cron/jobs', region: '定时任务结果', json: [job], successText: job.name },
-  { path: '/scoring-settings', tag: 'scoring-settings-page', api: '/api/scoring/config', region: '评分权重结果', json: weights, successText: '保存配置' },
   { path: '/approval', tag: 'approval-dashboard', api: '/api/approval/unified', region: '待审批结果', json: { items: [] }, successText: '暂无待审批请求' },
   { path: '/approval', tag: 'approval-dashboard', api: '/api/approval/unified', region: '审批历史结果', history: true, json: { items: [] }, successText: '暂无已审批记录' },
 ];
@@ -117,8 +95,7 @@ for (const routeCase of retryPages) {
     const region = view.getByRole('region', { name: routeCase.region, exact: true });
     const retry = view.getByRole('button', { name: '重试', exact: true });
     const success = view.getByText(routeCase.successText, { exact: true });
-    const successFocus = routeCase.path === '/cron-jobs' ? region.getByRole('combobox', { name: '筛选模式' })
-      : routeCase.path === '/scoring-settings' ? region.getByRole('slider', { name: '可用性' }) : region;
+    const successFocus = routeCase.path === '/cron-jobs' ? region.getByRole('combobox', { name: '筛选模式' }) : region;
 
     const openFailure = async () => {
       response = Promise.resolve(failed); await page.goto(routeCase.path);
@@ -182,7 +159,7 @@ test('hertzbeat alert rule bindings honors read failure states, keyboard retry, 
   await page.route('**/api/monitoring/hertzbeat/alert-rule-bindings', async (route) => {
     expect(route.request().method()).toBe('GET'); await firstRead.promise; await route.fulfill(bindingResponse);
   });
-  await page.goto('/settings/monitoring/hertzbeat');
+  await page.goto('/settings/platform/hertzbeat');
   const bindings = page.locator('hertzbeat-alert-rule-bindings');
   await expectSkeleton(bindings.getByRole('status', { name: '正在加载告警规则绑定' }));
   await expect(bindings.locator('app-empty-state')).toHaveCount(0);
@@ -223,7 +200,7 @@ test('hertzbeat alert rule bindings desktop workflow, empty override, reset conf
     await route.fallback();
   });
 
-  await page.goto('/settings/monitoring/hertzbeat');
+  await page.goto('/settings/platform/hertzbeat');
   const bindings = page.locator('hertzbeat-alert-rule-bindings');
   await expect(bindings.locator('app-badge', { hasText: '环境变量回退' })).toBeVisible();
   await expect(bindings.getByText(/prod-mysql/)).toBeVisible();

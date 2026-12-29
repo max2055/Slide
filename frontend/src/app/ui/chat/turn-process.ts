@@ -75,7 +75,7 @@ export type RenderedFlowEntry =
 
 const FAILURE_STATES = new Set(["error", "failed", "timed_out", "max_iterations", "partial"]);
 
-function inspectGroupForTurn(group: MessageGroup) {
+function inspectGroupForTurn(group: MessageGroup, showToolCalls: boolean) {
   const toolCallIds = new Set<string>();
   let anonymousTools = 0, hasFinalAnswer = false, hasThinking = false, hasApprovalOrCanvas = false, hasFailure = false, hasStopped = false;
   let durationMs: number | null = null, minToolStart = Infinity, maxToolSettled = 0;
@@ -93,11 +93,14 @@ function inspectGroupForTurn(group: MessageGroup) {
     if (FAILURE_STATES.has(terminalState)) hasFailure = true;
 
     for (const card of extractToolCards(message)) {
+      const isApprovalCard = Boolean(
+        card.preview?.kind === "canvas" ||
+        (card.outputText && (card.outputText.includes("APPROVAL_REQUIRED") || card.outputText.includes("APPROVAL_PENDING"))),
+      );
+      if (isApprovalCard) hasApprovalOrCanvas = true;
+      if (!showToolCalls && !isApprovalCard) continue;
       const dedupId = typeof card.id === "string" ? card.id.replace(/^(?:call|result|tool):/, "") : "";
       if (dedupId) toolCallIds.add(dedupId); else anonymousTools += 1;
-      if (card.preview?.kind === "canvas" || (card.outputText && (card.outputText.includes("APPROVAL_REQUIRED") || card.outputText.includes("APPROVAL_PENDING")))) {
-        hasApprovalOrCanvas = true;
-      }
       if (typeof card.startedAt === "number" && card.startedAt > 0) minToolStart = Math.min(minToolStart, card.startedAt);
       if (typeof card.settledAt === "number" && card.settledAt > 0) maxToolSettled = Math.max(maxToolSettled, card.settledAt);
     }
@@ -121,8 +124,9 @@ const isNonTurnItem = (item: ChatFlowItem): boolean =>
 
 export function buildTurnFlowEntries(
   items: ChatFlowItem[],
-  opts: { autoExpandToolCalls: boolean; isStreaming: boolean; showReasoning: boolean },
+  opts: { autoExpandToolCalls: boolean; isStreaming: boolean; showReasoning: boolean; showToolCalls?: boolean },
 ): RenderedFlowEntry[] {
+  const showToolCalls = opts.showToolCalls ?? true;
   const entries: RenderedFlowEntry[] = [];
   for (let i = 0; i < items.length;) {
     const current = items[i];
@@ -150,7 +154,7 @@ export function buildTurnFlowEntries(
     let durationMs: number | null = null, lastAnswerIndex = -1;
 
     const analyses = turnItems.map((item, idx) => {
-      const info = inspectGroupForTurn(item);
+      const info = inspectGroupForTurn(item, showToolCalls);
       for (const id of info.toolCallIds) allToolIds.add(id);
       allAnonymousTools += info.anonymousTools;
       if (info.hasThinking && opts.showReasoning) thinkingCount += 1;
@@ -174,7 +178,13 @@ export function buildTurnFlowEntries(
 
     for (let k = 0; k < firstProcessIndex; k++) entries.push({ kind: "item", key: turnItems[k].key, item: turnItems[k] });
     const splitIndex = interruptedWithoutFinalAnswer ? turnItems.length : lastAnswerIndex;
-    const processItems: ChatFlowItem[] = turnItems.slice(firstProcessIndex, splitIndex);
+    const processItems: ChatFlowItem[] = turnItems
+      .slice(firstProcessIndex, splitIndex)
+      .filter((_, offset) => {
+        if (showToolCalls) return true;
+        const info = analyses[firstProcessIndex + offset];
+        return info.toolCount > 0 || (info.hasThinking && opts.showReasoning) || info.hasApprovalOrCanvas || info.hasFinalAnswer;
+      });
     const answerItems = turnItems.slice(splitIndex);
 
     let suppressAnswerReasoning = false, liftedThinkingCount = 0;

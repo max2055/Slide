@@ -44,7 +44,6 @@ export const zh_CN: TranslationMap = {
     settings: "设置",
     users: "用户管理",
     "llm-config": "LLM 配置",
-    "scoring-settings": "评分权重配置",
     "cron-jobs": "自动化任务",
     "health-center": "平台状态",
     feedback: "问题反馈",
@@ -99,9 +98,6 @@ export const zh_CN: TranslationMap = {
     thinkingToggle: "切换助手思考/工作输出",
     toolCallsToggle: "切换工具调用和工具结果",
     focusToggle: "切换专注模式 (隐藏侧边栏 + 页面页眉)",
-    hideCronSessions: "隐藏定时任务会话",
-    showCronSessions: "显示定时任务会话",
-    showCronSessionsHidden: "显示定时任务会话 (已隐藏 {count} 个)",
     onboardingDisabled: "引导期间禁用",
     selectors: {
       agentFilter: "Agent",

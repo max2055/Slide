@@ -1377,6 +1377,7 @@ export function renderChat(props: ChatProps) {
     autoExpandToolCalls: Boolean(props.autoExpandToolCalls),
     isStreaming: Boolean(props.sending || props.stream !== null || (props.messageProjection && !props.messageProjection.terminal)),
     showReasoning,
+    showToolCalls: props.showToolCalls,
   });
 
   const renderFlowItem = (
@@ -1880,6 +1881,11 @@ type HistoryItemsMemo = {
 };
 let historyItemsMemo: HistoryItemsMemo | null = null;
 
+const hasPendingApprovalMarker = (message: unknown): boolean => {
+  const raw = typeof message === "string" ? message : JSON.stringify(message ?? "");
+  return raw.includes("APPROVAL_REQUIRED") || raw.includes("APPROVAL_PENDING");
+};
+
 function buildChatItems(props: ChatProps, historyStart: number, historyEnd: number): Array<ChatItem | MessageGroup> {
   const history = Array.isArray(props.messages) ? props.messages : [];
   const projectionRunId = historyEnd === history.length && props.messageProjection ? props.messageProjection.runId : null;
@@ -1908,7 +1914,7 @@ function buildChatItems(props: ChatProps, historyStart: number, historyEnd: numb
       if (searchKey && !messageMatchesSearchQuery(msg, searchKey)) continue;
       const rows = messagePartsRenderRows(msg, toolOutputs) ?? [{ partId: null, message: msg }];
       for (const row of rows) {
-        if (!showToolCalls && normalizeMessage(row.message).role.toLowerCase() === "toolresult") continue;
+        if (!showToolCalls && normalizeMessage(row.message).role.toLowerCase() === "toolresult" && !hasPendingApprovalMarker(row.message)) continue;
         items.push({ kind: "message", key: row.partId ? `part:${row.partId}` : messageKey(msg, i), message: row.message });
       }
     }
@@ -1923,7 +1929,7 @@ function buildChatItems(props: ChatProps, historyStart: number, historyEnd: numb
     const projectionToolOutputs = messagePartsToolOutputs(projectedMessages);
     for (const message of projectedMessages) {
       for (const row of messagePartsRenderRows(message, projectionToolOutputs) ?? []) {
-        if (!props.showToolCalls && (row.message as { toolCallId?: string }).toolCallId) continue;
+        if (!props.showToolCalls && (row.message as { toolCallId?: string }).toolCallId && !hasPendingApprovalMarker(row.message)) continue;
         row.message.isStreaming = !projection.terminal;
         items.push({ kind: "message", key: `part:${row.partId}`, message: row.message });
       }
@@ -1932,6 +1938,7 @@ function buildChatItems(props: ChatProps, historyStart: number, historyEnd: numb
     for (const row of projection.parts) {
       if (row.part.status !== "discarded") hasVisibleProjectionRow = true;
       if (
+        props.showToolCalls &&
         row.part.type === "tool_input" &&
         row.part.status !== "discarded" &&
         !projection.parts.some((p) => p.part.type === "tool_call" && p.part.call.id === (row.part as { toolCallId: string }).toolCallId)

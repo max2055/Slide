@@ -47,7 +47,7 @@ describe("buildTurnFlowEntries (dsh settled-turn auto-collapse)", () => {
     makeGroup(key, "tool", [{ role: "toolResult", toolName, toolCallId: `tc-${key}`, ...(toolOutcome ? { toolOutcome } : {}), content: [{ type: "text", text }] }]);
   const toolGroup = tool("t1", "query_metrics", '{"connections": 42}');
   const answerGroup = makeGroup("a1", "assistant", [{ role: "assistant", content: "当前主库连接数为 42，运行正常。", durationMs: 3200 }]);
-  const run = (items: ChatFlowItem[], opts: { autoExpandToolCalls?: boolean; isStreaming?: boolean } = {}) =>
+  const run = (items: ChatFlowItem[], opts: { autoExpandToolCalls?: boolean; isStreaming?: boolean; showToolCalls?: boolean; showReasoning?: boolean } = {}) =>
     buildTurnFlowEntries(items, { autoExpandToolCalls: false, isStreaming: false, showReasoning: true, ...opts });
 
   it("handles settled auto-collapse, autoExpand preference, active streaming, approval/failure, and intermediate tool errors", () => {
@@ -94,6 +94,21 @@ describe("buildTurnFlowEntries (dsh settled-turn auto-collapse)", () => {
       expect(lifted.summary.processItems.map(i => i.key)).toEqual(["t1", "a-think:embedded-thinking"]);
       expect(lifted.summary.answerItems.map(i => i.key)).toEqual(["a-think"]);
     }
+  });
+
+  it("omits tool-only turn headers when showToolCalls is false while keeping thinking and approvals", () => {
+    const toolOnlyHidden = run([userGroup, toolGroup, answerGroup], { showToolCalls: false });
+    expect(toolOnlyHidden.every((e) => e.kind === "item")).toBe(true);
+
+    const thinkOnlyGroup = makeGroup("a-think-step", "assistant", [{ role: "assistant", content: [{ type: "thinking", thinking: "先检查慢查询" }] }]);
+    const withThinkAndTools = run([userGroup, thinkOnlyGroup, toolGroup, answerGroup], { showToolCalls: false });
+    expect(withThinkAndTools[1]).toMatchObject({ kind: "turn", summary: { foldable: true, toolCount: 0, thinkingCount: 1 } });
+    if (withThinkAndTools[1].kind === "turn") {
+      expect(withThinkAndTools[1].summary.processItems.map((i) => i.key)).toEqual(["a-think-step"]);
+    }
+
+    const approvalTurn = run([userGroup, tool("t-approval", "execute_sql", "APPROVAL_REQUIRED: 待审批"), answerGroup], { showToolCalls: false });
+    expect(approvalTurn[1]).toMatchObject({ kind: "turn", summary: { foldable: false, status: "approval", toolCount: 1 } });
   });
 });
 

@@ -23,7 +23,7 @@ import {
   normalizeThinkLevel,
   resolveThinkingDefaultForModel,
 } from "./thinking.ts";
-import { countHiddenCronSessions, resolveSessionOptionGroups } from "./session-presentation.ts";
+import { resolveSessionOptionGroups } from "./session-presentation.ts";
 export { parseSessionKey, resolveSessionDisplayName, isCronSessionKey, resolveSessionOptionGroups } from "./session-presentation.ts";
 export type { SessionKeyInfo } from "./session-presentation.ts";
 
@@ -106,8 +106,6 @@ function renderChatSettingToggles(state: AppViewState, includeOnboardingTitles: 
 }
 
 export function renderChatControls(state: AppViewState) {
-  const hideCron = state.sessionsHideCron ?? true;
-  const hiddenCronCount = hideCron ? countHiddenCronSessions(state.sessionKey, state.sessionsResult) : 0;
   return html`<div class="chat-controls">
     ${renderNewChatButton(state)}
     <button class="btn btn--sm btn--icon" .disabled=${state.chatLoading || !state.connected} @click=${async () => {
@@ -121,13 +119,6 @@ export function renderChatControls(state: AppViewState) {
     }} title=${t("chat.refreshTitle")}>${REFRESH_ICON}</button>
     <span class="chat-controls__separator">|</span>
     ${renderChatSettingToggles(state, true)}
-    <button class="btn btn--sm btn--icon ${hideCron ? "active" : ""}" @click=${() => { state.sessionsHideCron = !hideCron; }} aria-pressed=${hideCron}
-      title=${hideCron ? (hiddenCronCount > 0 ? t("chat.showCronSessionsHidden", { count: String(hiddenCronCount) }) : t("chat.showCronSessions")) : t("chat.hideCronSessions")}>
-      <span style="position: relative; display: inline-flex; align-items: center;">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-        ${hiddenCronCount > 0 ? html`<span style="position:absolute;top:-5px;right:-6px;background:var(--accent);color:#fff;border-radius:var(--radius-full);font-size:9px;line-height:1;padding:1px 3px;pointer-events:none;">${hiddenCronCount}</span>` : ""}
-      </span>
-    </button>
   </div>`;
 }
 

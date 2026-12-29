@@ -21,7 +21,6 @@ import "./agent-skills.ts";
 import "./agent-tools.ts";
 import "./agent-security-policy.ts";
 import "./agent-sandbox-status.ts";
-import "./scoring-settings.ts";
 import "./session-settings.ts";
 import "./branding-settings.ts";
 import "./users-management.ts";
@@ -160,7 +159,6 @@ export class SettingsShell extends LitElement {
       case "source": return html`<source-settings></source-settings>`;
       case "branding": return html`<branding-settings></branding-settings>`;
       case "notifications": return html`<feishu-notification-settings></feishu-notification-settings>`;
-      case "analysis": return html`<scoring-settings-page></scoring-settings-page>`;
       case "hertzbeat": return html`<hertzbeat-settings-page .permissions=${this.permissions}></hertzbeat-settings-page>`;
       case "models": return html`<llm-config-page .activeTab=${this.activeView}>${this.renderContentTabs(settingsItemById("models"))}</llm-config-page>`;
       case "profiles": return html`<investigation-profiles-page></investigation-profiles-page>`;
