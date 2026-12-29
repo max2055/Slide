@@ -294,7 +294,8 @@ it.each([
   });
 });
 
-it.each([[401, 'AUTHENTICATION_REQUIRED'], [403, 'RESOURCE_FORBIDDEN'], [503, 'INTERNAL_ERROR']] as const)('completes instance recheck denial %i once', async (status, error) => {
+// PLATFORM_UNAVAILABLE is allowlisted in http-security.ts (C4) so server.ts onSend recovery.degrade() triggers properly.
+it.each([[401, 'AUTHENTICATION_REQUIRED'], [403, 'RESOURCE_FORBIDDEN'], [503, 'PLATFORM_UNAVAILABLE']] as const)('completes instance recheck denial %i once', async (status, error) => {
   const { fastify, send } = await setup();
   const read = vi.spyOn(instanceDatabaseService, 'getInstanceById').mockResolvedValue({
     id: 25, name: 'protected fixture', environment: 'testing', db_type: 'mysql', host: '192.0.2.1', port: 3306, username: 'fixture', password_encrypted: 'synthetic ciphertext',
