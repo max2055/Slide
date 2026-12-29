@@ -31,7 +31,6 @@ const mkSvc = (opts: {
   allowedMonitorHosts?: string[];
   onChange?: (listener: () => void) => () => void;
   now?: () => number;
-  deps?: Record<string, unknown>;
   resolve?: () => Promise<unknown>;
 } = {}) => new ManagedInventoryService(
   {
@@ -49,7 +48,6 @@ const mkSvc = (opts: {
   () => (opts.pool === undefined ? mkPool() : opts.pool),
   () => opts.env ?? {},
   opts.now,
-  opts.deps as never,
 );
 const mkParam = (id: number, monitorId: number, field: string, type: number, paramValue: string | null) => ({ id, monitorId, field, type, paramValue });
 
@@ -134,33 +132,11 @@ describe('ManagedInventoryService', () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
-  it('blocks deletion with 409 HERTZBEAT_ALERT_RULE_BOUND and never deletes non-whitelisted app (website)', async () => {
+  it('never deletes non-whitelisted app (website) when deleting a network device', async () => {
     const getMonitor = vi.fn(async () => okFound({ monitor: { id: 42, app: 'website', name: 'probe' }, params: [] }));
     const deleteMonitors = vi.fn(async () => okFound(true as const));
     const client = { getMonitor, deleteMonitors };
-    const mkNetPool = (onSysCfg?: () => unknown) => mkPool(async (sql) => {
-      if (sql.includes('FROM network_devices')) return [[{ id: 3, hertzbeat_monitor_id: 42 }], []];
-      if (sql.includes('FROM system_config') && onSysCfg) return onSysCfg();
-      return [[], []];
-    });
-    const pool = mkNetPool();
-
-    const boundRes = await mkSvc({
-      client,
-      pool,
-      env: { SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: JSON.stringify([{ ruleId: 1, monitorId: 42, metricId: 'huawei_switch.availability', verifiedFromMs: 1 }]) },
-    }).deleteNetworkDevice(3);
-    expect(boundRes).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BOUND' });
-    expect(getMonitor).not.toHaveBeenCalled();
-
-    const dbBoundPool = mkNetPool(() => [[{ config_value: JSON.stringify([{ ruleId: 2, monitorId: 42, metricId: 'huawei_switch.availability', verifiedFromMs: 1 }]) }], []]);
-    expect(await mkSvc({ client, pool: dbBoundPool }).deleteNetworkDevice(3)).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BOUND' });
-
-    const dbErrPool = mkNetPool(() => { throw new Error('db down'); });
-    expect(await mkSvc({ client, pool: dbErrPool }).deleteNetworkDevice(3)).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' });
-
-    expect(await mkSvc({ client, pool, env: { SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: '{bad-json' } }).deleteNetworkDevice(3))
-      .toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID' });
+    const pool = mkPool(async (sql) => (sql.includes('FROM network_devices') ? [[{ id: 3, hertzbeat_monitor_id: 42 }], []] : [[], []]));
 
     const webRes = await mkSvc({ client, pool }).deleteNetworkDevice(3);
     expect(webRes).toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_APP_NOT_DELETABLE' });
@@ -194,22 +170,9 @@ describe('ManagedInventoryService', () => {
     expect(await svcDisabled.deleteInstance(5, { deleteRemote: true, forceLocal: true }, delOk)).toMatchObject({ success: true, state: 'deleted' });
   });
 
-  it('reports actual DB lifecycle_state when deleteInstance pre-check rejects or monitor binding changes (#1184)', async () => {
-    const makePool = (state: 'available' | 'deleting', failBindings = false) => mkPool(async (sql) => {
-      if (sql.includes('SELECT id, lifecycle_state')) return [[{ id: 9, lifecycle_state: state, hertzbeat_monitor_id: 99 }], []];
-      if (failBindings && sql.includes('FROM system_config')) throw new Error('db unavailable');
-      return [[], []];
-    });
+  it('reports actual DB lifecycle_state when deleteInstance monitor binding changes (#1184)', async () => {
     const client = { getMonitor: vi.fn(), deleteMonitors: vi.fn() };
-    const boundEnv = { SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: JSON.stringify([{ ruleId: 1, monitorId: 99, metricId: 'mysql.availability', verifiedFromMs: 1 }]) };
     const deleteLocal = vi.fn(async () => ({ success: true, state: 'deleted' as const }));
-
-    expect(await mkSvc({ client, pool: makePool('available'), env: boundEnv }).deleteInstance(9, {}, deleteLocal))
-      .toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BOUND', state: 'available', reasons: ['HERTZBEAT_ALERT_RULE_BOUND'] });
-    expect(await mkSvc({ client, pool: makePool('deleting'), env: boundEnv }).deleteInstance(9, {}, deleteLocal))
-      .toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BOUND', state: 'deleting', reasons: ['HERTZBEAT_ALERT_RULE_BOUND'] });
-    expect(await mkSvc({ client, pool: makePool('available', true) }).deleteInstance(9, {}, deleteLocal))
-      .toMatchObject({ success: false, statusCode: 409, error: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE', state: 'available', reasons: ['HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE'] });
 
     let readCount = 0;
     const shiftingPool = mkPool(async () => [[{ id: 9, lifecycle_state: 'available', hertzbeat_monitor_id: 100 + (++readCount) }], []]);
@@ -603,7 +566,6 @@ describe('ManagedInventoryService unclaimed counts & deletion (#1194)', () => {
       sourceId: () => sourceId, allowedMonitorHosts: ['192.0.2.10'], client, pool,
       onChange: (l) => { onChangeListener = l; return () => { onChangeListener = undefined; }; },
       now: () => now,
-      deps: { readBoundMonitorIdsStrict: async () => ({ ok: true, ids: new Set() }) },
     });
 
     const srvActor = mkActor({ permissions: ['servers:manage'] });
@@ -681,9 +643,8 @@ describe('ManagedInventoryService unclaimed counts & deletion (#1194)', () => {
       executedSql.push(sql);
       return [sql.includes('UNION ALL') && boundHit ? [{ hit: 1 }] : [], []];
     });
-    const readBoundMonitorIdsStrict = vi.fn(async () => ({ ok: true as const, ids: new Set<number>() }));
     const resolve = vi.fn(async () => ({ mode: 'db', sourceId: 'hb-prod', client: { getMonitor, deleteMonitors } }));
-    const svc = mkSvc({ resolve, state: 'enabled', pool, deps: { readBoundMonitorIdsStrict } });
+    const svc = mkSvc({ resolve, state: 'enabled', pool });
 
     await expect(svc.deleteUnclaimedMonitor({ ...adminActor, principalKind: 'service' }, 10)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
     await expect(svc.deleteUnclaimedMonitor({ ...adminActor, resourceBoundary: { instanceIds: [1], serverIds: [], networkDeviceIds: [] } }, 10)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
@@ -708,18 +669,6 @@ describe('ManagedInventoryService unclaimed counts & deletion (#1194)', () => {
     getMonitor.mockResolvedValueOnce(okFound({ monitor: { id: 10, app: 'mysql', name: 'db' }, params: [] }));
     await expect(svc.deleteUnclaimedMonitor(mkActor({ permissions: ['instance:manage'] }), 10)).rejects.toMatchObject({ status: 409, code: 'MONITOR_ALREADY_BOUND' });
     for (const kw of ['database_instances', 'servers', 'network_devices', "lifecycle_state <> 'deleted'"]) expect(executedSql[0]).toContain(kw);
-    expect(readBoundMonitorIdsStrict).not.toHaveBeenCalled();
-
-    boundHit = false;
-    getMonitor.mockResolvedValue(okFound({ monitor: { id: 10, app: 'mysql', name: 'db' }, params: [] }));
-    readBoundMonitorIdsStrict.mockResolvedValueOnce({ ok: true, ids: new Set([10]) });
-    await expect(svc.deleteUnclaimedMonitor(adminActor, 10)).rejects.toMatchObject({ status: 409, code: 'HERTZBEAT_ALERT_RULE_BOUND' });
-
-    readBoundMonitorIdsStrict.mockResolvedValueOnce({ ok: false, reason: 'unavailable' } as never);
-    await expect(svc.deleteUnclaimedMonitor(adminActor, 10)).rejects.toMatchObject({ status: 409, code: 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' });
-
-    readBoundMonitorIdsStrict.mockResolvedValueOnce({ ok: false, reason: 'invalid' } as never);
-    await expect(svc.deleteUnclaimedMonitor(adminActor, 10)).rejects.toMatchObject({ status: 409, code: 'HERTZBEAT_ALERT_RULE_CONFIG_INVALID' });
     expect(deleteMonitors).not.toHaveBeenCalled();
   });
 
@@ -743,7 +692,6 @@ describe('ManagedInventoryService unclaimed counts & deletion (#1194)', () => {
     const svc = mkSvc({
       sourceId: 'hb-main',
       client: { getMonitor, deleteMonitors },
-      deps: { readBoundMonitorIdsStrict: async () => ({ ok: true, ids: new Set() }) },
     });
 
     const netActor = mkActor({ userId: 42, username: 'netops', permissions: ['network_devices:manage'] });

@@ -52,7 +52,7 @@ describe('2A HertzBeat event sync liveness and summary cache key', () => {
     const total = eventPageSize * 2 + 1; let nextId = total + 1;
     const alerts1 = [...Array.from({ length: total - 1 }, (_, i) => makeAlert(total - i, clock - (i + 1) * 1000)), makeAlert(1, clock - (total + 10) * 1000)];
     const m1 = createInMemorySyncPool(), r1 = makeReader(alerts1);
-    const sync1 = createHertzBeatEventSync({ sourceId, reader: r1 as any, bindings: [baseBinding], rules: [], pool: () => m1.pool, now: () => clock });
+    const sync1 = createHertzBeatEventSync({ sourceId, reader: r1 as any, bindings: [baseBinding], pool: () => m1.pool, now: () => clock });
     for (let i = 0; i < 10; i++) { await sync1.run(); clock += 30_000; alerts1.splice(0, 1); alerts1.unshift(makeAlert(nextId++, clock - 500)); }
     expect(r1.read).toHaveBeenCalledWith('alerts', expect.objectContaining({ pageSize: 100 }));
     expect([m1.seenAlertIds.has(1), m1.checkpoints.get(`${sourceId}:alert`)?.last_complete_ms]).toEqual([true, null]);
@@ -60,7 +60,7 @@ describe('2A HertzBeat event sync liveness and summary cache key', () => {
     let clock2 = 1_700_000_000_000, nextId2 = 501;
     const alerts2 = Array.from({ length: 500 }, (_, i) => makeAlert(500 - i, clock2 - (i + 1) * 1000));
     const m2 = createInMemorySyncPool(), r2 = makeReader(alerts2);
-    const sync2 = createHertzBeatEventSync({ sourceId, reader: r2 as any, bindings: [baseBinding], rules: [], pool: () => m2.pool, now: () => clock2 });
+    const sync2 = createHertzBeatEventSync({ sourceId, reader: r2 as any, bindings: [baseBinding], pool: () => m2.pool, now: () => clock2 });
     for (let i = 0; i < 25; i++) { await sync2.run(); clock2 += 15_000; alerts2.unshift(makeAlert(nextId2++, clock2 - 200)); }
     expect([m2.seenAlertIds.has(1), m2.seenAlertIds.has(520)]).toEqual([true, true]);
   });

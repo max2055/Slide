@@ -2,14 +2,12 @@ import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandl
 import { requirePermission } from '../../auth/require-permission.js';
 import { auditLogManager } from '../../audit/audit-log.js';
 import { sensitiveOperationRateLimitConfig } from '../../security/http-security.js';
-import { ALERT_RULE_BINDINGS_CONFIG_KEY, AlertRuleBindingsError, alertRuleBindingsService, type AlertRuleBindingsService } from './alert-rule-bindings-service.js';
 import { HERTZBEAT_CONFIG_KEY, HertzBeatConfigError, hertzBeatConfigService, type HertzBeatConfigService } from './config-service.js';
 import { noStore, rejectServiceActor, type AuthedRequest } from './route-guards.js';
 import { hertzBeatRuntime, type HertzBeatRuntimeManager } from './runtime.js';
 
 const CONFIG_PATH = '/api/monitoring/hertzbeat/config';
 const TEST_PATH = '/api/monitoring/hertzbeat/config/test';
-const ALERT_RULE_BINDINGS_PATH = '/api/monitoring/hertzbeat/alert-rule-bindings';
 const SSO_SESSION_PATH = '/api/monitoring/hertzbeat/sso-session';
 const BODY_LIMIT = 32_768;
 
@@ -25,7 +23,6 @@ const sendError = <E extends { status: number; code: string }>(reply: FastifyRep
 export function registerHertzBeatConfigRoutes(
   app: FastifyInstance, verifyToken: preHandlerHookHandler,
   service: Pick<HertzBeatConfigService, 'getPublic' | 'save' | 'testConnection'> = hertzBeatConfigService,
-  alertRuleBindings: Pick<AlertRuleBindingsService, 'getPublic' | 'save' | 'reset'> = alertRuleBindingsService,
   runtime: Pick<HertzBeatRuntimeManager, 'resolve'> & Partial<Pick<HertzBeatRuntimeManager, 'inspectConfigState' | 'close'>> = hertzBeatRuntime,
 ): void {
   app.addHook('onClose', async () => { await runtime.close?.(); });
@@ -60,33 +57,6 @@ export function registerHertzBeatConfigRoutes(
     try { return reply.send(await service.testConnection(request.body === undefined ? {} : request.body)); }
     catch (error) { return sendError(reply, error, HertzBeatConfigError, 'HERTZBEAT_CONFIG_UNAVAILABLE'); }
     finally { scrubBodySecrets(request.body); }
-  });
-
-  app.get(ALERT_RULE_BINDINGS_PATH, { onRequest: noStore, preHandler: viewPre }, async (_req, reply) => {
-    try { return reply.send(await alertRuleBindings.getPublic()); } catch (e) { return sendError(reply, e, AlertRuleBindingsError, 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE'); }
-  });
-
-  app.put(ALERT_RULE_BINDINGS_PATH, { onRequest: noStore, bodyLimit: BODY_LIMIT, preHandler: managePre, config: manageCfg }, async (request, reply) => {
-    const actor = (request as AuthedRequest).user!;
-    try {
-      const { bindings, changed, count } = await alertRuleBindings.save(request.body, actor.userId);
-      if (changed) await audit(request, ALERT_RULE_BINDINGS_CONFIG_KEY, { count }, { warnCode: 'HERTZBEAT_ALERT_RULE_BINDINGS_AUDIT_FAILED', warnMsg: 'Failed to persist HertzBeat alert rule bindings audit' });
-      return reply.send(bindings);
-    } catch (error) {
-      await audit(request, ALERT_RULE_BINDINGS_CONFIG_KEY, null, { result: 'failure', errorMessage: error instanceof AlertRuleBindingsError ? error.code : 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' });
-      return sendError(reply, error, AlertRuleBindingsError, 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE');
-    }
-  });
-
-  app.delete(ALERT_RULE_BINDINGS_PATH, { onRequest: noStore, preHandler: managePre, config: manageCfg }, async (request, reply) => {
-    try {
-      const { bindings, changed } = await alertRuleBindings.reset();
-      if (changed) await audit(request, ALERT_RULE_BINDINGS_CONFIG_KEY, { reset: true, source: bindings.source }, { warnCode: 'HERTZBEAT_ALERT_RULE_BINDINGS_AUDIT_FAILED', warnMsg: 'Failed to persist HertzBeat alert rule bindings reset audit' });
-      return reply.send(bindings);
-    } catch (error) {
-      await audit(request, ALERT_RULE_BINDINGS_CONFIG_KEY, null, { result: 'failure', errorMessage: error instanceof AlertRuleBindingsError ? error.code : 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE' });
-      return sendError(reply, error, AlertRuleBindingsError, 'HERTZBEAT_ALERT_RULE_BINDINGS_UNAVAILABLE');
-    }
   });
 
   app.post(SSO_SESSION_PATH, {

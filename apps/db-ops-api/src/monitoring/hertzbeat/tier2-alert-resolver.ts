@@ -9,7 +9,7 @@ export const TIER2_ALERT_RESOLVE_MAX_MONITOR_FETCHES = 40;
 export const TIER2_ALERT_RESOLVE_PAGE_SIZE = 100;
 export const MAX_ALERT_RULE_EXPR_LENGTH = 4096;
 
-const RESERVED_RULE_LABEL_KEYS: ReadonlySet<string> = new Set(['defineid', 'instance', '__instance__', '__monitor_id__', '__app__', '__source__']);
+const RESERVED_RULE_LABEL_KEYS: ReadonlySet<string> = new Set(['defineid', 'instance', '__instance__', '__monitor_id__', '__app__', '__source__', 'slide_owner']);
 const FORBIDDEN_JEXL_KEYWORDS: ReadonlySet<string> = new Set(['if', 'else', 'for', 'while', 'do', 'return', 'var', 'let', 'const', 'function', 'try', 'catch', 'finally', 'throw', 'new', 'break', 'continue', 'switch', 'case']);
 const DISALLOWED_CONTROL_CHARS_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u;
 const DISALLOWED_EQ_PREV_RE = /[+\-*/%&|^!<>~=]/u;
@@ -42,7 +42,7 @@ export function hasSafeAlertRuleLabels(raw: unknown): boolean {
   return typeof raw === 'object' && Object.keys(raw as Record<string, unknown>).every(isSafeLabelKey);
 }
 
-function splitTopLevelConjunction(expr: string): string[] | null {
+export function splitTopLevelConjunction(expr: string): string[] | null {
   if (DISALLOWED_CONTROL_CHARS_RE.test(expr)) return null;
   const clauses: string[] = [];
   let parenDepth = 0, bracketDepth = 0, quote: '"' | "'" | null = null, clauseStart = 0;

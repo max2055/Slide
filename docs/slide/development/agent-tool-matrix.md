@@ -57,8 +57,6 @@
 | `slide_get_hertzbeat_config` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
 | `slide_check_hertzbeat_health` | `read` | `none` | `any(config:view, metric:view, admin:*)` | `never` | `internal` / `none` | `true` |
 | `slide_reconcile_hertzbeat_inventory` | `read` | `none` | `any(instance\|servers\|network_devices:manage)` | `never` | `internal` / `none` | `true` |
-| `slide_get_alert_rule_bindings` | `read` | `none` | `config:view` | `never` | `none` / `none` | `true` |
-| `slide_update_alert_rule_bindings` | `write` | `none` | `config:manage` | `always` | `internal` / `none` | `false` |
 | `slide_get_hertzbeat_template` | `read` | `none` | `config:view` | `never` | `internal` / `none` | `true` |
 | `slide_preview_hertzbeat_template_change` | `read` | `none` | `config:view` | `never` | `internal` / `none` | `true` |
 | `slide_apply_hertzbeat_template` | `write` | `none` | `config:manage` | **`mandatory`** | `internal` / `none` | `false` |

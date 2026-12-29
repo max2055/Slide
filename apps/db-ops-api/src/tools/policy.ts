@@ -7,7 +7,7 @@ import { resolveToolResource, resolveToolResourceFromArgs } from './resource-res
 import { findPlaintextCredentialArgViolations, rejectPlaintextCredentialArgs, toolAcceptsCredentialRef } from './credential-guard.js';
 import {
   ALLOWED_HERTZBEAT_RESOURCE_KINDS, validateAdoptMonitorArgs, validateDeleteUnclaimedMonitorArgs,
-  validateSyncOrRebuildMonitorArgs, validateUpdateAlertRuleBindingsArgs,
+  validateSyncOrRebuildMonitorArgs,
 } from './hertzbeat-tool-validation.js';
 import { getAgentToolApprovalService, type ApprovalConsumeOptions, type ApprovalConsumeResult, type ApprovalRequestOptions } from '../security/agent-tool-approval-service.js';
 import { agentToolAuditService, type AgentToolAuditRecord, type AuditExecutor } from '../security/agent-tool-audit-service.js';
@@ -68,7 +68,6 @@ const INVENTORY_DIRECT_MUTATION_RESOURCES = new Set(['database-target', 'instanc
 const HERTZBEAT_HUMAN_UNBOUNDED_TOOLS = new Set([
   'slide_list_unclaimed_monitors', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor', 'slide_sync_monitor',
   'slide_rebuild_monitor', 'slide_get_hertzbeat_config', 'slide_check_hertzbeat_health', 'slide_reconcile_hertzbeat_inventory',
-  'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings',
   'slide_get_hertzbeat_template', 'slide_preview_hertzbeat_template_change', 'slide_apply_hertzbeat_template', 'slide_rollback_hertzbeat_template',
   'query_tier2_monitor',
 ]);
@@ -148,7 +147,6 @@ export function decideToolPolicy(
       return fail('MISSING_PERMISSION');
     }
   } else if (tool.name === 'slide_delete_unclaimed_monitor' && !validateDeleteUnclaimedMonitorArgs(args).ok) return fail('RESOURCE_INVALID');
-  else if (tool.name === 'slide_update_alert_rule_bindings' && !validateUpdateAlertRuleBindingsArgs(args).ok) return fail('RESOURCE_INVALID');
 
   if ((resolvedResource.serverId !== undefined && actor.resourceBoundary && !actor.resourceBoundary.serverIds.includes(resolvedResource.serverId))
     || (resolvedResource.networkDeviceId !== undefined && actor.resourceBoundary && !actor.resourceBoundary.networkDeviceIds.includes(resolvedResource.networkDeviceId))) {

@@ -1,21 +1,22 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
-import { alertRuleBindingsService } from './alert-rule-bindings-service.js';
 import { ALLOWED_HERTZBEAT_APP_SET } from './app-profiles.js';
 import type { HertzBeatBinding } from './bindings.js';
 import { isSafeHertzBeatAppName, type HertzBeatResult } from './client.js';
-import type { HertzBeatConfigExecutor } from './config-service.js';
 import type { HertzBeatIntegrationIncidentTracker, SyncLaneOutcome } from './integration-incidents.js';
+import { findHertzBeatAlertMetric } from './metric-catalog.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import type { Tier2AlertTarget, Tier2AlertTargetInput } from './tier2-alert-resolver.js';
 import type { HertzBeatReader } from './transport.js';
 import {
-  alertAssociationBlocked, alertDimensionKey, assertAlertRule, digest, eventPageSize, eventPollIntervalMs, matchAlertRule, maxEventPage,
-  parseEventPage, resolveAlertRuleBindings, type AlertRuleBinding, type EventKind, type EventPage, type SourceAlert, type SourceGroup,
+  alertAssociationBlocked, alertDimensionKeyForMetric, digest, eventPageSize, eventPollIntervalMs,
+  matchPlatformAlert, matchResourceAlert, maxEventPage, parseEventPage, readVerifiedAlertRule, resolveAlertBindings,
+  type AlertAssociationBinding, type EventKind, type EventPage, type PlatformAlertBinding, type ResourceAlertBinding,
+  type SourceAlert, type SourceGroup, type VerifiedNativeAlertRule,
 } from './events-source.js';
 
 export interface HertzBeatEventOptions {
   sourceId: string; sourceUiOrigin?: string; reader: HertzBeatReader; bindings: readonly HertzBeatBinding[];
-  dynamicBindings?: boolean; pool: () => Pool | null; rules?: readonly AlertRuleBinding[]; env?: NodeJS.ProcessEnv;
+  dynamicBindings?: boolean; pool: () => Pool | null; env?: NodeJS.ProcessEnv;
   signal?: AbortSignal; now?: () => number; tailProgressPage?: Map<EventKind, number>; sourceKey?: string;
   resolveMonitorApp?: (monitorId: number) => Promise<string | null>;
   resolveTier2Target?: (alert: Tier2AlertTargetInput, excludedMonitorIds: ReadonlySet<number>) => Promise<Tier2AlertTarget | null>;
@@ -32,7 +33,8 @@ interface Checkpoint extends RowDataPacket {
 }
 type Page = EventPage<SourceAlert | SourceGroup>;
 type Cursor = Pick<Checkpoint, 'generation' | 'next_page' | 'head_hash' | 'prior_page_hash' | 'source_total'>;
-type PageReceipt = { item: SourceAlert | SourceGroup; rule: AlertRuleBinding | undefined; monitorId: number | null; app: string | null };
+interface VerifiedAlertAssociation { binding: AlertAssociationBinding; metricId: string | null; dimensionKey: Buffer | null; }
+type PageReceipt = { item: SourceAlert | SourceGroup; association: VerifiedAlertAssociation | undefined; monitorId: number | null; app: string | null };
 
 const samePage = (l: Page, r: Page) => l.count === r.count && l.idsHash.equals(r.idsHash);
 const lanes = ['alert', 'group'] as const;
@@ -40,15 +42,9 @@ const staleMs = eventPollIntervalMs * 4;
 const table = { alert: 'hertzbeat_alert_occurrences', group: 'hertzbeat_alert_groups' } as const;
 const MAX_TIER2_APP_BACKFILL_PER_POLL = 20, MAX_TIER2_TARGET_CACHE_ENTRIES = 200;
 
-export const configuredRules = async (
-  options: Pick<HertzBeatEventOptions, 'sourceId' | 'bindings' | 'pool' | 'rules' | 'env'>,
-  executor?: unknown,
-): Promise<readonly AlertRuleBinding[]> => {
-  if (options.rules) return options.rules;
-  const exec = executor && typeof (executor as HertzBeatConfigExecutor).execute === 'function'
-    ? executor as HertzBeatConfigExecutor : options.pool() as unknown as HertzBeatConfigExecutor | null;
-  return resolveAlertRuleBindings(options.sourceId, options.bindings, await alertRuleBindingsService.readEffectiveEntries(exec, options.env), options.env);
-};
+export const configuredAlertBindings = (
+  options: Pick<HertzBeatEventOptions, 'sourceId' | 'bindings' | 'env'>,
+): readonly AlertAssociationBinding[] => resolveAlertBindings(options.sourceId, options.bindings, options.env);
 
 export async function readHertzBeatEventStatus(pool: Pool, sourceId: string, now?: number): Promise<HertzBeatEventSyncStatus> {
   const { upstreamStatus, lastSuccessAt, lastCompleteAt, scanStatus } = await readHertzBeatSyncObservation(pool, sourceId, now);
@@ -72,12 +68,22 @@ export async function readHertzBeatSyncObservation(pool: Pool, sourceId: string,
   return { upstreamStatus, lastSuccessAt, lastCompleteAt, scanStatus, lastCheckedAt: lastCheckedAt || null, observedAt };
 }
 
-async function upsertAlert(conn: PoolConnection, sourceId: string, generation: number, time: number, alert: SourceAlert, rule: AlertRuleBinding | undefined, resolvedMonitorId: number | null, resolvedApp: string | null) {
-  const invalidMetadata = (alert.monitorLabel !== null && alert.monitorId === null) || (alert.appLabel !== null && alert.app === null) ? 1 : 0;
+async function upsertAlert(
+  conn: PoolConnection, sourceId: string, generation: number, time: number, alert: SourceAlert,
+  association: VerifiedAlertAssociation | undefined, resolvedMonitorId: number | null, resolvedApp: string | null,
+) {
+  const invalidMetadata = (alert.monitorLabel !== null && alert.monitorId === null)
+    || (alert.appLabel !== null && alert.app === null)
+    || (alert.slideOwnerLabel !== null && alert.slideOwner === null) ? 1 : 0;
+  const ownerKey = association?.binding.kind === 'resource' ? association.binding.binding.ownerKey : undefined;
+  const safeAlertName = alert.alertName && ownerKey && (
+    alert.alertName.toLowerCase().includes(ownerKey.toLowerCase())
+    || (ownerKey.length >= 12 && alert.alertName.toLowerCase().includes(ownerKey.slice(0, 12).toLowerCase()))
+  ) ? null : alert.alertName;
   await conn.execute(`UPDATE hertzbeat_alert_occurrences SET verification_pending = TRUE WHERE source_id = ? AND upstream_id = ? AND started_ms < ? AND ended_ms IS NULL AND verification_pending = FALSE`, [sourceId, alert.upstreamId, alert.startedAt]);
   await conn.execute(`INSERT INTO hertzbeat_alert_occurrences
-    (source_id, upstream_id, started_ms, fingerprint_hash, active_ms, ended_ms, source_status, severity, rule_id, monitor_id, app, alert_name, binding_key, dimension_key, checked_ms, seen_generation, verification_pending)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS incoming
+    (source_id, upstream_id, started_ms, fingerprint_hash, active_ms, ended_ms, source_status, severity, rule_id, monitor_id, app, alert_name, metric_id, binding_key, dimension_key, checked_ms, seen_generation, verification_pending)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS incoming
     ON DUPLICATE KEY UPDATE
       verification_pending = CASE
         WHEN ? = 1 OR hertzbeat_alert_occurrences.fingerprint_hash <> incoming.fingerprint_hash OR NOT (hertzbeat_alert_occurrences.rule_id <=> incoming.rule_id)
@@ -85,7 +91,7 @@ async function upsertAlert(conn: PoolConnection, sourceId: string, generation: n
           OR (hertzbeat_alert_occurrences.monitor_id IS NOT NULL AND incoming.monitor_id IS NOT NULL AND hertzbeat_alert_occurrences.monitor_id <> incoming.monitor_id)
           OR (hertzbeat_alert_occurrences.app IS NOT NULL AND incoming.app IS NOT NULL AND hertzbeat_alert_occurrences.app <> incoming.app)
           OR (hertzbeat_alert_occurrences.verification_pending = ${alertAssociationBlocked} AND hertzbeat_alert_occurrences.binding_key IS NULL
-            AND (hertzbeat_alert_occurrences.monitor_id IS NULL OR hertzbeat_alert_occurrences.app IS NULL OR incoming.monitor_id IS NULL OR incoming.app IS NULL))
+            AND (incoming.binding_key IS NOT NULL OR hertzbeat_alert_occurrences.monitor_id IS NULL OR hertzbeat_alert_occurrences.app IS NULL OR incoming.monitor_id IS NULL OR incoming.app IS NULL))
           OR (hertzbeat_alert_occurrences.binding_key IS NOT NULL AND (NOT (hertzbeat_alert_occurrences.binding_key <=> incoming.binding_key) OR NOT (hertzbeat_alert_occurrences.dimension_key <=> incoming.dimension_key)))
         THEN ${alertAssociationBlocked} ELSE FALSE END,
       active_ms = IF(hertzbeat_alert_occurrences.verification_pending = FALSE, COALESCE(GREATEST(hertzbeat_alert_occurrences.active_ms, incoming.active_ms), hertzbeat_alert_occurrences.active_ms, incoming.active_ms), hertzbeat_alert_occurrences.active_ms),
@@ -94,11 +100,12 @@ async function upsertAlert(conn: PoolConnection, sourceId: string, generation: n
       monitor_id = IF(hertzbeat_alert_occurrences.verification_pending = FALSE, COALESCE(hertzbeat_alert_occurrences.monitor_id, incoming.monitor_id), hertzbeat_alert_occurrences.monitor_id),
       app = IF(hertzbeat_alert_occurrences.verification_pending = FALSE, COALESCE(hertzbeat_alert_occurrences.app, incoming.app), hertzbeat_alert_occurrences.app),
       alert_name = IF(hertzbeat_alert_occurrences.verification_pending = FALSE, COALESCE(hertzbeat_alert_occurrences.alert_name, incoming.alert_name), hertzbeat_alert_occurrences.alert_name),
+      metric_id = IF(hertzbeat_alert_occurrences.verification_pending = FALSE AND hertzbeat_alert_occurrences.binding_key IS NULL, incoming.metric_id, hertzbeat_alert_occurrences.metric_id),
       dimension_key = IF(hertzbeat_alert_occurrences.verification_pending = FALSE AND hertzbeat_alert_occurrences.binding_key IS NULL, incoming.dimension_key, hertzbeat_alert_occurrences.dimension_key),
       binding_key = IF(hertzbeat_alert_occurrences.verification_pending = FALSE, COALESCE(hertzbeat_alert_occurrences.binding_key, incoming.binding_key), hertzbeat_alert_occurrences.binding_key),
       checked_ms = GREATEST(hertzbeat_alert_occurrences.checked_ms, incoming.checked_ms),
       seen_generation = GREATEST(hertzbeat_alert_occurrences.seen_generation, incoming.seen_generation)`,
-  [sourceId, alert.upstreamId, alert.startedAt, digest(alert.fingerprint), alert.activeAt, alert.endedAt, alert.sourceStatus, alert.severity, alert.ruleId, resolvedMonitorId, resolvedApp, alert.alertName, rule?.key ?? null, alertDimensionKey(alert, rule), time, generation, invalidMetadata ? alertAssociationBlocked : 0, invalidMetadata]);
+  [sourceId, alert.upstreamId, alert.startedAt, digest(alert.fingerprint), alert.activeAt, alert.endedAt, alert.sourceStatus, alert.severity, alert.ruleId, resolvedMonitorId, resolvedApp, safeAlertName, association?.metricId ?? null, association?.binding.key ?? null, association?.dimensionKey ?? null, time, generation, invalidMetadata ? alertAssociationBlocked : 0, invalidMetadata]);
 }
 
 async function upsertGroup(conn: PoolConnection, sourceId: string, generation: number, time: number, group: SourceGroup) {
@@ -119,16 +126,38 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
     signal?.throwIfAborted();
     const pool = options.pool();
     if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');
-    const rules = await configuredRules(options);
-    const monitors = new Map<number, Promise<boolean>>(), nativeRules = new Map<string, Promise<boolean>>();
+    const allBindings = configuredAlertBindings(options);
+    const resourceBindings = allBindings.filter((b): b is ResourceAlertBinding => b.kind === 'resource');
+    const platformBindings = allBindings.filter((b): b is PlatformAlertBinding => b.kind === 'platform');
+    const knownInstances = new Set(resourceBindings.map((r) => r.binding.monitorInstance));
+    const monitors = new Map<number, Promise<boolean>>(), nativeRules = new Map<number, Promise<VerifiedNativeAlertRule | null>>();
     const monitorApps = new Map<number, Promise<string | null>>(), tier2Targets = new Map<string, Promise<Tier2AlertTarget | null>>();
-    const knownBindingApps = new Map<number, string>([...options.bindings.map((b) => [b.monitorId, b.app] as const), ...rules.map((r) => [r.binding.monitorId, r.binding.app] as const)]);
-    const excludedMonitorIds = new Set<number>(knownBindingApps.keys()), configuredRuleIds = new Set<number>(rules.map((r) => r.ruleId));
+    const knownBindingApps = new Map<number, string>(allBindings.map((b) => [b.binding.monitorId, b.binding.app] as const));
+    const excludedMonitorIds = new Set<number>(knownBindingApps.keys());
+    const platformRuleIds = new Set<number>(platformBindings.map((p) => p.ruleId));
 
-    async function resolveAlertApp(alert: SourceAlert, rule: AlertRuleBinding | undefined): Promise<string | null> {
+    const loadNativeRule = (ruleId: number) => {
+      let pending = nativeRules.get(ruleId);
+      if (!pending) {
+        pending = readVerifiedAlertRule(reader, ruleId);
+        nativeRules.set(ruleId, pending);
+      }
+      return pending;
+    };
+
+    const verifyResourceMonitor = (binding: HertzBeatBinding) => {
+      let pending = monitors.get(binding.monitorId);
+      if (!pending) {
+        pending = Promise.all([metricReader.assertBoundMonitor(binding), metricReader.assertExclusiveHistoryKey(binding)]).then(() => true, () => false);
+        monitors.set(binding.monitorId, pending);
+      }
+      return pending;
+    };
+
+    async function resolveAlertApp(alert: SourceAlert, association: VerifiedAlertAssociation | undefined): Promise<string | null> {
+      if (association) return association.binding.binding.app;
       if (alert.app) return alert.app;
       if (alert.appLabel !== null) return null;
-      if (rule) return rule.binding.app;
       if (!alert.monitorId) return null;
       const knownApp = knownBindingApps.get(alert.monitorId);
       if (knownApp) return knownApp;
@@ -144,11 +173,17 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
       return lookup;
     }
 
-    async function resolveAlertMetadata(alert: SourceAlert, rule: AlertRuleBinding | undefined): Promise<{ monitorId: number | null; app: string | null }> {
-      if (alert.monitorLabel !== null || rule) return { monitorId: alert.monitorId, app: await resolveAlertApp(alert, rule) };
-      if (alert.appLabel !== null && alert.app === null) return { monitorId: null, app: null };
+    async function resolveAlertMetadata(alert: SourceAlert, association: VerifiedAlertAssociation | undefined): Promise<{ monitorId: number | null; app: string | null }> {
+      if ((alert.monitorLabel !== null && alert.monitorId === null)
+        || (alert.appLabel !== null && alert.app === null)
+        || (alert.slideOwnerLabel !== null && alert.slideOwner === null)) {
+        return { monitorId: null, app: null };
+      }
+      if (association) return { monitorId: association.binding.binding.monitorId, app: association.binding.binding.app };
+      if (alert.slideOwnerLabel !== null) return { monitorId: alert.monitorId, app: alert.app };
+      if (alert.monitorLabel !== null) return { monitorId: alert.monitorId, app: await resolveAlertApp(alert, undefined) };
       const normalizedInstance = typeof alert.instance === 'string' ? alert.instance.trim().toLowerCase() : '';
-      if (alert.ruleId !== null && normalizedInstance && !(alert.app !== null && ALLOWED_HERTZBEAT_APP_SET.has(alert.app)) && !configuredRuleIds.has(alert.ruleId) && options.resolveTier2Target) {
+      if (alert.ruleId !== null && normalizedInstance && !(alert.app !== null && ALLOWED_HERTZBEAT_APP_SET.has(alert.app)) && !platformRuleIds.has(alert.ruleId) && options.resolveTier2Target) {
         const key = `${alert.ruleId}|${normalizedInstance}`;
         let lookup = tier2Targets.get(key);
         if (!lookup && tier2Targets.size < MAX_TIER2_TARGET_CACHE_ENTRIES) {
@@ -168,22 +203,28 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
       return { monitorId: null, app: await resolveAlertApp(alert, undefined) };
     }
 
-    async function verifiedRule(alert: SourceAlert) {
+    async function verifiedAssociation(alert: SourceAlert): Promise<VerifiedAlertAssociation | undefined> {
       signal?.throwIfAborted();
-      const rule = matchAlertRule(alert, rules);
-      if (!rule) return;
-      const binding = rule.binding;
-      let verified = monitors.get(binding.monitorId);
-      if (!verified) {
-        verified = binding.resourceKind === 'platform' ? Promise.resolve(true)
-          : Promise.all([metricReader.assertBoundMonitor(binding), metricReader.assertExclusiveHistoryKey(binding)]).then(() => true, () => false);
-        monitors.set(binding.monitorId, verified);
+      const platform = matchPlatformAlert(alert, platformBindings);
+      if (platform) {
+        const nativeRule = await loadNativeRule(platform.ruleId);
+        if (nativeRule && nativeRule.ruleType === 'platform' && nativeRule.monitorId === platform.binding.monitorId
+          && nativeRule.app === platform.binding.app && nativeRule.group === platform.metricGroup) {
+          return { binding: platform, metricId: platform.metricId, dimensionKey: null };
+        }
+        return undefined;
       }
-      const ruleKey = rule.key.toString('hex');
-      let verifiedNative = nativeRules.get(ruleKey);
-      if (!verifiedNative) { verifiedNative = assertAlertRule(reader, rule).then(() => true, () => false); nativeRules.set(ruleKey, verifiedNative); }
-      const [monitorOk, ruleOk] = await Promise.all([verified, verifiedNative]);
-      if (monitorOk && ruleOk) return rule;
+      if (alert.ruleId === null || !alert.instance || !knownInstances.has(alert.instance)) return undefined;
+      if ((alert.monitorLabel !== null && alert.monitorId === null) || (alert.appLabel !== null && alert.app === null) || (alert.slideOwnerLabel !== null && alert.slideOwner === null)) {
+        return undefined;
+      }
+      const nativeRule = await loadNativeRule(alert.ruleId);
+      if (!nativeRule || nativeRule.ruleType === 'platform') return undefined;
+      const matched = matchResourceAlert(alert, resourceBindings, nativeRule);
+      if (!matched) return undefined;
+      if (!await verifyResourceMonitor(matched.binding)) return undefined;
+      const metric = nativeRule.metricId ? findHertzBeatAlertMetric(matched.binding.app, nativeRule.metricId) : undefined;
+      return { binding: matched, metricId: metric?.id ?? null, dimensionKey: alertDimensionKeyForMetric(alert, metric) };
     }
 
     const read = async (lane: EventKind, page: number, recent = false, status?: 'firing' | 'resolved'): Promise<Page> => {
@@ -194,15 +235,15 @@ export function createHertzBeatEventSync(options: HertzBeatEventOptions) {
 
     const resolveReceipts = (page: Page): Promise<PageReceipt[]> =>
       Promise.all(page.items.map(async (item) => {
-        if (!('sourceStatus' in item)) return { item, rule: undefined, monitorId: null, app: null };
-        const rule = await verifiedRule(item);
-        return { item, rule, ...(await resolveAlertMetadata(item, rule)) };
+        if (!('sourceStatus' in item)) return { item, association: undefined, monitorId: null, app: null };
+        const association = await verifiedAssociation(item);
+        return { item, association, ...(await resolveAlertMetadata(item, association)) };
       }));
 
     const writeReceipts = async (conn: PoolConnection, gen: number, checkedAt: number, receipts: readonly PageReceipt[]) => {
-      for (const { item, rule, monitorId, app } of receipts) {
+      for (const { item, association, monitorId, app } of receipts) {
         signal?.throwIfAborted();
-        if ('sourceStatus' in item) await upsertAlert(conn, sourceId, gen, checkedAt, item, rule, monitorId, app);
+        if ('sourceStatus' in item) await upsertAlert(conn, sourceId, gen, checkedAt, item, association, monitorId, app);
         else await upsertGroup(conn, sourceId, gen, checkedAt, item);
       }
     };

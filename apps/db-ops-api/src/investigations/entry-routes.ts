@@ -2,7 +2,7 @@ import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { readInvestigationMetrics } from '../monitoring/hertzbeat/investigation-monitoring.js';
 import { databaseMonitoringApp } from '../monitoring/hertzbeat/database-snapshots.js';
 import { boundMetricSource } from '../monitoring/hertzbeat/bound-metrics.js';
-import { configuredRules } from '../monitoring/hertzbeat/events-sync.js';
+import { configuredAlertBindings } from '../monitoring/hertzbeat/events-sync.js';
 import { alertAssociationBlocked } from '../monitoring/hertzbeat/events-source.js';
 import { eventResource } from '../monitoring/hertzbeat/events-read.js';
 import type { TransactionConnection } from '../workflows/outbox-service.js';
@@ -37,8 +37,8 @@ async function resolveHertzBeatEventResource(pool: NonNullable<ReturnType<typeof
   try {
     const config = await boundMetricSource();
     if (config.sourceId !== String(occ.source_id)) return null;
-    const matched = (await configuredRules({ ...config, pool: () => pool })).find(r => r.binding.resourceKind !== 'platform' && r.key.equals(keyBuf));
-    return matched && matched.binding.resourceKind !== 'platform' ? eventResource(matched.binding) : null;
+    const matched = configuredAlertBindings(config).find((b) => b.kind === 'resource' && b.key.equals(keyBuf));
+    return matched && matched.kind === 'resource' ? eventResource(matched.binding) : null;
   } catch { return null; }
 }
 

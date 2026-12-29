@@ -10,12 +10,12 @@ import type { TransactionConnection } from '../../workflows/outbox-service.js';
 import { ALLOWED_HERTZBEAT_APPS } from './app-profiles.js';
 import { canReadHertzBeatResource, canReadHertzBeatResourceScope, hasHertzBeatResourceGrant } from './resource-access.js';
 import { canReadEvent, countEventWindow, eventExecutor, eventResource, linkGroupMemberInvestigations, linkKeys, readEventProfiles, readLinkedInvestigation, type EventListKind, type EventWindow, type ManagedEventResource, type Tier2AlertFilter } from './events-read.js';
-import type { AlertRuleBinding } from './events-source.js';
+import type { AlertAssociationBinding } from './events-source.js';
 import { createHertzBeatEventInvestigation } from './events-investigations.js';
 import { HertzBeatIntegrationIncidentList, hertzBeatIntegrationIncidentStatusFilters, type HertzBeatAlertListStatus, type HertzBeatIntegrationIncidentStatusFilter } from './events-contract.js';
 import { listIntegrationIncidents } from './integration-incidents.js';
 import { readOrigin } from './transport.js';
-import { configuredRules, readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
+import { configuredAlertBindings, readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
 
 type EventConnection = Pick<TransactionConnection, 'execute'>;
 const path = '/api/monitoring/hertzbeat/events';
@@ -68,10 +68,10 @@ export function registerHertzBeatEventRoutes(
   const hasIntegrationIncidentPermission = (ctx: ActorContext) => hasHumanPermission(ctx, ['config:view', 'alert:view', 'admin:*']);
   const hasTier2Permission = (ctx: ActorContext) => hasHumanPermission(ctx, ['metric:view', 'config:view', 'admin:*']);
   const canReadTier2 = (actor: ActorContext, live: ActorContext) => hasTier2Permission(actor) && hasTier2Permission(live);
-  const buildTier2Filter = (rules: readonly AlertRuleBinding[], opts: HertzBeatEventOptions): Tier2AlertFilter => ({
+  const buildTier2Filter = (bindings: readonly AlertAssociationBinding[], opts: HertzBeatEventOptions): Tier2AlertFilter => ({
     excludedApps: ALLOWED_HERTZBEAT_APPS,
-    excludedMonitorIds: [...new Set([...rules.filter((r) => r.binding.resourceKind === 'platform').map((r) => r.binding.monitorId), ...opts.bindings.map((b) => b.monitorId)])],
-    excludedRuleIds: [...new Set(rules.map((r) => r.ruleId))],
+    excludedMonitorIds: [...new Set([...bindings.map((b) => b.binding.monitorId), ...opts.bindings.map((b) => b.monitorId)])],
+    excludedRuleIds: [...new Set(bindings.filter((b) => b.kind === 'platform').map((b) => b.ruleId))],
   });
 
   async function liveActor(actor: ActorContext, kind: EventListKind, conn: EventConnection) {
@@ -80,21 +80,21 @@ export function registerHertzBeatEventRoutes(
     return live;
   }
 
-  async function visibleRules(opts: HertzBeatEventOptions, actor: ActorContext, live: ActorContext, conn: EventConnection, window?: ScopedEventWindow) {
+  async function visibleBindings(opts: HertzBeatEventOptions, actor: ActorContext, live: ActorContext, conn: EventConnection, window?: ScopedEventWindow) {
     const bindingChecks = new Map<number, Promise<boolean>>();
-    const checked = await Promise.all((await configuredRules(opts, conn)).map(async (rule) => {
-      const { binding } = rule;
-      if (window) { const target = eventResource(binding); if (target.type !== window.type || target.id !== window.id) return; }
-      if (binding.resourceKind === 'platform') return canReadPlatform(actor, live) ? rule : undefined;
+    const checked = await Promise.all(configuredAlertBindings(opts).map(async (entry) => {
+      if (window) { const target = eventResource(entry.binding); if (target.type !== window.type || target.id !== window.id) return; }
+      if (entry.kind === 'platform') return canReadPlatform(actor, live) ? entry : undefined;
+      const { binding } = entry;
       if (!hasHertzBeatResourceGrant(actor, binding) || !hasHertzBeatResourceGrant(live, binding)) return;
       let readable = bindingChecks.get(binding.monitorId);
       if (!readable) { readable = access.readResource(live, binding, conn); bindingChecks.set(binding.monitorId, readable); }
-      return await readable ? rule : undefined;
+      return await readable ? entry : undefined;
     }));
     return checked.filter((r) => r !== undefined);
   }
 
-  const sameRules = (a: readonly { key: Buffer }[], b: readonly { key: Buffer }[]) => a.length === b.length && a.every((r, i) => r.key.equals(b[i].key));
+  const sameBindings = (a: readonly { key: Buffer }[], b: readonly { key: Buffer }[]) => a.length === b.length && a.every((r, i) => r.key.equals(b[i].key));
 
   async function readInTransaction<T>(pool: Pool, read: (conn: EventConnection) => Promise<T>): Promise<T> {
     const conn = await pool.getConnection();
@@ -134,9 +134,9 @@ export function registerHertzBeatEventRoutes(
     const pool = opts.pool();
     if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');
     return readInTransaction(pool, async (conn) => {
-      const live = await liveActor(actor, 'alert', conn), allowed = await visibleRules(opts, actor, live, conn);
+      const live = await liveActor(actor, 'alert', conn), allowed = await visibleBindings(opts, actor, live, conn);
       const items = await readVisibleHertzBeatReceipts(conn, opts.sourceId, allowed, offset, limit + 1, receipts?.channelSettings);
-      if (!sameRules(allowed, await visibleRules(opts, actor, await liveActor(actor, 'alert', conn), conn))) throw absent();
+      if (!sameBindings(allowed, await visibleBindings(opts, actor, await liveActor(actor, 'alert', conn), conn))) throw absent();
       return { enabled: true, items: items.slice(0, limit), nextOffset: items.length > limit && offset + limit <= 100_000 ? offset + limit : null };
     });
   });
@@ -159,15 +159,15 @@ export function registerHertzBeatEventRoutes(
     if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');
     const status = await readHertzBeatEventStatus(pool, opts.sourceId, now());
     return readInTransaction(pool, async (conn) => {
-      const rules = await configuredRules(opts, conn), live = await liveActor(actor, kind, conn);
+      const configured = configuredAlertBindings(opts), live = await liveActor(actor, kind, conn);
       if (scope && !await access.readScope(live, scope, conn)) throw absent();
-      const allowed = kind === 'unmapped' ? [] : await visibleRules(opts, actor, live, conn, window);
+      const allowed = kind === 'unmapped' ? [] : await visibleBindings(opts, actor, live, conn, window);
       const allowPlatform = canReadPlatform(actor, live), allowTier2 = kind === 'alert' && !window && canReadTier2(actor, live);
-      const profiles = await readEventProfiles(conn, opts.sourceId, kind, allowed, rules, now(), status.upstreamStatus === 'fresh', {
+      const profiles = await readEventProfiles(conn, opts.sourceId, kind, allowed, configured, now(), status.upstreamStatus === 'fresh', {
         offset, limit: limit + 1, status: statusFilter, window,
-        excludedRuleIds: kind === 'unmapped' && !allowPlatform ? rules.filter((r) => r.binding.resourceKind === 'platform').map((r) => r.ruleId) : undefined,
-        tier2Filter: allowTier2 ? buildTier2Filter(rules, opts) : undefined,
-        excludeTier2Filter: kind === 'unmapped' ? buildTier2Filter(rules, opts) : undefined,
+        excludedRuleIds: kind === 'unmapped' && !allowPlatform ? configured.filter((b) => b.kind === 'platform').map((b) => b.ruleId) : undefined,
+        tier2Filter: allowTier2 ? buildTier2Filter(configured, opts) : undefined,
+        excludeTier2Filter: kind === 'unmapped' ? buildTier2Filter(configured, opts) : undefined,
       }, false, sourceUiOrigin);
       const total = window && await countEventWindow(conn, opts.sourceId, allowed, window);
       const items = [];
@@ -176,8 +176,8 @@ export function registerHertzBeatEventRoutes(
         items.push(link ? { ...profile.item, investigationId: link.investigationId, investigationStatus: link.status } : profile.item);
       }
       const final = await liveActor(actor, kind, conn);
-      if ((scope && !await access.readScope(final, scope, conn)) || !sameRules(rules, await configuredRules(opts, conn))
-        || (kind !== 'unmapped' && !sameRules(allowed, await visibleRules(opts, actor, final, conn, window)))
+      if ((scope && !await access.readScope(final, scope, conn)) || !sameBindings(configured, configuredAlertBindings(opts))
+        || (kind !== 'unmapped' && !sameBindings(allowed, await visibleBindings(opts, actor, final, conn, window)))
         || (kind === 'unmapped' && allowPlatform && !canReadPlatform(actor, final)) || (allowTier2 && !canReadTier2(actor, final))
         || (items.some((i) => i.investigationId) && !canReadEvent(final, 'chat:view'))) throw absent();
       return { enabled: true, sourceId: opts.sourceId, ...status, items, nextOffset: profiles.length > limit && offset + limit <= 100_000 ? offset + limit : null, ...(total !== undefined ? { total } : {}) };
@@ -193,9 +193,9 @@ export function registerHertzBeatEventRoutes(
     if (!pool) throw new Error('HERTZBEAT_EVENT_STORE_UNAVAILABLE');
     const status = await readHertzBeatEventStatus(pool, opts.sourceId, now());
     const read = async (conn: EventConnection) => {
-      const rules = await configuredRules(opts, conn), live = await liveActor(actor, kind, conn), allowed = await visibleRules(opts, actor, live, conn);
+      const configured = configuredAlertBindings(opts), live = await liveActor(actor, kind, conn), allowed = await visibleBindings(opts, actor, live, conn);
       const allowTier2 = kind === 'alert' && canReadTier2(actor, live);
-      const [profile] = await readEventProfiles(conn, opts.sourceId, kind, allowed, rules, now(), status.upstreamStatus === 'fresh', { id, tier2Filter: allowTier2 ? buildTier2Filter(rules, opts) : undefined }, true, sourceUiOrigin);
+      const [profile] = await readEventProfiles(conn, opts.sourceId, kind, allowed, configured, now(), status.upstreamStatus === 'fresh', { id, tier2Filter: allowTier2 ? buildTier2Filter(configured, opts) : undefined }, true, sourceUiOrigin);
       if (!profile) throw absent();
       return { profile, allowed, live, allowTier2 };
     };
@@ -209,7 +209,7 @@ export function registerHertzBeatEventRoutes(
       const link = profile.item.investigationBlock !== 'tier2' ? await readLinkedInvestigation(conn, linkKeys(sourceId, profile, actor), live) : undefined;
       const members = profile.item.members && await linkGroupMemberInvestigations(conn, sourceId, profile.item.members, live);
       const final = await read(conn);
-      if (!sameRules(allowed, final.allowed) || !profile.snapshotKey.equals(final.profile.snapshotKey)
+      if (!sameBindings(allowed, final.allowed) || !profile.snapshotKey.equals(final.profile.snapshotKey)
         || (allowTier2 && !final.allowTier2) || ((link || members?.some((m) => m.investigationId)) && !canReadEvent(final.live, 'chat:view'))) throw absent();
       return { ...profile.item, ...(members ? { members } : {}), ...(link ? { investigationId: link.investigationId, investigationStatus: link.status } : {}) };
     });

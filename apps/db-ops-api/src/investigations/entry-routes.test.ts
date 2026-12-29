@@ -42,8 +42,8 @@ async function setup(opts: {
   return { app, authorize, create, detail, metrics, events, bridge };
 }
 
-const mkHbRule = (key: Buffer, ruleId: number, monitorId: number, resourceId: number) => ({
-  key, ruleId, metricId: 'mysql.threads.connected', metricLabel: 'Threads', metricGroup: 'threads', verifiedFromMs: 1,
+const mkHbBinding = (key: Buffer, monitorId: number, resourceId: number) => ({
+  kind: 'resource' as const, key,
   binding: { sourceId: 'hb-main', monitorId, app: 'mysql', resourceKind: 'instance', resourceId },
 });
 
@@ -176,8 +176,8 @@ it('validates HertzBeat alert occurrence sourceEventIds via binding_key and enfo
   const actor = createTestActor({ userId: 1, permissions: ['chat:view', 'instance:view', 'alert:view'], instanceScopes: { 7: 'read-only' }, roles: [] });
   const bindingKey = Buffer.alloc(32, 0xab);
   vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(actor);
-  vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-main', bindings: [], rules: [] } as any);
-  vi.spyOn(eventsSync, 'configuredRules').mockResolvedValue([mkHbRule(bindingKey, 11, 501, 7)] as any);
+  vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-main', bindings: [] } as any);
+  vi.spyOn(eventsSync, 'configuredAlertBindings').mockReturnValue([mkHbBinding(bindingKey, 501, 7)] as any);
   vi.spyOn(dbConnection, 'getPool').mockReturnValue({
     execute: async (sql: string) => sql.includes('FROM hertzbeat_alert_occurrences')
       ? [[{ id: 9001, source_id: 'hb-main', binding_key: bindingKey, verification_pending: 0 }]] : [[]],
@@ -193,8 +193,8 @@ it('validates HertzBeat alert occurrence sourceEventIds via binding_key and enfo
 
 it('resolves HertzBeat alert occurrence even when legacy alert_events shares the same numeric id (P1-2)', async () => {
   const bindingKey20 = Buffer.alloc(32, 0x20);
-  vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-main', bindings: [], rules: [] } as any);
-  vi.spyOn(eventsSync, 'configuredRules').mockResolvedValue([mkHbRule(bindingKey20, 20, 520, 20)] as any);
+  vi.spyOn(boundMetrics, 'boundMetricSource').mockResolvedValue({ sourceId: 'hb-main', bindings: [] } as any);
+  vi.spyOn(eventsSync, 'configuredAlertBindings').mockReturnValue([mkHbBinding(bindingKey20, 520, 20)] as any);
   vi.spyOn(dbConnection, 'getPool').mockReturnValue({
     execute: async (sql: string) => {
       if (sql.includes('FROM alert_events')) return [[{ id: 1, instance_id: 10 }]];

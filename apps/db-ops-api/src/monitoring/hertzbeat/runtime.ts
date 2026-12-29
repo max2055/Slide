@@ -1,13 +1,11 @@
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { auditLogManager } from '../../audit/audit-log.js';
 import { dbConnection } from '../../db-connection.js';
-import { alertRuleBindingsService } from './alert-rule-bindings-service.js';
 import { formatMonitorInstance, isAllowedHertzBeatApp, MAX_MONITOR_INSTANCE_LENGTH } from './app-profiles.js';
 import type { HertzBeatBinding, HertzBeatMetricApp, HertzBeatResourceKind } from './bindings.js';
 import { HertzBeatClient } from './client.js';
 import { hertzBeatConfigService, type HertzBeatConfigExecutor, type HertzBeatConfigService, type StoredHertzBeatConfig } from './config-service.js';
 import { createDirectHertzBeatReader, createDirectHertzBeatReaderCache, type DirectHertzBeatReaderCache } from './direct-reader.js';
-import { resolveAlertRuleBindings } from './events-source.js';
 import { createHertzBeatPinnedFetch, type CreateHertzBeatPinnedFetchOptions, type HertzBeatPinnedFetchHandle } from './pinned-fetch.js';
 import type { HertzBeatReader } from './transport.js';
 
@@ -22,7 +20,7 @@ export interface ActiveHertzBeatRuntime {
 const DEFAULT_MANAGED_REVISION = '1970-01-01T00:00:00Z';
 interface ResourceBindingRow extends RowDataPacket {
   id: number | string; host: string; port: number | string; database_name?: string | null;
-  hertzbeat_monitor_id: number | string; hertzbeat_app: string | null;
+  hertzbeat_monitor_id: number | string; hertzbeat_app: string | null; hertzbeat_owner_key?: string | null;
   hertzbeat_monitor_host: string | null; hertzbeat_monitor_port: number | string | null; hertzbeat_bound_at_ms: number | string | null;
 }
 
@@ -40,10 +38,14 @@ function buildBindingFromRow(sourceId: string, resourceKind: HertzBeatResourceKi
   const rawAnchor = row.hertzbeat_bound_at_ms != null ? Number(row.hertzbeat_bound_at_ms) : 1;
   const anchor = Number.isSafeInteger(rawAnchor) && rawAnchor >= 1 ? rawAnchor : 1;
   const database = resourceKind === 'instance' && ['postgresql', 'mysql', 'oracle'].includes(app) && typeof row.database_name === 'string' && row.database_name.trim() ? row.database_name.trim() : undefined;
+  const ownerKey = typeof row.hertzbeat_owner_key === 'string' && row.hertzbeat_owner_key.trim() ? row.hertzbeat_owner_key.trim() : undefined;
   return Object.freeze({
     sourceId, resourceKind, resourceId, resourceHost, resourcePort, app: app as HertzBeatMetricApp, monitorId,
     monitorRevision: DEFAULT_MANAGED_REVISION, verifiedFromMs: anchor, historyFromMs: anchor,
-    monitorHost, monitorPort, monitorInstance, ...(database !== undefined ? { database } : {}), managed: true as const,
+    monitorHost, monitorPort, monitorInstance,
+    ...(database !== undefined ? { database } : {}),
+    ...(ownerKey !== undefined ? { ownerKey } : {}),
+    managed: true as const,
   });
 }
 
@@ -54,7 +56,7 @@ export async function loadResourceBindings(executor: HertzBeatConfigExecutor, so
     ['network-device', 'network_devices', 'snmp_port AS port'],
   ];
   const results = await Promise.all(specs.map(([, tbl, cols]) =>
-    executor.execute(`SELECT id, host, ${cols}, hertzbeat_monitor_id, hertzbeat_app, hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_bound_at_ms FROM ${tbl} WHERE lifecycle_state <> 'deleted' AND hertzbeat_monitor_id IS NOT NULL AND hertzbeat_sync_status <> 'none' ORDER BY id`)));
+    executor.execute(`SELECT id, host, ${cols}, hertzbeat_monitor_id, hertzbeat_app, hertzbeat_owner_key, hertzbeat_monitor_host, hertzbeat_monitor_port, hertzbeat_bound_at_ms FROM ${tbl} WHERE lifecycle_state <> 'deleted' AND hertzbeat_monitor_id IS NOT NULL AND hertzbeat_sync_status <> 'none' ORDER BY id`)));
   const bindings: HertzBeatBinding[] = [], seenMonitors = new Set<number>();
   specs.forEach(([kind], i) => {
     const rows = results[i][0];
@@ -158,7 +160,6 @@ export class HertzBeatRuntimeManager {
     };
     const createReader = (signal?: AbortSignal) => createDirectHertzBeatReader({
       client, sourceId, bindings: () => loadBindings(), signal, cache: readCache, allowMappedAlerts: true, env,
-      readAlertRules: async (currentBindings) => resolveAlertRuleBindings(sourceId, currentBindings, await alertRuleBindingsService.readEffectiveEntries(executorOverride ?? (this.poolProvider() as HertzBeatConfigExecutor | null), env), env),
       onMonitorNotFound: (monitorId) => { void lazyMarkRemoteMissing(this.poolProvider(), monitorId); },
     });
     return {

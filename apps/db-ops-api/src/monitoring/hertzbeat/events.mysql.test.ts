@@ -15,7 +15,7 @@ import { hertzBeatAnalysisSnapshot, purgeExpiredHertzBeatSnapshotSamples, readHe
 import { readEventProfiles } from './events-read.js';
 import { registerHertzBeatEventRoutes } from './events-routes.js';
 import { hertzBeatReceiptsPath, registerHertzBeatReceiptIngest } from './delivery-receipts.js';
-import { digest, eventPageSize, readAlertRuleBindings } from './events-source.js';
+import { digest, eventPageSize, resolveAlertBindings } from './events-source.js';
 import { createHertzBeatEventSync, type HertzBeatEventOptions } from './events-sync.js';
 import type { HertzBeatReader } from './transport.js';
 
@@ -29,34 +29,31 @@ const bindings = [101, 102].map(id => {
     verifiedFromMs: 1, historyFromMs: 1, monitorPort: resourcePort, monitorInstance: `fixture.invalid:${resourcePort}`,
   };
 }) satisfies HertzBeatBinding[];
-const rules = readAlertRuleBindings(sourceId, bindings, {
-  SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS: JSON.stringify([
-    ...bindings.map(b => ({ ruleId: b.resourceId, monitorId: b.monitorId, metricId: 'postgresql.connections.total', verifiedFromMs: 1 })),
-    { ruleId: 101, monitorId: bindings[1].monitorId, metricId: 'postgresql.connections.total', verifiedFromMs: 1 },
-    { ruleId: 104, monitorId: bindings[0].monitorId, metricId: 'postgresql.connections.by-database', verifiedFromMs: 1 },
-  ]),
-});
-const [platformRule] = readAlertRuleBindings(sourceId, bindings, {
+const platformEnv = {
   SLIDE_HERTZBEAT_PLATFORM_ALERTS: JSON.stringify([{
     probe: 'readiness', monitorId: 9011, ruleId: 9012, verifiedFromMs: 1, https: true,
     monitorHost: 'slide.fixture.invalid', monitorPort: 443, monitorInstance: 'slide.fixture.invalid:443',
     monitorRevision: '2025-12-31T00:00:00.000000',
   }]),
-});
+};
+const allBindings = resolveAlertBindings(sourceId, bindings, platformEnv);
+const resourceBindings = allBindings.filter((b) => b.kind === 'resource');
+const platformBinding = allBindings.find((b) => b.kind === 'platform')!;
 const since = Date.now() - 3 * 3_600_000;
-type TestAlert = ReturnType<typeof alert> & { labels: { __monitor_id__?: unknown; __app__?: unknown } };
+type TestAlert = ReturnType<typeof alert> & { labels: { __monitor_id__?: unknown; __app__?: unknown; slide_owner?: unknown; mounted?: unknown } };
 
 function alert(id: number, startAt: number, binding: HertzBeatBinding, endAt: number | null = null) {
+  const alertname = binding.resourceId === 104 ? '按库连接数' : '实例连接总数';
   return {
     id, fingerprint: `fingerprint-${id}`, status: endAt === null ? 'firing' : 'resolved', startAt, activeAt: startAt, endAt,
-    labels: { defineid: String(binding.resourceId), instance: binding.monitorInstance, severity: 'critical', alertname: 'untrusted-name', db_name: 'approved-db' },
+    labels: { defineid: String(binding.resourceId), instance: binding.monitorInstance, severity: 'critical', alertname, db_name: 'approved-db' },
     content: 'untrusted-content',
   };
 }
 
 function tier2Alert(
   id: number, fingerprint: string, startAt: number, defineid: string, instance: string,
-  severity: string, alertname: string, extra?: { __monitor_id__?: unknown; __app__?: unknown }, content = 'untrusted',
+  severity: string, alertname: string, extra?: { __monitor_id__?: unknown; __app__?: unknown; slide_owner?: unknown; mounted?: unknown }, content = 'untrusted',
 ): TestAlert {
   return {
     id, fingerprint, status: 'firing', startAt, activeAt: startAt, endAt: null,
@@ -74,8 +71,15 @@ function fixtureReader() {
     if (fail) throw new Error('untrusted upstream failure');
     if (op === 'alertRule') {
       const { ruleId } = args as { ruleId: number };
-      return { id: ruleId, monitorId: ruleId === 102 ? bindings[1].monitorId : replacementMonitorId ?? bindings[0].monitorId,
-        app: 'postgresql', group: ruleId === 104 ? 'connection_db' : 'connection' };
+      if (ruleId === 888888) throw new Error('HERTZBEAT_READ_UNAVAILABLE');
+      if (ruleId === 9012) return { id: 9012, ruleType: 'platform', monitorId: 9011, app: 'website', group: 'summary', metricId: 'slide.platform.availability' };
+      if (ruleId === 105) return { id: 105, ruleType: 'periodic_metric', app: null, monitorId: null, group: null, metricId: null };
+      return {
+        id: ruleId, ruleType: 'realtime_metric',
+        monitorId: ruleId === 102 ? bindings[1].monitorId : replacementMonitorId ?? null,
+        app: 'postgresql', group: ruleId === 104 ? 'connection_db' : 'connection',
+        metricId: ruleId === 104 ? 'postgresql.connections.by-database' : 'postgresql.connections.total',
+      };
     }
     if (op === 'monitor') {
       if (failMonitor) throw new Error('monitor unavailable');
@@ -124,7 +128,7 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     await new MigrationRunner(db.pool).run();
     await new MigrationRunner(db.pool).run();
     await assertSchemaInvariants(db.pool);
-    for (const m of (await loadMigrations()).filter(v => /^(17[789]|18[01]|19[23])_hertzbeat/.test(v.id))) {
+    for (const m of (await loadMigrations()).filter(v => /^(17[789]|18[01]|19[235])_hertzbeat/.test(v.id))) {
       expect(await db.rows('SELECT status, checksum FROM app_schema_migrations WHERE migration_id=?', [m.id]))
         .toMatchObject([{ status: 'completed', checksum: m.checksum }]);
     }
@@ -135,7 +139,7 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     await db.rows("INSERT INTO role_permissions (role_id,permission_id) SELECT 106,id FROM permissions WHERE code = 'config:manage'");
     await db.rows('INSERT INTO user_roles (user_id,role_id) VALUES (101,106)');
     options = { sourceId, sourceUiOrigin: 'https://hertzbeat.example', reader: upstream.reader,
-      bindings, rules: [...rules, platformRule], pool: () => db.pool, now: () => checkedAt };
+      bindings, env: platformEnv, pool: () => db.pool, now: () => checkedAt };
     const receipts = { token: () => receiptCred, channels: new Set(['fixture-webhook']) };
     registerHertzBeatEventRoutes(db.app, createVerifyToken(db.secret, db.contexts), options, undefined, receipts);
     registerHertzBeatReceiptIngest(db.app, sourceId, () => db.pool, receipts);
@@ -463,24 +467,24 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
   it('includes platform alerts and time-sorted groups only for a platform reader', async () => {
     await setRolePerm(101, 'alert:view', true);
     await setRolePerm(106, 'config:view', true);
-    const insert = async (upstreamId: number, started: number, rule: typeof platformRule) => {
+    const insert = async (upstreamId: number, started: number, entry: typeof allBindings[number], ruleId: number) => {
       await db.rows(
-        `INSERT INTO hertzbeat_alert_occurrences (source_id,upstream_id,started_ms,fingerprint_hash,source_status,severity,rule_id,binding_key,checked_ms,seen_generation)
-         VALUES (?,?,?,?,'firing','critical',?,?,?,1)`,
-        [sourceId, upstreamId, started, rule.key, rule.ruleId, rule.key, checkedAt],
+        `INSERT INTO hertzbeat_alert_occurrences (source_id,upstream_id,started_ms,fingerprint_hash,source_status,severity,rule_id,alert_name,binding_key,checked_ms,seen_generation)
+         VALUES (?,?,?,?,'firing','critical',?, '实例连接总数', ?,?,1)`,
+        [sourceId, upstreamId, started, entry.key, ruleId, entry.key, checkedAt],
       );
       await db.rows('INSERT INTO hertzbeat_alert_groups (source_id,upstream_id,checked_ms,seen_generation) VALUES (?,?,?,1)', [sourceId, upstreamId, checkedAt]);
       const [group] = await db.rows('SELECT id FROM hertzbeat_alert_groups WHERE source_id=? AND upstream_id=?', [sourceId, upstreamId]);
       const [occ] = await db.rows('SELECT id FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id=?', [sourceId, upstreamId]);
-      await db.rows('INSERT INTO hertzbeat_alert_group_members (group_id,upstream_id,started_ms,fingerprint_hash) VALUES (?,?,?,?)', [group.id, upstreamId, started, rule.key]);
+      await db.rows('INSERT INTO hertzbeat_alert_group_members (group_id,upstream_id,started_ms,fingerprint_hash) VALUES (?,?,?,?)', [group.id, upstreamId, started, entry.key]);
       return { alertId: Number(occ.id), groupId: Number(group.id) };
     };
-    const resource = await insert(9101, since - 1000, rules[0]);
-    const platform = await insert(9102, since - 2000, platformRule);
+    const resource = await insert(9101, since - 1000, resourceBindings[0], 101);
+    const platform = await insert(9102, since - 2000, platformBinding, platformBinding.ruleId);
     const details = await http(`/alert/${platform.alertId}`, db.tokens.owner);
     expect(details.statusCode).toBe(200);
     expect(details.json()).toMatchObject({
-      id: platform.alertId, title: platformRule.metricLabel, resource: { type: 'platform', id: 2 },
+      id: platform.alertId, title: platformBinding.metricLabel, resource: { type: 'platform', id: 2 },
       sourceHref: 'https://hertzbeat.example/monitors/9011', investigationBlock: 'platform',
     });
     expect((await http(`/alert/${platform.alertId}`)).statusCode).toBe(404);
@@ -495,7 +499,7 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     const query = new URLSearchParams({ resource: 'instance:101', from: new Date(since - 3000).toISOString(), to: new Date(since).toISOString() });
     expect((await http(`?kind=alert&${query}`, db.tokens.owner)).json()).toMatchObject({ total: 1, items: [{ id: resource.alertId }] });
     await setRolePerm(106, 'config:manage', true);
-    const pending = await insert(9103, checkedAt - 100, platformRule);
+    const pending = await insert(9103, checkedAt - 100, platformBinding, platformBinding.ruleId);
     await db.rows('UPDATE hertzbeat_alert_occurrences SET binding_key=NULL WHERE id=?', [pending.alertId]);
     const mappingQueue = () => http('?kind=unmapped&limit=50', db.tokens.owner);
     expect((await mappingQueue()).json().items).toEqual(expect.arrayContaining([expect.objectContaining({ id: pending.alertId })]));
@@ -510,18 +514,18 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     const startedAt = since + 2000, oldFingerprint = digest('fixture-shared-fingerprint');
     const createOccurrence = async (upstreamId: number, started: number, key: Buffer, blocked = 0) => {
       await db.rows(
-        `INSERT INTO hertzbeat_alert_occurrences (source_id, upstream_id, started_ms, fingerprint_hash, source_status, binding_key, checked_ms, seen_generation, verification_pending)
-         VALUES (?, ?, ?, ?, 'firing', ?, ?, 1, ?)`,
+        `INSERT INTO hertzbeat_alert_occurrences (source_id, upstream_id, started_ms, fingerprint_hash, source_status, alert_name, binding_key, checked_ms, seen_generation, verification_pending)
+         VALUES (?, ?, ?, ?, 'firing', '实例连接总数', ?, ?, 1, ?)`,
         [sourceId, upstreamId, started, oldFingerprint, key, checkedAt, blocked],
       );
       const [row] = await db.rows('SELECT id FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id=? AND started_ms=?', [sourceId, upstreamId, started]);
       return Number(row.id);
     };
-    const correct = await createOccurrence(90000, startedAt, rules[0].key);
-    await createOccurrence(90000, startedAt + 1, rules[0].key);
-    await createOccurrence(90001, startedAt, rules[1].key);
-    await createOccurrence(90002, startedAt, rules[0].key, 2);
-    await createOccurrence(90003, startedAt, rules[0].key);
+    const correct = await createOccurrence(90000, startedAt, resourceBindings[0].key);
+    await createOccurrence(90000, startedAt + 1, resourceBindings[0].key);
+    await createOccurrence(90001, startedAt, resourceBindings[1].key);
+    await createOccurrence(90002, startedAt, resourceBindings[0].key, 2);
+    await createOccurrence(90003, startedAt, resourceBindings[0].key);
     const member = (id: number, hash = oldFingerprint) => ({ id, startAt: startedAt, fingerprintHash: hash.toString('hex') });
     const payload = {
       attemptId: randomUUID(), channel: 'fixture-webhook', observedAt: Date.now(), outcome: 'unknown', httpStatus: null as number | null,
@@ -539,7 +543,7 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     const response = await read();
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ enabled: true, nextOffset: null, items: [{
-      alertId: correct, alertTitle: rules[0].metricLabel, startedAt, attemptId: payload.attemptId,
+      alertId: correct, alertTitle: '实例连接总数', startedAt, attemptId: payload.attemptId,
       channel: payload.channel, observedAt: payload.observedAt, outcome: 'unknown', httpStatus: null,
     }] });
     const formalApp = (await import('fastify')).default();
@@ -589,13 +593,13 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
       tier2Alert(81001, 'fp-tier2-redis-501', started, '77001', '10.9.0.1:6379', 'critical', alertNameWithCred, { __monitor_id__: '501', __app__: 'redis' }, 'untrusted-tier2-content'),
       tier2Alert(81002, 'fp-tier2-nginx-502', started - 1_000, '77002', '10.9.0.2:80', 'warning', 'Nginx 5xx Spike', { __monitor_id__: '502' }, 'untrusted-tier2-content'),
       tier2Alert(81003, 'fp-unmapped-tier1-mysql-503', started - 2_000, '77003', '10.9.0.3:3306', 'warning', 'Unmapped MySQL Alert', { __monitor_id__: '503' }),
-      tier2Alert(81004, 'fp-platform-probe-website-9011', started - 3_000, '77004', 'slide.fixture.invalid:443', 'critical', 'Platform Probe Website', { __monitor_id__: String(platformRule.binding.monitorId), __app__: 'website' }),
+      tier2Alert(81004, 'fp-platform-probe-website-9011', started - 3_000, '77004', 'slide.fixture.invalid:443', 'critical', 'Platform Probe Website', { __monitor_id__: String(platformBinding.binding.monitorId), __app__: 'website' }),
     ];
     const syncWithBackfill = createHertzBeatEventSync({ ...options, resolveMonitorApp });
     await poll(syncWithBackfill, tier2Alerts);
     expect(backfillCalls).toContain(502);
     expect(backfillCalls).toContain(503);
-    expect(backfillCalls).not.toContain(platformRule.binding.monitorId);
+    expect(backfillCalls).not.toContain(platformBinding.binding.monitorId);
 
     const storedRows = await db.rows(
       'SELECT id, upstream_id, monitor_id, app, alert_name FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id IN (81001,81002,81003,81004) ORDER BY upstream_id',
@@ -640,7 +644,7 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     expect(scoped.statusCode).toBe(200);
     expect((scoped.json().items as Array<{ id: number }>).map(i => i.id)).not.toContain(redisAlertId);
 
-    const investigationProfiles = await readEventProfiles(db.pool as never, sourceId, 'alert', rules, [...rules, platformRule], checkedAt, true, { offset: 0, limit: 50, status: 'open', confirmedFiring: true });
+    const investigationProfiles = await readEventProfiles(db.pool as never, sourceId, 'alert', resourceBindings, allBindings, checkedAt, true, { offset: 0, limit: 50, status: 'open', confirmedFiring: true });
     expect(investigationProfiles.map(p => p.item.id)).not.toContain(redisAlertId);
     expect(investigationProfiles.map(p => p.item.id)).not.toContain(nginxAlertId);
 
@@ -706,23 +710,23 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     const resolverCalls: Array<{ ruleId: number | null; instance: string | null; excludedHasPlatform: boolean }> = [];
     let resolvedTarget: { monitorId: number; app: string } | null = { monitorId: 601, app: 'website' };
     const resolveTier2Target: NonNullable<HertzBeatEventOptions['resolveTier2Target']> = async (a, excludedMonitorIds) => {
-      resolverCalls.push({ ruleId: a.ruleId, instance: a.instance, excludedHasPlatform: excludedMonitorIds.has(platformRule.binding.monitorId) });
+      resolverCalls.push({ ruleId: a.ruleId, instance: a.instance, excludedHasPlatform: excludedMonitorIds.has(platformBinding.binding.monitorId) });
       if (a.ruleId === 78001) return resolvedTarget;
       if (a.ruleId === 78002) return { monitorId: 602, app: 'mysql' };
-      if (a.ruleId === 78003) return { monitorId: platformRule.binding.monitorId, app: 'website' };
+      if (a.ruleId === 78003) return { monitorId: platformBinding.binding.monitorId, app: 'website' };
       return null;
     };
     const realHbAlerts: TestAlert[] = [
       tier2Alert(82001, 'fp-real-hb-tier2-web-601', started, '78001', '127.0.0.1:59999', 'critical', 'Real HB Website Down'),
       tier2Alert(82002, 'fp-real-hb-tier1-app-reject', started - 1_000, '78002', '10.9.1.2:3306', 'warning', 'Should Reject Tier1 App'),
       tier2Alert(82003, 'fp-real-hb-platform-monitor-reject', started - 2_000, '78003', 'slide.fixture.invalid:443', 'critical', 'Should Reject Platform Monitor'),
-      tier2Alert(82004, 'fp-configured-platform-rule-skip', started - 3_000, String(platformRule.ruleId), 'wrong.instance:443', 'critical', 'Configured Platform Rule'),
+      tier2Alert(82004, 'fp-configured-platform-rule-skip', started - 3_000, String(platformBinding.ruleId), 'wrong.instance:443', 'critical', 'Configured Platform Rule'),
       tier2Alert(82005, 'fp-tampered-monitor-label-skip', started - 4_000, '78001', '127.0.0.1:59999', 'critical', 'Tampered Monitor Label', { __monitor_id__: true }),
     ];
     const syncWithTargetResolver = createHertzBeatEventSync({ ...options, resolveTier2Target });
     await poll(syncWithTargetResolver, realHbAlerts);
 
-    expect(resolverCalls.map(c => c.ruleId)).not.toContain(platformRule.ruleId);
+    expect(resolverCalls.map(c => c.ruleId)).not.toContain(platformBinding.ruleId);
     expect(resolverCalls.every(c => c.excludedHasPlatform)).toBe(true);
     const rows = await db.rows(
       'SELECT id, upstream_id, monitor_id, app, verification_pending FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id IN (82001,82002,82003,82004,82005) ORDER BY upstream_id',
@@ -780,5 +784,73 @@ describe.skipIf(!port)('HertzBeat event sync, JWT resource scope and investigati
     ]);
     expect((await http(`/alert/${Number(mixedRows[0].id)}`, db.tokens.viewer)).statusCode).toBe(404);
     expect((await http(`/alert/${Number(mixedRows[1].id)}`, db.tokens.viewer)).statusCode).toBe(200);
+  });
+
+  it('auto-associates global realtime & PromQL alerts via slide_owner, backfills pre-existing unmapped rows, and blocks spoofed owners', async () => {
+    const ownerUuid = '64c83720-1f8d-4465-8586-9305253315ee';
+    const managedBindings: HertzBeatBinding[] = [
+      { ...bindings[0], ownerKey: ownerUuid },
+      bindings[1],
+    ];
+    const started = since + 800_000;
+    const preExistingFp = 'fp-preexisting-unmapped-global';
+    await db.rows(
+      `INSERT INTO hertzbeat_alert_occurrences (source_id, upstream_id, started_ms, fingerprint_hash, source_status, severity, rule_id, alert_name, binding_key, checked_ms, seen_generation, verification_pending)
+       VALUES (?, 93001, ?, ?, 'firing', 'warning', 101, 'PG 全局连接数告警(>80%)', NULL, ?, 1, 0)`,
+      [sourceId, started, digest(preExistingFp), checkedAt],
+    );
+    const [preRow] = await db.rows('SELECT id FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id=93001', [sourceId]);
+    const preId = Number(preRow.id);
+
+    const managedSync = createHertzBeatEventSync({ ...options, bindings: managedBindings });
+    await poll(managedSync, [
+      tier2Alert(93001, preExistingFp, started, '101', bindings[0].monitorInstance, 'warning', 'PG 全局连接数告警(>80%)', { slide_owner: ownerUuid }),
+      tier2Alert(93002, 'fp-promql-periodic-rule', started + 1_000, '105', bindings[0].monitorInstance, 'critical', 'PromQL 自定义规则告警', { slide_owner: ownerUuid }),
+      tier2Alert(93003, 'fp-spoofed-slide-owner', started + 2_000, '101', bindings[0].monitorInstance, 'critical', 'Spoofed Owner Alert', { slide_owner: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' }),
+      tier2Alert(93004, 'fp-malformed-slide-owner', started + 3_000, '101', bindings[0].monitorInstance, 'critical', 'Malformed Owner Alert', { __monitor_id__: '111', __app__: 'postgresql', slide_owner: '!invalid' }),
+      tier2Alert(93005, 'fp-owner-in-alertname', started + 4_000, '101', bindings[0].monitorInstance, 'warning', `Alert slide_owner=${ownerUuid} ${ownerUuid.slice(0, 12)}`, { slide_owner: ownerUuid }),
+    ]);
+
+    const rows = await db.rows(
+      'SELECT id, upstream_id, binding_key, metric_id, monitor_id, app, verification_pending FROM hertzbeat_alert_occurrences WHERE source_id=? AND upstream_id IN (93001,93002,93003,93004,93005) ORDER BY upstream_id',
+      [sourceId],
+    );
+    expect(rows[0]).toMatchObject({ id: preId, upstream_id: 93001, metric_id: 'postgresql.connections.total', monitor_id: 111, app: 'postgresql', verification_pending: 0 });
+    expect(rows[0].binding_key).not.toBeNull();
+    expect(rows[1]).toMatchObject({ upstream_id: 93002, metric_id: null, monitor_id: 111, app: 'postgresql', verification_pending: 0 });
+    expect(rows[1].binding_key).not.toBeNull();
+    expect(rows[2]).toMatchObject({ upstream_id: 93003, binding_key: null, verification_pending: 0 });
+    expect(rows[3]).toMatchObject({ upstream_id: 93004, binding_key: null, monitor_id: null, app: null, verification_pending: 2 });
+    expect(rows[4]).toMatchObject({ upstream_id: 93005, metric_id: 'postgresql.connections.total', verification_pending: 0 });
+
+    const preDetail = await http(`/alert/${preId}`, db.tokens.viewer);
+    expect(preDetail.statusCode).toBe(200);
+    expect(preDetail.json()).toMatchObject({ id: preId, title: 'PG 全局连接数告警(>80%)', resource: { type: 'instance', id: 101 } });
+    expect(preDetail.body).not.toContain(ownerUuid);
+
+    const scrubbedDetail = await http(`/alert/${Number(rows[4].id)}`, db.tokens.viewer);
+    expect(scrubbedDetail.statusCode).toBe(200);
+    expect(scrubbedDetail.body).not.toContain(ownerUuid);
+    expect(scrubbedDetail.body).not.toContain(ownerUuid.slice(0, 12));
+
+    const promqlId = Number(rows[1].id);
+    const promqlDetail = await http(`/alert/${promqlId}`, db.tokens.viewer);
+    expect(promqlDetail.statusCode).toBe(200);
+    expect(promqlDetail.json()).toMatchObject({ id: promqlId, title: 'PromQL 自定义规则告警', resource: { type: 'instance', id: 101 } });
+    const promqlInv = await http(`/alert/${promqlId}/investigation`, db.tokens.viewer, 'POST');
+    expect(promqlInv.statusCode).toBe(202);
+    const promqlEvidence = await readHertzBeatInvestigationSource(db.pool, db.viewer, promqlInv.json().id);
+    expect(promqlEvidence?.members[0].historical).toMatchObject({ status: 'unsupported', reason: 'HERTZBEAT_ALERT_METRIC_UNMAPPED' });
+
+    expect((await http(`/alert/${Number(rows[2].id)}`, db.tokens.viewer)).statusCode).toBe(404);
+    expect((await http(`/alert/${Number(rows[3].id)}`, db.tokens.viewer)).statusCode).toBe(404);
+
+    // B2 regression: removing malformed slide_owner on a subsequent poll must keep the row quarantined (never promote to Tier 1)
+    await poll(managedSync, [
+      tier2Alert(93004, 'fp-malformed-slide-owner', started + 3_000, '101', bindings[0].monitorInstance, 'critical', 'Malformed Owner Alert', { __monitor_id__: '111', __app__: 'postgresql', slide_owner: ownerUuid }),
+    ]);
+    expect(await db.rows('SELECT binding_key, verification_pending FROM hertzbeat_alert_occurrences WHERE id=?', [Number(rows[3].id)]))
+      .toMatchObject([{ binding_key: null, verification_pending: 2 }]);
+    expect((await http(`/alert/${Number(rows[3].id)}`, db.tokens.viewer)).statusCode).toBe(404);
   });
 });

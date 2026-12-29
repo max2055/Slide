@@ -7,7 +7,6 @@ vi.mock('../components/app-toast-container.js', () => ({ showToast: mocks.toast 
 
 import './hertzbeat-settings.ts';
 import type { HertzBeatConfigDto } from './hertzbeat-settings.ts';
-import type { AlertRuleBindingsDto } from './hertzbeat-alert-rule-bindings.ts';
 
 type Page = HTMLElement & { permissions: Set<string> | null; updateComplete: Promise<unknown> };
 const baseDto = (overrides: Partial<HertzBeatConfigDto> = {}): HertzBeatConfigDto => ({
@@ -19,7 +18,7 @@ const baseDto = (overrides: Partial<HertzBeatConfigDto> = {}): HertzBeatConfigDt
 async function renderPage(
   permissions: string[],
   dto: Partial<HertzBeatConfigDto> = {},
-  options: { bindingsDto?: Partial<AlertRuleBindingsDto>; onPutConfig?: (b: Record<string, unknown>) => Response; onTestConfig?: (b: Record<string, unknown>) => Response } = {},
+  options: { onPutConfig?: (b: Record<string, unknown>) => Response; onTestConfig?: (b: Record<string, unknown>) => Response } = {},
 ): Promise<Page> {
   mocks.authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -27,14 +26,14 @@ async function renderPage(
     if (url === '/api/monitoring/hertzbeat/config' && method === 'GET') return jsonResponse(baseDto(dto));
     if (url === '/api/monitoring/hertzbeat/config/test' && method === 'POST') return options.onTestConfig ? options.onTestConfig(body) : jsonResponse({ ok: true, latencyMs: 10 });
     if (url === '/api/monitoring/hertzbeat/config' && method === 'PUT') return options.onPutConfig ? options.onPutConfig(body) : jsonResponse(baseDto(dto));
-    if (url === '/api/monitoring/hertzbeat/alert-rule-bindings' && method === 'GET') return jsonResponse({ items: [], source: 'none', hasDbOverride: false, ...options.bindingsDto });
     if (url === '/api/monitoring/hertzbeat/unclaimed/counts' && method === 'GET') return jsonResponse({ instance: { total: 1, paused: 0 }, server: { total: 0, paused: 0 }, 'network-device': { total: 0, paused: 0 } });
     return jsonResponse({ error: 'NOT_FOUND' }, 404);
   });
   const page = document.createElement('hertzbeat-settings-page') as Page;
   page.permissions = new Set(permissions);
   document.body.append(page);
-  await settle(page);
+  await settle(page, 6);
+  await vi.waitFor(() => expect(page.shadowRoot?.querySelector('button.btn-refresh')?.getAttribute('aria-busy')).toBe('false'));
   return page;
 }
 
@@ -43,16 +42,14 @@ describe('hertzbeat-settings-page', () => {
   afterEach(() => { document.body.innerHTML = ''; });
 
   it('renders read-only for config:view, locks historical sourceId until unlocked, and refreshes all sections', async () => {
-    const p1 = await renderPage(['config:view'], {}, { bindingsDto: { items: [{ ruleId: 10, monitorId: 101, metricId: 'mysql.availability', verifiedFromMs: 1_700_000_000_000 }], source: 'env' } });
+    const p1 = await renderPage(['config:view']);
     const r1 = p1.shadowRoot!;
     expect([r1.querySelector('button[data-action="save"]'), r1.querySelector('button[data-action="test"]')]).toEqual([null, null]);
     const refreshBtn = r1.querySelector<HTMLButtonElement>('button.btn-refresh')!;
     expect([refreshBtn.querySelector('svg'), refreshBtn.getAttribute('aria-busy')]).toEqual([null, 'false']);
     expect(r1.querySelector<HTMLInputElement>('input[aria-label="API 地址"]')!.disabled).toBe(true);
     expect(r1.textContent).toContain('仅具查看权限');
-    const bindings = r1.querySelector('hertzbeat-alert-rule-bindings')!.shadowRoot!;
-    expect(bindings.textContent).toContain('环境变量回退');
-    expect(bindings.querySelector('button[data-action="save-bindings"]')).toBeNull();
+    expect(r1.querySelector('hertzbeat-alert-rule-bindings')).toBeNull();
     p1.remove();
 
     const p2 = await renderPage(['admin:*'], { enabled: true, apiOrigin: 'http://127.0.0.1:1157', username: 'admin', hasPassword: true });
@@ -68,7 +65,7 @@ describe('hertzbeat-settings-page', () => {
     expect(r2.textContent).toContain('已修改 API 地址');
 
     const getCount = (path: string) => mocks.authFetch.mock.calls.filter(([u, o]) => u === path && (!o?.method || o.method === 'GET')).length;
-    const paths = ['/api/monitoring/hertzbeat/config', '/api/monitoring/hertzbeat/alert-rule-bindings', '/api/monitoring/hertzbeat/unclaimed/counts'];
+    const paths = ['/api/monitoring/hertzbeat/config', '/api/monitoring/hertzbeat/unclaimed/counts'];
     const before = paths.map(getCount);
     r2.querySelector<HTMLButtonElement>('button.btn-refresh')!.click(); await settle(p2);
     expect(paths.map(getCount)).toEqual(before.map(n => n + 1));
@@ -82,12 +79,12 @@ describe('hertzbeat-settings-page', () => {
       onPutConfig: b => { saved = b; return jsonResponse(baseDto({ ...dto, uiOrigin: 'http://localhost:1157' })); },
     });
     const r1 = p1.shadowRoot!;
-    r1.querySelector<HTMLButtonElement>('button[data-action="test"]')!.click(); await settle(p1);
+    r1.querySelector<HTMLButtonElement>('button[data-action="test"]')!.click(); await settle(p1, 6);
     expect(mocks.authFetch).toHaveBeenCalledWith('/api/monitoring/hertzbeat/config/test', expect.objectContaining({ method: 'POST' }));
-    expect(r1.textContent).toMatch(/共 15 个监控任务.*时序存储正常|时序存储正常.*共 15 个监控任务/s);
+    await vi.waitFor(() => expect(r1.textContent).toMatch(/共 15 个监控任务.*时序存储正常|时序存储正常.*共 15 个监控任务/s));
     const uiInput = r1.querySelector<HTMLInputElement>('input[aria-label="浏览器跳转地址"]')!;
     uiInput.value = 'http://localhost:1157'; uiInput.dispatchEvent(new Event('input')); await p1.updateComplete;
-    r1.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit', { cancelable: true })); await settle(p1);
+    r1.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit', { cancelable: true })); await settle(p1, 6);
     expect(saved).not.toHaveProperty('password');
     expect(saved!.uiOrigin).toBe('http://localhost:1157');
     expect(mocks.toast).toHaveBeenCalledWith('HertzBeat 配置已加密保存', 'success');
@@ -105,7 +102,7 @@ describe('hertzbeat-settings-page', () => {
     mode.value = 'token'; mode.dispatchEvent(new Event('change')); await p2.updateComplete;
     const tok = r2.querySelector<HTMLInputElement>('input[aria-label="API Token"]')!;
     tok.value = 'val-after-switch'; tok.dispatchEvent(new Event('input')); await p2.updateComplete;
-    r2.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit', { cancelable: true })); await settle(p2);
+    r2.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit', { cancelable: true })); await settle(p2, 6);
     expect(saved).toMatchObject({ authMode: 'token', token: 'val-after-switch' });
     expect(saved).not.toHaveProperty('password');
   });

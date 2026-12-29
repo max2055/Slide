@@ -59,9 +59,9 @@ describe('registerHertzBeatInventoryRoutes (#1194)', () => {
     expect(delMon).not.toHaveBeenCalled();
     const okD = await delApp.inject({ method: 'DELETE', url: '/api/monitoring/hertzbeat/unclaimed/42' });
     expect([okD.statusCode, okD.headers['cache-control'], okD.json()]).toEqual([200, 'private, no-store', { deleted: true, monitorId: 42, app: 'mysql', resourceKind: 'instance' }]);
-    delMon.mockRejectedValueOnce(new InventoryActionError(409, 'HERTZBEAT_ALERT_RULE_BOUND'));
+    delMon.mockRejectedValueOnce(new InventoryActionError(409, 'MONITOR_ALREADY_BOUND'));
     const conf = await delApp.inject({ method: 'DELETE', url: '/api/monitoring/hertzbeat/unclaimed/42' });
-    expect([conf.statusCode, conf.json(), Value.Check(ErrorResponseSchema, conf.json())]).toEqual([409, { error: 'HERTZBEAT_ALERT_RULE_BOUND' }, true]);
+    expect([conf.statusCode, conf.json(), Value.Check(ErrorResponseSchema, conf.json())]).toEqual([409, { error: 'MONITOR_ALREADY_BOUND' }, true]);
   });
 
   it('serializes production 502/503 errors and real ManagedInventoryService upstream timeouts without leaks', async () => {

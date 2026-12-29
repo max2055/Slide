@@ -6,7 +6,7 @@ import { instanceAccessLifecycle } from '../../resources/instance-access-lifecyc
 import type { HertzBeatBinding, HertzBeatResourceKind } from './bindings.js';
 import { HertzBeatMonitoringSummary, HertzBeatMonitoringSummaryQuery, type HertzBeatMonitoringSummaryItem, type ResourceMonitoringOverview } from './contract.js';
 import { canReadEvent, countFiringResourceAlerts, eventExecutor, type OverviewAlertCount } from './events-read.js';
-import { configuredRules, readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
+import { configuredAlertBindings, readHertzBeatEventStatus, type HertzBeatEventOptions } from './events-sync.js';
 import { createHertzBeatMetricReader } from './metrics.js';
 import { hasHertzBeatResourceEndpoint, hasHertzBeatResourceGrant } from './resource-access.js';
 import type { ActiveHertzBeatRuntime } from './runtime.js';
@@ -88,7 +88,7 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
     const activeReadSnapshot = resolveRuntime ? (rt ? ((b: HertzBeatBinding) => createHertzBeatMetricReader(rt.createReader(AbortSignal.timeout(5_000)), now).monitoringSummary(b)) : undefined) : readSnapshot;
     const current: readonly HertzBeatBinding[] = resolveRuntime ? (rt ? await rt.bindings() : []) : bindings;
     const activePool = eventOptions?.pool ?? poolProvider;
-    const activeEventOptions: Pick<HertzBeatEventOptions, 'sourceId' | 'pool' | 'rules' | 'env'> | undefined = resolveRuntime
+    const activeEventOptions: Pick<HertzBeatEventOptions, 'sourceId' | 'pool' | 'env'> | undefined = resolveRuntime
       ? (rt && activePool ? { sourceId: rt.sourceId, pool: activePool, ...(eventOptions?.env ? { env: eventOptions.env } : {}) } : undefined)
       : eventOptions;
     const configured = new Map(current.map((b) => [`${b.resourceKind}:${b.resourceId}`, b]));
@@ -107,8 +107,8 @@ export function registerHertzBeatMonitoringSummary(app: FastifyInstance, verifyT
       if (!canReadEvent(actor) || !activeEventOptions || activeEventOptions.sourceId !== activeSourceId) return null;
       const pool = activeEventOptions.pool();
       if (!pool) return null;
-      const rules = await configuredRules({ sourceId: activeEventOptions.sourceId, bindings: current, pool: activeEventOptions.pool, rules: activeEventOptions.rules, env: activeEventOptions.env });
-      const selected = rules.filter(({ binding }) => {
+      const configured = configuredAlertBindings({ sourceId: activeEventOptions.sourceId, bindings: current, env: activeEventOptions.env });
+      const selected = configured.filter(({ binding }) => {
         const c = scopes.get(binding.monitorId);
         return c && c.sourceId === binding.sourceId && c.resourceKind === binding.resourceKind && c.resourceId === binding.resourceId;
       });

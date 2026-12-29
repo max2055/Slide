@@ -8,7 +8,8 @@ import type { TransactionConnection } from '../../workflows/outbox-service.js';
 import type { HertzBeatBinding } from './bindings.js';
 import type { ResourceMonitoringOverview } from './contract.js';
 import type { HertzBeatAlertListStatus, HertzBeatEventItem, HertzBeatInvestigationLaunch } from './events-contract.js';
-import { alertAssociationBlocked, digest, eventPollIntervalMs, type AlertRuleBinding, type EventKind, type SourceStatus } from './events-source.js';
+import { alertAssociationBlocked, digest, eventPollIntervalMs, type AlertAssociationBinding, type EventKind, type SourceStatus } from './events-source.js';
+import { findHertzBeatAlertMetric } from './metric-catalog.js';
 import { sanitizeTier2DisplayText } from './tier2-redaction.js';
 
 interface OccurrenceRow extends RowDataPacket {
@@ -16,10 +17,10 @@ interface OccurrenceRow extends RowDataPacket {
   started_ms: number; active_ms: number | null; ended_ms: number | null; checked_ms: number;
   verification_pending: number; source_status: SourceStatus; fingerprint_hash: Buffer;
   severity: HertzBeatEventItem['severity']; rule_id: number | null; monitor_id: number | null;
-  app: string | null; alert_name: string | null; group_id?: number;
+  app: string | null; alert_name: string | null; metric_id: string | null; group_id?: number;
 }
 export interface Tier2AlertFilter { excludedApps: readonly string[]; excludedMonitorIds: readonly number[]; excludedRuleIds: readonly number[]; }
-export type EventMember = { row: OccurrenceRow; rule: AlertRuleBinding };
+export type EventMember = { row: OccurrenceRow; association: AlertAssociationBinding };
 export type EventProfile = { item: HertzBeatEventItem; members: EventMember[]; snapshotKey: Buffer };
 export type EventListKind = EventKind | 'unmapped';
 export type EventWindow = { from: number; to: number };
@@ -35,7 +36,7 @@ const alertSeverities = ['emergency', 'critical', 'warning', 'info'] as const;
 const numberOrNull = (v: number | null) => v === null ? null : Number(v);
 const placeholders = (values: readonly unknown[]) => values.map(() => '?').join(', ');
 const alertSnapshotKey = (id: number) => digest([id]);
-const ruleKey = (key: Buffer) => key.toString('hex');
+const bindingHex = (key: Buffer) => key.toString('hex');
 const bindingMatch = (keys: readonly Buffer[]) => keys.length ? `(a.binding_key IN (${placeholders(keys)}) AND a.verification_pending <> ${alertAssociationBlocked})` : 'FALSE';
 const windowFilter = 'AND a.started_ms < ? AND (a.ended_ms IS NULL OR a.ended_ms > ?)';
 const groupJoins = `JOIN hertzbeat_alert_group_members gm ON gm.group_id = g.id JOIN hertzbeat_alert_occurrences a ON a.source_id = g.source_id AND a.upstream_id = gm.upstream_id AND a.started_ms = gm.started_ms AND a.fingerprint_hash = gm.fingerprint_hash`;
@@ -47,17 +48,30 @@ export const canReadEvent = (actor: ActorContext, code = 'alert:view', options?:
   (options?.allowService === true || actor.principalKind !== 'service') && hasPermission(new Set(actor.permissions), code);
 
 export function eventResource(binding: HertzBeatBinding): ManagedEventResource;
-export function eventResource(binding: AlertRuleBinding['binding']): EventResource;
-export function eventResource(binding: AlertRuleBinding['binding']): EventResource {
+export function eventResource(binding: AlertAssociationBinding['binding']): EventResource;
+export function eventResource(binding: AlertAssociationBinding['binding']): EventResource {
   return { type: binding.resourceKind === 'network-device' ? 'network_device' : binding.resourceKind, id: binding.resourceId };
 }
 
-export const eventRuleLookup = (rules: readonly AlertRuleBinding[]) => new Map(rules.map((r) => [ruleKey(r.key), r]));
+export const eventBindingLookup = (bindings: readonly AlertAssociationBinding[]) => new Map(bindings.map((b) => [bindingHex(b.key), b]));
 export const eventRows = async <T extends RowDataPacket>(conn: QueryExecutor, query: string, values: unknown[]): Promise<T[]> => (await conn.execute(query, values) as [T[], unknown])[0];
 
+export function eventAlertTitle(association: AlertAssociationBinding, alertName: string | null, metricId: string | null): string {
+  if (association.kind === 'platform') return association.metricLabel;
+  const sanitized = alertName ? sanitizeTier2DisplayText(alertName, 128) : '';
+  const ownerKey = association.binding.ownerKey;
+  const leaksOwner = Boolean(sanitized && ownerKey && (
+    sanitized.toLowerCase().includes(ownerKey.toLowerCase())
+    || (ownerKey.length >= 12 && sanitized.toLowerCase().includes(ownerKey.slice(0, 12).toLowerCase()))
+  ));
+  if (sanitized && !leaksOwner) return sanitized;
+  const metricLabel = metricId ? findHertzBeatAlertMetric(association.binding.app, metricId)?.label : undefined;
+  return metricLabel || 'HertzBeat 告警';
+}
+
 export function eventInvestigationBlock(members: readonly EventMember[]): HertzBeatEventItem['investigationBlock'] {
-  if (members.some(({ rule }) => rule.binding.resourceKind === 'platform')) return 'platform';
-  if (new Set(members.map(({ rule }) => { const r = eventResource(rule.binding); return `${r.type}:${r.id}`; })).size > maxInvestigationResources) return 'resource_limit';
+  if (members.some(({ association }) => association.kind === 'platform')) return 'platform';
+  if (new Set(members.map(({ association }) => { const r = eventResource(association.binding); return `${r.type}:${r.id}`; })).size > maxInvestigationResources) return 'resource_limit';
   if (members.length > 20) return 'snapshot_limit';
 }
 
@@ -70,21 +84,21 @@ function tier2AlertPredicate(filter: Tier2AlertFilter): { sql: string; values: u
   return { sql: `(${parts.join(' AND ')})`, values };
 }
 
-export async function countFiringResourceAlerts(conn: QueryExecutor, sourceId: string, allowed: readonly AlertRuleBinding[], now: number): Promise<Map<string, OverviewAlertCount>> {
-  const lookup = eventRuleLookup(allowed);
+export async function countFiringResourceAlerts(conn: QueryExecutor, sourceId: string, allowed: readonly AlertAssociationBinding[], now: number): Promise<Map<string, OverviewAlertCount>> {
+  const lookup = eventBindingLookup(allowed);
   if (!lookup.size) return new Map();
-  const keys = [...lookup.values()].map((r) => r.key), result = new Map<string, OverviewAlertCount>();
-  const keyForRule = (r: AlertRuleBinding) => { const ref = eventResource(r.binding); return `${ref.type}:${ref.id}`; };
-  for (const rule of lookup.values()) result.set(keyForRule(rule), { alertCount: 0, alertSeverity: null, alertId: null });
+  const keys = [...lookup.values()].map((b) => b.key), result = new Map<string, OverviewAlertCount>();
+  const keyForBinding = (b: AlertAssociationBinding) => { const ref = eventResource(b.binding); return `${ref.type}:${ref.id}`; };
+  for (const entry of lookup.values()) result.set(keyForBinding(entry), { alertCount: 0, alertSeverity: null, alertId: null });
   const rows = await eventRows<AlertCountRow>(conn, `SELECT binding_key, COUNT(*) AS open_count, SUM(firing) AS firing_count, MAX(IF(firing, id, NULL)) AS firing_id,
       MIN(IF(firing, CASE severity WHEN 'emergency' THEN 0 WHEN 'critical' THEN 1 WHEN 'warning' THEN 2 WHEN 'info' THEN 3 END, NULL)) AS severity_rank
     FROM (SELECT a.binding_key, a.id, a.severity, (a.verification_pending = 0 AND a.source_status = 'firing' AND a.checked_ms BETWEEN ? AND ?) AS firing
       FROM hertzbeat_alert_occurrences a WHERE a.source_id = ? AND a.ended_ms IS NULL AND ${bindingMatch(keys)}) AS open_occurrences
     GROUP BY binding_key`, [now - eventPollIntervalMs * 4, now, sourceId, ...keys]);
   for (const row of rows) {
-    const rule = lookup.get(ruleKey(row.binding_key));
-    if (!rule) continue;
-    const key = keyForRule(rule), count = Number(row.firing_count), current = result.get(key)!, total = current.alertCount! + count;
+    const entry = lookup.get(bindingHex(row.binding_key));
+    if (!entry) continue;
+    const key = keyForBinding(entry), count = Number(row.firing_count), current = result.get(key)!, total = current.alertCount! + count;
     const sev = row.severity_rank === null ? null : alertSeverities[row.severity_rank] ?? null;
     const alertSeverity = !current.alertSeverity || (sev && alertSeverities.indexOf(sev) < alertSeverities.indexOf(current.alertSeverity)) ? sev : current.alertSeverity;
     result.set(key, {
@@ -95,11 +109,11 @@ export async function countFiringResourceAlerts(conn: QueryExecutor, sourceId: s
   return result;
 }
 
-function projectAlert(row: OccurrenceRow, rule: AlertRuleBinding | undefined, now: number, fresh: boolean, sourceUiOrigin?: string, tier2 = false): HertzBeatEventItem & { kind: 'alert' } {
+function projectAlert(row: OccurrenceRow, association: AlertAssociationBinding | undefined, now: number, fresh: boolean, sourceUiOrigin?: string, tier2 = false): HertzBeatEventItem & { kind: 'alert' } {
   const endedAt = numberOrNull(row.ended_ms), lastSeenAt = Number(row.checked_ms);
   const status: HertzBeatEventItem['status'] = endedAt !== null ? 'resolved' : row.verification_pending || row.source_status === 'resolved' ? 'pending' : fresh && now - lastSeenAt <= eventPollIntervalMs * 4 ? row.source_status : 'unknown';
   const base = { id: Number(row.id), kind: 'alert' as const, status, sourceStatus: row.source_status, severity: row.severity, startedAt: Number(row.started_ms), activeAt: numberOrNull(row.active_ms), endedAt, lastSeenAt };
-  if (!rule && tier2 && row.monitor_id != null) {
+  if (!association && tier2 && row.monitor_id != null) {
     const monitorId = Number(row.monitor_id);
     return {
       ...base, ...(sourceUiOrigin ? { sourceHref: new URL(`/monitors/${monitorId}`, sourceUiOrigin).href } : {}),
@@ -108,8 +122,9 @@ function projectAlert(row: OccurrenceRow, rule: AlertRuleBinding | undefined, no
     };
   }
   return {
-    ...base, ...(rule && sourceUiOrigin ? { sourceHref: new URL(`/monitors/${rule.binding.monitorId}`, sourceUiOrigin).href } : {}),
-    title: rule ? rule.metricLabel : 'HertzBeat 待关联告警', resource: rule ? eventResource(rule.binding) : null,
+    ...base, ...(association && sourceUiOrigin ? { sourceHref: new URL(`/monitors/${association.binding.monitorId}`, sourceUiOrigin).href } : {}),
+    title: association ? eventAlertTitle(association, row.alert_name, row.metric_id) : 'HertzBeat 待关联告警',
+    resource: association ? eventResource(association.binding) : null,
   };
 }
 
@@ -127,12 +142,12 @@ function projectGroup(id: number, children: ReturnType<typeof projectAlert>[], s
 }
 
 export async function readEventProfiles(
-  conn: QueryExecutor, sourceId: string, kind: EventListKind, allowed: readonly AlertRuleBinding[], configured: readonly AlertRuleBinding[],
+  conn: QueryExecutor, sourceId: string, kind: EventListKind, allowed: readonly AlertAssociationBinding[], configured: readonly AlertAssociationBinding[],
   now: number, fresh: boolean,
   paging: { id: number; tier2Filter?: Tier2AlertFilter } | { offset: number; limit: number; status?: HertzBeatAlertListStatus; window?: EventWindow; excludedRuleIds?: number[]; tier2Filter?: Tier2AlertFilter; excludeTier2Filter?: Tier2AlertFilter; confirmedFiring?: boolean; startedSince?: number; severity?: typeof alertSeverities[number] },
   lock = false, sourceUiOrigin?: string,
 ): Promise<EventProfile[]> {
-  const detail = 'id' in paging, keys = (kind === 'unmapped' ? configured : allowed).map((r) => r.key), lookup = eventRuleLookup(allowed);
+  const detail = 'id' in paging, keys = (kind === 'unmapped' ? configured : allowed).map((b) => b.key), lookup = eventBindingLookup(allowed);
   const tier2Filter = kind === 'alert' ? paging.tier2Filter : undefined;
   const excludeTier2Filter = !detail && kind === 'unmapped' ? paging.excludeTier2Filter : undefined;
   if (!keys.length && kind !== 'unmapped' && !tier2Filter) return [];
@@ -152,15 +167,17 @@ export async function readEventProfiles(
       ${detail ? 'AND a.id = ?' : 'ORDER BY a.started_ms DESC, a.id DESC LIMIT ? OFFSET ?'}${lockSuffix}`,
     [sourceId, ...filterValues, ...excludedRuleIds, ...(window ? [window.to, window.from] : []), ...(started ? [started] : []), ...(severity ? [severity] : []), ...(firing ? [now - eventPollIntervalMs * 4, now] : []), ...params]);
     return rows.map((row) => {
-      const rule = row.binding_key ? lookup.get(ruleKey(row.binding_key)) : undefined;
-      const item = projectAlert(row, rule, now, fresh, sourceUiOrigin, Boolean(tier2Filter && !rule && row.binding_key === null && row.monitor_id != null));
-      if (rule?.binding.resourceKind === 'platform') item.investigationBlock = 'platform';
+      const association = row.binding_key ? lookup.get(bindingHex(row.binding_key)) : undefined;
+      const item = projectAlert(row, association, now, fresh, sourceUiOrigin, Boolean(tier2Filter && !association && row.binding_key === null && row.monitor_id != null));
+      if (association?.kind === 'platform') item.investigationBlock = 'platform';
       if (kind === 'unmapped') {
         item.upstreamId = Number(row.upstream_id); item.ruleId = numberOrNull(row.rule_id);
         item.mappingIssue = row.verification_pending === alertAssociationBlocked ? 'monitor_unverified' : row.binding_key ? 'binding_changed'
-          : row.rule_id !== null && configured.some((r) => r.ruleId === Number(row.rule_id)) ? 'monitor_unverified' : 'rule_unmapped';
+          : (row.monitor_id !== null && configured.some((c) => c.binding.monitorId === Number(row.monitor_id)))
+            || (row.rule_id !== null && configured.some((c) => c.kind === 'platform' && c.ruleId === Number(row.rule_id)))
+            ? 'monitor_unverified' : 'rule_unmapped';
       }
-      return { item, members: rule ? [{ row, rule }] : [], snapshotKey: alertSnapshotKey(item.id) };
+      return { item, members: association ? [{ row, association }] : [], snapshotKey: alertSnapshotKey(item.id) };
     });
   }
 
@@ -175,21 +192,21 @@ export async function readEventProfiles(
   const members = new Map<number, EventMember[]>();
   for (const row of rows) {
     const gid = Number(row.group_id), list = members.get(gid) ?? [];
-    list.push({ row, rule: lookup.get(ruleKey(row.binding_key!))! });
+    list.push({ row, association: lookup.get(bindingHex(row.binding_key!))! });
     members.set(gid, list);
   }
   return groupRows.flatMap((row) => {
     const id = Number(row.id), group = members.get(id);
     if (!group?.length) return [];
-    const children = group.map(({ row: r, rule }) => projectAlert(r, rule, now, fresh, sourceUiOrigin));
+    const children = group.map(({ row: r, association }) => projectAlert(r, association, now, fresh, sourceUiOrigin));
     const status = projectGroup(id, children, Boolean(row.verification_pending), detail), block = eventInvestigationBlock(group);
     return [{ item: block ? { ...status, investigationBlock: block } : status, members: group, snapshotKey: digest(children.map((c) => c.id)) }];
   });
 }
 
-export async function countEventWindow(conn: QueryExecutor, sourceId: string, rules: readonly AlertRuleBinding[], window: EventWindow) {
-  if (!rules.length) return 0;
-  const keys = rules.map((r) => r.key);
+export async function countEventWindow(conn: QueryExecutor, sourceId: string, bindings: readonly AlertAssociationBinding[], window: EventWindow) {
+  if (!bindings.length) return 0;
+  const keys = bindings.map((b) => b.key);
   const [row] = await eventRows<RowDataPacket>(conn, `SELECT COUNT(*) AS total FROM hertzbeat_alert_occurrences a WHERE a.source_id = ? AND ${bindingMatch(keys)} ${windowFilter}`, [sourceId, ...keys, window.to, window.from]);
   return Number(row.total);
 }

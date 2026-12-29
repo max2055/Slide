@@ -4,14 +4,11 @@ export const ALLOWED_ADOPT_KEYS = new Set(['monitorId', 'mode', 'resourceKind', 
 export const ALLOWED_ADOPT_ARG_KEYS = new Set([...ALLOWED_ADOPT_KEYS, 'approvalId']);
 export const ALLOWED_DELETE_UNCLAIMED_ARG_KEYS = new Set(['monitorId', 'approvalId']);
 export const ALLOWED_SYNC_REBUILD_ARG_KEYS = new Set(['resourceType', 'resourceId', 'approvalId']);
-export const ALLOWED_UPDATE_BINDINGS_ARG_KEYS = new Set(['items', 'approvalId']);
-export const ALLOWED_BINDING_ITEM_KEYS = new Set(['ruleId', 'monitorId', 'metricId', 'verifiedFromMs']);
 export const ALLOWED_HERTZBEAT_RESOURCE_KINDS = new Set<HertzBeatResourceKind>(['instance', 'server', 'network-device']);
 export const ALLOWED_HERTZBEAT_TOOL_RESOURCE_TYPES = new Set(['instance', 'server', 'network_device']);
 const ALLOWED_ENVIRONMENTS = new Set(['development', 'testing', 'staging', 'production']);
 const ALLOWED_VENDORS = new Set(['huawei', 'cisco']);
 
-export interface ValidatedAlertRuleBindingItem { ruleId: number; monitorId: number; metricId: string; verifiedFromMs: number; }
 export type HertzBeatArgValidationResult<T = void> = { ok: true; value: T } | { ok: false; errorCode: string; message: string };
 export const isPositiveSafeInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 export const isNonNegativeSafeInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
@@ -50,21 +47,4 @@ export function validateSyncOrRebuildMonitorArgs(args: Record<string, unknown>):
   if (typeof args.resourceType !== 'string' || !ALLOWED_HERTZBEAT_TOOL_RESOURCE_TYPES.has(args.resourceType)) return bad('INVALID_ARGUMENTS', 'resourceType 必须为 instance、server 或 network_device');
   if (!isPositiveSafeInt(args.resourceId)) return bad('INVALID_ARGUMENTS', 'resourceId 必须为正整数');
   return { ok: true, value: { resourceType: args.resourceType as 'instance' | 'server' | 'network_device', resourceId: args.resourceId } };
-}
-
-export function validateUpdateAlertRuleBindingsArgs(args: Record<string, unknown>): HertzBeatArgValidationResult<ValidatedAlertRuleBindingItem[]> {
-  const unknown = rejectUnknownKeys(args, ALLOWED_UPDATE_BINDINGS_ARG_KEYS, 'HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', '告警规则绑定');
-  if (unknown) return unknown;
-  if (!Array.isArray(args.items) || args.items.length > 100) return bad('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', 'items 必须为长度不超过 100 的数组');
-  const items: ValidatedAlertRuleBindingItem[] = [];
-  for (const raw of args.items) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return bad('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', '绑定条目必须为对象');
-    const rec = raw as Record<string, unknown>, badKey = Object.keys(rec).find((k) => !ALLOWED_BINDING_ITEM_KEYS.has(k));
-    if (badKey) return bad('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', `绑定条目包含未知字段：${badKey}`);
-    if (!isPositiveSafeInt(rec.ruleId) || !isPositiveSafeInt(rec.monitorId) || typeof rec.metricId !== 'string' || !rec.metricId.trim() || rec.metricId.length > 128 || !isPositiveSafeInt(rec.verifiedFromMs)) {
-      return bad('HERTZBEAT_ALERT_RULE_BINDINGS_INVALID', '每条绑定必须包含合法的 ruleId、monitorId、metricId 和 verifiedFromMs');
-    }
-    items.push({ ruleId: rec.ruleId, monitorId: rec.monitorId, metricId: rec.metricId, verifiedFromMs: rec.verifiedFromMs });
-  }
-  return { ok: true, value: items };
 }

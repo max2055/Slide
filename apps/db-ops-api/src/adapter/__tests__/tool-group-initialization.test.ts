@@ -13,7 +13,6 @@ const REQUIRED_EXPORTS = [
   'slide_list_unclaimed_monitors', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor',
   'slide_sync_monitor', 'slide_rebuild_monitor', 'slide_get_hertzbeat_config',
   'slide_check_hertzbeat_health', 'slide_reconcile_hertzbeat_inventory',
-  'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings',
   'slide_get_hertzbeat_template', 'slide_preview_hertzbeat_template_change',
   'slide_apply_hertzbeat_template', 'slide_rollback_hertzbeat_template',
   'collect_server_diagnostics', 'execute_ssh_readonly', 'slide_discover_host_databases',
@@ -23,7 +22,7 @@ const NON_CONCURRENT = [
   'execute_code', 'slide_add_database', 'slide_batch_add_databases', 'slide_update_db_config', 'slide_delete_database', 'slide_probe_database',
   'slide_add_server', 'slide_update_server', 'slide_delete_server', 'slide_bootstrap_server_readonly_user', 'slide_batch_bootstrap_servers_readonly_user', 'slide_add_network_device',
   'slide_update_network_device', 'slide_delete_network_device', 'slide_adopt_monitor', 'slide_delete_unclaimed_monitor',
-  'slide_sync_monitor', 'slide_rebuild_monitor', 'slide_update_alert_rule_bindings',
+  'slide_sync_monitor', 'slide_rebuild_monitor',
   'slide_apply_hertzbeat_template', 'slide_rollback_hertzbeat_template', 'execute_sql_readonly',
   'slide_explain_sql', 'slide_get_schema_objects', 'collect_server_diagnostics', 'execute_ssh_readonly', 'slide_discover_host_databases',
   'discover_database_endpoints', 'get_instance_connection', 'slide_record_feedback', 'slide_check_status',
@@ -31,7 +30,7 @@ const NON_CONCURRENT = [
 const CONCURRENT = [
   'list_database_instances', 'query_metrics', 'query_tier2_monitor', 'slide_list_unclaimed_monitors',
   'slide_get_hertzbeat_config', 'slide_check_hertzbeat_health', 'slide_reconcile_hertzbeat_inventory',
-  'slide_get_alert_rule_bindings', 'slide_get_hertzbeat_template', 'slide_preview_hertzbeat_template_change', 'slide_get_db_snapshots',
+  'slide_get_hertzbeat_template', 'slide_preview_hertzbeat_template_change', 'slide_get_db_snapshots',
 ];
 
 it('OCR-0284 / #388: real platform initialization preserves groups without granting tool authority', async () => {
@@ -64,7 +63,7 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
   await expect(registry.get(protectedTool.name)!.execute({})).rejects.toThrow('ACTOR_CONTEXT_REQUIRED');
   expect(registry.toolNames).not.toContain('slide_complete_analysis');
 
-  for (const retired of ['slide_add_database_batch', 'slide_test_connection']) {
+  for (const retired of ['slide_add_database_batch', 'slide_test_connection', 'slide_get_alert_rule_bindings', 'slide_update_alert_rule_bindings']) {
     expect(registry.toolNames).not.toContain(retired);
     expect(adminRegistry.toolNames).not.toContain(retired);
     expect(toolCatalog.get(retired)).toBeUndefined();

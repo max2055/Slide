@@ -11,8 +11,6 @@ import '../components/app-badge.ts';
 import '../components/app-card.js';
 import '../components/app-form-field.js';
 import { showToast } from '../components/app-toast-container.js';
-import './hertzbeat-alert-rule-bindings.ts';
-import type { HertzbeatAlertRuleBindings } from './hertzbeat-alert-rule-bindings.ts';
 import './hertzbeat-unclaimed-import.ts';
 import type { HertzbeatUnclaimedImport } from './hertzbeat-unclaimed-import.ts';
 
@@ -183,11 +181,10 @@ export class HertzbeatSettingsPage extends LitElement {
         <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.busy} @click=${() => {
           void this.load();
           void this.renderRoot.querySelector<HertzbeatUnclaimedImport>('hertzbeat-unclaimed-import')?.reload();
-          void this.renderRoot.querySelector<HertzbeatAlertRuleBindings>('hertzbeat-alert-rule-bindings')?.reload();
         }}>刷新</button>
       </div>
 
-      ${!this.editable && this.permissions !== null ? html`<div class="banner" role="note">当前账号仅具查看权限（需要 <code>config:manage</code> 或管理员权限才能修改配置、管理告警规则绑定或测试连接）。</div>` : nothing}
+      ${!this.editable && this.permissions !== null ? html`<div class="banner" role="note">当前账号仅具查看权限（需要 <code>config:manage</code> 或管理员权限才能修改配置或测试连接）。</div>` : nothing}
 
       ${this.loading ? html`<div class="skeleton" role="status" aria-label="正在加载 HertzBeat 配置"></div>`
         : this.loadError ? html`<app-card><span slot="header">加载失败</span><p role="alert">${this.loadError}</p><button slot="footer" type="button" class="btn btn-refresh" @click=${() => void this.load()}>重试</button></app-card>`
@@ -244,9 +241,7 @@ export class HertzbeatSettingsPage extends LitElement {
           </div>` : nothing}
         </app-card></form>`}
 
-      <hertzbeat-unclaimed-import .permissions=${this.permissions} .enabled=${Boolean(this.saved?.enabled && this.saved?.apiOrigin)}
-        @hertzbeat-adopted=${() => { void this.renderRoot.querySelector<HertzbeatAlertRuleBindings>('hertzbeat-alert-rule-bindings')?.reload(); }}></hertzbeat-unclaimed-import>
-      <hertzbeat-alert-rule-bindings .permissions=${this.permissions}></hertzbeat-alert-rule-bindings>
+      <hertzbeat-unclaimed-import .permissions=${this.permissions} .enabled=${Boolean(this.saved?.enabled && this.saved?.apiOrigin)}></hertzbeat-unclaimed-import>
     </div>`;
   }
 }

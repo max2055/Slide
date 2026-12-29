@@ -6,7 +6,7 @@ import { boundMetricSource, hertzBeatTarget, openBoundMetrics } from './bound-me
 import type { HertzBeatMetricRange } from './contract.js';
 import { HertzBeatReadError } from './direct-reader.js';
 import { canReadEvent, countFiringResourceAlerts, eventExecutor, readEventProfiles } from './events-read.js';
-import { configuredRules, readHertzBeatEventStatus } from './events-sync.js';
+import { configuredAlertBindings, readHertzBeatEventStatus } from './events-sync.js';
 import { describeHertzBeatMetrics } from './metric-catalog.js';
 import { HertzBeatAccessChanged, HertzBeatMonitorError } from './metrics.js';
 import { canReadHertzBeatResource, canReadHertzBeatResourceScope, hasHertzBeatResourceGrant } from './resource-access.js';
@@ -200,7 +200,7 @@ export async function readInvestigationAlerts(actor: ActorContext, options: {
   if (!pool) throw unavailable();
   const now = Date.now();
   const status = await readHertzBeatEventStatus(pool, config.sourceId, now);
-  const rules = await configuredRules({ ...config, pool: () => pool });
+  const configured = configuredAlertBindings({ sourceId: config.sourceId, bindings: config.bindings });
   const connection = await pool.getConnection();
   try {
     await connection.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
@@ -220,17 +220,18 @@ export async function readInvestigationAlerts(actor: ActorContext, options: {
     const allowed = [];
     let partial = !target && (live.resourceBoundary?.instanceIds.some(id => !config.bindings.some(binding =>
       binding.resourceKind === 'instance' && binding.resourceId === id && hasHertzBeatResourceGrant(live, binding, investigationAccess))) ?? false);
-    for (const rule of rules) {
-      const bound = rule.binding;
-      if (bound.resourceKind === 'platform' || (target ? bound.monitorId !== binding?.monitorId : bound.resourceKind !== 'instance')
+    for (const entry of configured) {
+      if (entry.kind === 'platform') continue;
+      const bound = entry.binding;
+      if ((target ? bound.monitorId !== binding?.monitorId : bound.resourceKind !== 'instance')
         || !hasHertzBeatResourceGrant(actor, bound, investigationAccess) || !hasHertzBeatResourceGrant(live, bound, investigationAccess)) continue;
       if (!visible.has(bound.monitorId)) {
         if (!await canReadHertzBeatResource(live, bound, executor, investigationAccess)) { partial = true; continue; }
         visible.set(bound.monitorId, bound);
       }
-      allowed.push(rule);
+      allowed.push(entry);
     }
-    const profiles = await readEventProfiles(executor, config.sourceId, 'alert', allowed, rules, now, true, {
+    const profiles = await readEventProfiles(executor, config.sourceId, 'alert', allowed, configured, now, true, {
       offset: 0, limit: options.limit + 1, status: options.activeOnly ? 'open' : undefined,
       confirmedFiring: options.activeOnly, startedSince: options.since,
       severity: options.severity === 'error' ? 'emergency' : options.severity,
