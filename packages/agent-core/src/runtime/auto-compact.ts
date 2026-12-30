@@ -240,7 +240,7 @@ export async function autoCompact(
   const elastic = cacheFriendly
     ? manager.elasticSplit(raw, requestView, {
       previousEnd,
-      force: reactive || Boolean(options?.forceDeterministic),
+      force: reactive || Boolean(options?.forceDeterministic) || Boolean(options?.allowDeterministicFallback),
       includeAll: Boolean(options?.includeAll),
       initialPruneOptions: options?.pruneOptions ?? manager.activePruneOptions,
     })

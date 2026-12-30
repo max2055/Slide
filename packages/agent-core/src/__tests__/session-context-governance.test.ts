@@ -201,4 +201,69 @@ describe('session context governance & non-locking compaction', () => {
     expect(cm.summary?.generation).toBe(2);
     expect(cm.summary?.sourceEnd).toBeGreaterThan(3);
   });
+
+  it('skips trivial user-only prefix cuts and advances past oversized historical tool batches to drop below watermark in one pass', () => {
+    const tools = new ToolRegistry();
+    tools.register(makeTool('read_logs', async () => 'ok', { readOnly: true }));
+    const raw: Message[] = [
+      { role: 'system', id: 'sys', content: 'Policy.' },
+      { role: 'user', id: 'u1', content: 'first check' },
+      { role: 'assistant', id: 'a1-tc', content: null, tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'read_logs', arguments: '{}' } }] },
+      { role: 'tool', id: 'tr-1', tool_call_id: 'tc-1', name: 'read_logs', content: 'DIAG_1 '.repeat(1800) },
+      { role: 'assistant', id: 'a1', content: 'first done' },
+      { role: 'user', id: 'u2', content: 'second check' },
+      { role: 'assistant', id: 'a2-tc', content: null, tool_calls: [{ id: 'tc-2', type: 'function', function: { name: 'read_logs', arguments: '{}' } }] },
+      { role: 'tool', id: 'tr-2', tool_call_id: 'tc-2', name: 'read_logs', content: 'DIAG_2 '.repeat(1800) },
+      { role: 'assistant', id: 'a2', content: 'second done' },
+      { role: 'user', id: 'u3', content: 'summarize now' },
+    ];
+    const spec = makeRunSpec({
+      initialMessages: raw, tools, model: 'tight-12k', contextWindowTokens: 12_000, maxTokens: 1536, maxToolResultChars: 64_000,
+      checkpointCallback: async () => {},
+      contextPolicy: { compactionMode: 'cache-friendly', tokenMeter: 'anchored', dynamicOutputCap: true },
+    });
+    const cm = new ContextManager(spec, makeProvider({ model: 'tight-12k' }));
+    const split = cm.elasticSplit(raw);
+    // Must NOT stop at index 2 ([system, u1] with zero assistant/tool history); skips to batch 2 (index 6)
+    // when batch 2 fits below target, and advances all the way to latestUser (index 9) when batch 2 is also oversized.
+    expect(split.end).toBe(6);
+    expect(raw.slice(0, split.end).some(m => m.role === 'tool')).toBe(true);
+    expect(split.fits).toBe(true);
+
+    raw[7] = { ...raw[7], content: 'DIAG_2 '.repeat(4500) };
+    const splitOversized = cm.elasticSplit(raw);
+    expect(splitOversized.end).toBe(9);
+    expect(splitOversized.fits).toBe(true);
+  });
+
+  it('does not proactively compact an unread single-turn tool batch while it still fits inputBudget, but allows forced overflow cut', () => {
+    const tools = new ToolRegistry();
+    tools.register(makeTool('fixture_read', async () => 'ok', { readOnly: true }));
+    const raw: Message[] = [
+      { role: 'system', id: 'sys', content: 'Policy.' },
+      { role: 'user', id: 'u1', content: 'check database' },
+      { role: 'assistant', id: 'a1-tc', content: 'durable narration', tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'fixture_read', arguments: '{}' } }] },
+      { role: 'tool', id: 'tr-1', tool_call_id: 'tc-1', name: 'fixture_read', content: 'settled fixture' },
+    ];
+    // Mirrors controlled-mysql runtime qualification (8192 window, 4096 maxTokens -> inputBudget=3072, where input + maxTokens > inputBudget).
+    const spec = makeRunSpec({
+      initialMessages: raw, tools, model: 'controlled-mysql', contextWindowTokens: 8192, maxTokens: 4096, maxToolResultChars: 64_000,
+      checkpointCallback: async () => {},
+      contextPolicy: { compactionMode: 'cache-friendly', tokenMeter: 'anchored', dynamicOutputCap: true },
+    });
+    const cm = new ContextManager(spec, makeProvider({ model: 'controlled-mysql' }));
+    // Proactive split must NEVER advance to raw.length (4) over an unread tool result when it fits inputBudget.
+    expect(cm.elasticSplit(raw).end).toBeLessThan(raw.length);
+    expect(cm.shouldCompact(raw)).toBe(false);
+
+    // When the single unread tool result genuinely exceeds inputBudget, hard-budget compaction still activates and can cut raw.length.
+    const overflowingRaw: Message[] = [
+      raw[0],
+      raw[1],
+      raw[2],
+      { ...raw[3], content: 'HUGE_ROW '.repeat(5000) },
+    ];
+    expect(cm.shouldCompact(overflowingRaw)).toBe(true);
+    expect(cm.elasticSplit(overflowingRaw, msgs => msgs, { force: true }).end).toBe(overflowingRaw.length);
+  });
 });
