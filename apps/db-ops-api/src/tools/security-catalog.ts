@@ -95,6 +95,7 @@ const TOOL_SECURITY_CATALOG: Readonly<Record<string, ToolSecurityDefinition>> = 
   execute_code: def('actor', 'execute', 'none', ['ai:execute'], 'always', 'none', 'none'),
   discover_database_endpoints: def('actor', 'execute', 'network-scan', ['network:discover'], 'always', 'restricted', 'none'),
   slide_read_tool_output: def('actor', 'read', 'none', [], 'never', 'none', 'none'),
+  slide_load_skill: def('actor', 'read', 'none', [], 'never', 'none', 'none'),
 });
 
 export const getToolSecurityDefinition = (toolName: string): ToolSecurityDefinition | undefined => TOOL_SECURITY_CATALOG[toolName];

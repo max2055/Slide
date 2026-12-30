@@ -1305,11 +1305,12 @@ export class DirectAdapter implements IAgentEngine {
       : session.getHistory(400)) as any[];
     if (!resumingTurn) session.addMessage('user', message, { id: userFactId, runId, turnId: userFactId });
 
-    const skillNames = this.skillsLoader.listSkills().map(s => s.name);
     const memory = _actor ? await this.getBusinessMemory() : null;
     const memoryScope = _actor && memory ? memory.contextScope(_actor, sessionKey) : undefined;
     const retrieved = memoryScope && _actor && memory ? await memory.retrieve(_actor, sessionKey, message, runId) : undefined;
-    const contextMessages = await this.contextBuilder.buildMessages(historyBeforeCurrentMessage, message, skillNames, { memoryScope, memory: retrieved });
+    // Progressive skill disclosure: omit explicit skillNames so only `always: true` skills inline
+    // into the stable system prompt while optional SOPs appear as a compact catalog loaded via `slide_load_skill`.
+    const contextMessages = await this.contextBuilder.buildMessages(historyBeforeCurrentMessage, message, undefined, { memoryScope, memory: retrieved });
     if (resumingTurn && historyBeforeCurrentMessage.some(m => m.id === userFactId)) {
       const idx = contextMessages.findLastIndex(m => m.role === 'user');
       if (idx >= 0) contextMessages.splice(idx, 1);
@@ -1651,7 +1652,7 @@ export class DirectAdapter implements IAgentEngine {
       const compactTools = this.toolsForActor
         ? await this.toolsForActor(actor)
         : new ToolRegistry();
-      const systemPrompt = await this.contextBuilder.buildSystemPrompt(this.skillsLoader.listSkills().map(s => s.name));
+      const systemPrompt = await this.contextBuilder.buildSystemPrompt();
       const raw: Message[] = [
         { role: 'system', content: systemPrompt, source: 'runtime', contextAuthority: 'policy' },
         ...(applied.messages as Message[]),

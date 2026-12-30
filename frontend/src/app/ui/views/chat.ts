@@ -1545,6 +1545,21 @@ export function renderChat(props: ChatProps) {
     </div>
   `;
 
+  const sendSteerNow = () => {
+    const trimmed = props.draft.trim();
+    if (!canCompose || !canAbort || !trimmed || trimmed.startsWith("/") || isDraftOverLimit || !props.onSendMessage) return;
+    if ((props.attachments?.length ?? 0) > 0) {
+      showToast("插话暂不支持图片附件，请使用排队发送", "warning");
+      return;
+    }
+    inputHistory.push(props.draft);
+    void Promise.resolve(props.onSendMessage(`/steer ${trimmed}`)).then((outcome) => {
+      if (outcome === "sent" && (props.getDraft?.() ?? props.draft).trim() === trimmed) {
+        props.onDraftChange("");
+      }
+    });
+  };
+
   const handleKeyDown = (e: KeyboardEvent) => {
     const isArgMode = vs.slashMenuMode === "args" && vs.slashMenuArgItems.length > 0;
     const menuLen = isArgMode ? vs.slashMenuArgItems.length : vs.slashMenuItems.length;
@@ -1599,6 +1614,10 @@ export function renderChat(props: ChatProps) {
 
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && canCompose) {
       e.preventDefault();
+      if (canAbort && (e.metaKey || e.ctrlKey) && props.draft.trim() && !props.draft.trim().startsWith("/")) {
+        sendSteerNow();
+        return;
+      }
       if (props.draft.trim()) inputHistory.push(props.draft);
       props.onSend();
     }
@@ -1835,6 +1854,36 @@ export function renderChat(props: ChatProps) {
             >${icons["download"]}</button>
             ${canAbort
               ? html`
+                  ${Boolean(props.draft.trim()) && !props.draft.trim().startsWith("/")
+                    ? html`
+                        ${props.onSendMessage
+                          ? html`
+                              <button
+                                class="btn btn-sm"
+                                type="button"
+                                data-chat-steer-btn
+                                @click=${sendSteerNow}
+                                ?disabled=${!canCompose || props.sending || isDraftOverLimit || (props.attachments?.length ?? 0) > 0}
+                                title=${(props.attachments?.length ?? 0) > 0
+                                  ? "插话暂不支持图片附件，请使用排队发送"
+                                  : isDraftOverLimit
+                                    ? `消息超出 ${MAX_CHAT_MESSAGE_CHARS.toLocaleString()} 字符上限`
+                                    : "立即向正在运行的任务注入纠偏指令（Ctrl/Cmd+Enter）"}
+                                aria-label="立即插话纠偏"
+                              >立即插话</button>
+                            `
+                          : nothing}
+                        <button
+                          class="btn btn-ghost btn-sm"
+                          type="button"
+                          data-chat-queue-btn
+                          @click=${() => { if (props.draft.trim()) inputHistory.push(props.draft); props.onSend(); }}
+                          ?disabled=${!canCompose || props.sending || isDraftOverLimit}
+                          title=${isDraftOverLimit ? `消息超出 ${MAX_CHAT_MESSAGE_CHARS.toLocaleString()} 字符上限` : "加入待发送队列，本轮结束后自动发送（Enter）"}
+                          aria-label="加入待发送队列"
+                        >排队发送</button>
+                      `
+                    : nothing}
                   <button
                     class="chat-send-btn chat-send-btn--stop"
                     @click=${props.onAbort}

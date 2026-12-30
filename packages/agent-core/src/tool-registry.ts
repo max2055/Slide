@@ -35,7 +35,11 @@ export class ToolRegistry implements IToolRegistry {
       return { tool: null, params, error: `Tool '${name}' parameters must be a JSON object, got ${typeof params}` };
     }
     const tool = this._tools.get(name);
-    if (!tool) return { tool: null, params, error: `Tool '${name}' not found. Available: ${this.toolNames.join(", ")}` };
+    if (!tool) {
+      const suggestions = suggestSimilarNames(name, this.toolNames, 3);
+      const hint = suggestions.length ? ` Did you mean: ${suggestions.join(", ")}?` : "";
+      return { tool: null, params, error: `Tool '${name}' not found.${hint} (${this.size} tools registered; only call declared tools.)` };
+    }
     const castParams = tool.castParams ? tool.castParams(params) : params;
     const errors = validateJsonSchema(castParams, tool.parameters, "");
     return errors.length > 0
@@ -85,8 +89,26 @@ export function validateJsonSchema(val: unknown, schema: Record<string, unknown>
   }
   if (t === "object" && typeof val === "object" && val !== null && !Array.isArray(val)) {
     const props = (schema.properties as Record<string, Record<string, unknown>>) || {};
-    for (const k of (schema.required as string[]) || []) if (!(k in val)) errors.push(`missing required ${subpath(k)}`);
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) if (k in props) errors.push(...validateJsonSchema(v, props[k], subpath(k)));
+    const validKeys = Object.keys(props);
+    const missingRequired: string[] = [];
+    for (const k of (schema.required as string[]) || []) {
+      if (!(k in val)) {
+        missingRequired.push(k);
+        errors.push(`missing required ${subpath(k)}`);
+      }
+    }
+    const unknownKeys: string[] = [];
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (k in props) errors.push(...validateJsonSchema(v, props[k], subpath(k)));
+      else if (validKeys.length > 0) unknownKeys.push(k);
+    }
+    if (unknownKeys.length > 0 && (schema.additionalProperties === false || missingRequired.length > 0)) {
+      for (const uk of unknownKeys) {
+        const candidates = missingRequired.length > 0 ? [...missingRequired, ...validKeys.filter(k => !missingRequired.includes(k))] : validKeys;
+        const [best] = suggestSimilarNames(uk, candidates, 1);
+        errors.push(`unexpected parameter '${subpath(uk)}'${best ? ` (did you mean '${best}'?)` : ''}`);
+      }
+    }
   }
   if (t === "array" && Array.isArray(val)) {
     if (typeof schema.minItems === "number" && val.length < schema.minItems) errors.push(`${label} must have at least ${schema.minItems} items`);
@@ -125,4 +147,51 @@ function castValue(val: unknown, propSchema: JSP): unknown {
     return result;
   }
   return val;
+}
+
+const normalizeIdentifier = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+function levenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const curr = [i];
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = curr;
+  }
+  return prev[b.length];
+}
+
+/** Rank candidate tool or parameter names by normalized edit distance and token overlap. */
+export function suggestSimilarNames(target: string, candidates: readonly string[], limit = 3): string[] {
+  const rawTarget = target.trim().toLowerCase();
+  const normTarget = normalizeIdentifier(rawTarget);
+  if (!normTarget || !candidates.length) return [];
+  const targetTokens = new Set(rawTarget.split(/[^a-z0-9]+/).filter(Boolean));
+  const scored: Array<{ name: string; score: number }> = [];
+  for (const name of candidates) {
+    const lower = name.toLowerCase();
+    const norm = normalizeIdentifier(lower);
+    if (!norm) continue;
+    if (norm === normTarget) {
+      scored.push({ name, score: 0 });
+      continue;
+    }
+    const dist = levenshtein(normTarget, norm);
+    const maxLen = Math.max(normTarget.length, norm.length);
+    const normDist = dist / maxLen;
+    const substringBonus = norm.includes(normTarget) || normTarget.includes(norm) ? -0.35 : 0;
+    const candTokens = lower.split(/[^a-z0-9]+/).filter(Boolean);
+    const shared = candTokens.filter(t => targetTokens.has(t)).length;
+    const tokenBonus = shared > 0 ? -0.25 * (shared / Math.max(targetTokens.size, candTokens.length)) : 0;
+    const score = normDist + substringBonus + tokenBonus;
+    if (score <= 0.55 || dist <= 2) scored.push({ name, score });
+  }
+  scored.sort((a, b) => a.score - b.score || a.name.localeCompare(b.name));
+  return scored.slice(0, limit).map(s => s.name);
 }

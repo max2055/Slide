@@ -38,8 +38,19 @@ export class ContextBuilder {
       const skillParts = this.skillsLoader.loadSkillsForContext(skillNames);
       if (skillParts.length) parts.push(skillParts.join('\n\n'));
     } else {
-      const skillsSummary = this.skillsLoader.buildSkillsSummary();
-      if (skillsSummary) parts.push(skillsSummary);
+      const alwaysNames = this.skillsLoader.getAlwaysSkills();
+      if (alwaysNames.length) {
+        const alwaysParts = this.skillsLoader.loadSkillsForContext(alwaysNames);
+        if (alwaysParts.length) parts.push(alwaysParts.join('\n\n'));
+      }
+      const optionalSkills = this.skillsLoader.listSkills().filter(s => !s.always);
+      if (optionalSkills.length) {
+        parts.push([
+          '## Available Skills',
+          '调用 `slide_load_skill(name)` 按需加载对应技能的完整操作规范（无需一次性猜测）：',
+          ...optionalSkills.map(s => `- ${s.name}: ${s.description || 'No description'}`),
+        ].join('\n'));
+      }
     }
     return parts.join('\n\n') || 'You are a helpful database operations assistant.';
   }

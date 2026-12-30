@@ -268,6 +268,7 @@ export function renderApp(state: AppViewState) {
             readAttachments: () => chatReceiver.chatAttachments,
             onAttachmentsChange: attachments => updateChatDraft(chatReceiver, chatReceiver.chatMessage, attachments),
             onDraftChange: next => updateChatDraft(chatReceiver, next),
+            getDraft: () => chatReceiver.chatMessage,
             onRequestUpdate: requestHostUpdate,
             onSend: () => state.handleSendChat(),
             onSendMessage: (message, opts) => state.handleSendChat(message, opts),

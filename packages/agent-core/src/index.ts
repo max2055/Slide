@@ -1,4 +1,4 @@
-export { ToolRegistry } from "./tool-registry.js";
+export { ToolRegistry, suggestSimilarNames } from "./tool-registry.js";
 export { migrateMessageParts, readMessageParts, acknowledgeMessageParts, compatibleMessageParts, projectProviderMessages, hasMessageAttachments, statusForStopReason, AttachmentProjectionError } from './message-parts.js';
 export type { MessageParts, MessagePart, PartStatus, PartBoundary, AttachmentSource, AttachmentBudget, ProviderPartPolicy } from './message-parts.js';
 export { AgentRunner, NoopHook } from "./runner.js";
