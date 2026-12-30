@@ -3,6 +3,7 @@ import { ToolRegistry, type LLMCallOptions, type LLMProvider, type SummaryIdenti
 import { ActorAuthenticationError, type ActorContext } from './actor-context.js';
 import { chatCredential } from './chat-credential.js';
 import { assertChatCredential } from './chat-authorization.js';
+import { maybeSpillOversizedChatResult } from '../tools/tool-result-budget.js';
 
 export class ChatExecution {
   readonly controller = new AbortController();
@@ -108,12 +109,15 @@ export function guardedChatTools(tools: ToolRegistry, maxToolResultChars?: numbe
       const scope = currentChatExecution();
       if (!scope) return tool.execute(args, { ...context, signal: context?.signal });
       const signal = AbortSignal.any([scope.controller.signal, ...(context?.signal ? [context.signal] : [])]);
-      const result = await execution.run({ scope, maxToolResultChars: maxToolResultChars ?? currentChatToolResultCharLimit() }, () => tool.execute(args, { ...context, signal }));
-      if (result && typeof result === 'object' && !Array.isArray(result) && 'policyDecision' in result) {
-        const compact = compactChatPolicyDecision((result as { policyDecision?: unknown }).policyDecision);
-        if (compact) return { ...(result as Record<string, unknown>), policyDecision: compact };
-      }
-      return result;
+      const effectiveCharLimit = maxToolResultChars ?? currentChatToolResultCharLimit();
+      const result = await execution.run({ scope, maxToolResultChars: effectiveCharLimit }, () => tool.execute(args, { ...context, signal }));
+      const compacted = result && typeof result === 'object' && !Array.isArray(result) && 'policyDecision' in result
+        ? (() => {
+          const compact = compactChatPolicyDecision((result as { policyDecision?: unknown }).policyDecision);
+          return compact ? { ...(result as Record<string, unknown>), policyDecision: compact } : result;
+        })()
+        : result;
+      return maybeSpillOversizedChatResult(tool.name, compacted, scope, { charLimit: effectiveCharLimit });
     } });
   }
   return registry;
