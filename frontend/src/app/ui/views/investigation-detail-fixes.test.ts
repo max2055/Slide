@@ -489,7 +489,8 @@ describe('investigation-detail audit fixes', () => {
     });
 
     const banner = container.querySelector('[aria-label="运行中进度"]')!;
-    expect(banner.textContent).toContain('实时阶段未同步');
+    expect(banner.textContent).toContain('整理取证结果，继续分析');
+    expect(banner.textContent).not.toContain('实时阶段未同步');
     expect(banner.textContent).toContain('最近一次取证：读取 MySQL 会话与锁链');
     expect(banner.textContent).not.toContain('当前步骤：准备上下文');
     expect(banner.textContent).not.toContain('当前工具：');
@@ -501,6 +502,68 @@ describe('investigation-detail audit fixes', () => {
     expect(container.textContent).toContain('未自动调用模型');
     [...container.querySelectorAll<HTMLButtonElement>('.inv-banner-link')].find(b => b.textContent?.trim() === '知道了')!.click();
     expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
+  it('deduplicates primary SQL workbench CTA between hero toolbar and next-step card, and formats hydrated active tools cleanly', () => {
+    const completedDb = makeController({
+      results: {
+        items: [makeResult({
+          summary: '1. 现状：连接 12 个。\n2. 结论：无锁等待。',
+          facts: [{ statement: '连接正常', evidenceIds: [] }],
+          recommendations: [{ action: '核对空闲连接', priority: 'medium' }],
+          execution: { state: 'completed', source: 'runtime' },
+          createdAt: '2026-12-30T12:00:00Z',
+        }, { id: 'res-dedupe-1' })],
+        nextBefore: null,
+      },
+    }, { derivedRunState: 'completed', resources: [{ type: 'instance', id: 1, role: 'primary' }] });
+    const completedEl = renderDetail(completedDb, { permissions: new Set(['chat:view', 'instance:query']), detailTab: 'evidence' });
+    expect(completedEl.querySelectorAll('.inv-hero-actions a[href^="/sql-console?"]')).toHaveLength(0);
+    expect(completedEl.querySelectorAll('.inv-next-box a[href^="/sql-console?"]')).toHaveLength(1);
+    expect(completedEl.querySelectorAll('a[href^="/sql-console?"]')).toHaveLength(1);
+
+    const partialDb = makeController({
+      results: {
+        items: [makeResult({
+          summary: '1. 已读取部分指标。',
+          facts: [{ statement: '部分指标可读', evidenceIds: [] }],
+          execution: { state: 'partial', reasonCode: 'MAX_PROVIDER_ATTEMPTS', source: 'runtime' },
+          createdAt: '2026-12-30T12:00:00Z',
+        }, { id: 'res-dedupe-2' })],
+        nextBefore: null,
+      },
+    }, { derivedRunState: 'partial', resources: [{ type: 'instance', id: 1, role: 'primary' }] });
+    const partialEl = renderDetail(partialDb, { permissions: new Set(['chat:view', 'instance:query']), detailTab: 'evidence' });
+    const heroSql = partialEl.querySelector<HTMLAnchorElement>('.inv-hero-actions a[href^="/sql-console?"]');
+    expect(heroSql).not.toBeNull();
+    expect(heroSql!.classList.contains('btn-primary')).toBe(false);
+    expect(partialEl.querySelectorAll('.inv-next-box a[href^="/sql-console?"]')).toHaveLength(0);
+    expect(partialEl.querySelectorAll('a[href^="/sql-console?"]')).toHaveLength(1);
+
+    const activeHydrated = makeController({
+      snapshot: {
+        ...makeSnapshot(
+          [{ requestId: 'req-act', runId: 'run-act', state: 'running', resolution: 'known' }],
+          {
+            'run-act': {
+              runId: 'run-act', phase: 'preparing',
+              parts: [
+                { messageId: 'm-a', part: { id: 'p-a', type: 'tool_call', status: 'partial',
+                  call: { id: 'tc-a', type: 'function', function: { name: 'get_resource_relations', arguments: '{}' } },
+                  tool: { name: 'get_resource_relations', phase: 'running' } } },
+              ],
+            },
+          },
+        ),
+        results: [],
+      },
+    }, { activeRequestId: 'req-act', lastRequestReconciliation: null });
+    const activeEl = renderDetail(activeHydrated, { detailTab: 'evidence' });
+    const activeBanner = activeEl.querySelector('[aria-label="运行中进度"]')!;
+    expect(activeBanner.textContent).toContain('当前步骤：执行只读取证工具');
+    expect(activeBanner.textContent).toContain('查询资源关系（get_resource_relations）');
+    expect(activeBanner.textContent).not.toContain('准备上下文');
+    expect(activeBanner.textContent).not.toContain('实时阶段未同步');
   });
 
   it('hides outcome_unknown and usage-reconciliation warning banners during active running/queued execution (#1257)', () => {
