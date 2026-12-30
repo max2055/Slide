@@ -14,6 +14,7 @@ import type { InvestigationFeedbackPrefill } from '../components/investigation-f
 import { showToast } from '../components/app-toast-container.ts';
 import { recordExcerpt } from './record-summary.ts';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
+import { cleanListSummary, deriveClosureStage, filterRealGaps, formatCompactDateTime, formatRelativeTime } from './workbench-telemetry.ts';
 import { displayTime } from './diagnosis-presentation.ts';
 import { icons } from '../../../icons.ts';
 import { hasSlidePermission } from '../app-settings.ts';
@@ -182,34 +183,162 @@ investigations-page .workspace-header p { color:var(--muted); font-size:14px; ma
 investigations-page h1 { margin:0; font-size:calc(var(--text-lg) * 1.5); font-weight:600; line-height:1.35; color:var(--text-strong); }
 investigations-page h2 { font-size:calc(var(--text-lg) * 1.5); font-weight:600; line-height:1.4; margin:var(--space-sm) 0 var(--space-md); color:var(--text-strong); }
 investigations-page h3 { font-size:var(--text-md); font-weight:600; color:var(--text-strong); margin:0 0 var(--space-sm); }
-investigations-page .workspace-filters { padding:var(--space-md); border-bottom:1px solid var(--border); }
-investigations-page .workspace-filter-common { display:flex; align-items:end; flex-wrap:wrap; gap:var(--space-sm); }
-investigations-page .workspace-filter-common label { display:grid; gap:var(--space-xs); color:var(--muted-strong); font-size:var(--text-sm); }
-investigations-page .workspace-search { flex:1 1 180px; max-width:380px; min-width:0; }
-investigations-page .workspace-status { flex:0 1 140px; min-width:0; }
-investigations-page .workspace-filter-common input, investigations-page .workspace-filter-common select { min-height:36px; }
-investigations-page .workspace-filter-common .btn, investigations-page .workspace-filter-common .btn-ghost { min-height:36px; font-size:var(--text-sm); }
-investigations-page .workspace-advanced-toggle { gap:var(--space-xs); }
+investigations-page .workspace-filters { padding:12px var(--space-lg); border-bottom:1px solid var(--border); background:var(--card); }
+investigations-page .inv-telemetry-strip {
+  position:relative; overflow:hidden; margin-bottom:var(--space-md); padding:12px var(--space-lg);
+  border-radius:var(--radius-md);
+  border:1px solid color-mix(in srgb, var(--accent) 18%, var(--border));
+  background:
+    linear-gradient(to right, rgba(38,95,153,0.03) 1px, transparent 1px) 0 0 / 24px 24px,
+    linear-gradient(to bottom, rgba(38,95,153,0.03) 1px, transparent 1px) 0 0 / 24px 24px,
+    linear-gradient(135deg, #ffffff 0%, #f6faff 62%, #f3faf9 100%);
+  box-shadow:var(--shadow-sm);
+}
+investigations-page .inv-telemetry-strip::before {
+  content:""; position:absolute; inset:0 0 auto 0; height:2px;
+  background:linear-gradient(90deg, var(--accent) 0%, #3b82f6 52%, var(--accent-2) 100%);
+}
+investigations-page .inv-telemetry-inner { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+@media(min-width:1280px) {
+  investigations-page .inv-telemetry-inner { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; }
+}
+investigations-page .inv-telemetry-brand { display:flex; align-items:center; gap:10px; min-width:0; justify-self:start; }
+investigations-page .inv-telemetry-icon {
+  width:32px; height:32px; border-radius:8px; flex-shrink:0;
+  display:inline-flex; align-items:center; justify-content:center;
+  background:color-mix(in srgb, var(--accent) 10%, transparent);
+  color:var(--accent-text); border:1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+}
+investigations-page .inv-telemetry-brand h1 { margin:0; font-size:15px; font-weight:700; line-height:1.3; color:var(--text-strong); letter-spacing:-0.01em; }
+investigations-page .inv-telemetry-brand p { margin:2px 0 0; font-size:11.5px; color:var(--muted); }
+investigations-page .inv-telemetry-chips { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:8px; flex:1 1 auto; justify-self:center; }
+investigations-page .inv-kpi-chip {
+  display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:8px;
+  border:1px solid var(--border); background:rgba(255,255,255,0.95); color:var(--text);
+  font:inherit; font-size:12px; cursor:pointer; transition:all 130ms ease; white-space:nowrap;
+}
+investigations-page .inv-kpi-chip:hover { border-color:color-mix(in srgb, var(--accent) 45%, var(--border)); box-shadow:0 2px 6px rgba(38,95,153,0.08); }
+investigations-page .inv-kpi-chip[aria-pressed="true"] {
+  border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent); font-weight:600;
+}
+investigations-page .inv-kpi-chip--teal { border-color:color-mix(in srgb, var(--accent-2) 30%, var(--border)); background:#f3fbfa; }
+investigations-page .inv-kpi-chip--info { border-color:#bfdbfe; background:#f8fbff; }
+investigations-page .inv-kpi-chip--warn { border-color:#fde68a; background:#fffdf5; }
+investigations-page .inv-kpi-chip--muted { border-color:var(--border); background:#f8fafc; }
+investigations-page .inv-kpi-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
+investigations-page .inv-kpi-dot--teal { background:var(--accent-2); }
+investigations-page .inv-kpi-dot--info { background:var(--info); }
+investigations-page .inv-kpi-dot--warn { background:var(--warn); }
+investigations-page .inv-kpi-dot--muted { background:#94a3b8; }
+investigations-page .inv-kpi-val { font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:13.5px; font-weight:700; color:var(--text-strong); }
+investigations-page .inv-kpi-val--teal { color:var(--accent-2); }
+investigations-page .inv-kpi-val--info { color:var(--accent-text); }
+investigations-page .inv-kpi-val--warn { color:var(--warn); }
+investigations-page .inv-kpi-val--muted { color:var(--muted-strong); }
+investigations-page .inv-telemetry-actions { display:flex; align-items:center; gap:var(--space-sm); flex-shrink:0; justify-self:end; }
+investigations-page .inv-create-btn { display:inline-flex; align-items:center; gap:6px; }
+investigations-page .workspace-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+investigations-page .workspace-toolbar-left { display:flex; align-items:center; gap:10px; flex-wrap:wrap; flex:1 1 360px; min-width:0; }
+investigations-page .workspace-toolbar-right { display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex-shrink:0; }
+investigations-page .workspace-search-group { display:flex; align-items:center; gap:6px; flex:1 1 240px; max-width:380px; min-width:0; }
+investigations-page .workspace-search-input { position:relative; flex:1 1 auto; min-width:0; }
+investigations-page .workspace-search-input svg { position:absolute; left:10px; top:50%; transform:translateY(-50%); color:var(--muted); pointer-events:none; }
+investigations-page .workspace-search-input input { padding:6px 10px 6px 32px; min-height:34px; font-size:13px; border-radius:8px; }
+investigations-page .workspace-asset-pills {
+  display:inline-flex; align-items:center; gap:2px; padding:2px; border-radius:8px;
+  border:1px solid var(--border); background:var(--panel-strong); flex-wrap:wrap;
+}
+investigations-page .workspace-asset-pill {
+  border:1px solid transparent; background:transparent; color:var(--muted); font:inherit; font-size:12px; font-weight:500;
+  padding:4px 9px; border-radius:6px; cursor:pointer; white-space:nowrap; transition:all 120ms ease;
+}
+investigations-page .workspace-asset-pill:hover { color:var(--text-strong); background:rgba(255,255,255,0.75); }
+investigations-page .workspace-asset-pill[aria-pressed="true"] {
+  color:var(--accent-text); background:#e9f2fc; border-color:color-mix(in srgb, var(--accent) 26%, transparent); font-weight:600;
+}
+investigations-page .workspace-asset-count { font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:11px; margin-left:3px; opacity:0.85; }
+investigations-page .workspace-filters .btn, investigations-page .workspace-filters .btn-ghost { min-height:34px; font-size:12.5px; }
+investigations-page .workspace-advanced-toggle { display:inline-flex; align-items:center; gap:6px; }
 investigations-page .workspace-advanced-toggle svg { width:14px; height:14px; transition:transform .15s; }
 investigations-page .workspace-advanced-toggle[aria-expanded=true] svg { transform:rotate(90deg); }
-investigations-page .workspace-filter-advanced { padding:var(--space-lg); margin-top:var(--space-md); border:1px solid var(--border); border-radius:var(--radius-md); background:var(--panel); }
-investigations-page .workspace-filter-advanced app-form-field { max-width:720px; margin-bottom:var(--space-md); }
-investigations-page .workspace-filter-advanced app-form-field:last-child { margin-bottom:0; }
-investigations-page .workspace-filter-advanced .workspace-profile { max-width:220px; }
-investigations-page .workspace-filter-advanced investigation-resource-picker { max-width:720px; margin:var(--space-md) 0; }
-investigations-page .workspace-filter-advanced h3 { font-size:var(--text-sm); }
+investigations-page .workspace-adv-badge {
+  display:inline-flex; align-items:center; justify-content:center; min-width:18px; height:18px; padding:0 5px; border-radius:999px;
+  background:var(--accent-subtle); color:var(--accent-text); font-family:var(--mono); font-size:11px; font-weight:700;
+}
+investigations-page .workspace-filter-advanced { padding:var(--space-md) var(--space-lg); margin-top:12px; border:1px solid var(--border); border-radius:var(--radius-md); background:var(--panel-strong); }
+investigations-page .workspace-adv-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:12px; margin-bottom:var(--space-md); }
+investigations-page .workspace-adv-grid label { display:grid; gap:4px; color:var(--muted-strong); font-size:12px; font-weight:500; }
+investigations-page .workspace-adv-grid select { min-height:34px; font-size:12.5px; padding:5px 8px; border-radius:6px; }
+investigations-page .workspace-filter-advanced app-form-field { max-width:720px; margin-bottom:0; }
+investigations-page .workspace-filter-advanced investigation-resource-picker { max-width:720px; margin:var(--space-sm) 0 var(--space-md); }
+investigations-page .workspace-filter-advanced h3 { font-size:var(--text-sm); margin-bottom:6px; }
 investigations-page .investigation-list-panel.is-first-use { margin-bottom:var(--space-md); }
 investigations-page .investigation-list-panel.is-first-use .workspace-filters { border-bottom:0; }
 investigations-page .investigation-list-table { overflow:auto; }
-investigations-page .investigation-list-table table { min-width:700px; table-layout:fixed; }
-investigations-page .investigation-list-table th { background:var(--bg-muted); border-bottom-width:1px; }
-investigations-page .investigation-list-table td { vertical-align:top; overflow-wrap:anywhere; }
+investigations-page .investigation-list-table table { min-width:860px; table-layout:fixed; }
+investigations-page .investigation-list-table th { background:var(--panel-strong); border-bottom-width:1px; font-size:11.5px; font-weight:600; color:var(--muted); padding:9px 12px; }
+investigations-page .investigation-list-table th:first-child { padding-left:20px; }
+investigations-page .investigation-list-table td { vertical-align:top; overflow-wrap:anywhere; padding:13px 12px; }
+investigations-page .investigation-list-table td:first-child { position:relative; padding-left:20px; }
 investigations-page .investigation-list-table tr:last-child td { border-bottom:0; }
-investigations-page .investigation-list-cell { display:grid; justify-items:start; gap:var(--space-xs); }
-investigations-page .investigation-list-cell small { color:var(--muted); font-size:var(--text-xs); }
+investigations-page .investigation-list-table tbody tr { transition:background-color 140ms ease; }
+investigations-page .investigation-list-table tbody tr:hover { background:#f5f9ff; }
+investigations-page .inv-row-edge {
+  position:absolute; left:0; top:10px; bottom:10px; width:2px; border-radius:0 2px 2px 0;
+  opacity:0.34; transition:opacity 140ms ease;
+}
+investigations-page .investigation-list-table tbody tr:hover .inv-row-edge { opacity:0.75; }
+investigations-page .inv-row-edge--teal { background:var(--accent-2); }
+investigations-page .inv-row-edge--ok { background:var(--accent); }
+investigations-page .inv-row-edge--warn { background:var(--warn); }
+investigations-page .inv-row-edge--danger { background:var(--danger); }
+investigations-page .inv-row-edge--muted { background:var(--border-strong); }
+investigations-page .investigation-list-cell { display:grid; justify-items:start; gap:5px; min-width:0; }
+investigations-page .investigation-list-cell small { color:var(--muted); font-size:11.5px; }
+investigations-page .inv-list-title-btn {
+  border:0; background:transparent; padding:0; margin:0; text-align:left; font:inherit; font-size:13.5px; font-weight:700;
+  color:var(--text-strong); cursor:pointer; line-height:1.4; overflow-wrap:anywhere;
+}
+investigations-page .inv-list-title-btn:hover { color:var(--accent-text); text-decoration:underline; }
+investigations-page .inv-list-chips { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+investigations-page .inv-list-chip {
+  font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:11px; font-weight:500;
+  padding:1px 6px; border-radius:4px; background:var(--bg-muted); color:var(--text); border:1px solid var(--border);
+}
+investigations-page .inv-list-chip--event { background:var(--info-subtle); color:var(--accent-text); border-color:#bfdbfe; }
+investigations-page .inv-list-chip--ver { background:var(--card); color:var(--muted); }
+investigations-page .inv-list-state-top { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+investigations-page .inv-list-lifecycle-pill { font-size:11px; font-weight:500; padding:1px 6px; border-radius:4px; background:var(--bg-muted); color:var(--muted-strong); }
+investigations-page .inv-list-stage { display:inline-flex; align-items:center; gap:6px; font-size:11.5px; color:var(--muted-strong); font-weight:500; }
+investigations-page .inv-mini-steps { display:inline-flex; align-items:center; gap:3px; }
+investigations-page .inv-mini-step { width:12px; height:5px; border-radius:999px; background:var(--border); }
+investigations-page .inv-mini-step.done { background:var(--accent-2); }
+investigations-page .inv-mini-step.current { background:var(--accent); }
+investigations-page .inv-mini-step.warn { background:var(--warn); }
+investigations-page .inv-mini-step.danger { background:var(--danger); }
+investigations-page .inv-mini-step.muted { background:#94a3b8; }
+investigations-page .inv-list-summary {
+  margin:0; font-size:12.5px; line-height:1.55; color:var(--text);
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+}
+investigations-page .inv-list-meta-line { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:11px; color:var(--muted); }
+investigations-page .inv-list-meta-gap { color:var(--warn); font-weight:600; }
+investigations-page .inv-time-pill {
+  display:inline-block; font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:11px; font-weight:500;
+  padding:2px 6px; border-radius:4px; background:var(--panel-strong); color:var(--muted-strong); border:1px solid var(--border); white-space:nowrap;
+}
+investigations-page .inv-time-sub { font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:11px; color:var(--muted); white-space:nowrap; }
+investigations-page .inv-list-cta--tech {
+  background:color-mix(in srgb, var(--accent) 5%, transparent); color:var(--accent-text);
+  border-color:color-mix(in srgb, var(--accent) 30%, var(--border)); font-weight:600;
+}
+investigations-page .inv-list-cta--tech:hover { background:var(--accent); color:#fff; border-color:var(--accent); }
 investigations-page .investigation-record-id, investigations-page p, investigations-page .investigation-messages, investigations-page details dd { overflow-wrap:anywhere; }
 investigations-page .investigation-list-cell strong { color:var(--text-strong); }
-investigations-page .investigation-list-footer { padding:var(--space-sm) var(--space-md); border-top:1px solid var(--border); }
+investigations-page .investigation-list-footer {
+  display:flex; align-items:center; justify-content:space-between; gap:var(--space-sm); flex-wrap:wrap;
+  padding:10px var(--space-lg); border-top:1px solid var(--border); background:var(--panel-strong);
+}
 investigations-page app-card::part(header) { font-size:var(--text-lg); font-weight:600; }
 investigations-page .workspace-start { display:grid; grid-template-columns:minmax(0,1fr) 276px; gap:var(--space-lg); align-items:start; }
 investigations-page .start-panel { padding:calc(var(--space-xl) + var(--space-md)) calc(var(--space-xl) + var(--space-sm)); max-width:720px; }
@@ -236,7 +365,7 @@ investigations-page .workspace-error { margin:var(--space-md) 0; color:var(--dan
 @media(max-width:960px) { investigations-page .inv-conclusion { grid-template-columns:minmax(0,1fr); } }
 @media(max-width:850px) { investigations-page .workspace-start { grid-template-columns:minmax(0,1fr); } }
 @media(max-width:767px) { investigations-page .workspace { grid-template-columns:minmax(0,1fr); } }
-@media(max-width:600px) { investigations-page .start-panel { padding:var(--space-xl) 0; } investigations-page .workspace-search { flex-basis:100%; max-width:none; } investigations-page .workspace-status { flex:1 1 130px; } }`;
+@media(max-width:600px) { investigations-page .start-panel { padding:var(--space-xl) 0; } investigations-page .workspace-search-group { flex-basis:100%; max-width:none; } }`;
 
 function investigationListState(row: InvestigationRecord, hasGap: boolean) {
   const execution = row.derivedRunState;
@@ -272,6 +401,14 @@ export class InvestigationsPage extends LitElement {
   @state() private selectedEvidenceId = '';
   @state() private selectedGapIndex: number | undefined = undefined;
   @state() private query = new URL(location.href).searchParams.get('query') ?? '';
+  @state() private stageFilter: 'all' | 'running' | 'verify' | 'partial' | 'closed' = (() => {
+    const v = new URL(location.href).searchParams.get('stage');
+    return v === 'running' || v === 'verify' || v === 'partial' || v === 'closed' ? v : 'all';
+  })();
+  @state() private assetFilter: 'all' | 'instance' | 'server' | 'network_device' = (() => {
+    const v = new URL(location.href).searchParams.get('asset');
+    return v === 'instance' || v === 'server' || v === 'network_device' ? v : 'all';
+  })();
   @state() private lifecycle = new URL(location.href).searchParams.get('state') ?? '';
   @state() private execFilter = new URL(location.href).searchParams.get('exec') ?? '';
   @state() private recoveryFilter = new URL(location.href).searchParams.get('recovery') ?? '';
@@ -280,7 +417,7 @@ export class InvestigationsPage extends LitElement {
   @state() private draft = '';
   @state() private resources: string[] = new URL(location.href).searchParams.getAll('resource');
   @state() private resourceNames: Record<string, string> = {};
-  @state() private resourceFilterOpen = !!(this.profile || this.resources.length);
+  @state() private resourceFilterOpen = !!(this.lifecycle || this.execFilter || this.recoveryFilter || this.profile || this.resources.length);
   @state() private pendingSavedDraft: { id: string; startAnalysis: boolean } | null = null;
   @state() private entryStartBlockedNotice = '';
   private prefillSeq = 0;
@@ -416,12 +553,17 @@ export class InvestigationsPage extends LitElement {
       return;
     }
     this.query = url.searchParams.get('query') ?? '';
+    const st = url.searchParams.get('stage');
+    this.stageFilter = st === 'running' || st === 'verify' || st === 'partial' || st === 'closed' ? st : 'all';
+    const as = url.searchParams.get('asset');
+    this.assetFilter = as === 'instance' || as === 'server' || as === 'network_device' ? as : 'all';
     this.lifecycle = url.searchParams.get('state') ?? '';
     this.execFilter = url.searchParams.get('exec') ?? '';
     this.recoveryFilter = url.searchParams.get('recovery') ?? '';
     this.profile = url.searchParams.get('profile') ?? '';
     this.resources = url.searchParams.getAll('resource');
     this.resource = '';
+    if (this.lifecycle || this.execFilter || this.recoveryFilter || this.profile || this.resources.length) this.resourceFilterOpen = true;
     const id = url.searchParams.get('investigation');
     this.restoreListFocus = !id;
     if (!url.searchParams.has('entry')) void this.filter(false);
@@ -546,11 +688,13 @@ export class InvestigationsPage extends LitElement {
     }
     if (push) {
       const url = new URL(location.href);
-      for (const key of ['query', 'state', 'profile', 'resource', 'exec', 'recovery']) url.searchParams.delete(key);
+      for (const key of ['query', 'state', 'profile', 'resource', 'exec', 'recovery', 'stage', 'asset']) url.searchParams.delete(key);
       query.forEach((value, key) => url.searchParams.set(key, value));
       resources.forEach(ref => url.searchParams.append('resource', ref));
       if (this.execFilter) url.searchParams.set('exec', this.execFilter);
       if (this.recoveryFilter) url.searchParams.set('recovery', this.recoveryFilter);
+      if (this.stageFilter !== 'all') url.searchParams.set('stage', this.stageFilter);
+      if (this.assetFilter !== 'all') url.searchParams.set('asset', this.assetFilter);
       if (url.href !== location.href) history.pushState({}, '', url);
     }
     const generation = ++this.listRestoreGeneration;
@@ -629,7 +773,23 @@ export class InvestigationsPage extends LitElement {
     return records.map((row, index) => this.listRow(row, (counts.get(keys[index]) ?? 0) > 1));
   }
 
+  private classifyRow(row: InvestigationRecord) {
+    return deriveClosureStage({
+      lifecycle: row.lifecycle,
+      activeRequestId: row.activeRequestId,
+      derivedRunState: row.derivedRunState,
+      problemStatus: row.problemStatus,
+      hasResult: Boolean(row.latestOutcome),
+    });
+  }
+
   private matchesLocalFilters(row: InvestigationRecord): boolean {
+    if (this.stageFilter !== 'all') {
+      if (this.classifyRow(row).bucket !== this.stageFilter) return false;
+    }
+    if (this.assetFilter !== 'all') {
+      if (!(row.resources ?? []).some(r => r.type === this.assetFilter)) return false;
+    }
     if (this.execFilter) {
       const hasGap = Boolean(row.latestOutcome?.gaps?.some(q => q.trim()));
       const state = row.derivedRunState;
@@ -656,7 +816,18 @@ export class InvestigationsPage extends LitElement {
     const url = new URL(location.href);
     if (this.execFilter) url.searchParams.set('exec', this.execFilter); else url.searchParams.delete('exec');
     if (this.recoveryFilter) url.searchParams.set('recovery', this.recoveryFilter); else url.searchParams.delete('recovery');
+    if (this.stageFilter !== 'all') url.searchParams.set('stage', this.stageFilter); else url.searchParams.delete('stage');
+    if (this.assetFilter !== 'all') url.searchParams.set('asset', this.assetFilter); else url.searchParams.delete('asset');
     if (url.href !== location.href) history.replaceState(history.state, '', url);
+  }
+
+  private renderMiniSteps(step: 1 | 2 | 3 | 4, tone: string) {
+    return html`<span class="inv-mini-steps" aria-hidden="true">${([1, 2, 3, 4] as const).map(idx => {
+      const cls = tone === 'muted'
+        ? (idx <= step ? 'muted' : '')
+        : idx < step ? 'done' : idx === step ? (tone === 'warn' ? 'warn' : tone === 'danger' ? 'danger' : tone === 'teal' ? 'done' : 'current') : '';
+      return html`<span class="inv-mini-step ${cls}"></span>`;
+    })}</span>`;
   }
 
   private listRow(row: InvestigationRecord, timeClash: boolean) {
@@ -664,38 +835,65 @@ export class InvestigationsPage extends LitElement {
     const resources = row.resources ?? [];
     const primary = resources.find(ref => ref.role === 'primary') ?? resources[0];
     const primaryName = primary ? friendlyResourceName(primary, this.resourceNames) : '';
-    const gap = row.latestOutcome?.gaps?.find(question => question.trim());
+    const rawGaps = (row.latestOutcome?.gaps ?? []).map(q => q.trim()).filter(Boolean);
+    const realGaps = filterRealGaps(rawGaps);
+    const firstGap = realGaps[0] ?? rawGaps[0] ?? '';
     const outcomeSummary = row.latestOutcome?.summary?.trim() || '';
-    const state = investigationListState(row, Boolean(gap));
+    const state = investigationListState(row, Boolean(firstGap));
+    const stage = this.classifyRow(row);
     const precision = timeClash ? 'milliseconds' : undefined;
-    const eventHeading = events.length ? (() => {
+    const eventBadge = events.length ? (() => {
       const prefix = events.every(ev => ev.source === 'legacy') ? '事件 ' : events.every(ev => ev.source === 'hertzbeat') ? '告警 ' : '';
       return `${prefix}${events.slice(0, 2).map(ev => (prefix ? `#${ev.id}` : ev.label)).join('、')}${events.length > 2 ? ` 等 ${events.length} 项` : ''}`;
     })() : '';
+    const resultVer = row.latestOutcome?.resultVersion;
+    const isClosed = row.lifecycle === 'closed' || row.lifecycle === 'archived';
+    const isTechCta = stage.bucket === 'partial' || stage.bucket === 'running';
     return {
-      subject: html`<div class="investigation-list-cell">
-        <strong>${eventHeading || primaryName || row.title}</strong>
-        ${events.length && primary ? html`<small title=${`${primary.type}:${primary.id}`}>${primaryName}${resources.length > 1 ? ` 等 ${resources.length} 项资源` : ''}</small>`
-          : resources.length > 1 ? html`<small>共 ${resources.length} 项资源</small>` : nothing}
-        ${events.length || primary ? html`<small>${row.title}</small>` : nothing}
+      subject: html`<span class="inv-row-edge inv-row-edge--${stage.tone}" aria-hidden="true"></span>
+      <div class="investigation-list-cell">
+        <button type="button" class="inv-list-title-btn" @click=${() => void this.openInvestigation(row.id)}>${row.title}</button>
+        <div class="inv-list-chips">
+          ${primary ? html`<span class="inv-list-chip" title=${`${primary.type}:${primary.id}`}>${primaryName}${resources.length > 1 ? ` 等 ${resources.length} 项` : ''}</span>` : nothing}
+          ${eventBadge ? html`<span class="inv-list-chip inv-list-chip--event">${eventBadge}</span>` : nothing}
+          ${resultVer ? html`<span class="inv-list-chip inv-list-chip--ver">V${resultVer}</span>` : nothing}
+        </div>
       </div>`,
-      state: html`<div class="investigation-list-cell"><app-badge variant=${state.variant}>${state.label}</app-badge>
-        <small>${lifecycleLabels[row.lifecycle] ?? '记录状态未知'}</small></div>`,
-      time: html`<div class="investigation-list-cell">
-        <span>创建 ${displayTime(row.createdAt, precision)}</span>
-        <small>更新 ${displayTime(row.updatedAt, precision)}</small>
-        ${timeClash ? html`<small class="investigation-record-id" title=${row.id}>记录 #${row.id.slice(0, 8)}</small>` : nothing}
+      state: html`<div class="investigation-list-cell">
+        <div class="inv-list-state-top">
+          <app-badge variant=${state.variant}>${state.label}</app-badge>
+          ${isClosed ? html`<span class="inv-list-lifecycle-pill">${lifecycleLabels[row.lifecycle] ?? '已关闭'}</span>` : nothing}
+        </div>
+        <span class="inv-list-stage">${this.renderMiniSteps(stage.step, stage.tone)}<span>${stage.stageText}</span></span>
       </div>`,
       gap: html`<div class="investigation-list-cell">
         ${row.activeRequestId
-          ? html`<span>${gap ? recordExcerpt(gap, 100) : '本次待保存结果'}</span>${gap ? html`<small>来自上次已保存结果</small>` : nothing}`
+          ? html`<p class="inv-list-summary">${firstGap ? recordExcerpt(firstGap, 100) : '本次待保存结果'}</p>${firstGap ? html`<small>来自上次已保存结果</small>` : nothing}`
           : outcomeSummary
-            ? html`<span>${recordExcerpt(outcomeSummary, 96)}</span>${gap ? html`<small>缺口：${recordExcerpt(gap, 72)}</small>` : html`<small>无未决缺口</small>`}`
-            : html`<span>${gap ? recordExcerpt(gap, 100) : row.latestOutcome ? '未记录具体缺口' : '暂无已保存结果'}</span>`}
+            ? html`<p class="inv-list-summary">${cleanListSummary(outcomeSummary, 115) || recordExcerpt(outcomeSummary, 100)}</p>`
+            : html`<p class="inv-list-summary">${firstGap ? recordExcerpt(firstGap, 100) : row.latestOutcome ? '未记录具体缺口' : '暂无已保存结果'}</p>`}
+        <div class="inv-list-meta-line">
+          ${typeof row.evidenceCount === 'number' ? html`<span>${row.evidenceCount} 项证据</span>` : nothing}
+          ${typeof row.evidenceCount === 'number' && !row.activeRequestId && (realGaps.length > 0 || outcomeSummary) ? html`<span aria-hidden="true">·</span>` : nothing}
+          ${!row.activeRequestId
+            ? realGaps.length > 0 ? html`<span class="inv-list-meta-gap">${realGaps.length} 项待核实</span>`
+            : outcomeSummary ? html`<span>无未决缺口</span>` : nothing
+            : nothing}
+        </div>
       </div>`,
-      open: html`<button class="btn-ghost btn-sm" data-investigation=${row.id} data-workbench-key=${row.id}
+      time: html`<div class="investigation-list-cell">
+        ${timeClash ? html`
+          <span class="inv-time-sub">创建 ${displayTime(row.createdAt, precision)}</span>
+          <small class="inv-time-sub">更新 ${displayTime(row.updatedAt, precision)}</small>
+          <small class="investigation-record-id" title=${row.id}>记录 #${row.id.slice(0, 8)}</small>
+        ` : html`
+          <time class="inv-time-pill" datetime=${row.updatedAt} title=${`创建 ${displayTime(row.createdAt)} · 更新 ${displayTime(row.updatedAt)}`}>${formatRelativeTime(row.updatedAt)}</time>
+          <span class="inv-time-sub">创建 ${formatCompactDateTime(row.createdAt)}</span>
+        `}
+      </div>`,
+      open: html`<button class="btn btn-sm ${isTechCta ? 'inv-list-cta--tech' : ''}" data-investigation=${row.id} data-workbench-key=${row.id}
         aria-label=${timeClash ? `查看调查 ${row.id}` : nothing}
-        @click=${() => void this.openInvestigation(row.id)}>查看调查</button>`,
+        @click=${() => void this.openInvestigation(row.id)}>${stage.ctaLabel}</button>`,
     };
   }
 
@@ -813,30 +1011,78 @@ export class InvestigationsPage extends LitElement {
     let entry; let entryError = '';
     try { entry = readInvestigationEntry(location.search); } catch (e) { entryError = (e as Error).message; }
     const entryOnlyMode = Boolean((entry || entryError) && !c.detail && !c.detailLoading);
-    const localFiltered = Boolean(this.execFilter || this.recoveryFilter);
+    const localFiltered = Boolean(this.stageFilter !== 'all' || this.assetFilter !== 'all' || this.execFilter || this.recoveryFilter);
     const filtered = !!(this.query.trim() || this.lifecycle || this.profile || this.resources.length || this.resource.trim() || localFiltered);
-    const advancedCount = Number(!!this.profile) + this.resources.length + Number(!!this.resource.trim());
+    const advancedCount = Number(!!this.lifecycle) + Number(!!this.execFilter) + Number(!!this.recoveryFilter) + Number(!!this.profile) + this.resources.length + Number(!!this.resource.trim());
+    const bucketCounts = { running: 0, verify: 0, partial: 0, closed: 0 };
+    const assetCounts = { instance: 0, server: 0, network_device: 0 };
+    for (const item of c.list.items) {
+      bucketCounts[this.classifyRow(item).bucket]++;
+      const seenTypes = new Set((item.resources ?? []).map(r => r.type));
+      if (seenTypes.has('instance')) assetCounts.instance++;
+      if (seenTypes.has('server')) assetCounts.server++;
+      if (seenTypes.has('network_device')) assetCounts.network_device++;
+    }
+    const allCountDisplay = !c.listLoaded ? '—' : c.multiResourceFilter ? c.list.items.length : c.list.authorizedCounts.total;
+    const toggleStage = (next: 'all' | 'running' | 'verify' | 'partial' | 'closed') => {
+      this.stageFilter = next === 'all' ? 'all' : (this.stageFilter === next ? 'all' : next);
+      this.syncLocalFilterUrl();
+    };
+    const setAsset = (next: 'all' | 'instance' | 'server' | 'network_device') => {
+      this.assetFilter = next;
+      this.syncLocalFilterUrl();
+    };
+    const clearAllFilters = () => {
+      this.query = ''; this.stageFilter = 'all'; this.assetFilter = 'all';
+      this.lifecycle = ''; this.execFilter = ''; this.recoveryFilter = '';
+      this.profile = ''; this.resources = []; this.resource = '';
+      void this.filter();
+    };
     const visibleListItems = localFiltered ? c.list.items.filter(item => this.matchesLocalFilters(item)) : c.list.items;
     const firstUse = !entryOnlyMode && c.listLoaded && !c.loading && !c.listError && !c.error && !c.list.items.length && !filtered && !c.detail && !c.detailLoading;
     const listFilters = html`<form class="workspace-filters" aria-label="调查筛选" @submit=${(e: Event) => { e.preventDefault(); void this.filter(); }}>
-      <div class="workspace-filter-common">
-        <label class="workspace-search"><span>调查名称或问题</span><input aria-label="搜索调查" placeholder="按调查名称或问题搜索" .value=${this.query} @input=${(e: Event) => { this.query = (e.target as HTMLInputElement).value; }}></label>
-        <label class="workspace-status"><span>记录状态</span><select aria-label="调查状态" .value=${this.lifecycle} @change=${(e: Event) => { this.lifecycle = (e.target as HTMLSelectElement).value; void this.filter(); }}><option value="">不限</option><option value="open">开放</option><option value="waiting">等待处理</option><option value="closed">已关闭</option><option value="archived">归档</option></select></label>
-        <label class="workspace-status"><span>执行态</span><select aria-label="执行态筛选" .value=${this.execFilter} @change=${(e: Event) => { this.execFilter = (e.target as HTMLSelectElement).value; this.syncLocalFilterUrl(); }}><option value="">不限</option><option value="running">调查中</option><option value="needs_input">待补证 / 异常</option><option value="completed">已完成</option><option value="failed">失败 / 已取消</option><option value="unknown">未知 / 未执行</option></select></label>
-        <label class="workspace-status"><span>恢复态</span><select aria-label="恢复态筛选" .value=${this.recoveryFilter} @change=${(e: Event) => { this.recoveryFilter = (e.target as HTMLSelectElement).value; this.syncLocalFilterUrl(); }}><option value="">不限</option><option value="unconfirmed">未确认</option><option value="in_progress">处理中</option><option value="resolved">已恢复</option></select></label>
-        <button class="btn" type="submit" ?disabled=${c.loading}>筛选</button>
-        <button class="btn btn-refresh" type="button" ?disabled=${c.loading} @click=${() => void this.filter(false)}>刷新</button>
-        <button class="btn-ghost workspace-advanced-toggle" type="button" aria-expanded=${this.resourceFilterOpen} aria-controls="workspace-advanced-filters" @click=${() => { this.resourceFilterOpen = !this.resourceFilterOpen; }}>${icons['chevron-right']}高级筛选${advancedCount ? ` · ${advancedCount}` : ''}</button>
-        ${filtered ? html`<button class="btn-ghost" type="button" @click=${() => { this.query = ''; this.lifecycle = ''; this.execFilter = ''; this.recoveryFilter = ''; this.profile = ''; this.resources = []; this.resource = ''; void this.filter(); }}>清除筛选</button>` : nothing}
-        <p class="workspace-list-count" aria-live="polite">${c.loading ? '正在加载调查…' : c.listError ? '调查列表读取失败' : !c.listLoaded ? '等待读取调查' : localFiltered ? `当前页筛选出 ${visibleListItems.length} / ${c.list.items.length} 项${c.list.nextCursor ? '（可加载更多继续筛选）' : ''}` : c.multiResourceFilter ? `已加载 ${c.list.items.length} 项匹配调查${c.list.nextCursor ? '，可继续加载' : ''}（多资源去重）` : `${c.list.authorizedCounts.total} 项可访问调查`}</p>
+      <div class="workspace-toolbar">
+        <div class="workspace-toolbar-left">
+          <div class="workspace-search-group">
+            <div class="workspace-search-input">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input aria-label="搜索调查" placeholder="搜索标题、资源名或问题…" .value=${this.query} @input=${(e: Event) => { this.query = (e.target as HTMLInputElement).value; }}>
+            </div>
+            <button class="btn btn-sm" type="submit" ?disabled=${c.loading}>筛选</button>
+          </div>
+          <div class="workspace-asset-pills" role="group" aria-label="按资产类型快筛">
+            <button type="button" class="workspace-asset-pill" aria-pressed=${String(this.assetFilter === 'all')} @click=${() => setAsset('all')}>全部资产</button>
+            <button type="button" class="workspace-asset-pill" aria-pressed=${String(this.assetFilter === 'instance')} @click=${() => setAsset('instance')}>数据库${c.listLoaded ? html`<span class="workspace-asset-count">${assetCounts.instance}</span>` : nothing}</button>
+            <button type="button" class="workspace-asset-pill" aria-pressed=${String(this.assetFilter === 'server')} @click=${() => setAsset('server')}>服务器${c.listLoaded ? html`<span class="workspace-asset-count">${assetCounts.server}</span>` : nothing}</button>
+            <button type="button" class="workspace-asset-pill" aria-pressed=${String(this.assetFilter === 'network_device')} @click=${() => setAsset('network_device')}>网络设备${c.listLoaded ? html`<span class="workspace-asset-count">${assetCounts.network_device}</span>` : nothing}</button>
+          </div>
+        </div>
+        <div class="workspace-toolbar-right">
+          <button class="btn-ghost workspace-advanced-toggle" type="button" aria-expanded=${this.resourceFilterOpen} aria-controls="workspace-advanced-filters" @click=${() => { this.resourceFilterOpen = !this.resourceFilterOpen; }}>
+            ${icons['chevron-right']}<span>高级筛选</span>${advancedCount ? html`<span class="workspace-adv-badge">${advancedCount}</span>` : nothing}
+          </button>
+          ${filtered ? html`<button class="btn-ghost" type="button" @click=${clearAllFilters}>清除筛选</button>` : nothing}
+          <button class="btn btn-refresh" type="button" ?disabled=${c.loading} @click=${() => void this.filter(false)}>刷新</button>
+        </div>
       </div>
       <div id="workspace-advanced-filters" class="workspace-filter-advanced" ?hidden=${!this.resourceFilterOpen}>
-        <app-form-field class="workspace-profile" label="调查对象"><select aria-label="调查类型" .value=${this.profile} @change=${(e: Event) => { this.profile = (e.target as HTMLSelectElement).value; void this.filter(); }}><option value="">不限</option><option value="ops">纳管资源</option><option value="system">Slide 平台</option></select></app-form-field>
+        <div class="workspace-adv-grid">
+          <label><span>记录状态</span><select aria-label="调查状态" .value=${this.lifecycle} @change=${(e: Event) => { this.lifecycle = (e.target as HTMLSelectElement).value; void this.filter(); }}><option value="">不限</option><option value="open">开放</option><option value="waiting">等待处理</option><option value="closed">已关闭</option><option value="archived">归档</option></select></label>
+          <label><span>执行态</span><select aria-label="执行态筛选" .value=${this.execFilter} @change=${(e: Event) => { this.execFilter = (e.target as HTMLSelectElement).value; this.syncLocalFilterUrl(); }}><option value="">不限</option><option value="running">调查中</option><option value="needs_input">待补证 / 异常</option><option value="completed">已完成</option><option value="failed">失败 / 已取消</option><option value="unknown">未知 / 未执行</option></select></label>
+          <label><span>恢复态</span><select aria-label="恢复态筛选" .value=${this.recoveryFilter} @change=${(e: Event) => { this.recoveryFilter = (e.target as HTMLSelectElement).value; this.syncLocalFilterUrl(); }}><option value="">不限</option><option value="unconfirmed">未确认</option><option value="in_progress">处理中</option><option value="resolved">已恢复</option></select></label>
+          <label><span>调查对象</span><select aria-label="调查类型" .value=${this.profile} @change=${(e: Event) => { this.profile = (e.target as HTMLSelectElement).value; void this.filter(); }}><option value="">不限</option><option value="ops">纳管资源</option><option value="system">Slide 平台</option></select></label>
+        </div>
         <h3>按资源名称 / 类型筛选${this.resources.length ? ` · 已选 ${this.resources.length} 项（匹配任一）` : ''}</h3>
         ${this.resourceFilterOpen ? html`<investigation-resource-picker .value=${this.resources} @resource-selection-change=${(e: CustomEvent<{ value: string[] }>) => { this.resources = e.detail.value; void this.filter(); }}></investigation-resource-picker>` : nothing}
         <app-form-field label="高级资源筛选" hint="instance:ID / server:ID / network_device:ID，逗号分隔；与所选资源合并。"><input aria-label="资源筛选" .value=${this.resource} @input=${(e: Event) => { this.resource = (e.target as HTMLInputElement).value; }}></app-form-field>
       </div>
     </form>`;
+    const countSummaryText = c.loading ? '正在加载调查…'
+      : c.listError ? '调查列表读取失败'
+      : !c.listLoaded ? '等待读取调查'
+      : localFiltered ? `当前页筛选出 ${visibleListItems.length} / ${c.list.items.length} 项${c.list.nextCursor ? '（可加载更多继续筛选）' : ''}`
+      : c.multiResourceFilter ? `已加载 ${c.list.items.length} 项匹配调查${c.list.nextCursor ? '，可继续加载' : ''}（多资源去重）`
+      : `显示 ${visibleListItems.length} / ${c.list.authorizedCounts.total} 项可访问调查 · 按最近更新倒序`;
     return html`<style>${sharedBtnStyles.cssText}${WORKSPACE_CSS}</style>
     ${!this.canView ? html`<app-empty-state title="无访问权限" description="需要对话读取权限。"></app-empty-state>` : entryOnlyMode ? html`
       <div class="workspace-entry-only">
@@ -903,7 +1149,51 @@ export class InvestigationsPage extends LitElement {
         </app-card>
       </div>
     ` : html`
-      ${!c.detail && !c.detailLoading ? html`<div class="workspace-header"><div><h2>调查</h2></div><button class="btn-primary" @click=${() => { this.createOpen = true; }}>+ 新建调查</button></div>` : nothing}
+      ${!c.detail && !c.detailLoading ? html`<section class="inv-telemetry-strip" aria-label="调查总览态势">
+        <div class="inv-telemetry-inner">
+          <div class="inv-telemetry-brand">
+            <span class="inv-telemetry-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            </span>
+            <div>
+              <h1>调查档案与闭环总览</h1>
+              <p>点击状态芯片快筛列表</p>
+            </div>
+          </div>
+          <div class="inv-telemetry-chips" role="group" aria-label="按阶段快捷统计">
+            <button type="button" class="inv-kpi-chip" aria-pressed=${String(this.stageFilter === 'all')} @click=${() => toggleStage('all')}>
+              <span>全部</span>
+              <span class="inv-kpi-val">${allCountDisplay}</span>
+            </button>
+            <button type="button" class="inv-kpi-chip inv-kpi-chip--teal" aria-pressed=${String(this.stageFilter === 'running')} @click=${() => toggleStage('running')}>
+              <span class="inv-kpi-dot inv-kpi-dot--teal" aria-hidden="true"></span>
+              <span>调查中</span>
+              <span class="inv-kpi-val inv-kpi-val--teal">${c.listLoaded ? bucketCounts.running : '—'}</span>
+            </button>
+            <button type="button" class="inv-kpi-chip inv-kpi-chip--info" aria-pressed=${String(this.stageFilter === 'verify')} @click=${() => toggleStage('verify')}>
+              <span class="inv-kpi-dot inv-kpi-dot--info" aria-hidden="true"></span>
+              <span>待核实</span>
+              <span class="inv-kpi-val inv-kpi-val--info">${c.listLoaded ? bucketCounts.verify : '—'}</span>
+            </button>
+            <button type="button" class="inv-kpi-chip inv-kpi-chip--warn" aria-pressed=${String(this.stageFilter === 'partial')} @click=${() => toggleStage('partial')}>
+              <span class="inv-kpi-dot inv-kpi-dot--warn" aria-hidden="true"></span>
+              <span>部分完成</span>
+              <span class="inv-kpi-val inv-kpi-val--warn">${c.listLoaded ? bucketCounts.partial : '—'}</span>
+            </button>
+            <button type="button" class="inv-kpi-chip inv-kpi-chip--muted" aria-pressed=${String(this.stageFilter === 'closed')} @click=${() => toggleStage('closed')}>
+              <span class="inv-kpi-dot inv-kpi-dot--muted" aria-hidden="true"></span>
+              <span>已关闭</span>
+              <span class="inv-kpi-val inv-kpi-val--muted">${c.listLoaded ? bucketCounts.closed : '—'}</span>
+            </button>
+          </div>
+          <div class="inv-telemetry-actions">
+            <button type="button" class="btn-primary inv-create-btn" @click=${() => { this.createOpen = true; }}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              新建调查
+            </button>
+          </div>
+        </div>
+      </section>` : nothing}
       ${c.error || c.acceptanceUnknown ? html`<div class="workspace-error" role="alert">${c.error || '提交结果尚未确认，请核对原请求。'}${c.acceptanceUnknown ? html`<button class="btn" ?disabled=${c.busy} @click=${() => void c.retryPending()}>核对原请求</button>` : nothing}<button class="btn" @click=${this.reload}>重试读取</button></div>` : nothing}
       ${reminderStale ? (() => { const href = `/workbench?investigation=${encodeURIComponent(c.detail!.id)}`; return html`<p role="alert">提醒引用的原版本已变化。请先核对当前记录，再继续处理。<a href=${href} @click=${(e: MouseEvent) => navigateWorkbenchLink(e, href)}>打开当前原调查并重新确认</a></p>`; })() : nothing}
       <div class="workspace ${c.detail || c.detailLoading ? 'workspace-detail' : 'workspace-list'}">
@@ -911,10 +1201,13 @@ export class InvestigationsPage extends LitElement {
           ${listFilters}
           ${firstUse ? nothing : html`<app-data-table class="investigation-list-table" tabindex="0" role="region" aria-label="调查记录表"
             .striped=${false} .loading=${c.loading} .emptyMessage=${c.listError ? '调查列表暂不可用' : c.listLoaded ? '暂无匹配调查' : '等待读取调查'} .columns=${[
-              { key: 'subject', label: '事件与资源', width: '25%' }, { key: 'time', label: '本地时间', width: '19%' },
-              { key: 'state', label: '调查阶段', width: '15%' }, { key: 'gap', label: '结论与缺口摘要', width: '30%' }, { key: 'open', label: '操作', width: '11%' },
+              { key: 'subject', label: '调查主题与关联对象', width: '28%' }, { key: 'state', label: '闭环阶段与状态', width: '17%' },
+              { key: 'gap', label: '结论与缺口摘要', width: '33%' }, { key: 'time', label: '时间线', width: '14%' }, { key: 'open', label: '操作', width: '8%', textAlign: 'right' },
             ]} .rows=${c.listError ? [] : this.listRows(visibleListItems)}></app-data-table>`}
-          ${c.list.nextCursor && !c.listError ? html`<div class="investigation-list-footer"><button class="btn" ?disabled=${c.loading} @click=${() => void this.loadMore()}>加载更多调查</button></div>` : nothing}
+          ${firstUse ? nothing : html`<div class="investigation-list-footer">
+            <p class="workspace-list-count" aria-live="polite">${countSummaryText}</p>
+            ${c.list.nextCursor && !c.listError ? html`<button class="btn btn-sm" ?disabled=${c.loading} @click=${() => void this.loadMore()}>加载更多调查</button>` : nothing}
+          </div>`}
         </app-card></aside>
         <section class="workspace-main" aria-label="执行协作">${renderInvestigationDetail(c, {
           permissions: this.permissions, resourceNames: this.resourceNames, draft: this.draft, onDraft: v => { this.draft = v; },

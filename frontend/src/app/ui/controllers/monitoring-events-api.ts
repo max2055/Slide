@@ -35,14 +35,24 @@ export interface HertzBeatEvent {
   kind: EventKind; id: number; title: string; status: 'firing' | 'resolved' | 'unknown' | 'pending';
   startedAt: number; endedAt: number | null; lastSeenAt: number;
   resource: { type: ResourceType | 'platform'; id: number } | { type: 'tier2_monitor'; id: number; app?: string } | null;
+  resourceName?: string;
   severity: 'emergency' | 'critical' | 'warning' | 'info' | null;
   members?: HertzBeatEvent[]; memberCount?: number; sourceHref?: string; investigationId?: string; investigationStatus?: string;
   investigationBlock?: 'resource_limit' | 'snapshot_limit' | 'platform' | 'tier2';
   mappingIssue?: 'monitor_unverified' | 'binding_changed' | 'rule_unmapped'; upstreamId?: number; ruleId?: number | null;
 }
+export interface AlertPulse12h {
+  buckets: number[];
+  peak: number;
+  trend: 'rising' | 'steady' | 'falling' | 'quiet';
+  criticalCount: number;
+  warningCount: number;
+  openTotal: number;
+}
 export interface HertzBeatEventPage {
   enabled: boolean; upstreamStatus: 'fresh' | 'stale' | 'unavailable' | 'disabled'; lastSuccessAt: number | null;
   lastCompleteAt?: number | null; scanStatus?: 'complete' | 'incomplete' | 'unavailable'; items: HertzBeatEvent[]; nextOffset: number | null; total?: number;
+  pulse12h?: AlertPulse12h;
 }
 
 export function hertzBeatSyncNotice(page: Pick<HertzBeatEventPage, 'enabled' | 'upstreamStatus' | 'scanStatus'> | undefined | null): string | null {
@@ -53,8 +63,10 @@ export function hertzBeatSyncNotice(page: Pick<HertzBeatEventPage, 'enabled' | '
 }
 
 const targets = { instance: '数据库', server: '服务器', network_device: '网络设备', platform: 'Slide 平台' };
-export const hertzBeatResourceLabel = (r: HertzBeatEvent['resource']) =>
-  !r ? '—' : r.type === 'platform' ? targets.platform : r.type === 'tier2_monitor' ? `${r.app ?? '通用监控'} #${r.id}` : `${targets[r.type]} #${r.id}`;
+export const hertzBeatResourceLabel = (r: HertzBeatEvent['resource'], resourceName?: string) => {
+  if (resourceName && resourceName.trim()) return resourceName.trim();
+  return !r ? '—' : r.type === 'platform' ? targets.platform : r.type === 'tier2_monitor' ? `${r.app ?? '通用监控'} #${r.id}` : `${targets[r.type]} #${r.id}`;
+};
 export const hertzBeatStatuses: Record<HertzBeatEvent['status'], string> = { firing: '告警中', resolved: '已恢复', unknown: '待核对', pending: '待核对' };
 
 export const initialEventCursor = { hertzbeat: 0 };

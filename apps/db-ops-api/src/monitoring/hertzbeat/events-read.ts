@@ -7,7 +7,7 @@ import { InvestigationStoreError, maxInvestigationResources } from '../../invest
 import type { TransactionConnection } from '../../workflows/outbox-service.js';
 import type { HertzBeatBinding } from './bindings.js';
 import type { ResourceMonitoringOverview } from './contract.js';
-import type { HertzBeatAlertListStatus, HertzBeatEventItem, HertzBeatInvestigationLaunch } from './events-contract.js';
+import type { AlertPulse12hSummary, HertzBeatAlertListStatus, HertzBeatEventItem, HertzBeatInvestigationLaunch } from './events-contract.js';
 import { alertAssociationBlocked, digest, eventPollIntervalMs, type AlertAssociationBinding, type EventKind, type SourceStatus } from './events-source.js';
 import { findHertzBeatAlertMetric } from './metric-catalog.js';
 import { sanitizeTier2DisplayText } from './tier2-redaction.js';
@@ -209,6 +209,109 @@ export async function countEventWindow(conn: QueryExecutor, sourceId: string, bi
   const keys = bindings.map((b) => b.key);
   const [row] = await eventRows<RowDataPacket>(conn, `SELECT COUNT(*) AS total FROM hertzbeat_alert_occurrences a WHERE a.source_id = ? AND ${bindingMatch(keys)} ${windowFilter}`, [sourceId, ...keys, window.to, window.from]);
   return Number(row.total);
+}
+
+const HOUR_MS = 3_600_000;
+export interface PulseOccurrenceInput { started_ms: number; ended_ms: number | null; severity: HertzBeatEventItem['severity']; }
+
+/** Pure 12-hour hourly active-alert pulse calculation for the workbench telemetry strip. */
+export function computeAlertPulse12h(rows: readonly PulseOccurrenceInput[], now: number): AlertPulse12hSummary {
+  const windowStart = now - 12 * HOUR_MS;
+  const buckets = Array<number>(12).fill(0);
+  let openTotal = 0, criticalCount = 0, warningCount = 0;
+  for (const row of rows) {
+    const start = Number(row.started_ms);
+    const end = row.ended_ms === null ? null : Number(row.ended_ms);
+    if (end === null) {
+      openTotal++;
+      if (row.severity === 'emergency' || row.severity === 'critical') criticalCount++;
+      else if (row.severity === 'warning') warningCount++;
+    }
+    if (!Number.isFinite(start) || start >= now || (end !== null && end <= windowStart)) continue;
+    for (let i = 0; i < 12; i++) {
+      const bStart = windowStart + i * HOUR_MS;
+      const bEnd = bStart + HOUR_MS;
+      if (start < bEnd && (end === null || end > bStart)) buckets[i]++;
+    }
+  }
+  const peak = Math.max(...buckets);
+  let trend: AlertPulse12hSummary['trend'] = 'quiet';
+  if (peak > 0) {
+    const recentAvg = (buckets[10] + buckets[11]) / 2;
+    const priorAvg = buckets.slice(0, 10).reduce((s, n) => s + n, 0) / 10;
+    if ((priorAvg === 0 && recentAvg > 0) || recentAvg >= priorAvg + 1) trend = 'rising';
+    else if (recentAvg <= priorAvg - 1) trend = 'falling';
+    else trend = 'steady';
+  }
+  return { buckets, peak, trend, criticalCount, warningCount, openTotal };
+}
+
+export async function readOpenAlertPulse12h(
+  conn: QueryExecutor,
+  sourceId: string,
+  allowed: readonly AlertAssociationBinding[],
+  now: number,
+  tier2Filter?: Tier2AlertFilter,
+): Promise<AlertPulse12hSummary> {
+  const keys = allowed.map((b) => b.key);
+  if (!keys.length && !tier2Filter) return computeAlertPulse12h([], now);
+  const match = bindingMatch(keys);
+  const t2 = tier2Filter ? tier2AlertPredicate(tier2Filter) : null;
+  const filter = t2 ? `(${match} OR ${t2.sql})` : match;
+  const values = [...keys, ...(t2 ? t2.values : [])];
+  const windowStart = now - 12 * HOUR_MS;
+  const rows = await eventRows<RowDataPacket>(
+    conn,
+    `SELECT a.started_ms, a.ended_ms, a.severity
+     FROM hertzbeat_alert_occurrences a
+     WHERE a.source_id = ? AND ${filter} AND (a.ended_ms IS NULL OR (a.started_ms < ? AND a.ended_ms > ?))`,
+    [sourceId, ...values, now, windowStart],
+  );
+  return computeAlertPulse12h(
+    rows.map((r) => ({ started_ms: Number(r.started_ms), ended_ms: numberOrNull(r.ended_ms), severity: r.severity as HertzBeatEventItem['severity'] })),
+    now,
+  );
+}
+
+export async function resolveAlertResourceNames<T extends Pick<HertzBeatEventItem, 'resource' | 'resourceName'>>(
+  conn: QueryExecutor,
+  items: readonly T[],
+): Promise<void> {
+  const instIds = new Set<number>(), srvIds = new Set<number>(), netIds = new Set<number>();
+  for (const item of items) {
+    const r = item.resource;
+    if (!r) continue;
+    if (r.type === 'instance') instIds.add(r.id);
+    else if (r.type === 'server') srvIds.add(r.id);
+    else if (r.type === 'network_device') netIds.add(r.id);
+  }
+  const names = new Map<string, string>();
+  const cleanName = (v: unknown): string | null => {
+    if (typeof v !== 'string') return null;
+    const t = v.trim().slice(0, 128);
+    return t || null;
+  };
+  if (instIds.size) {
+    const ids = [...instIds];
+    const rows = await eventRows<RowDataPacket>(conn, `SELECT id, name FROM database_instances WHERE id IN (${placeholders(ids)})`, ids);
+    for (const r of rows) { const n = cleanName(r.name); if (n) names.set(`instance:${Number(r.id)}`, n); }
+  }
+  if (srvIds.size) {
+    const ids = [...srvIds];
+    const rows = await eventRows<RowDataPacket>(conn, `SELECT id, label, host FROM servers WHERE id IN (${placeholders(ids)})`, ids);
+    for (const r of rows) { const n = cleanName(r.label) ?? cleanName(r.host); if (n) names.set(`server:${Number(r.id)}`, n); }
+  }
+  if (netIds.size) {
+    const ids = [...netIds];
+    const rows = await eventRows<RowDataPacket>(conn, `SELECT id, label, name, host FROM network_devices WHERE id IN (${placeholders(ids)})`, ids);
+    for (const r of rows) { const n = cleanName(r.label) ?? cleanName(r.name) ?? cleanName(r.host); if (n) names.set(`network_device:${Number(r.id)}`, n); }
+  }
+  for (const item of items) {
+    const r = item.resource;
+    if (!r || r.type === 'platform' || r.type === 'tier2_monitor') continue;
+    const found = names.get(`${r.type}:${r.id}`);
+    if (found) item.resourceName = found;
+  }
 }
 
 export const linkKeys = (sourceId: string, profile: EventProfile, actor: ActorContext) => [sourceId, profile.item.kind, profile.item.id, profile.snapshotKey, actor.userId];

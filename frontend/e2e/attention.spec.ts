@@ -44,7 +44,7 @@ test('workbench home, expanded attention and deep-link navigation on real HTTP',
   const { writes, legacyCalls } = trackRequests(page);
   const workbench = page.locator('workbench-page'), sidebar = page.locator('.shell-nav');
   const entry = sidebar.getByRole('link', { name: 'AI 工作台', exact: true });
-  const home = workbench.getByRole('heading', { name: '待处理', exact: true });
+  const home = workbench.getByRole('heading', { name: 'AI 值班态势', exact: true });
   const attention = workbench.locator('investigation-attention'), url = `${env.url}/workbench`;
   await page.goto(url);
   await expect(home).toBeVisible();
