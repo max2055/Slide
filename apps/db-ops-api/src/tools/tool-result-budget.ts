@@ -1,6 +1,6 @@
 import { compactChatPolicyDecision, currentChatExecution, currentChatToolResultCharLimit } from '../auth/chat-execution.js';
 import { normalizeToolResult, type PolicyDecision, type ToolResult } from './types.js';
-import { toolOutputSpillStore } from './tool-output-spill.js';
+import { MAX_SPILL_ENTRY_BYTES, toolOutputSpillStore } from './tool-output-spill.js';
 import { redactSensitiveText } from '../security/log-redaction.js';
 import { sliceHeadTailCodePoints } from '@slide/agent-core';
 
@@ -108,9 +108,13 @@ export function maybeSpillOversizedChatResult(
   } catch {
     return result;
   }
-  const withinBytes = Buffer.byteLength(serializedFull, 'utf8') <= maxBytes;
+  const serializedBytes = Buffer.byteLength(serializedFull, 'utf8');
+  const withinBytes = serializedBytes <= maxBytes;
   const withinChars = charLimit === undefined || charLimit < 4096 || serializedFull.length <= charLimit;
   if (withinBytes && withinChars) return result;
+  // Pathological payloads exceeding the lossless single-spill ceiling must NOT be silently chopped
+  // by auto-spill; let canonicalStore hard capacity guards (CANONICAL_CAPACITY_EXCEEDED) handle them.
+  if (serializedBytes > MAX_SPILL_ENTRY_BYTES) return result;
 
   const payloadToSpill = record && 'data' in record && record.data !== undefined
     ? (typeof record.data === 'string' ? record.data : JSON.stringify(record.data, null, 2))

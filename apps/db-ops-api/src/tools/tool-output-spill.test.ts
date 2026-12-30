@@ -183,6 +183,18 @@ describe('ToolOutputSpillStore & slide_read_tool_output', () => {
       // Structured tool errors pass through untouched (never turned into success=true spill)
       const errRes = await withChatExecution(scope, () => guarded.execute('failing_tool', {})) as any;
       expect(errRes).toMatchObject({ success: false, errorCode: 'EXPLICIT_ERROR' });
+
+      // Pathological payloads above MAX_SPILL_ENTRY_BYTES (4 MiB) pass through to canonical capacity guards
+      registry.register({
+        name: 'pathological_tool',
+        description: 'returns >4MiB',
+        parameters: { type: 'object', properties: {} },
+        readOnly: true, concurrencySafe: true, exclusive: false,
+        execute: async () => ({ samples: 'x'.repeat(5 * 1024 * 1024) }),
+      });
+      const hugeRes = await withChatExecution(scope, () => guardedChatTools(registry).execute('pathological_tool', {})) as any;
+      expect(hugeRes).toHaveProperty('samples');
+      expect(hugeRes.data?.spillId).toBeUndefined();
     } finally {
       toolOutputSpillStore.clearSession('sess-global-spill');
       scope.release();
