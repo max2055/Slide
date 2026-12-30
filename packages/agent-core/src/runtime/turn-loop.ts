@@ -11,7 +11,7 @@ import { ToolExecutor, executeTools, resetToolLoopGuard } from "./tool-executor.
 import { emitCheckpoint } from "./checkpoint.js";
 import { responseHash } from "./summary-receipt.js";
 import { createTurnState, transition } from "./turn-state.js";
-import { ContextManager, ensureNonemptyToolResult, pruneToolResults } from './context-manager.js';
+import { ContextManager, DEFAULT_PRUNE_LEVELS, compactionEntryHash, ensureNonemptyToolResult } from './context-manager.js';
 import { autoCompact, validateSummaryRecord } from './auto-compact.js';
 import { RapidRefill } from './rapid-refill.js';
 import { AnomalyGuard } from "./anomaly-guard.js";
@@ -75,7 +75,7 @@ export class TurnLoop {
     const cacheFriendly = spec.contextPolicy?.compactionMode === 'cache-friendly';
     const continuation = new OutputContinuation(typeof spec.resumeCheckpoint?.continuation_content === 'string' ? spec.resumeCheckpoint.continuation_content : '');
     const compact = new RapidRefill(spec.resumeCheckpoint?.context_state_v1, cacheFriendly ? 5 : 3);
-    let manager: ContextManager | undefined, forceCompact = false, pressureCompactFailures = 0, checkpoint = spec.resumeCheckpoint ?? {};
+    let manager: ContextManager | undefined, forceCompact = false, pressureCompactFailures = 0, overflowRetries = 0, lastPromptTokens: number | undefined, checkpoint = spec.resumeCheckpoint ?? {};
     const saveCheckpoint = spec.checkpointCallback;
 
     spec = {
@@ -217,18 +217,42 @@ export class TurnLoop {
           }
         }
         if (!finalFits && compactNeeded) {
-          if (forceCompact && cacheFriendly) {
-            // Model-free deterministic middle pruning first on overflow before invoking LLM summarization.
-            state.messages = pruneToolResults(state.messages, { keepRecent: 2, thresholdChars: 1600, headChars: 900, tailChars: 400 });
-          }
-          const split = manager.split(state.messages), previousEnd = manager.summary?.sourceEnd ?? 0;
-          if (forceCompact || (split.end > previousEnd && state.messages.slice(previousEnd, split.end).some(m => m.role === 'assistant' || m.role === 'tool'))) {
+          const previousEnd = manager.summary?.sourceEnd ?? 0;
+          const suffixNow = requestSuffix();
+          const exceedsHardBudget = manager.tokens([...manager.project(state.messages, [], manager.inputBudget, false), ...suffixNow]) > manager.inputBudget;
+          const elastic = cacheFriendly ? manager.elasticSplit(state.messages, msgs => [...msgs, ...suffixNow], { previousEnd, force: forceCompact || exceedsHardBudget }) : undefined;
+          const splitEnd = elastic ? elastic.end : manager.split(state.messages).end;
+          if (forceCompact || (splitEnd > previousEnd && (state.messages.slice(previousEnd, splitEnd).some(m => m.role === 'assistant' || m.role === 'tool') || cacheFriendly))) {
             try {
+              const forceDet = cacheFriendly && overflowRetries >= 2;
+              const allowFallback = cacheFriendly && (forceCompact || exceedsHardBudget || pressureCompactFailures >= 2);
               await autoCompact(manager, state.messages, this.getProvider(), recovery, compact, async (record, compactState, receipt) => {
-                await emitCheckpoint(spec, { ...(receipt ? { context_request_v1: receipt } : {}), ...(record ? { context_summary_v1: record } : {}), ...(compactState ? { context_state_v1: compactState } : {}) });
-              }, forceCompact, requestSuffix);
+                const cursorFact = record && cacheFriendly
+                  ? [...state.messages.slice(0, record.sourceEnd)].reverse().find(m =>
+                    (!m.source || m.source === 'fact') && (Boolean(m.id) || Boolean(m.tool_call_id)))
+                  : undefined;
+                const cursorPayload = cursorFact
+                  ? {
+                    ...(cursorFact.id ? { id: cursorFact.id } : {}),
+                    ...(cursorFact.tool_call_id ? { toolCallId: cursorFact.tool_call_id } : {}),
+                    role: cursorFact.role,
+                    hash: compactionEntryHash(cursorFact),
+                  }
+                  : undefined;
+                await emitCheckpoint(spec, {
+                  ...(receipt ? { context_request_v1: receipt } : {}),
+                  ...(record ? { context_summary_v1: record } : {}),
+                  ...(cursorPayload ? { context_summary_cursor_v1: cursorPayload } : {}),
+                  ...(compactState ? { context_state_v1: compactState } : {}),
+                });
+              }, forceCompact, requestSuffix, cacheFriendly ? {
+                allowDeterministicFallback: allowFallback,
+                forceDeterministic: forceDet,
+                pruneOptions: forceCompact ? DEFAULT_PRUNE_LEVELS[Math.min(3, overflowRetries)] : elastic?.pruneOptions,
+              } : undefined);
               pressureCompactFailures = 0;
               state.usage = { ...recovery.state.usage };
+              lastPromptTokens = manager.tokens([...manager.project(state.messages, [], manager.inputBudget, false), ...requestSuffix()]);
             } catch (compactErr) {
               state.usage = { ...recovery.state.usage };
               const fatalCompact = compactErr instanceof RuntimeError
@@ -324,6 +348,7 @@ export class TurnLoop {
       context.response = response; context.usage = { ...rawUsage }; context.toolCalls = [...response.toolCalls];
       accumulateUsage(state.usage, rawUsage); recovery.state.usage = { ...state.usage };
       if (!response.error && !response.errorKind && Number.isSafeInteger(rawUsage.prompt_tokens) && rawUsage.prompt_tokens > 0) {
+        lastPromptTokens = rawUsage.prompt_tokens;
         manager.observeProviderUsage(messagesForModel, rawUsage);
       }
       if (Number.isFinite(rawUsage.prompt_tokens) && Number.isFinite(rawUsage.completion_tokens)) { recovery.state.unknownRequests--; recovery.state.reservedTokens -= reservation; }
@@ -486,7 +511,9 @@ export class TurnLoop {
       }
       if (decision === 'error') {
         const error = response.runtimeError ?? runtimeError(response, recovery.state.providerAttempts);
-        if (error.code === 'CONTEXT_OVERFLOW' && !response.toolCalls.length && !response.hasToolCalls) {
+        if (error.code === 'CONTEXT_OVERFLOW' && !response.toolCalls.length && !response.hasToolCalls && (!cacheFriendly || overflowRetries < 3)) {
+          overflowRetries++;
+          manager?.clearUsageAnchor();
           forceCompact = true; state = transition(state, 'recovering');
           await hook.onCandidateRejected?.(context, safeContent + continuation.content, error.code);
           await hook.afterIteration(context); continue;
@@ -568,6 +595,7 @@ export class TurnLoop {
     return {
       runtimeState: recovery.snapshot(), ...(state.runtimeError ? { runtimeError: state.runtimeError } : {}),
       finalContent: state.finalContent, messages: state.messages, toolsUsed: state.toolsUsed, usage: state.usage,
+      ...(lastPromptTokens !== undefined ? { lastPromptTokens } : {}),
       stopReason: state.stopReason, error: state.error, toolEvents: state.toolEvents, hadInjections: state.hadInjections,
       ...(state.resolution ? { resolution: state.resolution } : {}),
     };

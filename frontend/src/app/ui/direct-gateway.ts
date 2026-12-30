@@ -503,6 +503,14 @@ export class DirectGatewayClient {
       if (!res.ok) throw new Error(`PATCH /api/sessions failed: ${res.status}`);
       return res.json() as Promise<T>;
     }
+    if (method === "chat.compact") {
+      const p = params as { sessionKey: string; instructions?: string };
+      return this._fetchJson<T>(`/api/sessions/${encodeURIComponent(p.sessionKey)}/compact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(p.instructions?.trim() ? { instructions: p.instructions.trim() } : {}),
+      });
+    }
     throw new Error(`[DirectGatewayClient] Method "${method}" is not supported in DirectAdapter mode`);
   }
 

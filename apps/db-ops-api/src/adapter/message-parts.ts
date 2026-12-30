@@ -293,6 +293,14 @@ export function sanitizePersistedCheckpoint(checkpoint: Record<string, unknown>)
     const res = sanitizeProjectionObject(checkpoint[key]);
     if (res.changed) assign(key, res.value);
   }
+  const summaryRec = checkpoint.context_summary_v1;
+  if (summaryRec && typeof summaryRec === 'object' && !Array.isArray(summaryRec)) {
+    const rec = summaryRec as { schemaVersion?: unknown; markdown?: unknown };
+    if (rec.schemaVersion === 2 && typeof rec.markdown === 'string') {
+      const safeMarkdown = redactSensitiveText(rec.markdown);
+      if (safeMarkdown !== rec.markdown) assign('context_summary_v1', { ...rec, markdown: safeMarkdown });
+    }
+  }
   return next;
 }
 

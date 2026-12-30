@@ -274,6 +274,7 @@ export function renderApp(state: AppViewState) {
             onAbort: () => state.handleAbortChat(),
             permissions: legacyPermissions,
             onNewSession: () => state.handleSendChat("/new", { restoreDraft: true }),
+            onCompact: () => { void state.handleSendChat("/compact", { restoreDraft: true }); },
             onReconnect: () => state.client?.reconnect(),
             onRefresh: () => {
               if (!state.connected && (state.connectionError === '连接失败，请点击重试' || state.connectionError === ACCESS_EXPIRED_MESSAGE)) {

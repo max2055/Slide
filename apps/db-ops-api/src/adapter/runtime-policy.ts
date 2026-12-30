@@ -22,7 +22,7 @@ export function validateCronTimeoutSeconds(seconds: number): void {
   if (!Number.isFinite(seconds) || !Number.isSafeInteger(ms) || ms <= 0 || ms > MAX_TIMEOUT_MS) throw new Error(`Invalid cron timeout: expected positive milliseconds, at most ${MAX_TIMEOUT_MS / 1000}s`);
 }
 
-export function resolveRuntimePolicy(entry: RuntimeEntry, options: { env?: NodeJS.ProcessEnv; cronTimeoutSeconds?: number; maxIterations?: number; parentRemaining?: RuntimePolicy; overrides?: RuntimePolicyOverrides } = {}): Readonly<RuntimePolicy> {
+export function resolveRuntimePolicy(entry: RuntimeEntry, options: { env?: NodeJS.ProcessEnv; cronTimeoutSeconds?: number; maxIterations?: number; contextWindowTokens?: number; parentRemaining?: RuntimePolicy; overrides?: RuntimePolicyOverrides } = {}): Readonly<RuntimePolicy> {
   const env = options.env ?? process.env, legacy = loadAgentRuntimeLimits(env);
   const supervisorMode = env.AGENT_RUNTIME_SUPERVISOR_MODE ?? 'enforce';
   if (supervisorMode !== 'observe' && supervisorMode !== 'enforce') throw new Error('Invalid runtime configuration: AGENT_RUNTIME_SUPERVISOR_MODE');
@@ -47,7 +47,15 @@ export function resolveRuntimePolicy(entry: RuntimeEntry, options: { env?: NodeJ
   if (enabled) {
     if (entry === 'chat') policy.maxIterations = Math.min(steps ?? 1000, options.maxIterations ?? Infinity);
     policy.llmTimeoutS ??= 300; policy.streamIdleTimeoutS = 60; policy.toolTimeoutMs = 60_000;
-    policy.budgetLimits = Object.freeze({ maxToolCalls: 500, maxProviderAttempts: 600, maxTotalTokens: 1_000_000, maxNoProgressSteps: 12 });
+    const windowTokens = Number.isSafeInteger(options.contextWindowTokens) && (options.contextWindowTokens ?? 0) > 0
+      ? options.contextWindowTokens!
+      : undefined;
+    // Scale maxTotalTokens relative to the active model context window because budget.ts reserves
+    // one full contextWindowTokens per provider attempt; a flat 1M cap bricks 1M-window models.
+    const maxTotalTokens = entry === 'chat'
+      ? (windowTokens ? Math.max(1_000_000, Math.min(32_000_000, windowTokens * 8)) : 4_000_000)
+      : (windowTokens ? Math.max(1_000_000, Math.min(16_000_000, windowTokens * 4)) : 1_000_000);
+    policy.budgetLimits = Object.freeze({ maxToolCalls: 500, maxProviderAttempts: 600, maxTotalTokens, maxNoProgressSteps: 12 });
   }
   const ov = options.overrides;
   if (ov) {

@@ -38,6 +38,7 @@ export async function executeSlashCommand(
 ): Promise<SlashCommandResult> {
   if (commandName === "help") return executeHelp();
   if (commandName in STATIC_COMMAND_RESULTS) return STATIC_COMMAND_RESULTS[commandName];
+  if (commandName === "compact") return executeCompact(client, sessionKey, args);
   if (commandName === "usage") return executeUsage(client, sessionKey);
   if (commandName === "agents") return executeAgents(client);
   if (commandName === "steer") return executeSteer(client, sessionKey, args, context);
@@ -77,6 +78,48 @@ function resolveEquivalentSessionKeys(currentSessionKey: string, currentAgentId:
   return keys;
 }
 
+type CompactResponse = {
+  ok: boolean;
+  compacted: boolean;
+  reason?: "too_short" | "already_compacted";
+  kind?: "llm" | "deterministic-fallback";
+  generation?: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  summaryPreview?: string;
+};
+
+async function executeCompact(client: DirectGatewayClient, sessionKey: string, args: string): Promise<SlashCommandResult> {
+  if (!sessionKey.trim()) return { content: "当前没有可压缩的活跃会话。", failure: "retryable" };
+  try {
+    const res = await client.request<CompactResponse>("chat.compact", {
+      sessionKey,
+      ...(args.trim() ? { instructions: args.trim() } : {}),
+    });
+    if (!res?.compacted) {
+      return { content: "当前会话历史较短，暂无需压缩。", action: "refresh" };
+    }
+    const modeNote = res.kind === "deterministic-fallback" ? "（确定性兜底摘要）" : "";
+    const genNote = typeof res.generation === "number" && res.generation > 0 ? `第 ${res.generation} 次` : "";
+    const header = `**已压缩当前会话上下文**${genNote ? ` · ${genNote}` : ""}${modeNote}`;
+    const lines = [header];
+    if (typeof res.tokensBefore === "number" && typeof res.tokensAfter === "number") {
+      lines.push(`当前上下文估算：**${fmtTokens(res.tokensBefore)}** → **${fmtTokens(res.tokensAfter)}** tokens`);
+    }
+    if (res.summaryPreview?.trim()) {
+      lines.push(`\n> ${res.summaryPreview.trim().replace(/\n/g, "\n> ")}`);
+    }
+    return { content: lines.join("\n"), action: "refresh" };
+  } catch (err) {
+    const status = (err as { status?: number })?.status;
+    const code = (err as { code?: string })?.code;
+    if (status === 409 || code === "SESSION_BUSY") {
+      return { content: "当前会话正在执行任务，请等待本轮完成后再执行 `/compact`。", failure: "retryable" };
+    }
+    return { content: `压缩会话上下文失败：${String(err)}`, failure: "retryable" };
+  }
+}
+
 async function executeUsage(client: DirectGatewayClient, sessionKey: string): Promise<SlashCommandResult> {
   try {
     const sessions = await client.request<SessionsListResult>("sessions.list", {});
@@ -91,6 +134,7 @@ async function executeUsage(client: DirectGatewayClient, sessionKey: string): Pr
     const output = measured(session.outputTokens) ? session.outputTokens : null;
     const cached = measured(session.cachedTokens) ? session.cachedTokens : null;
     const total = measured(session.totalTokens) ? session.totalTokens : input !== null && output !== null ? input + output : null;
+    const currentContext = positive(session.lastPromptTokens) ? session.lastPromptTokens : null;
     const contextLimit = positive(session.contextTokens)
       ? session.contextTokens
       : positive(sessions?.defaults?.contextTokens)
@@ -100,6 +144,13 @@ async function executeUsage(client: DirectGatewayClient, sessionKey: string): Pr
     const lines = ["**会话用量统计**", `Input: ${fmt(input)}`, `Output: ${fmt(output)}`];
     if (cached !== null && cached > 0) lines.push(`Cached: ${fmt(cached)}`);
     lines.push(`Total: ${fmt(total)}`, `Context: ${fmt(contextLimit)}`);
+    if (currentContext !== null) {
+      const pct = contextLimit !== null ? ` (${Math.min(100, Math.round((currentContext / contextLimit) * 100))}%)` : "";
+      lines.push(`当前上下文占用: **${fmtTokens(currentContext)}**${contextLimit !== null ? ` / **${fmtTokens(contextLimit)}**` : ""} tokens${pct}`);
+    }
+    if (positive(session.compactionCheckpointCount)) {
+      lines.push(`已压缩: 第 **${session.compactionCheckpointCount}** 次`);
+    }
     if (session.model) lines.push(`Model: \`${session.model}\``);
     return { content: lines.join("\n") };
   } catch (err) {

@@ -628,4 +628,29 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     const memRows = await schema.rows<RowDataPacket>('SELECT id FROM agent_memories ORDER BY id');
     expect(memRows.map(r => r.id)).toEqual([validMemId]);
   });
+
+  it('persists session_compaction_v1 and lastPromptTokens atomically without altering canonicalRuntimeCheckpoint, totalTokens, or append-only facts', async () => {
+    await append([intent(), result()], { marker: 'settled' });
+    await chatDatabaseService.recordSessionUsage(actor, 'owned', {
+      inputTokens: 1_200_000, outputTokens: 600_000, cachedTokens: 400_000, lastPromptTokens: 880_000, contextTokens: 1_000_000,
+    });
+    const comp = {
+      schemaVersion: 1 as const, format: 'markdown' as const, summary: '**当前目标**：保持持久化摘要',
+      cursorMessageId: 'turn', cursorMessageHash: 'b'.repeat(64), generation: 1, kind: 'llm' as const,
+      updatedAt: 1_700_000_000_000, tokensBefore: 880_000, tokensAfter: 120_000, model: 'fixture-1m',
+    };
+    await chatDatabaseService.saveSessionCompaction(actor, 'owned', comp);
+    // Simulate run-end clearing canonicalRuntimeCheckpoint to null + updating lastPromptTokens only (no cumulative delta)
+    await pool.query("UPDATE chat_sessions SET metadata = JSON_SET(metadata, '$.canonicalRuntimeCheckpoint', CAST('null' AS JSON)) WHERE session_id = 'owned'");
+    await chatDatabaseService.recordSessionUsage(actor, 'owned', { lastPromptTokens: 120_000, contextTokens: 1_000_000 });
+
+    const meta = await chatDatabaseService.getSessionMetadata(actor, 'owned');
+    expect(meta?.canonicalRuntimeCheckpoint).toBeNull();
+    expect(meta?.session_compaction_v1).toEqual(comp);
+    expect(meta?.totalTokens).toBe(1_800_000);
+    expect(meta?.lastPromptTokens).toBe(120_000);
+    expect(await schema.count('agent_canonical_facts')).toBe(2);
+    // Other user cannot overwrite session_compaction_v1
+    await expect(chatDatabaseService.saveSessionCompaction(other, 'owned', comp)).rejects.toThrow('Chat session not found');
+  });
 });

@@ -88,14 +88,16 @@
 .chat-new-messages svg { width: var(--space-lg); height: var(--space-lg); stroke: currentColor; fill: none; stroke-width: 1.5px; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
 
 .context-notice {
-  align-self: center; display: inline-flex; align-items: center; gap: var(--space-sm);
-  padding: var(--space-xs) var(--space-md); margin: 0 auto 8px; border-radius: var(--radius-full);
+  align-self: center; display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-sm);
+  max-width: 100%; min-width: 0;
+  padding: var(--space-xs) var(--space-md); margin: 0 auto 8px; border-radius: var(--radius-lg);
   border: 1px solid color-mix(in srgb, var(--ctx-color, #d97706) 35%, transparent);
   background: var(--ctx-bg, rgba(217, 119, 6, 0.12)); color: var(--ctx-color, #d97706);
-  font-size: var(--text-base); line-height: 1.2; white-space: nowrap; user-select: none; animation: fade-in 0.2s var(--ease-out);
+  font-size: var(--text-base); line-height: 1.2; user-select: none; animation: fade-in 0.2s var(--ease-out);
 }
 .context-notice__icon { width: var(--space-lg); height: var(--space-lg); flex-shrink: 0; stroke: currentColor; }
 .context-notice__detail { color: color-mix(in srgb, currentColor 72%, var(--muted)); font-variant-numeric: tabular-nums; }
+.context-notice__actions { display: inline-flex; align-items: center; gap: var(--space-xs); flex-shrink: 0; }
 
 .chat-queue { margin-top: var(--space-md); padding: var(--space-md); border-radius: var(--radius-lg); border: 1px solid var(--border); background: var(--card); display: grid; gap: var(--space-sm); }
 .chat-queue__title { font-family: var(--mono); font-size: var(--text-sm); font-weight: 500; color: var(--muted); }

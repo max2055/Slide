@@ -639,6 +639,11 @@ async function start() {
 
   await registerChatRoutes(fastify, {
     verifyToken, service: chatDatabaseService, handleChatSend, getGreeting: getAgentGreeting,
+    compactSession: async (actor, sessionKey, instructions) => {
+      const eng = await getAgentEngine();
+      if (!(eng instanceof DirectAdapter)) throw Object.assign(new Error('Compaction unavailable'), { code: 'PLATFORM_UNAVAILABLE' });
+      return eng.compactSession(actor, sessionKey, instructions);
+    },
     getModelDefaults: async () => {
       const { provider, model } = await resolveSceneModel(llmDatabaseService, 'chat', { requiresFunctionCall: true });
       const reasoning = resolveModelReasoning(provider, model);

@@ -5,14 +5,16 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { Value } from '@sinclair/typebox/value';
 import {
   resolveContextConfig, AgentRunner, ToolRegistry, InMemorySessionStore, Session,
-  checkpointFacts, ContextBuilder, SkillsLoader, cancellationError, RuntimeError,
+  checkpointFacts, ContextBuilder, ContextManager, SkillsLoader, cancellationError, RuntimeError,
+  autoCompact, compactionEntryHash, RapidRefill, RecoveryPolicy, referenceMessages, sliceHeadTailCodePoints,
   isDisableReasoningLevel, isValidReasoningLevelToken,
-  type AgentHook, type AgentHookContext, type Message, type ToolSchema, type SessionStore, type ModelReasoningConfig,
+  type AgentHook, type AgentHookContext, type Message, type SummaryRecord, type ToolSchema, type SessionEntry, type SessionStore, type ModelReasoningConfig,
 } from '@slide/agent-core';
 import { boundedToolValue, buildToolPreview } from '@slide/agent-core/tool-stream';
 import { projectionDocuments, reduceMessageProjection, type ProjectionFrame, type ProjectionOperation } from '@slide/agent-core/message-projection';
 import { PARTS_STREAM_CAPABILITY, type DisplayCursor } from '@slide/agent-core/display-stream';
-import { ChatSessionNotFoundError, chatDatabaseService } from '../chat-database-service.js';
+import { ChatSessionNotFoundError, chatDatabaseService, validateSessionCompaction, type SessionCompactionV1 } from '../chat-database-service.js';
+import type { SessionCompactionResult } from '../chat-routes.js';
 import { ChatExecution, checkChatExecution, currentChatExecution, withChatExecution, withoutChatExecution, guardedChatProvider, guardedChatTools } from '../auth/chat-execution.js';
 import { assertChatCredential, assertChatPermission, ChatForbiddenError } from '../auth/chat-authorization.js';
 import { carryChatCredential, chatCredential } from '../auth/chat-credential.js';
@@ -91,6 +93,90 @@ export function normalizeThinkingLevel(level?: string, reasoning?: ModelReasonin
   if (allowed.includes(trimmed)) return trimmed;
   if (isDisableReasoningLevel(trimmed)) return allowed.find(isDisableReasoningLevel);
   return undefined;
+}
+
+function trimHistoryTail(messages: SessionEntry[], maxEntries = 400): SessionEntry[] {
+  if (messages.length <= maxEntries) {
+    let start = 0;
+    while (start < messages.length && messages[start].role === 'tool') start++;
+    return start > 0 ? messages.slice(start) : messages;
+  }
+  const minStart = messages.length - maxEntries;
+  let start = messages.findIndex((m, i) => i >= minStart && m.role === 'user');
+  if (start < 0) start = minStart;
+  while (start < messages.length && messages[start].role === 'tool') start++;
+  return messages.slice(start);
+}
+
+interface CompactionCursorHint {
+  id?: string;
+  toolCallId?: string;
+  role: string;
+  hash: string;
+}
+
+function applySessionCompaction(
+  history: SessionEntry[],
+  pageHasMore: boolean,
+  sessMeta: Record<string, unknown> | null,
+): { messages: SessionEntry[]; compaction: SessionCompactionV1 | null; uncompressedCount: number } {
+  const compaction = validateSessionCompaction(sessMeta?.session_compaction_v1);
+  if (!compaction) {
+    const trimmed = trimHistoryTail(history, 400);
+    return { messages: trimmed, compaction: null, uncompressedCount: history.length };
+  }
+  const idx = history.findIndex(m => m.id === compaction.cursorMessageId);
+  if (idx >= 0 && compactionEntryHash(history[idx] as Message) === compaction.cursorMessageHash) {
+    const rawTail = history.slice(idx + 1);
+    const tail = trimHistoryTail(rawTail, 400);
+    const ref = referenceMessages('context_summary', {
+      provenance: compaction.kind === 'llm' ? 'original' : 'legacy/unknown',
+      generation: compaction.generation,
+      cursorMessageId: compaction.cursorMessageId,
+      format: 'markdown',
+      summary: compaction.summary,
+    }, compaction.cursorMessageHash, 'mixed_summary') as SessionEntry[];
+    return { messages: [...ref, ...tail], compaction, uncompressedCount: rawTail.filter(m => m.role !== 'system').length };
+  }
+  if (pageHasMore) {
+    const firstUser = history.findIndex(m => m.role === 'user');
+    const rawTail = firstUser >= 0 ? history.slice(firstUser) : [];
+    const tail = trimHistoryTail(rawTail, 400);
+    const ref = referenceMessages('context_summary', {
+      provenance: compaction.kind === 'llm' ? 'original' : 'legacy/unknown',
+      generation: compaction.generation,
+      cursorMessageId: compaction.cursorMessageId,
+      gapPossible: true,
+      format: 'markdown',
+      summary: compaction.summary,
+    }, compaction.cursorMessageHash, 'mixed_summary') as SessionEntry[];
+    return { messages: [...ref, ...tail], compaction, uncompressedCount: rawTail.filter(m => m.role !== 'system').length };
+  }
+  // Cursor is absent inside a complete page (e.g. removed by explicit /cap retention): ignore stale summary cleanly.
+  const trimmed = trimHistoryTail(history, 400);
+  return { messages: trimmed, compaction: null, uncompressedCount: history.length };
+}
+
+function resolveCompactionCursor(
+  sessionMessages: readonly SessionEntry[],
+  hint: CompactionCursorHint | undefined,
+  originalSourceIds?: readonly string[],
+): { cursorMessageId: string; cursorMessageHash: string } | null {
+  if (hint?.id) {
+    const byId = sessionMessages.find(m => m.id === hint.id);
+    if (byId?.id) return { cursorMessageId: byId.id, cursorMessageHash: compactionEntryHash(byId as Message) };
+  }
+  if (hint?.toolCallId) {
+    const byTool = [...sessionMessages].reverse().find(m => m.role === 'tool' && m.tool_call_id === hint.toolCallId);
+    if (byTool?.id) return { cursorMessageId: byTool.id, cursorMessageHash: compactionEntryHash(byTool as Message) };
+  }
+  if (originalSourceIds?.length) {
+    for (let i = originalSourceIds.length - 1; i >= 0; i--) {
+      const entry = sessionMessages.find(m => m.id === originalSourceIds[i]);
+      if (entry?.id) return { cursorMessageId: entry.id, cursorMessageHash: compactionEntryHash(entry as Message) };
+    }
+  }
+  return null;
 }
 
 function chatSessionId(raw: string): string {
@@ -324,10 +410,10 @@ export class DirectAdapter implements IAgentEngine {
     return this.socketWriter.send(ws, JSON.stringify(payload), payload);
   }
 
-  private async resolvePolicy(entry: 'chat' | 'invoke') {
+  private async resolvePolicy(entry: 'chat' | 'invoke', contextWindowTokens?: number) {
     const applied = applyDbAgentEnvOverrides(process.env, await runtimeSettingsService.resolveSafe());
-    if (applied.env === process.env && !applied.overrides) return this.policies[entry];
-    try { return resolveRuntimePolicy(entry, { env: applied.env, overrides: applied.overrides }); }
+    if (applied.env === process.env && !applied.overrides && contextWindowTokens === undefined) return this.policies[entry];
+    try { return resolveRuntimePolicy(entry, { env: applied.env, overrides: applied.overrides, contextWindowTokens }); }
     catch { return this.policies[entry]; }
   }
 
@@ -1142,8 +1228,10 @@ export class DirectAdapter implements IAgentEngine {
     const requestKey = idempotencyKey ? createHash('sha256').update(idempotencyKey).digest('hex') : randomUUID();
     const session = _actor ? new Session(cacheKey) : this.sessionManager.getOrCreate(cacheKey);
     const sessMeta = _actor ? await chatDatabaseService.getSessionMetadata(_actor, sessionKey, 'append') : null;
+    let pageHasMore = false;
     if (_actor) {
       const page = await canonicalStore.getPage(_actor, sessionKey, 1000);
+      pageHasMore = page.nextBefore !== null;
       session.messages = []; session.appendFacts(page.messages); session.last_consolidated = 0;
       session.metadata.runtime_checkpoint = sessMeta?.canonicalRuntimeCheckpoint as Record<string, unknown> | undefined;
     }
@@ -1184,7 +1272,18 @@ export class DirectAdapter implements IAgentEngine {
     const currentIndex = session.messages.findIndex(m => m.id === userFactId);
     const resumingTurn = currentIndex >= 0 && usesCheckpointTurn;
     if (currentIndex >= 0 && !resumingTurn) session.messages = session.messages.slice(0, currentIndex);
-    const historyBeforeCurrentMessage = session.getHistory(400) as any[];
+    const appliedCompaction = _actor ? applySessionCompaction(session.messages, pageHasMore, sessMeta) : null;
+    if (appliedCompaction?.compaction && resumeCheckpoint && 'context_summary_v1' in resumeCheckpoint) {
+      // Prefer durable cursor-based session_compaction_v1 over run-scoped index-based summary to
+      // avoid double-injection or SUMMARY_SOURCE_CHANGED across crash-resume after compaction.
+      const nextCp = { ...resumeCheckpoint };
+      delete nextCp.context_summary_v1;
+      resumeCheckpoint = nextCp;
+      session.metadata.runtime_checkpoint = nextCp;
+    }
+    const historyBeforeCurrentMessage = (appliedCompaction
+      ? appliedCompaction.messages
+      : session.getHistory(400)) as any[];
     if (!resumingTurn) session.addMessage('user', message, { id: userFactId, runId, turnId: userFactId });
 
     const skillNames = this.skillsLoader.listSkills().map(s => s.name);
@@ -1195,6 +1294,9 @@ export class DirectAdapter implements IAgentEngine {
     if (resumingTurn && historyBeforeCurrentMessage.some(m => m.id === userFactId)) {
       const idx = contextMessages.findLastIndex(m => m.role === 'user');
       if (idx >= 0) contextMessages.splice(idx, 1);
+    } else {
+      const curUserIdx = contextMessages.findLastIndex(m => m.role === 'user' && m.source !== 'runtime');
+      if (curUserIdx >= 0 && !contextMessages[curUserIdx].id) contextMessages[curUserIdx].id = userFactId;
     }
     if (attachments?.length) {
       const lastUserIdx = contextMessages.findLastIndex(m => m.role === 'user' && m.source !== 'runtime');
@@ -1236,11 +1338,13 @@ export class DirectAdapter implements IAgentEngine {
       return consume(ordered, writerSignal ?? (terminal || (event.type === 'tool_error' && ['unknown', 'cancelled'].includes(event.outcome ?? '')) ? undefined : signal));
     };
 
+    let activeModelId = '';
     const checkpointCallback = async (payload: Record<string, unknown>) => {
       const streamState = payload.stream_state_v1 as import('@slide/agent-core').StreamSnapshot | undefined;
       if (streamState) streamState.sequence = Math.max(streamState.sequence, sequence);
+      const { context_summary_cursor_v1: rawCursorHint, ...checkpointInput } = payload;
       const checkpoint: Record<string, unknown> = sanitizePersistedCheckpoint({
-        ...payload, canonical_run_id: runId, canonical_turn_id: userFactId, runtime_request_key: requestKey,
+        ...checkpointInput, canonical_run_id: runId, canonical_turn_id: userFactId, runtime_request_key: requestKey,
         ...(_actor ? { chat_authority_v1: { credentialRef: chatCredential(_actor)?.id, expiresAt: chatCredential(_actor)?.expiresAt, sessionVersion: _actor.sessionVersion, runId } } : {}),
         runtime_policy: { entry: policy.entry, source: policy.source, longChat: policy.longChat, maxIterations: policy.maxIterations, runTimeoutMs: policy.runTimeoutMs },
       });
@@ -1274,6 +1378,30 @@ export class DirectAdapter implements IAgentEngine {
         if (facts.length) await canonicalStore.appendToolFacts(_actor, sessionKey, userFactId, facts, Number(payload.iteration ?? 0), persistedCheckpoint);
         else await canonicalStore.saveCheckpoint(_actor, sessionKey, persistedCheckpoint);
         session.appendFacts(facts); session.metadata.runtime_checkpoint = persistedCheckpoint;
+        const summaryRec = checkpointInput.context_summary_v1 as SummaryRecord | undefined;
+        if (summaryRec && summaryRec.schemaVersion === 2 && summaryRec.markdown) {
+          const cursor = resolveCompactionCursor(session.messages, rawCursorHint as CompactionCursorHint | undefined, summaryRec.originalSourceIds);
+          if (cursor) {
+            const prior = validateSessionCompaction(sessMeta?.session_compaction_v1);
+            const nextCompaction: SessionCompactionV1 = {
+              schemaVersion: 1,
+              format: 'markdown',
+              summary: redactSensitiveText(summaryRec.markdown),
+              cursorMessageId: cursor.cursorMessageId,
+              cursorMessageHash: cursor.cursorMessageHash,
+              generation: Math.max((prior?.generation ?? 0) + 1, summaryRec.generation ?? 1),
+              kind: summaryRec.kind === 'deterministic-fallback' ? 'deterministic-fallback' : 'llm',
+              updatedAt: Date.now(),
+              ...(activeModelId ? { model: activeModelId } : {}),
+            };
+            try {
+              await chatDatabaseService.saveSessionCompaction(_actor, sessionKey, nextCompaction);
+              if (sessMeta) sessMeta.session_compaction_v1 = nextCompaction;
+            } catch (compErr) {
+              console.warn('[DirectAdapter] Failed to persist session_compaction_v1:', compErr instanceof Error ? compErr.message : String(compErr));
+            }
+          }
+        }
       } else {
         const prevCp = session.metadata.runtime_checkpoint, prevMsgs = [...session.messages];
         session.appendFacts(facts); session.metadata.runtime_checkpoint = persistedCheckpoint;
@@ -1295,6 +1423,7 @@ export class DirectAdapter implements IAgentEngine {
         ? await this.providerForModel(sessionModel)
         : this.providerForPurpose ? await this.providerForPurpose('chat') : this.provider;
       const modelId = provider.getDefaultModel();
+      activeModelId = modelId;
       const modelCaps = provider.getModelCapabilities?.(modelId);
       if (attachments?.length && modelCaps?.supportsVision !== true) {
         throw new Error(`当前模型「${modelId}」不支持图片输入，请切换到支持视觉的模型后重试。`);
@@ -1309,7 +1438,8 @@ export class DirectAdapter implements IAgentEngine {
           Math.max(1024, modelCaps.contextWindowTokens - 1025),
         )
         : undefined;
-      const chatSpecBase = runtimeSpec(policy);
+      const effectivePolicy = await this.resolvePolicy('chat', modelCaps?.contextWindowTokens);
+      const chatSpecBase = runtimeSpec(effectivePolicy);
       let discovery: Promise<void> | undefined, discoveryFailure: unknown;
       const auditDiscovery = _actor && this.authorizeToolCatalog && this.recordToolDiscovery ? async (tools: ToolSchema[]) => {
         const names = tools.map(t => t.name);
@@ -1410,13 +1540,17 @@ export class DirectAdapter implements IAgentEngine {
 
       const prevMsgs = [...session.messages], prevCp = session.metadata.runtime_checkpoint;
       const finalMeta = { id: `run_${runId}_assistant`, runId, turnId: userFactId, role: 'assistant' as const, content: displayContent, source: 'fact' as const, replayModel: modelId };
-      if (_actor && result.usage) {
-        void chatDatabaseService.recordSessionUsage(_actor, sessionKey, {
-          inputTokens: result.usage.prompt_tokens,
-          outputTokens: result.usage.completion_tokens,
-          cachedTokens: result.usage.cached_tokens,
-          contextTokens: modelCaps?.contextWindowTokens,
-        }).catch(() => {});
+      if (_actor && (result.usage || ('lastPromptTokens' in result && result.lastPromptTokens !== undefined))) {
+        const lastPromptTokens = 'lastPromptTokens' in result ? result.lastPromptTokens : undefined;
+        try {
+          await chatDatabaseService.recordSessionUsage(_actor, sessionKey, {
+            inputTokens: result.usage?.prompt_tokens,
+            outputTokens: result.usage?.completion_tokens,
+            cachedTokens: result.usage?.cached_tokens,
+            lastPromptTokens,
+            contextTokens: modelCaps?.contextWindowTokens,
+          });
+        } catch { /* non-fatal usage telemetry failure */ }
       }
       if (displayContent && !_actor) {
         const doc = projection.finalDocument(finalMeta, stopReason !== 'completed');
@@ -1447,6 +1581,138 @@ export class DirectAdapter implements IAgentEngine {
       }
       throw err;
     } finally { this.displayStreams.end(sessionKey, runId); }
+  }
+
+  async compactSession(actor: ActorContext, sessionKey: string, instructions?: string): Promise<SessionCompactionResult> {
+    this.lifecycle.signal.throwIfAborted();
+    assertChatCredential(actor);
+    const key = chatSessionId(sessionKey);
+    await chatDatabaseService.authorizeSession(actor, key, 'append');
+    const assertIdle = () => {
+      if ([...this.activeRuns.values()].some(r => r.actorId === actor.userId && r.sessionId === key && !r.controller.signal.aborted)) {
+        throw Object.assign(new Error('SESSION_BUSY'), { code: 'SESSION_BUSY' });
+      }
+    };
+    assertIdle();
+    return this.observeOperation(this.withSessionLock(key, async () => {
+      await chatDatabaseService.authorizeSession(actor, key, 'append');
+      assertIdle();
+      const sessMeta = await chatDatabaseService.getSessionMetadata(actor, key, 'append');
+      const page = await canonicalStore.getPage(actor, key, 1000);
+      const session = new Session(`db:${actor.userId}:${key}`);
+      session.messages = [];
+      session.appendFacts(page.messages);
+      const applied = applySessionCompaction(session.messages, page.nextBefore !== null, sessMeta);
+      const prior = applied.compaction;
+      const nonSystemAfterCursor = applied.messages.filter(m => m.role !== 'system' && m.source !== 'derived');
+      if (nonSystemAfterCursor.length < 2 || !nonSystemAfterCursor.some(m => m.role === 'assistant' || m.role === 'tool')) {
+        return { ok: true, compacted: false, reason: 'too_short', ...(prior ? { generation: prior.generation } : {}) };
+      }
+
+      const sessionModel = typeof sessMeta?.model === 'string' && sessMeta.model.trim() ? sessMeta.model.trim() : undefined;
+      const rawProvider = sessionModel && this.providerForModel
+        ? await this.providerForModel(sessionModel)
+        : this.providerForPurpose ? await this.providerForPurpose('chat') : this.provider;
+      const provider = guardedChatProvider(rawProvider);
+      const modelId = provider.getDefaultModel();
+      const modelCaps = provider.getModelCapabilities?.(modelId);
+      const effectiveMaxTokens = modelCaps?.contextWindowTokens
+        ? Math.min(
+          32_768,
+          modelCaps.maxOutputTokens ?? modelCaps.preferredOutputTokens ?? 16_384,
+          Math.max(1024, modelCaps.contextWindowTokens - 1025),
+        )
+        : undefined;
+      const systemPrompt = await this.contextBuilder.buildSystemPrompt(this.skillsLoader.listSkills().map(s => s.name));
+      const raw: Message[] = [
+        { role: 'system', content: systemPrompt, source: 'runtime', contextAuthority: 'policy' },
+        ...(applied.messages as Message[]),
+      ];
+      const spec = {
+        initialMessages: raw,
+        tools: new ToolRegistry(),
+        model: modelId,
+        maxIterations: 2,
+        maxToolResultChars: this.runtimeLimits.maxToolResultChars,
+        ...(effectiveMaxTokens !== undefined ? { maxTokens: effectiveMaxTokens } : {}),
+        ...(modelCaps?.contextWindowTokens ? { contextWindowTokens: modelCaps.contextWindowTokens } : {}),
+        contextPolicy: {
+          compactionMode: 'cache-friendly' as const,
+          tokenMeter: 'anchored' as const,
+          dynamicOutputCap: true,
+        },
+        hook: {
+          wantsStreaming: () => true, beforeIteration: async () => {}, onStream: async () => {}, onStreamEnd: async () => {},
+          beforeExecuteTools: async () => {}, emitReasoning: async () => {}, emitReasoningEnd: async () => {},
+          afterIteration: async () => {}, finalizeContent: (_ctx: AgentHookContext, content: string | null) => content,
+        },
+        checkpointCallback: async () => {},
+        signal: this.lifecycle.signal,
+      };
+      const manager = new ContextManager(spec, provider);
+      const tokensBefore = manager.tokens(manager.project(raw, [], manager.inputBudget, false));
+      let savedCompaction: SessionCompactionV1 | undefined;
+      await autoCompact(
+        manager, raw, provider, new RecoveryPolicy(), new RapidRefill(undefined, 5),
+        async record => {
+          if (!record || record.schemaVersion !== 2 || !record.markdown) return;
+          const cursorFact = [...raw.slice(0, record.sourceEnd)].reverse().find(m =>
+            (!m.source || m.source === 'fact') && (Boolean(m.id) || Boolean(m.tool_call_id)));
+          const hint: CompactionCursorHint | undefined = cursorFact
+            ? {
+              ...(cursorFact.id ? { id: cursorFact.id } : {}),
+              ...(cursorFact.tool_call_id ? { toolCallId: cursorFact.tool_call_id } : {}),
+              role: cursorFact.role,
+              hash: compactionEntryHash(cursorFact),
+            }
+            : undefined;
+          const cursor = resolveCompactionCursor(session.messages, hint, record.originalSourceIds);
+          if (!cursor) throw new Error('COMPACTION_CURSOR_UNAVAILABLE');
+          const safeSummary = redactSensitiveText(record.markdown);
+          const candidate: SessionCompactionV1 = {
+            schemaVersion: 1,
+            format: 'markdown',
+            summary: safeSummary,
+            cursorMessageId: cursor.cursorMessageId,
+            cursorMessageHash: cursor.cursorMessageHash,
+            generation: Math.max((prior?.generation ?? 0) + 1, record.generation ?? 1),
+            kind: record.kind === 'deterministic-fallback' ? 'deterministic-fallback' : 'llm',
+            updatedAt: Date.now(),
+            tokensBefore,
+            model: modelId,
+          };
+          savedCompaction = candidate;
+        },
+        true,
+        [],
+        {
+          customInstructions: instructions,
+          allowDeterministicFallback: true,
+          includeAll: true,
+        },
+      );
+      if (!savedCompaction) {
+        return { ok: true, compacted: false, reason: 'already_compacted', ...(prior ? { generation: prior.generation } : {}) };
+      }
+      const tokensAfter = manager.tokens(manager.project(raw, [], manager.inputBudget, false));
+      const finalCompaction: SessionCompactionV1 = { ...savedCompaction, tokensAfter };
+      await chatDatabaseService.saveSessionCompaction(actor, key, finalCompaction);
+      try {
+        await chatDatabaseService.recordSessionUsage(actor, key, {
+          lastPromptTokens: tokensAfter,
+          contextTokens: modelCaps?.contextWindowTokens,
+        });
+      } catch { /* non-fatal context meter update */ }
+      return {
+        ok: true,
+        compacted: true,
+        kind: finalCompaction.kind,
+        generation: finalCompaction.generation,
+        tokensBefore,
+        tokensAfter,
+        summaryPreview: sliceHeadTailCodePoints(finalCompaction.summary, 240),
+      };
+    }));
   }
 
   async invoke(sessionKey: string, message: string, systemPrompt?: string, options?: InvokeOptions): Promise<InvokeResult> {

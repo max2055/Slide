@@ -55,6 +55,58 @@ describe('single actionable notice', () => {
     notice.dispatchEvent(new CustomEvent('dismiss'));
     expect(onDismiss).toHaveBeenCalledOnce();
   });
+  it('renders context notice from lastPromptTokens instead of cumulative totalTokens and exposes compact/new-session recovery actions', () => {
+    const root = document.createElement('div'); document.body.append(root);
+    const onCompact = vi.fn(), onNewSession = vi.fn();
+
+    // Cumulative 1.8M bill must NOT trigger warning when lastPromptTokens is absent or low
+    render(renderChat({
+      ...props(''), error: null, lastError: null, disabledReason: null, onCompact, onNewSession,
+      sessions: {
+        ts: 0, path: '', count: 1,
+        defaults: { modelProvider: 'p', model: 'm', contextTokens: 1_000_000 },
+        sessions: [{ key: 'one', kind: 'direct', updatedAt: 1, totalTokens: 1_800_000, contextTokens: 1_000_000 }],
+      },
+    }), root);
+    expect(root.querySelector('.context-notice')).toBeNull();
+
+    render(renderChat({
+      ...props(''), error: null, lastError: null, disabledReason: null, onCompact, onNewSession,
+      sessions: {
+        ts: 0, path: '', count: 1,
+        defaults: { modelProvider: 'p', model: 'm', contextTokens: 1_000_000 },
+        sessions: [{ key: 'one', kind: 'direct', updatedAt: 1, totalTokens: 1_800_000, lastPromptTokens: 320_000, contextTokens: 1_000_000 }],
+      },
+    }), root);
+    expect(root.querySelector('.context-notice')).toBeNull();
+
+    // Real high-water mark triggers warning bar with self-service recovery buttons
+    render(renderChat({
+      ...props(''), error: null, lastError: null, disabledReason: null, onCompact, onNewSession,
+      sessions: {
+        ts: 0, path: '', count: 1,
+        defaults: { modelProvider: 'p', model: 'm', contextTokens: 1_000_000 },
+        sessions: [{ key: 'one', kind: 'direct', updatedAt: 1, totalTokens: 1_800_000, lastPromptTokens: 860_000, contextTokens: 1_000_000 }],
+      },
+    }), root);
+    const notice = root.querySelector('.context-notice')!;
+    expect(notice.textContent).toContain('当前上下文已使用 86%');
+    expect(notice.textContent).toContain('860k / 1M');
+    expect(notice.textContent).not.toContain('1.8M');
+    const buttons = [...notice.querySelectorAll<HTMLButtonElement>('button')];
+    buttons.find(b => b.textContent?.includes('压缩上下文'))!.click();
+    buttons.find(b => b.textContent?.includes('新会话'))!.click();
+    expect(onCompact).toHaveBeenCalledOnce();
+    expect(onNewSession).toHaveBeenCalledOnce();
+
+    // Error notice for CONTEXT_UNRECOVERABLE also renders inline recovery actions
+    render(renderChat({ ...props('CONTEXT_UNRECOVERABLE'), disabledReason: null, onCompact, onNewSession }), root);
+    const errNotice = root.querySelector('app-notice[severity="error"]')!;
+    const errBtns = [...errNotice.querySelectorAll<HTMLButtonElement>('button')];
+    expect(errBtns.some(b => b.textContent?.includes('压缩上下文'))).toBe(true);
+    expect(errBtns.some(b => b.textContent?.includes('开启新会话'))).toBe(true);
+  });
+
   it('login network failure uses the form only', async () => {
     vi.spyOn(apiClient, 'directLogin').mockRejectedValue(new Error('offline'));
     const notify = vi.spyOn(toast, 'showToast');

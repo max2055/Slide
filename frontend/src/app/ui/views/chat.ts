@@ -90,8 +90,9 @@ const ERROR_MESSAGES: Record<string, string> = {
   model_repetition_loop: "检测到模型输出陷入重复循环，本轮任务已自动中止，请重试或换一种表达方式。",
   unresolved_tool_calls: "存在未完成的工具调用，请刷新会话后核对执行状态再继续。",
   recovery_limit: "模型或上游服务连续异常，已达到最大自动恢复次数，请稍后重试。",
-  context_rapid_refill: "上下文在短时间内反复触及容量上限，建议开启新会话或缩小单次查询范围。",
-  context_unrecoverable: "当前会话上下文已超出模型最大容量且无法自动压缩，请开启新会话后继续。",
+  context_rapid_refill: "上下文在短时间内反复触及容量上限，建议压缩上下文或开启新会话。",
+  context_unrecoverable: "当前会话上下文已超出模型最大容量且无法自动压缩，请尝试压缩上下文或开启新会话后继续。",
+  context_overflow: "当前会话上下文超出模型窗口限制，请压缩上下文或开启新会话后继续。",
   no_progress: "任务多轮未取得有效进展，已自动暂停，请补充更具体的目标或调整指令。",
   run_concurrency_limit: "当前并发运行任务数已达上限，请等待已有任务完成后再试。",
   message_too_large: "单条消息超过长度限制（最多 32,000 字符），请精简或分段发送。",
@@ -188,6 +189,7 @@ export type ChatProps = {
   onAbort?: () => void;
   onQueueRemove: (id: string) => void;
   onNewSession: () => void;
+  onCompact?: () => void;
   onOpenSidebar?: (content: SidebarContent) => void;
   onCloseSidebar?: () => void;
   onSplitRatioChange?: (ratio: number) => void;
@@ -536,27 +538,37 @@ function formatTokensCompact(n: number): string {
   return String(n);
 }
 
-function renderContextNotice(session: GatewaySessionRow | undefined, defaultContextTokens: number | null) {
-  if (session?.totalTokensFresh === false) return nothing;
-  const used = session?.totalTokens ?? 0;
+function renderContextNotice(
+  session: GatewaySessionRow | undefined,
+  defaultContextTokens: number | null,
+  actions: { canCompact: boolean; onCompact?: () => void; onNewSession: () => void },
+) {
+  if (session?.lastPromptTokensFresh === false) return nothing;
+  const used = session?.lastPromptTokens;
   const limit = session?.contextTokens ?? defaultContextTokens ?? 0;
-  if (!used || !limit || used / limit < 0.85) return nothing;
+  if (typeof used !== "number" || !Number.isFinite(used) || used <= 0 || !limit || used / limit < 0.8) return nothing;
   const ratio = used / limit;
   const pct = Math.min(Math.round(ratio * 100), 100);
   const { warnRgb: [wr, wg, wb], dangerRgb: [dr, dg, db] } = getThemeNoticeColors();
-  const blend = Math.min(Math.max((ratio - 0.85) / 0.1, 0), 1);
+  const blend = Math.min(Math.max((ratio - 0.8) / 0.15, 0), 1);
   const r = Math.round(wr + (dr - wr) * blend);
   const g = Math.round(wg + (dg - wg) * blend);
   const b = Math.round(wb + (db - wb) * blend);
   return html`
     <div class="context-notice" role="status" style="--ctx-color:rgb(${r}, ${g}, ${b});--ctx-bg:rgba(${r}, ${g}, ${b}, ${0.08 + 0.08 * blend})">
-      <svg class="context-notice__icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <svg class="context-notice__icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
         <line x1="12" y1="9" x2="12" y2="13" />
         <line x1="12" y1="17" x2="12.01" y2="17" />
       </svg>
-      <span>上下文已使用 ${pct}%</span>
+      <span>当前上下文已使用 ${pct}%</span>
       <span class="context-notice__detail">${formatTokensCompact(used)} / ${formatTokensCompact(limit)}</span>
+      <span class="context-notice__actions">
+        ${actions.onCompact
+          ? html`<button class="btn btn-sm" type="button" ?disabled=${!actions.canCompact} @click=${actions.onCompact}>压缩上下文</button>`
+          : nothing}
+        <button class="btn btn-ghost btn-sm" type="button" @click=${actions.onNewSession}>新会话</button>
+      </span>
     </div>
   `;
 }
@@ -1612,13 +1624,32 @@ export function renderChat(props: ChatProps) {
         .agent-chat__char-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
         .agent-chat__char-count--over { color: var(--danger); font-weight: 600; }
       </style>
-      ${[...new Set([props.error ?? props.lastError, props.disabledReason].filter(Boolean))].map((message) =>
-        message === ACCESS_EXPIRED_MESSAGE
-          ? html`<app-notice severity="warning" role="status">${message}<button class="btn btn-ghost btn-sm" type="button" @click=${props.onReconnect ?? props.onRefresh}>立即重连</button></app-notice>`
-          : message === CREDENTIALS_CHANGED_MESSAGE
-            ? html`<app-notice severity="info" role="status">${message}</app-notice>`
-            : html`<app-notice severity="error" role="alert">${mapErrorMessage(message!)}</app-notice>`,
-      )}
+      ${[...new Set([props.error ?? props.lastError, props.disabledReason].filter(Boolean))].map((message) => {
+        if (message === ACCESS_EXPIRED_MESSAGE) {
+          return html`<app-notice severity="warning" role="status">${message}<button class="btn btn-ghost btn-sm" type="button" @click=${props.onReconnect ?? props.onRefresh}>立即重连</button></app-notice>`;
+        }
+        if (message === CREDENTIALS_CHANGED_MESSAGE) {
+          return html`<app-notice severity="info" role="status">${message}</app-notice>`;
+        }
+        const normalizedCode = message!.trim().toLowerCase();
+        const isContextError = normalizedCode === "context_unrecoverable"
+          || normalizedCode === "context_rapid_refill"
+          || normalizedCode === "context_overflow"
+          || normalizedCode.startsWith("summary rejected:");
+        return html`
+          <app-notice severity="error" role="alert">
+            ${mapErrorMessage(message!)}
+            ${isContextError
+              ? html`
+                  ${props.onCompact
+                    ? html`<button class="btn btn-sm" type="button" ?disabled=${!canCompose || isBusy} @click=${props.onCompact}>压缩上下文</button>`
+                    : nothing}
+                  <button class="btn btn-ghost btn-sm" type="button" @click=${props.onNewSession}>开启新会话</button>
+                `
+              : nothing}
+          </app-notice>
+        `;
+      })}
       ${props.receiptNotice
         ? html`
             <app-notice
@@ -1717,7 +1748,11 @@ export function renderChat(props: ChatProps) {
           `
         : nothing}
       ${renderSideResult(props.sideResult, props.onDismissSideResult)}
-      ${renderContextNotice(activeSession, props.sessions?.defaults?.contextTokens ?? null)}
+      ${renderContextNotice(activeSession, props.sessions?.defaults?.contextTokens ?? null, {
+        canCompact: canCompose && !isBusy,
+        onCompact: props.onCompact,
+        onNewSession: props.onNewSession,
+      })}
 
       <div class="agent-chat__input">
         ${canCompose ? renderSlashMenu(requestUpdate, props) : nothing} ${renderAttachmentPreview(props)}
