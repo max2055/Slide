@@ -201,4 +201,38 @@ describe('session context governance & non-locking compaction', () => {
     expect(cm.summary?.generation).toBe(2);
     expect(cm.summary?.sourceEnd).toBeGreaterThan(3);
   });
+
+  it('skips trivial user-only prefix cuts and advances past oversized historical tool batches to drop below watermark in one pass', () => {
+    const tools = new ToolRegistry();
+    tools.register(makeTool('read_logs', async () => 'ok', { readOnly: true }));
+    const raw: Message[] = [
+      { role: 'system', id: 'sys', content: 'Policy.' },
+      { role: 'user', id: 'u1', content: 'first check' },
+      { role: 'assistant', id: 'a1-tc', content: null, tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'read_logs', arguments: '{}' } }] },
+      { role: 'tool', id: 'tr-1', tool_call_id: 'tc-1', name: 'read_logs', content: 'DIAG_1 '.repeat(1800) },
+      { role: 'assistant', id: 'a1', content: 'first done' },
+      { role: 'user', id: 'u2', content: 'second check' },
+      { role: 'assistant', id: 'a2-tc', content: null, tool_calls: [{ id: 'tc-2', type: 'function', function: { name: 'read_logs', arguments: '{}' } }] },
+      { role: 'tool', id: 'tr-2', tool_call_id: 'tc-2', name: 'read_logs', content: 'DIAG_2 '.repeat(1800) },
+      { role: 'assistant', id: 'a2', content: 'second done' },
+      { role: 'user', id: 'u3', content: 'summarize now' },
+    ];
+    const spec = makeRunSpec({
+      initialMessages: raw, tools, model: 'tight-12k', contextWindowTokens: 12_000, maxTokens: 1536, maxToolResultChars: 64_000,
+      checkpointCallback: async () => {},
+      contextPolicy: { compactionMode: 'cache-friendly', tokenMeter: 'anchored', dynamicOutputCap: true },
+    });
+    const cm = new ContextManager(spec, makeProvider({ model: 'tight-12k' }));
+    const split = cm.elasticSplit(raw);
+    // Must NOT stop at index 2 ([system, u1] with zero assistant/tool history); skips to batch 2 (index 6)
+    // when batch 2 fits below target, and advances all the way to latestUser (index 9) when batch 2 is also oversized.
+    expect(split.end).toBe(6);
+    expect(raw.slice(0, split.end).some(m => m.role === 'tool')).toBe(true);
+    expect(split.fits).toBe(true);
+
+    raw[7] = { ...raw[7], content: 'DIAG_2 '.repeat(4500) };
+    const splitOversized = cm.elasticSplit(raw);
+    expect(splitOversized.end).toBe(9);
+    expect(splitOversized.fits).toBe(true);
+  });
 });

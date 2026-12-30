@@ -222,7 +222,7 @@ export class TurnLoop {
           const exceedsHardBudget = manager.tokens([...manager.project(state.messages, [], manager.inputBudget, false), ...suffixNow]) > manager.inputBudget;
           const elastic = cacheFriendly ? manager.elasticSplit(state.messages, msgs => [...msgs, ...suffixNow], { previousEnd, force: forceCompact || exceedsHardBudget }) : undefined;
           const splitEnd = elastic ? elastic.end : manager.split(state.messages).end;
-          if (forceCompact || (splitEnd > previousEnd && (state.messages.slice(previousEnd, splitEnd).some(m => m.role === 'assistant' || m.role === 'tool') || cacheFriendly))) {
+          if (forceCompact || (splitEnd > previousEnd && (state.messages.slice(previousEnd, splitEnd).some(m => m.role === 'assistant' || m.role === 'tool') || exceedsHardBudget))) {
             try {
               const forceDet = cacheFriendly && overflowRetries >= 2;
               const allowFallback = cacheFriendly && (forceCompact || exceedsHardBudget || pressureCompactFailures >= 2);
