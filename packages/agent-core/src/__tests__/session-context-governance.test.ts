@@ -235,4 +235,35 @@ describe('session context governance & non-locking compaction', () => {
     expect(splitOversized.end).toBe(9);
     expect(splitOversized.fits).toBe(true);
   });
+
+  it('does not proactively compact an unread single-turn tool batch while it still fits inputBudget, but allows forced overflow cut', () => {
+    const tools = new ToolRegistry();
+    tools.register(makeTool('fixture_read', async () => 'ok', { readOnly: true }));
+    const raw: Message[] = [
+      { role: 'system', id: 'sys', content: 'Policy.' },
+      { role: 'user', id: 'u1', content: 'check database' },
+      { role: 'assistant', id: 'a1-tc', content: 'durable narration', tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'fixture_read', arguments: '{}' } }] },
+      { role: 'tool', id: 'tr-1', tool_call_id: 'tc-1', name: 'fixture_read', content: 'settled fixture' },
+    ];
+    // Mirrors controlled-mysql runtime qualification (8192 window, 4096 maxTokens -> inputBudget=3072, where input + maxTokens > inputBudget).
+    const spec = makeRunSpec({
+      initialMessages: raw, tools, model: 'controlled-mysql', contextWindowTokens: 8192, maxTokens: 4096, maxToolResultChars: 64_000,
+      checkpointCallback: async () => {},
+      contextPolicy: { compactionMode: 'cache-friendly', tokenMeter: 'anchored', dynamicOutputCap: true },
+    });
+    const cm = new ContextManager(spec, makeProvider({ model: 'controlled-mysql' }));
+    // Proactive split must NEVER advance to raw.length (4) over an unread tool result when it fits inputBudget.
+    expect(cm.elasticSplit(raw).end).toBeLessThan(raw.length);
+    expect(cm.shouldCompact(raw)).toBe(false);
+
+    // When the single unread tool result genuinely exceeds inputBudget, hard-budget compaction still activates and can cut raw.length.
+    const overflowingRaw: Message[] = [
+      raw[0],
+      raw[1],
+      raw[2],
+      { ...raw[3], content: 'HUGE_ROW '.repeat(5000) },
+    ];
+    expect(cm.shouldCompact(overflowingRaw)).toBe(true);
+    expect(cm.elasticSplit(overflowingRaw, msgs => msgs, { force: true }).end).toBe(overflowingRaw.length);
+  });
 });

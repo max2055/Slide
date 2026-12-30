@@ -193,9 +193,10 @@ export class ContextManager {
     if (!pressure) return false;
     const previousEnd = this.summary?.sourceEnd ?? 0;
     if (this.spec.contextPolicy?.compactionMode === 'cache-friendly') {
-      const candidate = this.elasticSplit(raw, msgs => [...msgs, ...requestSuffix], { previousEnd });
+      const exceedsHardBudget = input > this.inputBudget;
+      const candidate = this.elasticSplit(raw, msgs => [...msgs, ...requestSuffix], { previousEnd, force: exceedsHardBudget });
       const slice = raw.slice(previousEnd, candidate.end);
-      return candidate.end > previousEnd && (slice.some(m => m.role === 'assistant' || m.role === 'tool') || input > this.inputBudget);
+      return candidate.end > previousEnd && (slice.some(m => m.role === 'assistant' || m.role === 'tool') || exceedsHardBudget);
     }
     const { end } = this.split(raw);
     return end > previousEnd && raw.slice(previousEnd, end).some(m => m.role === 'assistant' || m.role === 'tool');
@@ -268,20 +269,24 @@ export class ContextManager {
     const latestUser = users.at(-1) ?? raw.length;
     const previousEnd = options?.previousEnd ?? this.summary?.sourceEnd ?? 0;
 
-    // Build deduplicated ascending cut points starting from the preferred default.
+    // Build deduplicated ascending cut points.
+    // Proactive (non-forced) compaction only considers cut points strictly before the active turn
+    // tail (`batches.at(-2)`, `batches.at(-1)`, `latestUser`), so it never summarizes away an
+    // unread in-flight tool result or latest unanswered user prompt while the turn fits in budget.
+    // `raw.length` is only eligible under `force` (hard budget / overflow recovery) or `includeAll` (manual /compact).
+    const proactiveCandidates = [
+      this.spec.contextPolicy?.recentToolBatches === 1 ? (batches.at(-1) ?? latestUser) : (batches.at(-2) ?? batches.at(-1) ?? latestUser),
+      batches.at(-1) ?? latestUser,
+      latestUser,
+    ];
     const rawCandidates = options?.includeAll
       ? [raw.length]
-      : [
-        this.spec.contextPolicy?.recentToolBatches === 1 ? (batches.at(-1) ?? latestUser) : (batches.at(-2) ?? batches.at(-1) ?? latestUser),
-        batches.at(-1) ?? latestUser,
-        latestUser,
-        raw.length,
-      ];
-    const candidates: number[] = [];
-    for (const c of rawCandidates) {
-      if (!Number.isSafeInteger(c) || c <= 0 || c > raw.length) continue;
-      if (candidates.length === 0 || c > candidates.at(-1)!) candidates.push(c);
-    }
+      : options?.force
+        ? [...proactiveCandidates, raw.length]
+        : proactiveCandidates;
+    const candidates = Array.from(new Set(
+      rawCandidates.filter(c => Number.isSafeInteger(c) && c > 0 && c <= raw.length),
+    )).sort((a, b) => a - b);
     if (!candidates.length) candidates.push(raw.length);
 
     const pruneLevels = options?.initialPruneOptions
