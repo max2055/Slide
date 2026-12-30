@@ -42,7 +42,7 @@ const TOOL_TIMEOUT_OVERRIDES_MS: Readonly<Record<string, number>> = Object.freez
 
 const POLLING_SAFE_TOOLS = new Set([
   'query_metrics', 'get_server_metrics', 'get_server_alerts', 'list_active_alerts',
-  'slide_check_status', 'slide_check_hertzbeat_health', 'slide_read_tool_output',
+  'slide_check_status', 'slide_check_hertzbeat_health', 'slide_read_tool_output', 'slide_load_skill',
   'read_mysql_activity', 'read_postgres_activity', 'read_oracle_activity', 'read_dameng_activity',
   'get_instance_summary', 'get_platform_observations',
 ]);
@@ -91,7 +91,7 @@ export async function loadPlatformTools(): Promise<ToolRegistry> {
       import('../tools/ops/get_instance_summary.js'), import('../tools/ops/list_active_alerts.js'),
       import('../tools/ops/query_metrics.js'), import('../tools/ops/query_tier2_monitor.js'),
       import('../tools/ops/execute_sql_readonly.js'), import('../tools/ops/database_diagnostic_tools.js'),
-      import('../tools/ops/read_tool_output.js'),
+      import('../tools/ops/read_tool_output.js'), import('../tools/ops/load_skill.js'),
     ]);
     if (Array.isArray((generatedIndex as any).slideSelfMgmtTools)) toolCatalog.registerAll((generatedIndex as any).slideSelfMgmtTools);
     for (const mod of opsModules) {

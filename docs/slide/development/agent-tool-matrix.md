@@ -8,14 +8,14 @@
 
 | 集合 | 数量 | 位置 | 说明 |
 |---|---:|---|---|
-| `TOOL_SECURITY_CATALOG` | **68** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed：60 Actor + 1 internal + 7 调查专用） |
-| `toolCatalog`（`loadPlatformTools()` 后） | **61** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 60 个 Actor 可见平台工具 + 1 个活跃 internal 完成工具（`slide_complete_cron`） |
-| Actor 可见 `ToolRegistry`（`loadPlatformTools()` 后） | **60** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
+| `TOOL_SECURITY_CATALOG` | **69** | `apps/db-ops-api/src/tools/security-catalog.ts` | 全部策略元数据真源（fail-closed：61 Actor + 1 internal + 7 调查专用） |
+| `toolCatalog`（`loadPlatformTools()` 后） | **62** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 61 个 Actor 可见平台工具 + 1 个活跃 internal 完成工具（`slide_complete_cron`） |
+| Actor 可见 `ToolRegistry`（`loadPlatformTools()` 后） | **61** | `apps/db-ops-api/src/adapter/get-agent-engine.ts` | 运行时再按 `canActorDiscoverTool` 与 `agentSecurityPolicyService` 过滤 |
 | 后台调查专用工具（不在 `toolCatalog`） | **7** | `apps/db-ops-api/src/investigations/executor.ts` | `search_case_references`、`read_mysql_activity`、`read_postgres_activity`、`read_oracle_activity`、`read_dameng_activity`、`read_linux_diagnostics`、`read_network_device_status` |
 
 > 旧僵尸工具（`slide_add_database_batch`、`slide_test_connection` 与旧版 `slide_add_database`）已在 `#1186` PR 1 移除；`#1186` PR 2 基于共享写入编排 `inventory-mutations.ts` 与 `credential-guard.ts` 新增 8 个 Tier 1 CRUD/探活工具并加固 `slide_update_db_config` / `slide_add_network_device`；`#1186` PR 3 新增 8 个 HertzBeat 纳管生命周期与告警规则绑定工具（复用 `#1194` 孤儿删除护栏）；`#1186` PR 4 抽离共享 `tool-result-budget.ts`（`16 KiB` + `currentChatToolResultCharLimit()`），新增 6 个受控只读 SQL/数据库诊断/白名单 SSH 工具并启用摘要型直连审计；`#1186` PR 5 落地前端 Chat 内联审批与安全 `credential_ref` 签发弹框；`#1196` PR 2 新增 Tier 2 只读工具 `query_tier2_monitor`；2026-12-24 四阶段扩展新增 9 个运维闭环工具（`slide_check_hertzbeat_health`、`slide_reconcile_hertzbeat_inventory`、`slide_batch_add_databases`、`slide_bootstrap_server_readonly_user`、`slide_discover_host_databases` 及 4 个 HertzBeat 模板治理工具）；`#1315` 新增批量服务器只读引导工具 `slide_batch_bootstrap_servers_readonly_user`、将服务器引导与模板更新调整为受全局审批开关控制的 `always` 并引入可选可信内网直传凭据模式；`#1317` 新增超长工具输出分页读取工具 `slide_read_tool_output`；`#1321` 补齐明文模式下工具参数/输出/检查点全链路脱敏与扫描/沙箱安全护栏。
 
-### 1.1 Actor 可见平台工具（60 项）
+### 1.1 Actor 可见平台工具（61 项）
 
 | 工具名 | `effect` | `resource` | `permissions` / `instanceLevel` | `approval` | `network` / `credentials` | `concurrencySafe` |
 |---|---|---|---|---|---|---|
@@ -79,6 +79,7 @@
 | `execute_code` | `execute` | `none` | `ai:execute` | `always` | `none` / `none` | `false` |
 | `discover_database_endpoints` | `execute` | `network-scan` | `network:discover` | `always` | `restricted` / `none` | `false` |
 | `slide_read_tool_output` | `read` | `none` | `[]` | `never` | `none` / `none` | `true` |
+| `slide_load_skill` | `read` | `none` | `[]` | `never` | `none` / `none` | `true` |
 
 ### 1.2 内部完成与调查专用工具（8 项）
 
