@@ -26,6 +26,47 @@ export class ChatMaintenanceCapDeadlockError extends Error {
   constructor(cause: unknown) { super('Session message cap transaction rolled back after a deadlock', { cause }); this.name = 'ChatMaintenanceCapDeadlockError'; }
 }
 
+export interface SessionCompactionV1 {
+  schemaVersion: 1;
+  format: 'markdown';
+  summary: string;
+  cursorMessageId: string;
+  cursorMessageHash: string;
+  generation: number;
+  kind: 'llm' | 'deterministic-fallback';
+  updatedAt: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  model?: string;
+}
+
+export function validateSessionCompaction(raw: unknown): SessionCompactionV1 | null {
+  if (!isPlainObject(raw)) return null;
+  if (raw.schemaVersion !== 1 || raw.format !== 'markdown') return null;
+  if (typeof raw.summary !== 'string' || !raw.summary.trim()) return null;
+  if (typeof raw.cursorMessageId !== 'string' || !raw.cursorMessageId.trim()) return null;
+  if (typeof raw.cursorMessageHash !== 'string' || !/^[a-f0-9]{64}$/.test(raw.cursorMessageHash)) return null;
+  if (typeof raw.generation !== 'number' || !Number.isSafeInteger(raw.generation) || raw.generation < 1) return null;
+  if (raw.kind !== 'llm' && raw.kind !== 'deterministic-fallback') return null;
+  if (typeof raw.updatedAt !== 'number' || !Number.isSafeInteger(raw.updatedAt) || raw.updatedAt < 0) return null;
+  const optNonNeg = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+  const tokensBefore = optNonNeg(raw.tokensBefore);
+  const tokensAfter = optNonNeg(raw.tokensAfter);
+  return {
+    schemaVersion: 1,
+    format: 'markdown',
+    summary: raw.summary.trim(),
+    cursorMessageId: raw.cursorMessageId.trim(),
+    cursorMessageHash: raw.cursorMessageHash,
+    generation: raw.generation,
+    kind: raw.kind,
+    updatedAt: raw.updatedAt,
+    ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+    ...(tokensAfter !== undefined ? { tokensAfter } : {}),
+    ...(typeof raw.model === 'string' && raw.model.trim() ? { model: raw.model.trim().slice(0, 256) } : {}),
+  };
+}
+
 export interface ChatSessionRecord {
   id: number; session_id: string; user_id: number; title: string; instance_id: number | null;
   message_count: number; last_message_at: Date | null; metadata: string | Record<string, unknown> | null;
@@ -366,13 +407,14 @@ export class ChatDatabaseService {
   async recordSessionUsage(
     actor: ActorContext,
     sessionId: string,
-    delta: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; contextTokens?: number },
+    delta: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; contextTokens?: number; lastPromptTokens?: number },
   ): Promise<void> {
     const inTok = Number.isSafeInteger(delta.inputTokens) && (delta.inputTokens ?? 0) > 0 ? delta.inputTokens! : 0;
     const outTok = Number.isSafeInteger(delta.outputTokens) && (delta.outputTokens ?? 0) > 0 ? delta.outputTokens! : 0;
     const cacheTok = Number.isSafeInteger(delta.cachedTokens) && (delta.cachedTokens ?? 0) > 0 ? delta.cachedTokens! : 0;
     const ctxTok = Number.isSafeInteger(delta.contextTokens) && (delta.contextTokens ?? 0) > 0 ? delta.contextTokens! : undefined;
-    if (!inTok && !outTok && !cacheTok && !ctxTok) return;
+    const lastPromptTok = Number.isSafeInteger(delta.lastPromptTokens) && (delta.lastPromptTokens ?? 0) > 0 ? delta.lastPromptTokens! : undefined;
+    if (!inTok && !outTok && !cacheTok && ctxTok === undefined && lastPromptTok === undefined) return;
     await this.getPool().query<ResultSetHeader>(
       `UPDATE chat_sessions cs SET cs.metadata = JSON_SET(
         COALESCE(cs.metadata, JSON_OBJECT()),
@@ -381,9 +423,28 @@ export class ChatDatabaseService {
         '$.cachedTokens', COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.cachedTokens')) AS UNSIGNED), 0) + ?,
         '$.totalTokens', COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(cs.metadata, '$.totalTokens')) AS UNSIGNED), 0) + ?
         ${ctxTok !== undefined ? ", '$.contextTokens', ?" : ''}
+        ${lastPromptTok !== undefined ? ", '$.lastPromptTokens', ?" : ''}
       ) WHERE cs.session_id = ? AND ${this.accessPredicate('append')}`,
-      [inTok, outTok, cacheTok, inTok + outTok, ...(ctxTok !== undefined ? [ctxTok] : []), sessionId, ...this.accessValues(actor, 'append')],
+      [
+        inTok, outTok, cacheTok, inTok + outTok,
+        ...(ctxTok !== undefined ? [ctxTok] : []),
+        ...(lastPromptTok !== undefined ? [lastPromptTok] : []),
+        sessionId, ...this.accessValues(actor, 'append'),
+      ],
     );
+  }
+
+  async saveSessionCompaction(actor: ActorContext, sessionId: string, compaction: SessionCompactionV1): Promise<void> {
+    const validated = validateSessionCompaction(compaction);
+    if (!validated) throw new Error('INVALID_SESSION_COMPACTION');
+    const [result] = await this.getPool().query<ResultSetHeader>(
+      `UPDATE chat_sessions cs SET cs.metadata = JSON_SET(
+        COALESCE(cs.metadata, JSON_OBJECT()),
+        '$.session_compaction_v1', CAST(? AS JSON)
+      ) WHERE cs.session_id = ? AND ${this.accessPredicate('append')}`,
+      [JSON.stringify(validated), sessionId, ...this.accessValues(actor, 'append')],
+    );
+    if (result.affectedRows !== 1) throw new ChatSessionNotFoundError();
   }
 
   async grantSessionShare(actor: ActorContext, sessionId: string, recipientUserId: number, permission: ChatSharePermission): Promise<void> {

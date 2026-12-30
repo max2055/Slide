@@ -35,13 +35,13 @@ const MAX_REMOTE_ARG_NAME_LENGTH = 200;
 const COMMAND_ICON_OVERRIDES: Partial<Record<string, IconName>> = {
   help: "book", status: "bar-chart", usage: "bar-chart", export: "download", export_session: "download",
   tools: "terminal", skill: "zap", commands: "book", new: "plus", reset: "refresh", clear: "trash",
-  stop: "stop", focus: "eye", unfocus: "eye", models: "brain", agents: "monitor", steer: "send",
+  compact: "dsh-compact", stop: "stop", focus: "eye", unfocus: "eye", models: "brain", agents: "monitor", steer: "send",
 };
-const LOCAL_COMMANDS = new Set(["help", "new", "reset", "stop", "focus", "export-session", "usage", "agents", "steer"]);
+const LOCAL_COMMANDS = new Set(["help", "new", "reset", "compact", "stop", "focus", "export-session", "usage", "agents", "steer"]);
 const CATEGORY_OVERRIDES: Partial<Record<string, SlashCommandCategory>> = {
   help: "tools", commands: "tools", tools: "tools", skill: "tools", status: "tools", export_session: "tools", usage: "tools",
   agents: "agents", steer: "agents",
-  session: "session", reset: "session", new: "session", stop: "session", focus: "session", unfocus: "session",
+  session: "session", reset: "session", new: "session", compact: "session", stop: "session", focus: "session", unfocus: "session",
   models: "model", reasoning: "model", elevated: "model", queue: "model",
 };
 const UI_ONLY_COMMANDS: SlashCommandDef[] = [{
@@ -86,6 +86,7 @@ function buildLocalSlashCommands(): SlashCommandDef[] {
     { key: "help", name: "help", aliases: ["/help"], description: `查看 ${getProductName()} 可用斜杠命令`, category: "management" },
     { key: "new", name: "new", aliases: ["/new"], description: "开启新会话", category: "session" },
     { key: "reset", name: "reset", aliases: ["/reset"], description: "开启新会话（等同于 /new）", category: "session" },
+    { key: "compact", name: "compact", aliases: ["/compact"], description: "压缩当前会话历史并保存摘要，释放上下文窗口", args: [{ name: "重点说明", required: false }], category: "session" },
     { key: "stop", name: "stop", aliases: ["/stop"], description: "停止当前正在进行的生成", category: "session" },
     { key: "focus", name: "focus", aliases: ["/focus"], description: "切换专注模式", category: "session" },
     { key: "export-session", name: "export-session", aliases: ["/export-session", "/export"], description: "导出当前会话为 Markdown", category: "management" },

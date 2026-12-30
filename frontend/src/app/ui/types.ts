@@ -116,6 +116,8 @@ export type GatewaySessionRow = {
   cachedTokens?: number;
   totalTokens?: number;
   totalTokensFresh?: boolean;
+  lastPromptTokens?: number;
+  lastPromptTokensFresh?: boolean;
   status?: SessionRunStatus;
   startedAt?: number;
   endedAt?: number;

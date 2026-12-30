@@ -7,11 +7,21 @@ it.each([
   expect(resolveRuntimePolicy(entry, { env: {} }).budgetLimits).toBeUndefined();
 });
 it.each([
-  ['chat', undefined, 1000], ['invoke', 120000, 8], ['cron', 300000, 40],
-] as const)('opens only chat deadline under long policy: %s', (entry, runTimeoutMs, maxIterations) => {
+  ['chat', undefined, 1000, 4_000_000], ['invoke', 120000, 8, 1_000_000], ['cron', 300000, 40, 1_000_000],
+] as const)('opens only chat deadline under long policy: %s', (entry, runTimeoutMs, maxIterations, maxTotalTokens) => {
   const policy = resolveRuntimePolicy(entry, { env: { AGENT_RUNTIME_LONG_CHAT: 'true' } });
   expect(policy).toMatchObject({ runTimeoutMs, maxIterations, toolTimeoutMs: 60000, streamIdleTimeoutS: 60 });
-  expect(policy.budgetLimits).toMatchObject({ maxToolCalls: 500, maxProviderAttempts: 600, maxTotalTokens: 1000000 });
+  // Chat default scales up from the legacy flat 1M cap so large-window models are not bricked by
+  // budget.ts reserving one full contextWindowTokens per provider attempt.
+  expect(policy.budgetLimits).toMatchObject({ maxToolCalls: 500, maxProviderAttempts: 600, maxTotalTokens });
+});
+
+it('scales maxTotalTokens relative to contextWindowTokens for large-window models', () => {
+  const env = { AGENT_RUNTIME_LONG_CHAT: 'true' };
+  expect(resolveRuntimePolicy('chat', { env, contextWindowTokens: 128_000 }).budgetLimits?.maxTotalTokens).toBe(1_024_000);
+  expect(resolveRuntimePolicy('chat', { env, contextWindowTokens: 1_000_000 }).budgetLimits?.maxTotalTokens).toBe(8_000_000);
+  expect(resolveRuntimePolicy('chat', { env, contextWindowTokens: 10_000_000 }).budgetLimits?.maxTotalTokens).toBe(32_000_000);
+  expect(resolveRuntimePolicy('invoke', { env, contextWindowTokens: 1_000_000 }).budgetLimits?.maxTotalTokens).toBe(4_000_000);
 });
 it('keeps the long-chat model-step fuse beyond the ordinary provider-attempt budget', () => {
   const policy = resolveRuntimePolicy('chat', { env: { AGENT_RUNTIME_LONG_CHAT: 'true' } });

@@ -2,7 +2,7 @@ import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { chatAuthorization, ChatForbiddenError, assertChatCredential } from './auth/chat-authorization.js';
 import { ActorAuthenticationError, type ActorContext } from './auth/actor-context.js';
 import { PlatformUnavailableError, platformUnavailableResponse } from './lifecycle/platform-unavailable.js';
-import { ChatSessionNotFoundError, parseSessionMetadata, type ChatDatabaseService } from './chat-database-service.js';
+import { ChatSessionNotFoundError, parseSessionMetadata, validateSessionCompaction, type ChatDatabaseService } from './chat-database-service.js';
 import { ChatAttachmentError, chatAttachmentStore } from './chat-attachments.js';
 import { toolOutputSpillStore } from './tools/tool-output-spill.js';
 import type { ChatResult } from './adapter/types.js';
@@ -12,13 +12,25 @@ type ChatRouteService = Pick<ChatDatabaseService, 'getMessages' | 'getMessagePag
 type ChatSendHandler = (actor: ActorContext, params: { sessionKey?: string; message: string }) => Promise<ChatResult & { sessionKey: string }>;
 type ChatModelDefaults = { model?: string; modelProvider?: string; reasoningProtocol?: string; thinkingLevels?: string[]; thinkingDefault?: string; supportsVision?: boolean; contextTokens?: number };
 
+export interface SessionCompactionResult {
+  ok: true;
+  compacted: boolean;
+  reason?: 'too_short' | 'already_compacted';
+  kind?: 'llm' | 'deterministic-fallback';
+  generation?: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  summaryPreview?: string;
+}
 export interface ChatRouteDependencies {
   verifyToken: preHandlerHookHandler; service: ChatRouteService; handleChatSend: ChatSendHandler;
   authorizeChat?: typeof chatAuthorization.require; getGreeting?: () => string; getModelDefaults?: () => Promise<ChatModelDefaults>;
+  compactSession?: (actor: ActorContext, sessionKey: string, instructions?: string) => Promise<SessionCompactionResult>;
 }
 
 const MAX_HISTORY_LIMIT = 500, MAX_SESSIONS_LIMIT = 100, MAX_SESSION_MESSAGES = 10_000, MAX_ACTIVE_MINUTES = 365 * 24 * 60;
-const GUARDED_URLS = new Set(['/api/chat/send', '/api/chat/attachments', '/api/chat/history', '/api/chat/greeting', '/api/sessions', '/api/sessions/:key', '/api/sessions/:key/cap']);
+const MAX_COMPACT_INSTRUCTIONS_CHARS = 2_000;
+const GUARDED_URLS = new Set(['/api/chat/send', '/api/chat/attachments', '/api/chat/history', '/api/chat/greeting', '/api/sessions', '/api/sessions/:key', '/api/sessions/:key/cap', '/api/sessions/:key/compact']);
 
 function authenticatedActor(req: { user?: ActorContext }): ActorContext {
   if (!req.user) throw new Error('Authenticated actor is unavailable');
@@ -209,6 +221,7 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
         ok: true, defaults,
         sessions: filtered.map(s => {
           const m = parseSessionMetadata(s.metadata, s.session_id, req.log);
+          const compaction = validateSessionCompaction(m?.session_compaction_v1);
           return {
             key: s.session_id, kind: 'direct', label: s.title || s.session_id,
             updatedAt: s.last_message_at ? new Date(s.last_message_at).getTime() : null,
@@ -221,7 +234,9 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
             ...(finiteNum(m?.outputTokens) !== undefined ? { outputTokens: finiteNum(m?.outputTokens) } : {}),
             ...(finiteNum(m?.cachedTokens) !== undefined ? { cachedTokens: finiteNum(m?.cachedTokens) } : {}),
             ...(finiteNum(m?.totalTokens) !== undefined ? { totalTokens: finiteNum(m?.totalTokens) } : {}),
+            ...(finiteNum(m?.lastPromptTokens) !== undefined ? { lastPromptTokens: finiteNum(m?.lastPromptTokens) } : {}),
             ...(finiteNum(m?.contextTokens) !== undefined ? { contextTokens: finiteNum(m?.contextTokens) } : {}),
+            ...(compaction ? { compactionCheckpointCount: compaction.generation } : {}),
           };
         }),
       });
@@ -257,5 +272,28 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
       if (max === null) return reply.code(400).send({ ok: false, error: `maxMessages must be a positive integer up to ${MAX_SESSION_MESSAGES}` });
       return reply.send({ ok: true, deleted: await deps.service.enforceMessageCap(authenticatedActor(req as any), (req.params as { key: string }).key, max) });
     } catch (err) { return reject(err, reply) ? reply : reply.code(500).send({ error: `限制消息数量失败：${String((err as Error).message)}` }); }
+  });
+
+  fastify.post('/api/sessions/:key/compact', { preHandler }, async (req, reply) => {
+    try {
+      const rawBody = req.body === undefined || req.body === null ? {} : req.body;
+      const check = strictBody(rawBody as Record<string, unknown>, ['instructions'], 'POST /api/sessions/:key/compact');
+      if (check.error) return reply.code(400).send(check.error);
+      const rawInstructions = check.body.instructions;
+      if (rawInstructions !== undefined && (typeof rawInstructions !== 'string' || rawInstructions.length > MAX_COMPACT_INSTRUCTIONS_CHARS)) {
+        return reply.code(400).send({ error: `instructions 必须为不超过 ${MAX_COMPACT_INSTRUCTIONS_CHARS} 字符的字符串`, code: 'INVALID_COMPACT_INSTRUCTIONS' });
+      }
+      if (!deps.compactSession) {
+        return reply.code(503).send(platformUnavailableResponse);
+      }
+      const key = (req.params as { key: string }).key;
+      const result = await deps.compactSession(authenticatedActor(req as any), key, typeof rawInstructions === 'string' && rawInstructions.trim() ? rawInstructions.trim() : undefined);
+      return reply.send(result);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'SESSION_BUSY') return reply.code(409).send({ error: '当前会话正在执行任务，请等待完成后再压缩', code: 'SESSION_BUSY' });
+      if (code === 'PLATFORM_UNAVAILABLE') return reply.code(503).send(platformUnavailableResponse);
+      return reject(err, reply) ? reply : reply.code(500).send({ error: `压缩会话上下文失败：${String((err as Error).message)}` });
+    }
   });
 }

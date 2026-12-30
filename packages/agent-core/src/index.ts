@@ -8,8 +8,11 @@ export { conservativePromptEstimate, conservativeTextTokens, estimateAdaptiveTex
 export type { PromptTokenEstimate, TokenMethod } from './token-estimation.js';
 export { resolveContextConfig, fitOutputCap, UNKNOWN_CONTEXT_WINDOW, openAIModelCapabilities, isNativeOpenAIEndpoint, REASONING_PROTOCOLS, isValidReasoningLevelToken, isDisableReasoningLevel } from './model-context.js';
 export type { ModelCapabilities, ReasoningProtocol, ModelReasoningConfig } from './model-context.js';
-export { pruneToolResults, sliceHeadTailCodePoints } from './runtime/context-manager.js';
-export type { ToolResultPruneOptions } from './runtime/context-manager.js';
+export { ContextManager, DEFAULT_PRUNE_LEVELS, compactionEntryHash, pruneToolResults, sliceHeadTailCodePoints } from './runtime/context-manager.js';
+export type { ElasticSplitResult, ToolResultPruneOptions } from './runtime/context-manager.js';
+export { autoCompact, buildDeterministicFallbackSummary, validateSummaryRecord } from './runtime/auto-compact.js';
+export type { AutoCompactOptions as RuntimeAutoCompactOptions, SummaryRecord } from './runtime/auto-compact.js';
+export { RapidRefill } from './runtime/rapid-refill.js';
 export { resetToolLoopGuard } from './runtime/tool-executor.js';
 export { exponentialJitterBackoffMs } from './runtime/recovery-policy.js';
 export { StreamingCoordinator } from './runtime/streaming-coordinator.js';
@@ -36,7 +39,7 @@ export { RuntimeError, RecoveryPolicy, runtimeError, cancellationError } from ".
 export type { RecoverySnapshot, RecoveryLimits, RecoveryKind } from "./runtime/recovery-policy.js";
 export { reserveChildBudget } from './runtime/budget.js';
 export type { RuntimeEvent } from './runtime/events.js';
-export { projectContextBlocks, runtimeBlock, currentTime } from './context-block.js';
+export { projectContextBlocks, referenceMessages, runtimeBlock, currentTime } from './context-block.js';
 export type { ContextBlock } from './context-block.js';
 export { InMemoryMemoryStore, memoryHash, assertMemoryScope, scopeKey, subjectKey, recordKey, unsafeMemoryText, validateVersionedMemoryImport, MEMORY_KINDS } from './memory-record.js';
 export type { MemoryKind, MemoryScope, MemorySource, MemoryRecord, MemoryCandidate, MemoryInput, MemoryJob, MemoryLimits, MemoryState, MemoryStoreBackend } from './memory-record.js';

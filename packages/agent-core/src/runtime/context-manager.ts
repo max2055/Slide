@@ -69,12 +69,39 @@ export function normalizeToolGroups(messages: Message[]): Message[] {
 
 export const estimatePromptTokens = (messages: Message[], tools: unknown[]): number => conservativePromptEstimate(messages, tools).tokens;
 export const sourceHash = (messages: Message[]): string => createHash('sha256').update(JSON.stringify(messages.map(({ messageParts: _parts, ...fact }) => fact))).digest('hex');
+/** Deterministic content hash for a single canonical message/fact, independent of mutable display metadata. */
+export const compactionEntryHash = (entry: Pick<Message, 'role' | 'content' | 'tool_calls' | 'tool_call_id' | 'name'>): string =>
+  createHash('sha256').update(JSON.stringify({
+    role: entry.role,
+    content: entry.content ?? null,
+    ...(entry.tool_calls?.length ? { tool_calls: entry.tool_calls } : {}),
+    ...(entry.tool_call_id ? { tool_call_id: entry.tool_call_id } : {}),
+    ...(entry.name ? { name: entry.name } : {}),
+  })).digest('hex');
 export const historicalData = (kind: string, value: unknown, key: string): Message[] => referenceMessages(kind, value, key);
-export const prepareMessages = (spec: AgentRunSpec, messages: Message[]): Message[] => {
+export const prepareMessages = (spec: AgentRunSpec, messages: Message[], pruneOptions?: ToolResultPruneOptions): Message[] => {
   const normalized = normalizeToolGroups(messages);
-  const pruned = spec.contextPolicy?.compactionMode === 'cache-friendly' ? pruneToolResults(normalized) : normalized;
+  const pruned = (spec.contextPolicy?.compactionMode === 'cache-friendly' || pruneOptions !== undefined)
+    ? pruneToolResults(normalized, pruneOptions)
+    : normalized;
   return applyToolResultBudget(spec, pruned);
 };
+
+export const DEFAULT_PRUNE_LEVELS: readonly ToolResultPruneOptions[] = [
+  { keepRecent: MICROCOMPACT_KEEP_RECENT, thresholdChars: PRUNE_THRESHOLD_CHARS, headChars: PRUNE_HEAD_CHARS, tailChars: PRUNE_TAIL_CHARS },
+  { keepRecent: 2, thresholdChars: 1600, headChars: 900, tailChars: 400 },
+  { keepRecent: 1, thresholdChars: 800, headChars: 450, tailChars: 250 },
+  { keepRecent: 0, thresholdChars: 400, headChars: 220, tailChars: 120 },
+];
+
+export interface ElasticSplitResult {
+  end: number;
+  pins: Message[];
+  retained: Message[];
+  pruneOptions: ToolResultPruneOptions;
+  level: number;
+  fits: boolean;
+}
 
 export class ContextManager {
   lastEstimate?: PromptTokenEstimate;
@@ -83,6 +110,8 @@ export class ContextManager {
   readonly watermark: number;
   readonly target: number;
   summary?: SummaryRecord;
+  /** Non-destructive projection-time pruning level applied without mutating canonical raw messages. */
+  activePruneOptions?: ToolResultPruneOptions;
   private usageAnchor?: { promptTokens: number; adaptiveTokens: number; model: string };
 
   constructor(readonly spec: AgentRunSpec, private readonly provider?: LLMProvider) {
@@ -162,13 +191,19 @@ export class ContextManager {
     const pressure = input > this.inputBudget * this.watermark
       || (!!this.spec.checkpointCallback && this.spec.tools.getDefinitions().length > 0 && input + this.contextConfig.maxTokens > this.inputBudget);
     if (!pressure) return false;
-    const { end } = this.split(raw), previousEnd = this.summary?.sourceEnd ?? 0;
+    const previousEnd = this.summary?.sourceEnd ?? 0;
+    if (this.spec.contextPolicy?.compactionMode === 'cache-friendly') {
+      const candidate = this.elasticSplit(raw, msgs => [...msgs, ...requestSuffix], { previousEnd });
+      const slice = raw.slice(previousEnd, candidate.end);
+      return candidate.end > previousEnd && (slice.some(m => m.role === 'assistant' || m.role === 'tool') || input > this.inputBudget);
+    }
+    const { end } = this.split(raw);
     return end > previousEnd && raw.slice(previousEnd, end).some(m => m.role === 'assistant' || m.role === 'tool');
   }
 
   project(raw: Message[], requestSuffix: Message[] = [], limit = this.inputBudget, includeEvidence: boolean | 'references' = true): Message[] {
     const isolate = (messages: Message[]) => projectContextBlocks([{ kind: 'history', sourceIds: [], authority: 'user', lifetime: 'session', priority: 50, tokenPolicy: 'bounded', messages }]);
-    if (!this.summary) return prepareMessages(this.spec, isolate(raw));
+    if (!this.summary) return prepareMessages(this.spec, isolate(raw), this.activePruneOptions);
     const s = this.summary;
     if (sourceHash(raw.slice(s.sourceStart, s.sourceEnd)) !== s.sourceHash
       || (s.originalSourceIds && JSON.stringify(raw.slice(0, s.sourceEnd).flatMap(m => m.id ? [m.id] : [])) !== JSON.stringify(s.originalSourceIds))) {
@@ -180,7 +215,7 @@ export class ContextManager {
     const summary = this.spec.contextEvidence
       ? referenceMessages('context_summary', summaryPayload, s.sourceHash, 'mixed_summary')
       : historicalData('context_summary', summaryPayload, s.sourceHash);
-    const base = [...isolate(this.pins(raw, s.sourceEnd)), ...summary, ...prepareMessages(this.spec, isolate(raw.slice(s.sourceEnd)))];
+    const base = [...isolate(this.pins(raw, s.sourceEnd)), ...summary, ...prepareMessages(this.spec, isolate(raw.slice(s.sourceEnd)), this.activePruneOptions)];
     return includeEvidence ? this.withEvidence(base, raw.slice(0, s.sourceEnd), requestSuffix, limit, includeEvidence !== 'references') : base;
   }
 
@@ -216,6 +251,76 @@ export class ContextManager {
     const latest = users.at(-1) ?? raw.length;
     const end = this.spec.contextPolicy?.recentToolBatches === 1 ? (batches.at(-1) ?? latest) : (batches.at(-2) ?? latest);
     return { end, pins: this.pins(raw, end), retained: raw.slice(end) };
+  }
+
+  /**
+   * Elastic cut-point selection for interactive chat: walks atomically balanced cut points
+   * (`batches.at(-2)` -> `batches.at(-1)` -> `latestUser` -> `raw.length`) paired with
+   * progressive tool-result pruning so oversized tails or stale batches never deadlock compaction.
+   */
+  elasticSplit(
+    raw: Message[],
+    requestView: (messages: Message[]) => Message[] = msgs => msgs,
+    options?: { previousEnd?: number; force?: boolean; includeAll?: boolean; initialPruneOptions?: ToolResultPruneOptions },
+  ): ElasticSplitResult {
+    const users = raw.flatMap((m, i) => m.role === 'user' && (!m.source || m.source === 'fact') ? [i] : []);
+    const batches = raw.flatMap((m, i) => m.role === 'assistant' && (!m.source || m.source === 'fact') && m.tool_calls?.length ? [i] : []);
+    const latestUser = users.at(-1) ?? raw.length;
+    const previousEnd = options?.previousEnd ?? this.summary?.sourceEnd ?? 0;
+
+    // Build deduplicated ascending cut points starting from the preferred default.
+    const rawCandidates = options?.includeAll
+      ? [raw.length]
+      : [
+        this.spec.contextPolicy?.recentToolBatches === 1 ? (batches.at(-1) ?? latestUser) : (batches.at(-2) ?? batches.at(-1) ?? latestUser),
+        batches.at(-1) ?? latestUser,
+        latestUser,
+        raw.length,
+      ];
+    const candidates: number[] = [];
+    for (const c of rawCandidates) {
+      if (!Number.isSafeInteger(c) || c <= 0 || c > raw.length) continue;
+      if (candidates.length === 0 || c > candidates.at(-1)!) candidates.push(c);
+    }
+    if (!candidates.length) candidates.push(raw.length);
+
+    const pruneLevels = options?.initialPruneOptions
+      ? [options.initialPruneOptions, ...DEFAULT_PRUNE_LEVELS.slice(1)]
+      : DEFAULT_PRUNE_LEVELS;
+
+    // Leave headroom for the summary block itself when testing if pins + retained fit.
+    const fitLimit = Math.max(512, this.inputBudget - 256);
+    let fallback: ElasticSplitResult | undefined;
+
+    const advanceCandidates = candidates.filter(c => c > previousEnd);
+    const orderedEnds = advanceCandidates.length > 0 ? advanceCandidates : (options?.force ? [candidates.at(-1)!] : candidates);
+
+    for (let li = 0; li < orderedEnds.length; li++) {
+      const end = orderedEnds[li];
+      // When forcing compaction, skip trivial prefixes containing no assistant/tool history if a deeper cut exists.
+      if (options?.force && li < orderedEnds.length - 1 && !raw.slice(previousEnd, end).some(m => m.role === 'assistant' || m.role === 'tool')) {
+        continue;
+      }
+      const pins = this.pins(raw, end);
+      const retained = raw.slice(end);
+      for (let pi = 0; pi < pruneLevels.length; pi++) {
+        // Keep default pruning for preferred cut first; escalate pruning before abandoning a cut.
+        const pruneOptions = pruneLevels[pi];
+        const view = requestView([...pins, ...prepareMessages(this.spec, retained, pruneOptions)]);
+        const fits = this.tokens(view) <= fitLimit;
+        const candidate: ElasticSplitResult = { end, pins, retained, pruneOptions, level: Math.max(li, pi), fits };
+        fallback = candidate;
+        if (fits) return candidate;
+      }
+    }
+    return fallback ?? {
+      end: raw.length,
+      pins: this.pins(raw, raw.length),
+      retained: [],
+      pruneOptions: DEFAULT_PRUNE_LEVELS[DEFAULT_PRUNE_LEVELS.length - 1],
+      level: DEFAULT_PRUNE_LEVELS.length,
+      fits: false,
+    };
   }
 
   pins(raw: Message[], end: number): Message[] {
@@ -258,13 +363,23 @@ export class ContextManager {
     if (this.spec.contextPins) {
       pins.push({ role: 'user', content: '[Runtime structured facts; permissions remain governed by system/tool policy]\n' + JSON.stringify(this.spec.contextPins) });
     }
-    const userBudget = Math.max(512, Math.min(16_384, Math.floor(this.inputBudget * 0.16)));
+    const baseTokens = estimateAdaptivePromptTokens(pins, [], this.spec.model).tokens;
+    const userBudget = Math.max(256, Math.min(16_384, Math.floor(Math.max(0, this.inputBudget - baseTokens) * 0.2), Math.floor(this.inputBudget * 0.16)));
     const userMessages = slice.filter(m => m.role === 'user' && (!m.source || m.source === 'fact'));
     const keptUsers: Message[] = [];
     let usedTokens = 0;
     for (let i = userMessages.length - 1; i >= 0; i--) {
       const candidate = structuredClone(userMessages[i]);
-      const cost = estimateAdaptivePromptTokens([candidate], [], this.spec.model).tokens;
+      let cost = estimateAdaptivePromptTokens([candidate], [], this.spec.model).tokens;
+      if (keptUsers.length === 0 && cost > userBudget && typeof candidate.content === 'string') {
+        // Clamp an oversized single user message in pins so one prompt can never deadlock compaction.
+        const maxChars = Math.max(256, Math.floor(userBudget * 2.2));
+        candidate.content = sliceHeadTailCodePoints(candidate.content, maxChars, {
+          marker: omitted => `\n...[user prompt excerpted for context limit: ${omitted} chars omitted]...\n`,
+        });
+        candidate.source = 'derived';
+        cost = estimateAdaptivePromptTokens([candidate], [], this.spec.model).tokens;
+      }
       if (keptUsers.length > 0 && usedTokens + cost > userBudget) break;
       keptUsers.unshift(candidate);
       usedTokens += cost;

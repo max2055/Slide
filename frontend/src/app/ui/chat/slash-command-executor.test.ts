@@ -71,3 +71,33 @@ it('steer resolves an ended descendant explicitly without falling back to its pa
   expect(request).toHaveBeenCalledWith('chat.steer', { sessionKey: 'agent:main:subagent:child', message: 'hello' });
   expect(result.content).not.toContain('/redirect');
 });
+
+it('/compact triggers chat.compact, reports before/after tokens, handles too_short and 409 busy, and /usage shows current context occupancy separately from total', async () => {
+  const compactReq = vi.fn().mockResolvedValueOnce({
+    ok: true, compacted: true, kind: 'llm', generation: 2, tokensBefore: 820_000, tokensAfter: 90_000, summaryPreview: '已保留核心结论',
+  }).mockResolvedValueOnce({ ok: true, compacted: false, reason: 'too_short' })
+    .mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 409, code: 'SESSION_BUSY' }));
+  const client = { request: compactReq } as unknown as DirectGatewayClient;
+
+  const ok = await executeSlashCommand(client, 'sess-1', 'compact', '聚焦慢查询');
+  expect(compactReq).toHaveBeenCalledWith('chat.compact', { sessionKey: 'sess-1', instructions: '聚焦慢查询' });
+  expect(ok.action).toBe('refresh');
+  expect(ok.content).toContain('第 2 次');
+  expect(ok.content).toContain('820k');
+  expect(ok.content).toContain('90k');
+
+  const short = await executeSlashCommand(client, 'sess-1', 'compact', '');
+  expect(short.content).toContain('暂无需压缩');
+
+  const busy = await executeSlashCommand(client, 'sess-1', 'compact', '');
+  expect(busy.failure).toBe('retryable');
+  expect(busy.content).toContain('正在执行任务');
+
+  const { result: usage } = await run('usage', {
+    inputTokens: 1_500_000, outputTokens: 300_000, totalTokens: 1_800_000,
+    lastPromptTokens: 320_000, contextTokens: 1_000_000, compactionCheckpointCount: 2,
+  });
+  expect(usage.content).toContain('Total: **1.8M** tokens');
+  expect(usage.content).toContain('当前上下文占用: **320k** / **1M** tokens (32%)');
+  expect(usage.content).toContain('已压缩: 第 **2** 次');
+});

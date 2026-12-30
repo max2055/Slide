@@ -149,7 +149,7 @@ export interface AgentRunResult {
   runtimeError?: import("./runtime/recovery-policy.js").RuntimeError;
   runtimeState?: import("./runtime/recovery-policy.js").RecoverySnapshot;
   resolution?: RuntimeResolution; finalContent: string | null; messages: Message[];
-  toolsUsed: string[]; usage: Record<string, number>; stopReason: string;
+  toolsUsed: string[]; usage: Record<string, number>; lastPromptTokens?: number; stopReason: string;
   error: string | null; toolEvents: ToolEvent[]; hadInjections: boolean;
 }
 
