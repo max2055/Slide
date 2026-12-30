@@ -16,6 +16,9 @@ export function recordRuntimeEvent(event: RuntimeEvent): void {
     ...(event.type === 'turn.terminal' ? { errorCode: 'RUNTIME_TERMINAL_OUTCOME_UNKNOWN' } : {}),
     correlationId: event.runId, traceId: `${event.turnId}:${event.modelStep}:${event.sequence}${event.toolIndex === undefined ? '' : `:tool:${event.toolIndex}`}`,
     ...(event.type === 'stream.reset' ? { streamBoundary: { anchorId: event.anchorId, sourceRequestId: event.sourceRequestId, discardedBytes: event.discardedBytes } } : {}),
+    ...(event.type === 'compact.saved' && event.compaction ? { compaction: { ...event.compaction }, durationMs: event.compaction.durationMs } : {}),
+    ...(event.ttftMs !== undefined ? { ttftMs: event.ttftMs } : {}),
+    ...(event.cacheHitRate !== undefined ? { cacheHitRate: event.cacheHitRate } : {}),
     runtimeCounters: { modelStep: event.modelStep, providerAttempts: event.providerAttempts, toolCalls: event.toolCalls, recoveryCount: event.recoveryCount,
       inputTokens: event.inputTokens, cachedInputTokens: event.cachedInputTokens, outputTokens: event.outputTokens, unknownRequests: event.unknownRequests, reservedTokens: event.reservedTokens } });
 }

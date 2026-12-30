@@ -6,12 +6,23 @@ export interface RuntimeLogCounters {
   inputTokens: number; cachedInputTokens: number; outputTokens: number; unknownRequests: number; reservedTokens: number;
 }
 const runtimeCounterKeys = ['modelStep', 'providerAttempts', 'toolCalls', 'recoveryCount', 'inputTokens', 'cachedInputTokens', 'outputTokens', 'unknownRequests', 'reservedTokens'] as const;
+export interface CompactionLogSummary {
+  trigger: 'watermark' | 'overflow' | 'manual';
+  kind: 'llm' | 'deterministic-fallback';
+  durationMs: number;
+  tokensBefore: number;
+  tokensAfter: number;
+  generation?: number;
+}
 export interface PlatformLogInput {
   component: string; eventType: string; status: 'ok' | 'failed' | 'unknown';
   durationMs?: number; errorCode?: string; correlationId?: string; traceId?: string;
   releaseId?: string; commitSha?: string; callsite?: string; runtimeCounters?: RuntimeLogCounters;
   jobType?: string; requestScope?: string;
   streamBoundary?: { anchorId?: string; sourceRequestId?: string; discardedBytes?: number };
+  compaction?: CompactionLogSummary;
+  ttftMs?: number;
+  cacheHitRate?: number;
 }
 interface PlatformLogEntry extends PlatformLogInput { timestamp: string; level: 'info' | 'error' | 'warn'; }
 interface EvictionWindow { from: number; to: number; }
@@ -62,6 +73,22 @@ export class StructuredLogEvidenceAdapter {
         sourceRequestId: /^[a-f0-9-]{36}$/i.test(input.streamBoundary.sourceRequestId ?? '') ? input.streamBoundary.sourceRequestId : undefined,
         discardedBytes: Number.isSafeInteger(input.streamBoundary.discardedBytes) && input.streamBoundary.discardedBytes! >= 0 ? input.streamBoundary.discardedBytes : undefined,
       } } : {}),
+      ...(input.compaction
+        && ['watermark', 'overflow', 'manual'].includes(input.compaction.trigger)
+        && ['llm', 'deterministic-fallback'].includes(input.compaction.kind)
+        && Number.isSafeInteger(input.compaction.durationMs) && input.compaction.durationMs >= 0
+        && Number.isSafeInteger(input.compaction.tokensBefore) && input.compaction.tokensBefore >= 0
+        && Number.isSafeInteger(input.compaction.tokensAfter) && input.compaction.tokensAfter >= 0
+        ? { compaction: {
+          trigger: input.compaction.trigger,
+          kind: input.compaction.kind,
+          durationMs: input.compaction.durationMs,
+          tokensBefore: input.compaction.tokensBefore,
+          tokensAfter: input.compaction.tokensAfter,
+          ...(Number.isSafeInteger(input.compaction.generation) && input.compaction.generation! >= 1 ? { generation: input.compaction.generation } : {}),
+        } } : {}),
+      ...(Number.isSafeInteger(input.ttftMs) && input.ttftMs! >= 0 ? { ttftMs: input.ttftMs } : {}),
+      ...(Number.isSafeInteger(input.cacheHitRate) && input.cacheHitRate! >= 0 && input.cacheHitRate! <= 100 ? { cacheHitRate: input.cacheHitRate } : {}),
       ...(input.runtimeCounters && runtimeCounterKeys.every(k => Number.isSafeInteger(input.runtimeCounters![k]) && input.runtimeCounters![k] >= 0)
         ? { runtimeCounters: Object.fromEntries(runtimeCounterKeys.map(k => [k, input.runtimeCounters![k]])) as unknown as RuntimeLogCounters } : {}),
     };
@@ -110,7 +137,7 @@ export class StructuredLogEvidenceAdapter {
     if (from > to || to > now || from < now - HOUR || to - from > HOUR) throw new Error('PLATFORM_LOG_WINDOW_INVALID');
     this.prune(now);
     const rows = this.entries.filter(e => Date.parse(e.timestamp) >= from && Date.parse(e.timestamp) <= to && (!options.component || e.component === options.component));
-    const groups = new Map<string, { component: string; eventType: string; jobType?: string; errorCode?: string; count: number; failures: number; durationMs: number; durationSamples: number; maxDurationMs: number | null; lastObservedAt: string; correlationIds: string[]; traceIds?: string[]; latestRuntimeCounters?: RuntimeLogCounters; latestStreamBoundary?: PlatformLogInput['streamBoundary'] }>();
+    const groups = new Map<string, { component: string; eventType: string; jobType?: string; errorCode?: string; count: number; failures: number; durationMs: number; durationSamples: number; maxDurationMs: number | null; lastObservedAt: string; correlationIds: string[]; traceIds?: string[]; latestRuntimeCounters?: RuntimeLogCounters; latestStreamBoundary?: PlatformLogInput['streamBoundary']; latestCompaction?: CompactionLogSummary; latestTtftMs?: number; latestCacheHitRate?: number }>();
     let omittedGroups = false;
     for (const row of rows) {
       const key = JSON.stringify([row.component, row.eventType, row.errorCode ?? null, row.jobType ?? null]);
@@ -121,6 +148,9 @@ export class StructuredLogEvidenceAdapter {
       if (g.correlationIds.length < 10 && row.correlationId && !g.correlationIds.includes(row.correlationId)) g.correlationIds.push(row.correlationId);
       if (row.traceId) { g.traceIds ??= []; if (g.traceIds.length < 10 && !g.traceIds.includes(row.traceId)) g.traceIds.push(row.traceId); }
       if (row.streamBoundary) g.latestStreamBoundary = { ...row.streamBoundary };
+      if (row.compaction) g.latestCompaction = { ...row.compaction };
+      if (row.ttftMs !== undefined) g.latestTtftMs = row.ttftMs;
+      if (row.cacheHitRate !== undefined) g.latestCacheHitRate = row.cacheHitRate;
       if (row.runtimeCounters) g.latestRuntimeCounters = { ...row.runtimeCounters };
       groups.set(key, g);
     }

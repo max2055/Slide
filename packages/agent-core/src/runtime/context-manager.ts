@@ -81,7 +81,9 @@ export const compactionEntryHash = (entry: Pick<Message, 'role' | 'content' | 't
 export const historicalData = (kind: string, value: unknown, key: string): Message[] => referenceMessages(kind, value, key);
 export const prepareMessages = (spec: AgentRunSpec, messages: Message[], pruneOptions?: ToolResultPruneOptions): Message[] => {
   const normalized = normalizeToolGroups(messages);
-  const pruned = (spec.contextPolicy?.compactionMode === 'cache-friendly' || pruneOptions !== undefined)
+  // Only prune when explicitly requested (e.g. pressure-gated epoch pruning or compaction),
+  // never on an unconditional sliding window per step, so provider KV prefix caches stay warm.
+  const pruned = pruneOptions !== undefined
     ? pruneToolResults(normalized, pruneOptions)
     : normalized;
   return applyToolResultBudget(spec, pruned);
@@ -202,9 +204,49 @@ export class ContextManager {
     return end > previousEnd && raw.slice(previousEnd, end).some(m => m.role === 'assistant' || m.role === 'tool');
   }
 
+  /**
+   * Pressure-gated, epoch-pinned tool-result pruning for KV-cache stability:
+   * below the light pressure threshold (min(60%, watermark * 0.75)) historical tool outputs
+   * remain untouched so provider prefix caches stay byte-identical across turns. Once crossed,
+   * prunes older tool outputs up to a frozen `pruneBeforeIndex` boundary that stays stable on
+   * subsequent steps until pressure crosses again or compaction advances.
+   */
+  maybeAdvancePruneEpoch(raw: Message[], requestSuffix: Message[] = []): boolean {
+    if (this.spec.contextPolicy?.compactionMode !== 'cache-friendly') return false;
+    const current = this.tokens([...this.project(raw, [], this.inputBudget, false), ...requestSuffix]);
+    const pruneTrigger = Math.floor(this.inputBudget * Math.min(0.6, this.watermark * 0.75));
+    if (current <= pruneTrigger) return false;
+    const offset = this.summary?.sourceEnd ?? 0;
+    const keepRecent = this.activePruneOptions?.keepRecent ?? MICROCOMPACT_KEEP_RECENT;
+    const tail = raw.slice(offset);
+    const toolIndices = tail.flatMap((m, i) => (m.role === 'tool' && m.source !== 'derived' ? [i] : []));
+    if (toolIndices.length <= keepRecent) return false;
+    const nextRelativeCut = toolIndices[toolIndices.length - keepRecent];
+    const nextAbsCut = offset + nextRelativeCut;
+    const prevAbsCut = this.activePruneOptions?.pruneBeforeIndex ?? 0;
+    if (nextAbsCut <= prevAbsCut) return false;
+    const thresholdChars = this.activePruneOptions?.thresholdChars ?? PRUNE_THRESHOLD_CHARS;
+    const hasPrunable = tail.slice(Math.max(0, prevAbsCut - offset), nextRelativeCut).some(m =>
+      m.role === 'tool' && m.source !== 'derived' && typeof m.content === 'string' && Array.from(m.content).length > thresholdChars);
+    if (!hasPrunable) return false;
+    this.activePruneOptions = {
+      ...(this.activePruneOptions ?? DEFAULT_PRUNE_LEVELS[0]),
+      pruneBeforeIndex: nextAbsCut,
+    };
+    this.clearUsageAnchor();
+    return true;
+  }
+
+  private effectivePruneOptions(offset: number): ToolResultPruneOptions | undefined {
+    if (!this.activePruneOptions) return undefined;
+    if (this.activePruneOptions.pruneBeforeIndex === undefined) return this.activePruneOptions;
+    const rel = this.activePruneOptions.pruneBeforeIndex - offset;
+    return rel > 0 ? { ...this.activePruneOptions, pruneBeforeIndex: rel } : undefined;
+  }
+
   project(raw: Message[], requestSuffix: Message[] = [], limit = this.inputBudget, includeEvidence: boolean | 'references' = true): Message[] {
     const isolate = (messages: Message[]) => projectContextBlocks([{ kind: 'history', sourceIds: [], authority: 'user', lifetime: 'session', priority: 50, tokenPolicy: 'bounded', messages }]);
-    if (!this.summary) return prepareMessages(this.spec, isolate(raw), this.activePruneOptions);
+    if (!this.summary) return prepareMessages(this.spec, isolate(raw), this.effectivePruneOptions(0));
     const s = this.summary;
     if (sourceHash(raw.slice(s.sourceStart, s.sourceEnd)) !== s.sourceHash
       || (s.originalSourceIds && JSON.stringify(raw.slice(0, s.sourceEnd).flatMap(m => m.id ? [m.id] : [])) !== JSON.stringify(s.originalSourceIds))) {
@@ -216,7 +258,7 @@ export class ContextManager {
     const summary = this.spec.contextEvidence
       ? referenceMessages('context_summary', summaryPayload, s.sourceHash, 'mixed_summary')
       : historicalData('context_summary', summaryPayload, s.sourceHash);
-    const base = [...isolate(this.pins(raw, s.sourceEnd)), ...summary, ...prepareMessages(this.spec, isolate(raw.slice(s.sourceEnd)), this.activePruneOptions)];
+    const base = [...isolate(this.pins(raw, s.sourceEnd)), ...summary, ...prepareMessages(this.spec, isolate(raw.slice(s.sourceEnd)), this.effectivePruneOptions(s.sourceEnd))];
     return includeEvidence ? this.withEvidence(base, raw.slice(0, s.sourceEnd), requestSuffix, limit, includeEvidence !== 'references') : base;
   }
 
@@ -420,6 +462,8 @@ export interface ToolResultPruneOptions {
   thresholdChars?: number;
   headChars?: number;
   tailChars?: number;
+  /** When set, freeze pruning strictly to tool messages with index < pruneBeforeIndex for KV prefix stability. */
+  pruneBeforeIndex?: number;
 }
 
 /**
@@ -432,9 +476,12 @@ export function pruneToolResults(messages: Message[], options: ToolResultPruneOp
   const headChars = options.headChars ?? PRUNE_HEAD_CHARS;
   const tailChars = options.tailChars ?? PRUNE_TAIL_CHARS;
   const toolIndices = messages.flatMap((m, i) => (m.role === 'tool' && m.source !== 'derived' ? [i] : []));
-  if (toolIndices.length <= keepRecent) return messages;
+  const targets = options.pruneBeforeIndex !== undefined
+    ? toolIndices.filter(idx => idx < options.pruneBeforeIndex!)
+    : (toolIndices.length > keepRecent ? toolIndices.slice(0, toolIndices.length - keepRecent) : []);
+  if (!targets.length) return messages;
   let updated: Message[] | null = null;
-  for (const idx of toolIndices.slice(0, toolIndices.length - keepRecent)) {
+  for (const idx of targets) {
     const msg = messages[idx];
     if (typeof msg.content !== 'string') continue;
     const points = Array.from(msg.content);

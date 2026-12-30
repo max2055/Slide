@@ -3,7 +3,7 @@ import { StreamBoundary, type StreamSnapshot } from './stream-boundary.js';
 import { progressValue, rememberEvidence } from './progress-evidence.js';
 import { currentTime, projectContextBlocks, runtimeBlock } from '../context-block.js';
 import { fitOutputCap } from '../model-context.js';
-import { runtimeEvents } from './events.js';
+import { runtimeEvents, type CompactionTelemetry } from './events.js';
 import { consumedTokens, assertRequestBudget, assertTokenBudget, assertToolBudget, withBudgetContext, planRequestBudget } from './budget.js';
 import type { AgentHookContext, AgentRunResult, AgentRunSpec, LLMProvider, LLMResponse, Message, ToolCallRequest } from "../types.js";
 import { ModelStep, TimeoutError } from "./model-step.js";
@@ -38,18 +38,22 @@ export class TurnLoop {
     const originalHook = spec.hook;
     let currentContext: AgentHookContext | undefined;
     let finalCandidate: Message | undefined;
+    let stepStartedAt = 0, firstOutputAt: number | undefined, lastTtftMs: number | undefined;
+    let pendingCompactionTelemetry: CompactionTelemetry | undefined;
+    const markFirstOutput = () => { if (stepStartedAt > 0 && firstOutputAt === undefined) firstOutputAt = Date.now(); };
     const hook = {
       ...originalHook,
       wantsStreaming: () => originalHook.wantsStreaming(),
       beforeIteration: (ctx: AgentHookContext) => originalHook.beforeIteration(ctx),
-      onStream: (ctx: AgentHookContext, delta: string, signal?: AbortSignal) => { boundary.state.sequence++; return originalHook.onStream(ctx, delta, signal); },
+      onStream: (ctx: AgentHookContext, delta: string, signal?: AbortSignal) => { markFirstOutput(); boundary.state.sequence++; return originalHook.onStream(ctx, delta, signal); },
       onStreamEnd: (ctx: AgentHookContext, resuming: boolean) => originalHook.onStreamEnd(ctx, resuming),
-      ...(originalHook.onToolInput ? { onToolInput: (ctx: AgentHookContext, delta: Record<string, unknown>, signal?: AbortSignal) => { boundary.state.sequence++; return originalHook.onToolInput!(ctx, delta, signal); } } : {}),
+      ...(originalHook.onToolInput ? { onToolInput: (ctx: AgentHookContext, delta: Record<string, unknown>, signal?: AbortSignal) => { markFirstOutput(); boundary.state.sequence++; return originalHook.onToolInput!(ctx, delta, signal); } } : {}),
       beforeExecuteTools: (ctx: AgentHookContext) => originalHook.beforeExecuteTools(ctx),
       afterIteration: (ctx: AgentHookContext) => originalHook.afterIteration(ctx),
       finalizeContent: (ctx: AgentHookContext, content: string | null) => originalHook.finalizeContent(ctx, content),
       emitReasoning: async (text: string | null, signal?: AbortSignal) => {
         if (text) {
+          markFirstOutput();
           boundary.state.sequence++; boundary.reasoning += text;
           if (currentContext?.provisionalBytes && !currentContext.streamedReasoning) currentContext.provisionalBytes.reasoning += Buffer.byteLength(text);
         }
@@ -110,7 +114,10 @@ export class TurnLoop {
             if (m.tool_call_id && m.name) await spec.onToolEvent?.({ toolCallId: m.tool_call_id, toolName: m.name, phase: 'persisted', occurredAt: Date.now() });
           }
         }
-        if ('context_summary_v1' in payload) emit('compact.saved');
+        if ('context_summary_v1' in payload) {
+          emit('compact.saved', undefined, pendingCompactionTelemetry ? { compaction: pendingCompactionTelemetry } : undefined);
+          pendingCompactionTelemetry = undefined;
+        }
       },
     };
 
@@ -207,6 +214,7 @@ export class TurnLoop {
         };
         let finalFits = false;
         const tokensLeft = remainingBudget().tokens;
+        if (!forceCompact && cacheFriendly) manager.maybeAdvancePruneEpoch(state.messages, requestSuffix());
         const compactNeeded = forceCompact || manager.shouldCompact(state.messages, requestSuffix());
         if (!forceCompact && (isAnswerOnly() || (compactNeeded && tokensLeft !== undefined && tokensLeft < manager.requestReservation()))) {
           const finalView = new ContextManager({ ...spec, tools: new ToolRegistry() }, this.getProvider());
@@ -230,6 +238,9 @@ export class TurnLoop {
             try {
               const forceDet = cacheFriendly && overflowRetries >= 2;
               const allowFallback = cacheFriendly && (forceCompact || exceedsHardBudget || pressureCompactFailures >= 2);
+              const compactTrigger: CompactionTelemetry['trigger'] = forceCompact ? 'overflow' : 'watermark';
+              const compactStarted = Date.now();
+              const compactTokensBefore = manager.tokens([...manager.project(state.messages, [], manager.inputBudget, false), ...suffixNow]);
               await autoCompact(manager, state.messages, this.getProvider(), recovery, compact, async (record, compactState, receipt) => {
                 const cursorFact = record && cacheFriendly
                   ? [...state.messages.slice(0, record.sourceEnd)].reverse().find(m =>
@@ -243,6 +254,23 @@ export class TurnLoop {
                     hash: compactionEntryHash(cursorFact),
                   }
                   : undefined;
+                if (record) {
+                  let compactTokensAfter = compactTokensBefore;
+                  try {
+                    const previewMgr = new ContextManager({ ...spec, checkpointCallback: saveCheckpoint }, this.getProvider());
+                    previewMgr.summary = record;
+                    previewMgr.activePruneOptions = elastic && elastic.level > 0 ? elastic.pruneOptions : undefined;
+                    compactTokensAfter = previewMgr.tokens([...previewMgr.project(state.messages, [], previewMgr.inputBudget, false), ...suffixNow]);
+                  } catch { /* non-fatal telemetry estimate */ }
+                  pendingCompactionTelemetry = {
+                    trigger: compactTrigger,
+                    kind: record.kind === 'deterministic-fallback' ? 'deterministic-fallback' : 'llm',
+                    durationMs: Math.max(0, Date.now() - compactStarted),
+                    tokensBefore: compactTokensBefore,
+                    tokensAfter: compactTokensAfter,
+                    ...(record.generation !== undefined ? { generation: record.generation } : {}),
+                  };
+                }
                 await emitCheckpoint(spec, {
                   ...(receipt ? { context_request_v1: receipt } : {}),
                   ...(record ? { context_summary_v1: record } : {}),
@@ -255,10 +283,12 @@ export class TurnLoop {
                 pruneOptions: forceCompact ? DEFAULT_PRUNE_LEVELS[Math.min(3, overflowRetries)] : elastic?.pruneOptions,
                 preservePlaintextCredentials: Boolean(spec.contextPolicy?.preservePlaintextCredentials),
               } : undefined);
+              pendingCompactionTelemetry = undefined;
               pressureCompactFailures = 0;
               state.usage = { ...recovery.state.usage };
               lastPromptTokens = manager.tokens([...manager.project(state.messages, [], manager.inputBudget, false), ...requestSuffix()]);
             } catch (compactErr) {
+              pendingCompactionTelemetry = undefined;
               state.usage = { ...recovery.state.usage };
               const fatalCompact = compactErr instanceof RuntimeError
                 && ['USER_CANCELLED', 'RUN_DEADLINE', 'MAX_PROVIDER_ATTEMPTS', 'TOKEN_BUDGET'].includes(compactErr.code);
@@ -338,6 +368,8 @@ export class TurnLoop {
 
       let response: LLMResponse;
       const providerStarted = Date.now();
+      stepStartedAt = providerStarted;
+      firstOutputAt = undefined;
       try { response = await new ModelStep(this.getProvider()).request(requestSpec, messagesForModel, hook, context, undefined, manager); }
       catch (e: unknown) {
         const isTimeout = e instanceof TimeoutError, errMsg = isTimeout ? e.message : (e instanceof Error ? e.message : String(e));
@@ -348,6 +380,8 @@ export class TurnLoop {
         if (!isTimeout) console.error("[AgentRunner] LLM request failed:", errMsg);
       }
       providerElapsed = Math.max(0, Date.now() - providerStarted);
+      lastTtftMs = firstOutputAt !== undefined ? Math.max(0, firstOutputAt - providerStarted) : providerElapsed;
+      stepStartedAt = 0;
       if (spec.signal?.aborted) { state.stopReason = 'cancelled'; state.error = 'Cancelled'; break; }
       const rawUsage = usageDict(response.usage);
       context.response = response; context.usage = { ...rawUsage }; context.toolCalls = [...response.toolCalls];
@@ -462,6 +496,28 @@ export class TurnLoop {
         }
       }
       if (supervisorMode === 'observe' && supervisor.observedRepetition) emit('candidate.observe_repetition');
+      if (decision === 'truncated_tool_call') {
+        emit('candidate.reject');
+        state.finalContent = safeContent + continuation.content;
+        await hook.onCandidateRejected?.(context, state.finalContent, 'TRUNCATED_TOOL_CALL');
+        if (recovery.consume('continuation') && !spec.signal?.aborted) {
+          emit('recovery.start');
+          reminder = '[Runtime: Your previous tool call was truncated at the output token limit before completing valid JSON arguments. No tools were executed. Re-issue a concise tool call with complete valid JSON arguments, or split large payloads into smaller incremental steps.]';
+          state = transition(state, 'recovering');
+          await persistCounters();
+          if (hook.wantsStreaming()) await hook.onStreamEnd(context, false);
+          await hook.afterIteration(context);
+          await drainAndTrackProgress(null, 'after truncated tool call');
+          continue;
+        }
+        const reasonCode = recovery.state.total >= recovery.limits.total ? 'RECOVERY_LIMIT' : 'UNRESOLVED_TOOL_CALLS';
+        state.resolution = { kind: 'failed', reasonCode, retryable: false, safePartialContent: state.finalContent };
+        state.stopReason = spec.signal?.aborted ? 'cancelled' : 'error'; state.error = 'UNRESOLVED_TOOL_CALLS';
+        state.runtimeError = new RuntimeError('UNRESOLVED_TOOL_CALLS', 'Tool call truncated at output limit');
+        context.finalContent = state.finalContent;
+        await hook.afterIteration(context);
+        break;
+      }
       if (decision === 'repetition' || decision === 'unresolved_tools') {
         emit('candidate.reject');
         const reasonCode = decision === 'repetition' ? 'MODEL_REPETITION_LOOP' : 'UNRESOLVED_TOOL_CALLS';
@@ -626,7 +682,7 @@ export class TurnLoop {
       await emitCheckpoint(spec, { terminal_resolution: state.resolution });
     }
     state = transition(state, state.stopReason === "completed" ? "response_ready" : "terminal");
-    emit(state.stopReason === 'completed' ? 'response.ready' : 'turn.terminal');
+    emit(state.stopReason === 'completed' ? 'response.ready' : 'turn.terminal', undefined, lastTtftMs !== undefined ? { ttftMs: lastTtftMs } : undefined);
     return {
       runtimeState: recovery.snapshot(), ...(state.runtimeError ? { runtimeError: state.runtimeError } : {}),
       finalContent: state.finalContent, messages: state.messages, toolsUsed: state.toolsUsed, usage: state.usage,
@@ -658,7 +714,11 @@ async function tryDrainInjections(spec: AgentRunSpec, messages: Message[], assis
 }
 
 const progressFingerprint = (value: unknown, key: Buffer) => createHmac('sha256', key).update(progressValue(value, true)).digest('hex');
-const tcToOpenAI = (tc: ToolCallRequest) => ({ id: tc.id, type: "function" as const, function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } });
+const tcToOpenAI = (tc: ToolCallRequest) => ({
+  id: tc.id,
+  type: "function" as const,
+  function: { name: tc.name, arguments: tc.parseError ? '{}' : JSON.stringify(tc.arguments) },
+});
 
 function buildAssistantMessage(
   content: string,

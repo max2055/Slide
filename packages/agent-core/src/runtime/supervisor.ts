@@ -1,7 +1,7 @@
 import type { LLMResponse } from '../types.js';
 import { AnomalyGuard } from './anomaly-guard.js';
 
-export type CandidateDecision = 'error' | 'unresolved_tools' | 'empty' | 'repetition' | 'length' | 'accept';
+export type CandidateDecision = 'error' | 'truncated_tool_call' | 'unresolved_tools' | 'empty' | 'repetition' | 'length' | 'accept';
 export class CompletionSupervisor {
   private guard = new AnomalyGuard();
   private rejected = 0;
@@ -9,6 +9,7 @@ export class CompletionSupervisor {
   classify(response: LLMResponse, content: string, request: string, epoch: number, mode: 'enforce' | 'observe'): CandidateDecision {
     this.observedRepetition = false;
     if (response.finishReason === 'error' || response.error || response.errorKind) return 'error';
+    if (response.finishReason === 'length' && (response.toolCalls.length || response.hasToolCalls)) return 'truncated_tool_call';
     if (response.toolCalls.length || response.hasToolCalls || response.finishReason === 'tool_calls') return 'unresolved_tools';
     if (!['stop', 'end_turn', 'stop_sequence', 'length'].includes(response.finishReason)) return 'error';
     if (!content.trim()) return 'empty';
