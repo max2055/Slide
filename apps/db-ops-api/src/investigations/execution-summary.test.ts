@@ -190,23 +190,41 @@ describe('durable investigation execution summary', () => {
     const comp = executionSummary({ ...run, state: 'completed', result_json: { event: { finalContent: '已检查，仍需验证。' } } }, subject as any, []);
     expect([empty.facts, empty.unresolvedQuestions, exp.facts, comp.summary.includes('模型最终输出未通过'), comp.execution?.rejectionReason, comp.provenance.modelVersion, comp.problemStatus]).toEqual([[], [], [], true, 'INVALID_JSON', 'unavailable', 'unconfirmed']);
 
-    // #1259 distinct query_metrics summaries
+    // #1259 distinct query_metrics summaries + PR 2 value-rich highlights & Linux/alerts receipts
     const pA = { source: 'hertzbeat', status: 'partial', truncated: false, metrics: [{ id: 'mysql.threads.running', status: 'available', series: [{ dimension: null, points: [{ time: 1, value: 12 }] }] }, { id: 'mysql.connections.active', status: 'available', series: [{ dimension: null, points: [{ time: 1, value: 64 }] }] }, { id: 'mysql.innodb.lock_waits', status: 'empty', series: [] }] };
     const pB = { source: 'hertzbeat', status: 'partial', truncated: false, metrics: [{ id: 'mysql.qps', status: 'available', series: [{ dimension: null, points: [{ time: 1, value: 210 }] }] }, { id: 'mysql.replication.lag', status: 'unsupported', reason: 'HERTZBEAT_METRIC_UNAVAILABLE' }] };
     const sA = toolReceiptSummary('query_metrics', { success: true, status: 'warning', summary: formatQueryMetricsSummary(pA), data: pA });
     const sB = toolReceiptSummary('query_metrics', { success: true, status: 'warning', summary: formatQueryMetricsSummary(pB), data: pB });
-    expect(sA).toBe('监控指标（mysql.threads.running、mysql.connections.active、mysql.innodb.lock_waits）：2 项有样本（mysql.threads.running、mysql.connections.active），1 项缺失（mysql.innodb.lock_waits）');
-    expect(sB).toBe('监控指标（mysql.qps、mysql.replication.lag）：1 项有样本（mysql.qps），1 项缺失/覆盖不完整（mysql.replication.lag）');
+    expect(sA).toBe('监控指标（mysql.threads.running、mysql.connections.active、mysql.innodb.lock_waits）：2 项有样本（mysql.threads.running、mysql.connections.active），1 项缺失（mysql.innodb.lock_waits） · mysql.threads.running 12、mysql.connections.active 64');
+    expect(sB).toBe('监控指标（mysql.qps、mysql.replication.lag）：1 项有样本（mysql.qps），1 项缺失/覆盖不完整（mysql.replication.lag） · 210');
     expect([sA !== sB, sA.includes('指标检查已返回（存在证据缺口）')]).toEqual([true, false]);
     expect(toolReceiptSummary('query_metrics', { success: true, status: 'warning', summary: '监控样本缺失、过期或覆盖不完整', data: pA })).toEqual(sA);
     expect(toolReceiptSummary('query_metrics', { success: true, status: 'warning', data: pB })).toEqual(sB);
     expect(toolReceiptSummary('query_metrics', { success: true, status: 'warning', data: { status: 'empty', truncated: false, metrics: [{ id: 'mysql.slow_queries', status: 'empty', rows: [] }] } })).toBe('查询指标（mysql.slow_queries）均无样本（0 项有样本，1 项缺失）');
-    expect(toolReceiptSummary('query_metrics', { success: true, status: 'warning', data: { status: 'stale', truncated: false, metrics: [{ id: 'linux.cpu.usage', status: 'stale', rows: [{ dimension: null, value: 40 }] }] } })).toBe('查询指标（linux.cpu.usage）样本已过期（0 项新鲜样本，1 项已过期）');
-    expect(toolReceiptSummary('query_metrics', { success: true, status: 'success', data: { status: 'available', truncated: false, metrics: [{ id: 'linux.cpu.usage', status: 'available', rows: [{ dimension: null, value: 25 }] }, { id: 'linux.memory.usage', status: 'available', rows: [{ dimension: null, value: 55 }] }] } })).toBe('监控指标（linux.cpu.usage、linux.memory.usage）：2 项有样本');
+    expect(toolReceiptSummary('query_metrics', { success: true, status: 'warning', data: { status: 'stale', truncated: false, metrics: [{ id: 'linux.cpu.usage', unit: '%', status: 'stale', rows: [{ dimension: null, value: 40 }] }] } })).toBe('查询指标（linux.cpu.usage）样本已过期（0 项新鲜样本，1 项已过期） · 末次 40%');
+    expect(toolReceiptSummary('query_metrics', { success: true, status: 'success', data: { status: 'available', truncated: false, metrics: [{ id: 'linux.cpu.usage', unit: '%', status: 'available', rows: [{ dimension: null, value: 25 }] }, { id: 'linux.memory.usage', unit: '%', status: 'available', rows: [{ dimension: null, value: 55 }] }] } })).toBe('监控指标（linux.cpu.usage、linux.memory.usage）：2 项有样本 · linux.cpu.usage 25%、linux.memory.usage 55%');
+    expect(toolReceiptSummary('query_metrics', { success: true, status: 'success', data: { status: 'available', truncated: false, metrics: [{ id: 'linux.disk.usage-by-mount', unit: '%', status: 'available', rows: [{ dimension: '/run', value: 2 }, { dimension: '/', value: 81 }, { dimension: '/tpdata', value: 69 }] }] } })).toBe('监控指标（linux.disk.usage-by-mount）：1 项有样本 · / 81%、/tpdata 69%');
+    expect(toolReceiptSummary('query_metrics', { success: true, status: 'warning', data: { status: 'partial', truncated: false, metrics: [{ id: 'linux.disk.usage-by-mount', unit: '%', status: 'partial', series: [{ dimension: '/', points: [{ time: 1, value: 80 }, { time: 2, value: 81 }] }] }] } })).toBe('监控指标（linux.disk.usage-by-mount）：1 项有样本（覆盖不完整） · / 80%–81%');
+    expect(toolReceiptSummary('read_linux_diagnostics', {
+      success: true,
+      data: {
+        filesystems: [
+          { mount: '/dev', device: 'devtmpfs', usage_percent: 0, available_bytes: 1024 ** 3, inode_usage_percent: 1 },
+          { mount: '/', device: '/dev/mapper/rootvg-root', usage_percent: 81, available_bytes: 16034971648, inode_usage_percent: 6 },
+          { mount: '/tpdata', device: '/dev/sdb1', usage_percent: 69, available_bytes: 50 * 1024 ** 3, inode_usage_percent: 3 },
+        ],
+        overview: { load_1m: 8.18 },
+        top_processes: [{ pid: 5491, comm: 'observer', cpu_percent: 79.2, mem_percent: 17.9 }],
+      },
+    })).toBe('Linux 现场快照：/ 81%（剩余 14.9 GiB，inode 6%）、/tpdata 69%；负载 8.18；Top 进程 observer（CPU 79.2%）');
+    expect(toolReceiptSummary('list_active_alerts', {
+      success: true,
+      data: { total: 1, partial: false, truncated: false, alerts: [{ id: 849, title: 'Linux 根分区使用率-警告(>80%)' }] },
+    })).toBe('告警检查：1 条活跃告警（#849 Linux 根分区使用率-警告(>80%)）');
     expect(toolReceiptSummary('query_metrics', 'Error: HERTZBEAT_NOT_BOUND')).toContain('失败或被阻止');
     const errSum = toolReceiptSummary('query_metrics', { success: false, status: 'error', error: 'hidden-detail' });
     expect([errSum.includes('失败；工具返回未提供可用观测'), errSum.includes('hidden-detail')]).toEqual([true, false]);
-    const san = formatQueryMetricsSummary({ status: 'partial', truncated: false, metrics: [{ id: 'mysql.qps', status: 'available', rows: [{ dimension: null, value: 10 }] }, { id: '192.168.10.25', status: 'empty', rows: [] }, { id: 'tok' + 'en=abcd1234', status: 'unsupported' }] });
-    expect([san.includes('mysql.qps'), san.includes('1 项有样本'), san.includes('2 项缺失/覆盖不完整'), /192\.168\.10\.25|abcd1234/.test(san)]).toEqual([true, true, true, false]);
+    const san = formatQueryMetricsSummary({ status: 'partial', truncated: false, metrics: [{ id: 'mysql.qps', status: 'available', rows: [{ dimension: 'token=leaked', value: 10 }] }, { id: '192.168.10.25', status: 'empty', rows: [] }, { id: 'tok' + 'en=abcd1234', status: 'unsupported' }] });
+    expect([san.includes('mysql.qps'), san.includes('1 项有样本'), san.includes('2 项缺失/覆盖不完整'), /192\.168\.10\.25|abcd1234|leaked/.test(san)]).toEqual([true, true, true, false]);
   });
 });

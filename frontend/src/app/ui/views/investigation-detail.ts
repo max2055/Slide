@@ -5,8 +5,8 @@ import { openWorkbenchRecord, returnToWorkbench } from '../workbench-position.ts
 import { workspaceReturnTo } from '../workbench-routing.ts';
 import { html, nothing, type TemplateResult } from 'lit';
 import { AsyncDirective, directive } from 'lit/async-directive.js';
-import { investigationSubject, recordExcerpt } from './record-summary.ts';
-import type { InvestigationMessage, InvestigationRecord } from '../controllers/investigation-api.ts';
+import { investigationSubject, isSummaryTruncated, parseSummaryPoints, recordExcerpt, type SummaryPoint } from './record-summary.ts';
+import type { InvestigationEvidence, InvestigationMessage, InvestigationRecord } from '../controllers/investigation-api.ts';
 import type { InvestigationResultPage, InvestigationRequest } from '../../../api/generated/public-api.ts';
 import { friendlyResourceName, investigationMessages, investigationRunMessages, resultEvidenceIdsOf, type InvestigationsController } from '../controllers/investigations.ts';
 import { tabKeydown } from './workspace-ui.ts';
@@ -15,6 +15,8 @@ import { messagePartsRenderRows, messagePartsToolOutputs } from '../chat/message
 import { renderMessageGroup } from '../chat/grouped-render.ts';
 import { displayTime } from './diagnosis-presentation.ts';
 import { apiClient } from '../../../api/index.ts';
+import { showToast } from '../components/app-toast-container.ts';
+import { metricDisplayName } from '../components/metric-display.js';
 import '../components/investigation-context.ts';
 import '../components/investigation-feedback.ts';
 import '../components/investigation-supplement.ts';
@@ -34,22 +36,32 @@ const runPhaseLabels: Record<string, string> = {
 const toolFriendlyLabels: Record<string, string> = {
   query_metrics: '查询监控指标', read_mysql_activity: '读取 MySQL 会话与锁链', list_active_alerts: '查询活跃告警',
   get_resource_observations: '读取资源观测', list_resource_relations: '查询资源关系', read_database_logs: '读取数据库日志',
-  read_host_metrics: '读取主机指标', read_sql_explain: '分析 SQL 执行计划',
+  read_host_metrics: '读取主机指标', read_sql_explain: '分析 SQL 执行计划', read_linux_diagnostics: '读取 Linux 现场快照',
 };
 export const executionLabels: Record<string, string> = {
   queued: '排队中', running: '调查中', completed: '已完成', failed: '失败', cancelled: '已取消',
-  timed_out: '超时', partial: '部分完成', unknown: '未知',
+  timed_out: '超时', partial: '部分完成', unknown: '回执未知',
 };
 export const lifecycleLabels = { open: '进行中', waiting: '待处理', closed: '已关闭', archived: '已归档' };
 const stopLabels: Record<string, string> = {
   INVESTIGATION_TOOL_WINDOW_LIMIT: '时间范围超出工具上限，已保留部分结果。',
+  INVESTIGATION_TOOL_ROW_LIMIT: '返回行数超出工具上限，已保留部分结果。',
+  INVESTIGATION_TOOL_INPUT_LIMIT: '工具输入超出上限，已保留部分结果。',
   INVESTIGATION_PROVIDER_UNKNOWN: '模型请求回执未知；已停止且不会自动重放。',
   INVESTIGATION_ANALYSIS_REJECTED: '模型输出未通过格式或证据引用校验，未发布结论。',
   INVESTIGATION_CLARIFICATION_ONLY: '已保留待澄清事项。',
   CONTEXT_UNRECOVERABLE: '执行前上下文预算校验未通过（模型请求未发送，本次未消耗额度）。',
-  MAX_TOOL_CALLS: '已达到工具调用上限。', MAX_MODEL_STEPS: '已达到分析步骤上限。',
-  RUN_DEADLINE: '已达到单次分析时限。', RECOVERY_LIMIT: '已达到重试次数上限。',
-  CANCELLED_BY_ACTOR: '用户已取消分析。', RUNTIME_RESPONSE_READY: '分析已完成。',
+  MAX_TOOL_CALLS: '已达到工具调用上限，已保留部分结果。',
+  MAX_MODEL_STEPS: '已达到分析步骤上限，已保留部分结果。',
+  MAX_PROVIDER_ATTEMPTS: '已达到模型调用次数上限，已保留部分结果。',
+  MAX_INPUT_TOKENS: '已达到输入令牌预算上限，已保留部分结果。',
+  MAX_OUTPUT_TOKENS: '已达到输出令牌预算上限，已保留部分结果。',
+  MAX_TOTAL_TOKENS: '已达到令牌预算上限，已保留部分结果。',
+  BUDGET_EXCEEDED: '已达到执行预算上限，已保留部分结果。',
+  RUN_DEADLINE: '已达到单次分析时限，已保留部分结果。',
+  RECOVERY_LIMIT: '已达到重试次数上限，已保留部分结果。',
+  CANCELLED_BY_ACTOR: '用户已取消分析。',
+  RUNTIME_RESPONSE_READY: '分析已完成。',
 };
 const rejectionReasonLabels: Record<string, string> = {
   OVERSIZED: '输出超过大小限制',
@@ -73,7 +85,6 @@ const LEGACY_SYSTEM_GAPS = new Set([
   '模型分析未发布：最终输出格式、字段限制或本次有效证据引用不符合要求；原始回执已保留，不自动修复或重放。',
   '本次未完成后续分析；执行部分完成与业务问题未解决分别记录。',
 ]);
-const problemLabels = { unconfirmed: '未确认', in_progress: '处理中', resolved: '已恢复', not_applicable: '不适用' };
 const verificationLabels: Record<string, { label: string; variant: 'ok' | 'info' | 'warn' | 'muted' }> = {
   unverified: { label: '根因待验证', variant: 'warn' },
   supported: { label: '有证据支持 · 待人工验证', variant: 'info' },
@@ -88,6 +99,135 @@ const historicalStatusLabels: Record<string, string> = {
   available: '已取样', observed: '已取样', partial: '覆盖不完整', empty: '窗口无样本',
   unsupported: '当前来源无法回查该窗口', unavailable: '回查失败',
 };
+
+const READONLY_CMD_HEAD = /^(?:sudo\s+)?(?:du|df|lsof|ls|stat|find|journalctl|systemctl\s+status|ps|top|free|uptime|vmstat|iostat|iotop|ss|netstat|dmesg|tail|head|cat|wc|lsblk|mount|findmnt|show\s+|select\s+|explain\s+|describe\s+|desc\s+)/i;
+const UNSAFE_CMD_PATTERN = /(?:&&|\|\||;|[<>]|`|\$\(|\b(?:rm|mv|cp|kill|pkill|killall|chmod|chown|truncate|dd|mkfs|shutdown|reboot|systemctl\s+(?:restart|stop|start|reload)|delete|update|drop|alter|insert)\b)/i;
+
+export function extractReadonlyCommand(action: string): string | null {
+  const re = /`([^`\n]{6,220})`/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(action)) !== null) {
+    const candidate = match[1].trim();
+    if (READONLY_CMD_HEAD.test(candidate) && !UNSAFE_CMD_PATTERN.test(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function copyReadonlyCommand(cmd: string) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(cmd);
+      showToast('已复制只读排查命令。', 'success');
+      return;
+    }
+  } catch { /* fall through */ }
+  showToast('当前环境不支持自动复制，请手动选择命令复制。', 'warning');
+}
+
+function humanizeFactStatement(statement: string): string {
+  const m = /^(?:监控指标|查询指标)（([a-z][a-z0-9_.-]+)）：(.+)$/.exec(statement.trim());
+  if (!m) return statement;
+  const friendly = metricDisplayName(m[1]);
+  return friendly !== m[1] ? `${friendly}：${m[2]}` : statement;
+}
+
+function extractOutputSha256(summary: string): string | null {
+  const m = /SHA256[:：]\s*([0-9a-f]{16,64})/i.exec(summary);
+  return m ? m[1] : null;
+}
+
+interface HighlightKpi {
+  label: string;
+  value: string;
+  sub: string;
+  tone?: 'warn' | 'ok';
+}
+
+function extractHighlightKpis(
+  evidenceList: InvestigationEvidence[],
+  facts: Array<{ statement: string }>,
+): HighlightKpi[] {
+  const kpis: HighlightKpi[] = [];
+  const seen = new Set<string>();
+  const push = (item: HighlightKpi) => {
+    if (seen.has(item.label) || kpis.length >= 4) return;
+    seen.add(item.label);
+    kpis.push(item);
+  };
+  const texts = [
+    ...evidenceList.filter(e => e.status === 'available').map(e => e.summary ?? ''),
+    ...facts.map(f => f.statement ?? ''),
+    ...evidenceList.filter(e => e.status !== 'available').map(e => e.summary ?? ''),
+  ].filter(Boolean);
+
+  for (const text of texts) {
+    if (text.includes('Linux 现场快照')) {
+      const mountMatch = /(\/[^\s%，、（）]*)\s+(\d+(?:\.\d+)?)%（(?:剩余\s+([^，）]+))?(?:，?inode\s+(\d+(?:\.\d+)?)%)?）/.exec(text);
+      if (mountMatch) {
+        const [, mount, pctStr, avail, inodeStr] = mountMatch;
+        const pct = Number(pctStr);
+        push({
+          label: `${mount === '/' ? '根分区 /' : `挂载点 ${mount}`} 使用率`,
+          value: `${pctStr}%`,
+          sub: avail ? `剩余 ${avail}` : 'SSH 现场快照',
+          tone: pct >= 80 ? 'warn' : undefined,
+        });
+        if (inodeStr) {
+          const inode = Number(inodeStr);
+          push({
+            label: `${mount === '/' ? '根分区' : mount} Inode`,
+            value: `${inodeStr}%`,
+            sub: inode < 80 ? '未见耗尽' : '需关注',
+            tone: inode < 80 ? 'ok' : 'warn',
+          });
+        }
+      }
+      const loadMatch = /负载\s+(\d+(?:\.\d+)?)/.exec(text);
+      const procMatch = /Top\s*进程\s+([A-Za-z0-9._-]+)（CPU\s+(\d+(?:\.\d+)?)%）/.exec(text);
+      if (procMatch) {
+        push({
+          label: loadMatch ? 'Top 进程 / 负载' : 'Top 进程',
+          value: procMatch[1],
+          sub: loadMatch ? `CPU ${procMatch[2]}% · 负载 ${loadMatch[1]}` : `CPU ${procMatch[2]}%`,
+        });
+      } else if (loadMatch) {
+        push({ label: '主机负载（1m）', value: loadMatch[1], sub: 'SSH 现场快照' });
+      }
+    }
+    const alertMatch = /活跃告警[：:]\s*(\d+)\s*条\s*firing（(#\d+[^）]*)）/.exec(text);
+    if (alertMatch) {
+      push({ label: '活跃告警', value: `${alertMatch[1]} 条 firing`, sub: alertMatch[2], tone: 'warn' });
+    }
+    const metricMount = /linux\.disk\.usage-by-mount[^·]*·\s*(\/[^\s%，、]*)\s+(\d+(?:\.\d+)?)%/.exec(text);
+    if (metricMount) {
+      const [, mount, pctStr] = metricMount;
+      push({
+        label: `${mount === '/' ? '根分区 /' : `挂载点 ${mount}`} 使用率`,
+        value: `${pctStr}%`,
+        sub: '监控实时采样',
+        tone: Number(pctStr) >= 80 ? 'warn' : undefined,
+      });
+    }
+  }
+  return kpis.length >= 2 ? kpis : [];
+}
+
+function dedupeFacts(facts: Array<{ statement: string; evidenceIds?: string[] }>): Array<{ statement: string; evidenceIds: string[]; count: number }> {
+  const map = new Map<string, { statement: string; evidenceIds: string[]; count: number }>();
+  for (const fact of facts) {
+    const statement = humanizeFactStatement(fact.statement);
+    const existing = map.get(statement);
+    if (existing) {
+      existing.count += 1;
+      for (const id of fact.evidenceIds ?? []) {
+        if (!existing.evidenceIds.includes(id)) existing.evidenceIds.push(id);
+      }
+    } else {
+      map.set(statement, { statement, evidenceIds: [...(fact.evidenceIds ?? [])], count: 1 });
+    }
+  }
+  return [...map.values()];
+}
 
 function describeActiveRunProgress(projection?: MessageProjection): string {
   if (!projection) return '';
@@ -152,13 +292,6 @@ function messageTimestampMs(message: Record<string, unknown>, fallbackIso?: stri
   return 0;
 }
 
-function executionBadgeVariant(execution?: string | null): 'ok' | 'danger' | 'warn' | 'info' | 'muted' {
-  if (execution === 'completed') return 'ok';
-  if (execution === 'failed' || execution === 'timed_out') return 'danger';
-  if (execution === 'unknown' || execution === 'partial') return 'warn';
-  return execution === 'running' || execution === 'queued' ? 'info' : 'muted';
-}
-
 interface ProcessMessagesRenderParams {
   investigationId: string;
   runKey: string;
@@ -220,12 +353,30 @@ class InvestigationProcessMessagesDirective extends AsyncDirective {
 
 const renderInvestigationProcessMessages = directive(InvestigationProcessMessagesDirective);
 
+function closeParentMenu(e: Event) {
+  (e.currentTarget as HTMLElement | null)?.closest('details')?.removeAttribute('open');
+}
+
+function renderSummaryList(points: SummaryPoint[]) {
+  if (!points.length) return html`<p class="investigation-result-summary">暂无结论摘要</p>`;
+  if (points.length === 1 && !points[0].lead) {
+    return html`<p class="investigation-result-summary">${points[0].text}</p>`;
+  }
+  return html`<ol class="inv-summary-list investigation-result-summary">${points.map((pt, idx) => html`
+    <li class="inv-summary-item">
+      <span class="inv-summary-num" aria-hidden="true">${idx + 1}</span>
+      <span class="inv-summary-text">${pt.lead ? html`<strong>${pt.lead}：</strong>` : nothing}${pt.text}</span>
+    </li>
+  `)}</ol>`;
+}
+
 export function renderInvestigationDetail(controller: InvestigationsController, options: {
   permissions?: Set<string> | null;
   resourceNames?: Record<string, string>;
   draft: string;
   onDraft: (value: string) => void;
   onContinue: () => void;
+  onQuickContinue?: (prompt: string) => void;
   onEvidence: () => void;
   detailTab?: InvestigationDetailTab;
   onDetailTab?: (tab: InvestigationDetailTab) => void;
@@ -245,7 +396,6 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   entryStartBlockedNotice?: string;
   onDismissEntryStartBlockedNotice?: () => void;
   sourceEvidence?: TemplateResult;
-  contextPanel?: unknown;
 }) {
   const detail = controller.detail;
   if (controller.detailLoading) return html`<p role="status">正在加载调查…</p>`;
@@ -281,7 +431,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
 
   const clarificationOnly = result?.result.execution?.reasonCode === 'INVESTIGATION_CLARIFICATION_ONLY';
   const summary = result?.result.summary || '';
-  const summaryPreview = summary ? recordExcerpt(summary, 280) : '';
+  const outputSha256 = summary ? extractOutputSha256(summary) : null;
   const gapEntries = (result?.result.unresolvedQuestions ?? [])
     .map((text, index) => ({ text, index }))
     .filter(g => g.text.trim() && !LEGACY_SYSTEM_GAPS.has(g.text.trim()));
@@ -292,25 +442,15 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const priorities = ['critical', 'high', 'medium', 'low'];
   const recommendations = [...(result?.result.recommendations ?? [])].sort((a, b) => priorities.indexOf(a.priority) - priorities.indexOf(b.priority));
   const firstRec = recommendations[0]?.action;
+  const firstReadonlyCmd = recommendations.map(r => extractReadonlyCommand(r.action)).find(Boolean) ?? null;
   const recoveryVerified = detail.problemStatus === 'resolved';
   const lifecycleEnded = detail.lifecycle === 'closed' || detail.lifecycle === 'archived';
-  const recommendation = active ? '分析进行中，等待结果产出。'
-    : detail.lifecycle === 'archived'
-      ? (recoveryVerified ? '该调查已归档，已取得恢复验证回执，可在「处置与复测」回溯复测依据。' : '该调查已归档，未取得恢复验证依据，仅保留只读记录供回溯。')
-    : detail.lifecycle === 'closed'
-      ? (recoveryVerified ? '已取得恢复验证回执并关闭调查，可在「处置与复测」回溯复测依据。' : '该调查已关闭，但尚未取得复测或恢复验证依据。')
-    : recoveryVerified ? '已取得恢复验证回执，可在「处置与复测」核对复测依据后关闭调查。'
-    : firstRec && Array.from(firstRec.trim()).length <= 120 ? firstRec
-    : clarificationOnly || gap ? '补充关键线索后重新分析，再决定后续处置。'
-    : primaryDbInstance && canOpenSql ? '核对事实证据后，可前往 SQL 工作台执行受控处置并回填复测验证。'
-    : '核对事实证据，按需开展人工处置并记录复测验证。';
 
   const activeTab: InvestigationDetailTab = options.detailTab ?? 'evidence';
   const setTab = (tab: InvestigationDetailTab) => options.onDetailTab?.(tab);
   const evidenceList = controller.evidence ?? [];
-  const availEvidenceCount = evidenceList.filter(e => e.status === 'available').length;
-  const expiredEvidenceCount = evidenceList.filter(e => e.status === 'expired').length;
   const facts = result?.result.facts ?? [], hypotheses = result?.result.hypotheses ?? [], claims = result?.result.claims ?? [];
+  const dedupedFacts = dedupeFacts(facts);
   const roundsCount = controller.results.items.length || (messages.length ? 1 : 0);
   const verifyMeta = verificationLabels[result?.result.rootCauseVerification?.status ?? 'unverified'] ?? verificationLabels.unverified;
   const canSupplement = !active && !lifecycleEnded;
@@ -334,35 +474,6 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const currentRoundHasEvidence = facts.length > 0 || claims.length > 0;
   const verifyStatus = result?.result.rootCauseVerification?.status;
   const causeVerified = verifyStatus === 'human_confirmed' || verifyStatus === 'experimentally_verified';
-  const step1Done = !clarificationOnly && (evidenceList.length > 0 || (currentRoundComplete && currentRoundHasEvidence));
-  const step2Done = Boolean(result && currentRoundComplete && !clarificationOnly && (currentRoundHasEvidence || causeVerified));
-  const step3Active = step2Done && !lifecycleEnded && !recoveryVerified;
-  const executionFactLabel = active ? '取证中'
-    : analysisRejected ? '校验拦截'
-    : currentRoundState === 'completed' ? (clarificationOnly ? '待补证' : '已生成')
-    : currentRoundState === 'partial' ? '部分完成'
-    : currentRoundState === 'cancelled' || currentRoundState === 'failed' ? '已中断'
-    : currentRoundState === 'unknown' ? '回执未知' : '未开始';
-  const causeFactLabel = !result || analysisRejected || clarificationOnly || !currentRoundComplete ? '原因待证'
-    : causeVerified ? '已核实' : claims.some(c => (c.contradictingEvidenceIds?.length ?? 0) > 0) ? '证据冲突' : verifyStatus === 'supported' ? '证据支持' : '原因待证';
-  const latestRetest = detail.latestRetest && !detail.latestRetest.stale ? detail.latestRetest : null;
-  const recoveryFactLabel = recoveryVerified ? '复测通过'
-    : detail.problemStatus === 'not_applicable' ? '不适用'
-    : latestRetest?.conclusion === 'not_improved' ? '复测未改善'
-    : latestRetest?.conclusion === 'insufficient_evidence' ? '复测证据不足'
-    : latestRetest?.conclusion === 'recovered' ? '观测已恢复（待人工确认）'
-    : detail.problemStatus === 'in_progress' ? '处理中（未复测）' : '未复测';
-  const step4Label = recoveryVerified
-    ? (detail.lifecycle === 'closed' ? '④ 已验证恢复并关闭 ✓' : detail.lifecycle === 'archived' ? '④ 已验证恢复（已归档）✓' : '④ 已验证恢复（待关闭）✓')
-    : detail.lifecycle === 'archived' ? '④ 已归档（未验证恢复）' : detail.lifecycle === 'closed' ? '④ 已关闭（未验证恢复）' : '④ 恢复验证';
-  const nextTagLabel = active ? '分析进行中'
-    : detail.lifecycle === 'archived' ? (recoveryVerified ? '已归档（已验证恢复）' : '已归档（未验证恢复）')
-    : detail.lifecycle === 'closed' ? (recoveryVerified ? '已验证恢复并关闭' : '已关闭（未验证恢复）')
-    : execution === 'unknown' ? '回执未知 · 待对账'
-    : !result && !detail.legacyAnalysis ? '待开始分析'
-    : recoveryVerified ? '已验证恢复（待关闭）'
-    : clarificationOnly || gap ? '需先补齐缺口' : '可进入处置';
-  const nextTagWarn = !active && (execution === 'unknown' || (lifecycleEnded && !recoveryVerified) || (!lifecycleEnded && !recoveryVerified && (clarificationOnly || Boolean(gap))));
   const reconciliation = detail.lastRequestReconciliation;
   const canViewGovernanceUsage = hasSlidePermission(options.permissions ?? null, 'ai:view') && hasSlidePermission(options.permissions ?? null, 'config:manage');
   const activeExecution = active && (execution === 'running' || execution === 'queued' || !execution);
@@ -370,6 +481,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const showReconciliationBanner = unknownBlocker || (!activeExecution && Boolean(reconciliation && reconciliation.usageStatus !== 'available'));
   const displayExecution = isHistorical && result?.result.execution ? result.result.execution.state : execution;
   const displayClarification = clarificationOnly && displayExecution === 'completed';
+
   const continueDisabled = active || unknownBlocker || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || lifecycleEnded;
   const continueDisabledReason = !continueDisabled ? ''
     : lifecycleEnded ? '当前调查已关闭或归档；如需继续排查，请先点击右上角「重新打开调查」。'
@@ -381,12 +493,156 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
     : controller.continuationUnavailable ? '部分完成结果的实时快照尚未与最新版本同步，请点击「立即刷新」同步后再继续。'
     : '正在提交或刷新调查数据，请稍候…';
   const canRefreshToUnlock = continueDisabled && !active && !controller.busy && !lifecycleEnded && !controller.operationForbidden && !unknownBlocker;
+
+  // Title-row conditional single badge: routine progression lives in the full-width 4-stage stepper below;
+  // show at most 1 badge next to the title ONLY for active / clarification / abnormal stop / lifecycle-ended states.
+  const titleBadge: { label: string; variant: 'ok' | 'info' | 'warn' | 'danger' | 'muted' } | null = active
+    ? { label: displayExecution === 'queued' ? '排队中' : '调查中', variant: 'info' }
+    : lifecycleEnded ? { label: lifecycleLabels[detail.lifecycle], variant: 'muted' }
+    : unknownBlocker || displayExecution === 'unknown' ? { label: '回执未知', variant: 'warn' }
+    : displayExecution === 'failed' ? { label: '失败', variant: 'danger' }
+    : displayExecution === 'timed_out' ? { label: '超时', variant: 'danger' }
+    : displayExecution === 'cancelled' ? { label: '已取消', variant: 'warn' }
+    : displayClarification ? { label: '待补充线索', variant: 'warn' }
+    : null;
+
+  // 4-stage closure stepper (full-width band below header)
+  const step1Done = !clarificationOnly && (evidenceList.length > 0 || (currentRoundComplete && currentRoundHasEvidence));
+  const step2Done = Boolean(result && currentRoundComplete && !clarificationOnly && (currentRoundHasEvidence || causeVerified));
+  const step3Active = step2Done && !lifecycleEnded && !recoveryVerified;
+  const latestRetest = detail.latestRetest && !detail.latestRetest.stale ? detail.latestRetest : null;
+
+  type StepTone = 'done' | 'current' | 'warn' | 'pending';
+  const step1: { tone: StepTone; label: string; icon: string; onClick: () => void } = active && !step1Done
+    ? { tone: 'current', label: '证据采集中', icon: '1', onClick: () => setTab('process') }
+    : step1Done
+      ? { tone: 'done', label: '证据采集', icon: '✓', onClick: () => (evidenceList.length > 0 ? options.onEvidence() : setTab('evidence')) }
+      : displayClarification
+        ? { tone: 'warn', label: '待补充线索', icon: '!', onClick: () => setTab('notes') }
+        : (currentRoundState === 'failed' || currentRoundState === 'timed_out' || currentRoundState === 'cancelled' || unknownBlocker)
+          ? { tone: 'warn', label: `证据采集（${executionLabels[currentRoundState ?? 'unknown'] ?? '中断'}）`, icon: '!', onClick: () => setTab('process') }
+          : { tone: 'pending', label: '证据采集', icon: '1', onClick: () => setTab('evidence') };
+
+  const step2: { tone: StepTone; label: string; icon: string; onClick: () => void } = step2Done
+    ? { tone: 'done', label: '形成结论', icon: '✓', onClick: () => setTab('evidence') }
+    : active && step1Done
+      ? { tone: 'current', label: '生成结论中', icon: '2', onClick: () => setTab('process') }
+      : analysisRejected
+        ? { tone: 'warn', label: '形成结论（未发布）', icon: '!', onClick: () => setTab('process') }
+        : currentRoundState === 'partial'
+          ? { tone: 'warn', label: '形成结论（部分）', icon: '!', onClick: () => setTab('process') }
+          : currentRoundState === 'cancelled'
+            ? { tone: 'warn', label: '形成结论（已取消）', icon: '!', onClick: () => setTab('process') }
+            : (currentRoundState === 'failed' || currentRoundState === 'timed_out')
+              ? { tone: 'warn', label: `形成结论（${executionLabels[currentRoundState]}）`, icon: '!', onClick: () => setTab('process') }
+              : unknownBlocker
+                ? { tone: 'warn', label: '形成结论（回执未知）', icon: '!', onClick: () => setTab('process') }
+                : { tone: 'pending', label: '形成结论', icon: '2', onClick: () => setTab('evidence') };
+
+  const step3: { tone: StepTone; label: string; icon: string; onClick: () => void } = recoveryVerified
+    ? { tone: 'done', label: '核实/处置', icon: '✓', onClick: () => setTab('actions') }
+    : detail.problemStatus === 'in_progress'
+      ? { tone: 'current', label: '处置中', icon: '3', onClick: () => setTab('actions') }
+      : step3Active
+        ? { tone: 'current', label: '核实/处置', icon: '3', onClick: () => setTab('actions') }
+        : { tone: 'pending', label: '核实/处置', icon: '3', onClick: () => setTab('actions') };
+
+  const step4: { tone: StepTone; label: string; icon: string; onClick: () => void } = recoveryVerified
+    ? { tone: 'done', label: detail.lifecycle === 'closed' ? '已验证恢复并关闭' : detail.lifecycle === 'archived' ? '已验证恢复（已归档）' : '已验证恢复（待关闭）', icon: '✓', onClick: () => setTab('actions') }
+    : detail.problemStatus === 'not_applicable'
+      ? { tone: 'pending', label: '恢复验证（不适用）', icon: '4', onClick: () => setTab('actions') }
+      : latestRetest?.conclusion === 'not_improved'
+        ? { tone: 'warn', label: '复测未改善', icon: '!', onClick: () => setTab('actions') }
+        : latestRetest?.conclusion === 'insufficient_evidence'
+          ? { tone: 'warn', label: '复测证据不足', icon: '!', onClick: () => setTab('actions') }
+          : latestRetest?.conclusion === 'recovered'
+            ? { tone: 'current', label: '观测已恢复（待人工确认）', icon: '4', onClick: () => setTab('actions') }
+            : detail.lifecycle === 'archived'
+              ? { tone: 'warn', label: '已归档（未验证恢复）', icon: '!', onClick: () => setTab('actions') }
+              : detail.lifecycle === 'closed'
+                ? { tone: 'warn', label: '已关闭（未验证恢复）', icon: '!', onClick: () => setTab('actions') }
+                : { tone: 'pending', label: '恢复验证', icon: '4', onClick: () => setTab('actions') };
+
+  const steps = [step1, step2, step3, step4];
+
+  // Inline status alert banner inside conclusion card (human-readable Chinese, zero SHA256 / English codes)
+  const stopReasonText = formatStopReason(result, reconciliation);
+  const humanStopReason = stopReasonText && !/^[A-Z0-9_]+$/.test(stopReasonText) && stopReasonText !== '—'
+    ? stopReasonText
+    : '本轮执行达到预算或运行限制，已安全停止并保留部分结果。';
+  const inlineAlert: { text: string; actionLabel: string; tone: 'warn' | 'muted' } | null = !result || active ? null
+    : analysisRejected
+      ? { text: '本轮模型总结未通过格式或证据引用校验，系统已拦截未发布以防幻觉；已保留全部只读检查记录（技术原因与原始哈希已归档至「执行过程」）。', actionLabel: '查看拒发详情 →', tone: 'warn' }
+      : currentRoundState === 'partial'
+        ? { text: `${humanStopReason} 已保留 ${facts.length || evidenceList.length} 项有效只读检查，可直接基于已有证据继续完成结论。`, actionLabel: '查看执行过程 →', tone: 'warn' }
+        : currentRoundState === 'cancelled'
+          ? { text: '本轮分析已由人工取消，未确认的中间输出不会发布；已采集的只读证据继续保留。', actionLabel: '查看执行过程 →', tone: 'muted' }
+          : (currentRoundState === 'failed' || currentRoundState === 'timed_out')
+            ? { text: `${humanStopReason} 已保留此前落盘的只读检查记录。`, actionLabel: '查看执行过程 →', tone: 'warn' }
+            : null;
+
+  // Ordered numbered summary points
+  const summaryTruncated = !analysisRejected && isSummaryTruncated(summary, 520);
+  const summaryPoints: SummaryPoint[] = !result ? []
+    : analysisRejected ? [
+      { lead: '拦截说明', text: '本轮模型输出未通过结构化或证据引用校验，已阻止发布以防幻觉；原始回执与校验原因已保留在「执行过程」。' },
+      ...(dedupedFacts.length > 0
+        ? [{ lead: '已保留事实', text: dedupedFacts.slice(0, 2).map(f => f.statement).join('；') + (dedupedFacts.length > 2 ? `（其余 ${dedupedFacts.length - 2} 项见下方核验事实）` : '') }]
+        : evidenceList.length > 0 ? [{ lead: '已保留证据', text: `调查累计保留 ${evidenceList.length} 条只读检查记录，点击「查看证据」可查阅详情。` }] : []),
+      { lead: '处理建议', text: '无需填报“缺口补充”；点击右侧「重新生成结论」即可直接复用已有证据重新整理结论。' },
+    ]
+    : parseSummaryPoints(summaryTruncated ? recordExcerpt(summary, 520) : summary.replace(/\s*原始输出\s*SHA256[:：]\s*[0-9a-f]{16,64}[。.]?/gi, ''));
+
+  const highlightKpis = result && !requestedVersionMissing ? extractHighlightKpis(evidenceList, facts) : [];
+
+  const nextTagLabel = active ? '分析进行中'
+    : detail.lifecycle === 'archived' ? (recoveryVerified ? '已归档（已验证恢复）' : '已归档（未验证恢复）')
+    : detail.lifecycle === 'closed' ? (recoveryVerified ? '已验证恢复并关闭' : '已关闭（未验证恢复）')
+    : unknownBlocker ? '回执未知 · 待对账'
+    : !result && !detail.legacyAnalysis ? '待开始分析'
+    : recoveryVerified ? '已验证恢复（待关闭）'
+    : analysisRejected ? '系统校验拦截'
+    : currentRoundState === 'partial' ? '待完成总结'
+    : clarificationOnly || gap ? '需先补齐缺口'
+    : firstReadonlyCmd ? '可现场定位' : '可进入处置';
+  const nextTagWarn = !active && (unknownBlocker || analysisRejected || currentRoundState === 'partial' || (lifecycleEnded && !recoveryVerified) || (!lifecycleEnded && !recoveryVerified && (clarificationOnly || Boolean(gap))));
+
+  const recommendation = active ? '分析进行中，等待结果产出。'
+    : detail.lifecycle === 'archived'
+      ? (recoveryVerified ? '该调查已归档，已取得恢复验证回执，可在「处置与复测」回溯复测依据。' : '该调查已归档，未取得恢复验证依据，仅保留只读记录供回溯。')
+    : detail.lifecycle === 'closed'
+      ? (recoveryVerified ? '已取得恢复验证回执并关闭调查，可在「处置与复测」回溯复测依据。' : '该调查已关闭，但尚未取得复测或恢复验证依据。')
+    : recoveryVerified ? '已取得恢复验证回执，可在「处置与复测」核对复测依据后关闭调查。'
+    : analysisRejected ? '无需填报“缺口补充”；点击下方按钮可直接复用已保留的只读证据重新生成合规结论。'
+    : currentRoundState === 'partial' ? '无需重新采集或填报缺口；点击下方按钮即可基于已保留的只读检查记录继续完成总结。'
+    : firstRec && Array.from(firstRec.trim()).length <= 120 ? firstRec
+    : clarificationOnly || gap ? '补充关键现场线索后重新分析，再决定后续处置。'
+    : primaryDbInstance && canOpenSql ? '核对事实证据后，可前往 SQL 工作台执行受控处置并回填复测验证。'
+    : '核对事实证据，按需开展人工处置并记录复测验证。';
+
+  const quickContinue = (prompt: string) => {
+    if (options.onQuickContinue) options.onQuickContinue(prompt);
+    else void controller.continue(prompt);
+  };
+
+  const showVersionPicker = (sortedResults.length > 1 || isHistorical || requestedVersionMissing) && sortedResults.length > 0 && Boolean(result);
+  const showMoreMenu = Boolean(options.onOpenHandoff || options.onOpenCaseTools);
+  const conclusionHeading = requestedResultVersion !== null
+    ? `指定结果（第 ${requestedResultVersion} 版）`
+    : clarificationOnly ? '待补充线索'
+    : analysisRejected ? `已核验事实速览（V${result!.version} · 结论未发布）`
+    : currentRoundState === 'partial' && result ? `阶段性采集摘要（V${result.version}）`
+    : result ? `当前结论（V${result.version}）` : '当前结论';
+
   const tabs: Array<{ id: InvestigationDetailTab; label: string; count?: string; warn?: boolean }> = [
-    { id: 'evidence', label: '结论与证据', count: evidenceList.length || facts.length ? String(evidenceList.length || facts.length) : undefined },
+    { id: 'evidence', label: '结论与排查' },
     { id: 'actions', label: '处置与复测' },
     { id: 'notes', label: '补充与协作', count: gaps.length ? String(gaps.length) : undefined, warn: Boolean(gaps.length) },
     { id: 'process', label: '执行过程', count: `${roundsCount} 轮` },
   ];
+
+  const hasConflictingClaims = claims.some(c => (c.contradictingEvidenceIds?.length ?? 0) > 0);
+  const hasClaimsOrHypotheses = claims.length > 0 || hypotheses.length > 0;
 
   return html`
     <app-card class="investigation-decision" .compact=${true}>
@@ -396,9 +652,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           <div style="min-width:0;">
             <div class="inv-title-row">
               <h2 class="investigation-detail-title" tabindex="-1">${investigationSubject(detail.title, detail.context?.entry)}</h2>
-              <span class="inv-state-chip"><span class="inv-state-label">本轮</span><app-badge variant=${displayClarification || analysisRejected ? 'warn' : executionBadgeVariant(displayExecution)}>${displayClarification ? '待补充线索' : analysisRejected ? '结论未发布' : displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge></span>
-              <span class="inv-state-chip"><span class="inv-state-label">调查</span><app-badge variant="muted">${lifecycleLabels[detail.lifecycle]}</app-badge></span>
-              ${detail.problemStatus !== 'not_applicable' ? html`<span class="inv-state-chip"><span class="inv-state-label">问题</span><app-badge variant=${recoveryVerified ? 'ok' : 'warn'}>${problemLabels[detail.problemStatus]}</app-badge></span>` : nothing}
+              ${titleBadge ? html`<app-badge variant=${titleBadge.variant}>${titleBadge.label}</app-badge>` : nothing}
             </div>
             <div class="inv-meta">
               <span>${detail.profileId === 'system' ? '平台调查' : '资源调查'}</span>
@@ -409,23 +663,30 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           </div>
         </div>
         <div class="inv-hero-actions">
-          ${sortedResults.length > 0 && result ? html`<label class="inv-version-picker"><span>结果版本</span><select aria-label="结果版本" @change=${(e: Event) => {
+          ${showVersionPicker ? html`<label class="inv-version-picker"><span>结果版本</span><select aria-label="结果版本" @change=${(e: Event) => {
             const v = Number((e.target as HTMLSelectElement).value);
             if (Number.isSafeInteger(v) && v > 0) options.onSelectResultVersion?.(v);
-          }}>${sortedResults.map(row => html`<option value=${String(row.version)} .selected=${row.version === result.version}>V${row.version}${row.version === latestResult?.version ? '（最新）' : '（历史）'} · ${displayTime(row.result.createdAt)}</option>`)}</select></label>` : nothing}
+          }}>${sortedResults.map(row => html`<option value=${String(row.version)} .selected=${row.version === result!.version}>V${row.version}${row.version === latestResult?.version ? '（最新）' : '（历史）'} · ${displayTime(row.result.createdAt)}</option>`)}</select></label>` : nothing}
           ${controller.results.nextBefore ? html`<button class="btn btn-sm" type="button" @click=${() => void controller.loadResults()}>更早版本</button>` : nothing}
           <button aria-busy=${String(controller.busy)} class="btn btn-refresh" ?disabled=${controller.busy} @click=${() => void controller.select(detail.id, requestedResultVersion)}>刷新</button>
           ${!active && !result && !detail.legacyAnalysis && !lifecycleEnded ? html`<button class="btn-primary btn-sm" ?disabled=${continueDisabled} @click=${() => void controller.continue(detail.goal)}>开始分析</button>` : nothing}
           ${active ? html`<button class="btn btn-sm" ?disabled=${controller.busy || controller.operationForbidden || controller.cancelRequested || !controller.online} @click=${() => void controller.cancel()}>${controller.cancelRequested ? '取消中…' : '取消分析'}</button>` : nothing}
           ${lifecycleEnded && !active && !controller.operationForbidden && controller.online ? html`<button class="btn btn-sm" type="button" ?disabled=${controller.busy} @click=${() => void controller.reopen()}>重新打开调查</button>` : nothing}
           ${primaryDbInstance && !lifecycleEnded && !active && canOpenSql ? html`<a class="btn-primary btn-sm" href=${sqlConsoleHref(primaryDbInstance.id)}>前往 SQL 工作台处置</a>` : nothing}
-          ${options.onOpenHandoff ? html`<button class="btn-ghost btn-sm" type="button" @click=${options.onOpenHandoff}>交接草案</button>` : nothing}
-          ${options.onOpenCaseTools ? html`<button class="btn-ghost btn-sm" type="button" @click=${options.onOpenCaseTools}>案例与关联</button>` : nothing}
           ${!lifecycleEnded && !detail.legacyAnalysis && !controller.operationForbidden ? html`<button class="btn btn-sm" type="button" ?disabled=${active || controller.busy || !controller.online}
             title=${active ? '分析进行中，请等待结束或取消分析后再关闭调查' : !controller.online ? '连接中断，暂不可关闭调查' : '关闭当前调查'}
             @click=${() => options.onRequestClose?.()}>关闭调查</button>` : nothing}
+          ${showMoreMenu ? html`<details class="inv-more-menu">
+            <summary class="btn-ghost btn-sm inv-more-trigger" aria-label="更多操作">更多 ▾</summary>
+            <div class="inv-more-popover">
+              ${options.onOpenHandoff ? html`<button type="button" class="inv-more-item" @click=${(e: Event) => { closeParentMenu(e); options.onOpenHandoff?.(); }}>交接草案</button>` : nothing}
+              ${options.onOpenCaseTools ? html`<button type="button" class="inv-more-item" @click=${(e: Event) => { closeParentMenu(e); options.onOpenCaseTools?.(); }}>案例与关联</button>` : nothing}
+              <button type="button" class="inv-more-item" @click=${(e: Event) => { closeParentMenu(e); setTab('process'); }}>技术审计与执行过程</button>
+            </div>
+          </details>` : nothing}
         </div>
       </div>
+
       ${options.entryStartBlockedNotice ? html`<div class="inv-banner inv-banner--warn" role="status"><span>${options.entryStartBlockedNotice}</span>${options.onDismissEntryStartBlockedNotice ? html`<button type="button" class="inv-banner-link" @click=${options.onDismissEntryStartBlockedNotice}>知道了</button>` : nothing}</div>` : nothing}
       ${isHistorical && latestResult ? html`<div class="inv-banner inv-banner--warn" role="status"><span>当前查看历史版本（第 ${result!.version} 版），结论与核验事实已同步切换至该版本快照。</span>${options.onSelectResultVersion
         ? html`<button type="button" class="inv-banner-link" @click=${() => options.onSelectResultVersion?.(latestResult.version)}>切换到最新版（V${latestResult.version}）→</button>`
@@ -445,15 +706,35 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
         </div>
         <button type="button" class="inv-banner-link" @click=${() => setTab('process')}>查看过程 →</button>
       </div>` : nothing}
-      ${detail.hertzBeatSource ? html`<details class="investigation-full-result" aria-label="告警触发证据"><summary>告警触发证据</summary>
+
+      <div class="inv-progress" aria-label="调查闭环进度">
+        ${steps.map((step, i) => html`
+          ${i > 0 ? html`<span class="inv-step-line ${steps[i - 1].tone === 'done' ? 'done' : ''}" aria-hidden="true"></span>` : nothing}
+          <button type="button" class="inv-step inv-step--${step.tone}" @click=${step.onClick}>
+            <span class="inv-step-icon" aria-hidden="true">${step.icon}</span>
+            <span class="inv-step-label">${step.label}</span>
+          </button>
+        `)}
+      </div>
+
+      ${detail.hertzBeatSource ? html`<details class="investigation-full-result inv-source-fold" aria-label="告警触发证据"><summary>告警触发证据</summary>
         <p>冻结时间 ${new Date(detail.hertzBeatSource.capturedAt).toLocaleString()}。<a href=${hertzBeatEventLink ?? '/events'}>查看源告警当前状态</a></p>
         <ul>${detail.hertzBeatSource.members.map(m => html`<li>告警 #${m.eventId}${m.historical ? html` · ${m.historical.metricId} · ${new Date(m.historical.startMs).toLocaleString()} 至 ${new Date(m.historical.endMs).toLocaleString()} · ${historicalStatusLabels[m.historical.status] ?? '待核对'}${m.historical.series ? html`（${m.historical.series.reduce((sum, s) => sum + s.points.length, 0)} 个样本）` : nothing}${m.historical.samplesExpired ? ' · 原始样本已过期' : m.historical.samplesOmitted ? ' · 原始样本超出保留容量' : nothing}` : nothing}</li>`)}</ul>
       </details>` : nothing}
+
       <div class="inv-conclusion" aria-label="本次调查结果">
         <div class="inv-conclusion-main">
+          ${inlineAlert ? html`<div class="inv-inline-alert inv-inline-alert--${inlineAlert.tone}" role="status">
+            <span>${inlineAlert.text}</span>
+            <button type="button" class="inv-banner-link" @click=${() => setTab('process')}>${inlineAlert.actionLabel}</button>
+          </div>` : nothing}
           <div class="inv-conclusion-head">
-            <span class="inv-section-label">${requestedResultVersion !== null ? `指定结果（第 ${requestedResultVersion} 版）` : clarificationOnly ? '待补充线索' : '根因结论'}</span>
-            ${result ? html`<app-badge variant=${verifyMeta.variant}>${verifyMeta.label}</app-badge>` : nothing}
+            <div class="inv-conclusion-title-group">
+              <span class="inv-section-label">${conclusionHeading}</span>
+              ${result ? html`<app-badge variant=${verifyMeta.variant}>${verifyMeta.label}</app-badge>` : nothing}
+              ${result && hasConflictingClaims ? html`<app-badge variant="warn">证据冲突</app-badge>` : nothing}
+            </div>
+            ${result ? html`<span class="inv-conclusion-meta">${evidenceList.length > 0 ? `基于 ${evidenceList.length} 条只读证据` : facts.length > 0 ? `本版引用 ${facts.length} 条事实` : ''}${result.result.createdAt ? `${evidenceList.length > 0 || facts.length > 0 ? ' · ' : ''}更新于 ${displayTime(result.result.createdAt)}` : ''}</span>` : nothing}
           </div>
           ${requestedVersionMissing ? html`
             <p role="alert" class="inv-alert-text">${controller.results.nextBefore ? `尚未在已加载列表中找到第 ${requestedResultVersion} 版结果，可加载更早版本继续查找，或确认查看权限。` : `未找到第 ${requestedResultVersion} 版结果，或当前无权查看。`}</p>
@@ -465,14 +746,17 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           ` : result ? html`
             ${isHistorical && latestVersionHref && !options.onSelectResultVersion ? html`<p role="status" class="muted" style="margin:0 0 6px;">当前查看历史版本（第 ${result.version} 版），<a href=${latestVersionHref}>切换到最新版</a>。</p>` : nothing}
             ${active ? html`<span class="sr-only">新一轮分析执行中</span>` : nothing}
-            <p class="investigation-result-summary">${summaryPreview || '暂无结论摘要'}</p>
-            ${summaryPreview !== summary ? html`<details class="investigation-full-result"><summary>展开完整结论</summary><p class="investigation-result-summary">${summary}</p></details>` : nothing}
-            <div class="inv-chips">
-              <button type="button" class="inv-stat-chip" @click=${() => setTab('evidence')}><span class="inv-dot inv-dot--accent"></span>本版引用 ${facts.length} 条事实</button>
-              ${gap ? html`<button type="button" class="inv-stat-chip inv-stat-chip--warn" @click=${() => jumpToGap(firstGapIndex)}><span class="inv-dot inv-dot--warn"></span>缺口：${recordExcerpt(gap, 72)}</button>` : nothing}
-              ${evidenceList.length > 0 ? html`<span class="inv-stat-chip inv-stat-chip--muted">调查累计 ${evidenceList.length} 条证据（${availEvidenceCount} 可用 · ${expiredEvidenceCount} 原文已过期）</span>` : nothing}
-              ${result.result.execution?.reasonCode && result.result.execution.reasonCode !== 'RUNTIME_RESPONSE_READY' ? html`<app-badge variant="muted">${formatStopReason(result, reconciliation)}</app-badge>` : nothing}
-            </div>
+            ${renderSummaryList(summaryPoints)}
+            ${summaryTruncated ? html`<details class="investigation-full-result"><summary>展开完整结论</summary><p class="investigation-result-summary">${summary}</p></details>` : nothing}
+            ${highlightKpis.length > 0 ? html`<div class="inv-kpi-strip" aria-label="关键指标速览">
+              ${highlightKpis.map(kpi => html`<div class="inv-kpi-tile">
+                <div class="inv-kpi-label">${kpi.label}</div>
+                <div class="inv-kpi-val-row">
+                  <span class="inv-kpi-value ${kpi.tone ? `inv-kpi-value--${kpi.tone}` : ''}">${kpi.value}</span>
+                  <span class="inv-kpi-sub">${kpi.sub}</span>
+                </div>
+              </div>`)}
+            </div>` : nothing}
           ` : html`<p role="status" class="muted" style="margin:4px 0 0;">${active ? '正在收集指标与日志证据…'
             : detail.legacyAnalysis ? '历史记录仅保留自由文本摘要，可在下方展开查看。'
             : detail.lifecycle === 'archived' ? '调查已归档，未生成分析结果。'
@@ -480,65 +764,142 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             : execution === 'cancelled' ? '分析已取消，未生成结果。' : '尚未生成分析结果，点击右上角「开始分析」。'}</p>`}
         </div>
         <aside class="inv-next-box" aria-label="建议下一步">
-          <div class="inv-next-head"><span class="inv-next-label">建议下一步</span><span class="inv-next-tag ${nextTagWarn ? 'warn' : ''}">${nextTagLabel}</span></div>
-          <div class="inv-next-text">${recommendation}</div>
+          <div class="inv-next-body">
+            <div class="inv-next-head"><span class="inv-next-label">建议下一步</span><span class="inv-next-tag ${nextTagWarn ? 'warn' : ''}">${nextTagLabel}</span></div>
+            <div class="inv-next-text">${recommendation}</div>
+          </div>
           <div class="investigation-next-actions">
-            ${recoveryVerified ? html`<button class="btn btn-sm" type="button" @click=${() => setTab('actions')}>查看恢复验证回执</button>`
-              : gap && canSupplement ? html`<button class="btn btn-sm inv-next-btn" type="button" @click=${() => jumpToGap(firstGapIndex)}>去补充缺口线索</button>`
-              : !primaryDbInstance ? html`<button class="btn btn-sm" type="button" @click=${options.onEvidence}>查看完整证据</button>` : nothing}
-            ${primaryDbInstance && !lifecycleEnded && !active && !recoveryVerified && canOpenSql ? html`<a class="btn btn-sm inv-next-btn" href=${sqlConsoleHref(primaryDbInstance.id)}>前往 SQL 工作台处置</a>` : nothing}
+            ${recoveryVerified ? html`<button class="btn-primary btn-sm" type="button" @click=${() => setTab('actions')}>查看恢复验证回执</button>`
+              : analysisRejected && !active && !lifecycleEnded ? html`
+                <button class="btn-primary btn-sm" type="button" ?disabled=${continueDisabled} @click=${() => quickContinue('请严格基于当前调查已保留的有效只读证据，重新整理并输出合规的运维分析结论与可执行建议。')}>重新生成结论</button>
+                <button class="btn btn-sm" type="button" @click=${() => setTab('process')}>查看拒发原因</button>`
+              : currentRoundState === 'partial' && !active && !lifecycleEnded ? html`
+                <button class="btn-primary btn-sm" type="button" ?disabled=${continueDisabled} @click=${() => quickContinue('请基于已保留的只读检查证据继续完成综合分析，输出清晰的运维结论与处置建议。')}>继续完成分析</button>
+                <button class="btn btn-sm" type="button" @click=${() => setTab('process')}>查看执行过程</button>`
+              : displayClarification && gap && canSupplement ? html`<button class="btn-primary btn-sm inv-next-btn" type="button" @click=${() => jumpToGap(firstGapIndex)}>去补充缺口线索</button>`
+              : primaryDbInstance && !lifecycleEnded && !active && canOpenSql ? html`
+                <a class="btn-primary btn-sm" href=${sqlConsoleHref(primaryDbInstance.id)}>前往 SQL 工作台处置</a>
+                ${gap && canSupplement ? html`<button class="btn btn-sm inv-next-btn" type="button" @click=${() => jumpToGap(firstGapIndex)}>去补充缺口线索</button>` : nothing}`
+              : firstReadonlyCmd && !active && !lifecycleEnded ? html`
+                <button class="btn-primary btn-sm" type="button" @click=${() => void copyReadonlyCommand(firstReadonlyCmd)}>复制首选排查命令</button>
+                <button class="btn btn-sm" type="button" @click=${() => setTab('actions')}>去处置与复测</button>`
+              : gap && canSupplement ? html`<button class="btn-primary btn-sm inv-next-btn" type="button" @click=${() => jumpToGap(firstGapIndex)}>去补充缺口线索</button>`
+              : result && !active && !lifecycleEnded ? html`<button class="btn btn-sm" type="button" @click=${() => setTab('actions')}>去处置与复测</button>`
+              : nothing}
             ${sourceEvents[0] ? renderEventLink(sourceEvents[0], 'btn-ghost btn-sm') : nothing}
-          </div>
-          <div class="inv-progress" aria-label="调查闭环进度">
-            <span class=${step1Done ? 'done' : ''}>① 证据采集${step1Done ? ' ✓' : ''}</span><span class="sep">→</span>
-            <span class=${step2Done ? 'done' : ''}>② 形成结论${step2Done ? ' ✓' : ''}</span><span class="sep">→</span>
-            <span class=${recoveryVerified ? 'done' : step3Active ? 'current' : ''}>③ 核实/处置</span><span class="sep">→</span>
-            <span class=${recoveryVerified ? 'done' : ''}>${step4Label}</span>
-          </div>
-          <div class="inv-chips" aria-label="调查三态事实" style="margin-top:6px;">
-            <span class="inv-stat-chip inv-stat-chip--muted">本轮执行：${executionFactLabel}</span>
-            <span class="inv-stat-chip inv-stat-chip--muted">原因判断：${causeFactLabel}</span>
-            <span class="inv-stat-chip inv-stat-chip--muted">恢复验证：${recoveryFactLabel}</span>
           </div>
         </aside>
       </div>
     </app-card>
+
     <app-card class="inv-workspace-card" .compact=${true}>
       <div class="inv-tabs-bar">
         <div class="inv-tabs" role="tablist" aria-label="调查内容分组" @keydown=${tabKeydown}>
           ${tabs.map(t => html`<button role="tab" type="button" aria-selected=${String(activeTab === t.id)} tabindex=${activeTab === t.id ? 0 : -1}
             class="inv-tab ${activeTab === t.id ? 'active' : ''}" @click=${() => setTab(t.id)}>${t.label}${t.count ? html`<span class="inv-tab-count ${t.warn ? 'warn' : ''}">${t.count}</span>` : nothing}</button>`)}
         </div>
-        ${activeTab === 'evidence' && evidenceList.length > 0 ? html`<span class="inv-tabs-hint">点击任意「证据 N」即可在右侧定位并展开对应检查记录</span>` : nothing}
+        <div class="inv-tabs-right">
+          ${activeTab === 'evidence' && evidenceList.length > 0 ? html`<span class="inv-tabs-hint">点击任意「证据 N」定位原始采集记录</span>` : nothing}
+          ${evidenceList.length > 0 || controller.results.items.length > 0 ? html`<button type="button" class="btn btn-sm inv-evidence-trigger" @click=${options.onEvidence}>查看证据${evidenceList.length > 0 ? `（${evidenceList.length}）` : ''}</button>` : nothing}
+        </div>
       </div>
+
       <div class="inv-tab-panel">
         ${activeTab === 'evidence' ? html`
-          <div class="inv-split-grid">
-            <div class="inv-analysis-col">
-              ${gaps.length ? html`<section class="inv-gaps-box" aria-label="待核实缺口">
-                <div class="inv-gaps-head"><h3>▲ 待核实缺口（${gaps.length}）</h3><span>工具关联不等于根因已验证</span></div>
-                <ul class="inv-gaps-list">${gapEntries.map((g) => html`<li><span>${g.text}</span>${canSupplement ? html`<button type="button" class="inv-gap-action" @click=${() => jumpToGap(g.index)}>立即补充 →</button>` : nothing}</li>`)}</ul>
-              </section>` : nothing}
-              ${facts.length ? html`<section class="inv-block" aria-label="核验事实">
-                <div class="inv-block-head"><h3>核验事实（${facts.length}）</h3><span class="muted">每条事实均绑定原始只读采集证据</span></div>
-                <ol class="inv-facts-cards">${facts.map((fact, idx) => html`<li><span class="inv-fact-idx">${idx + 1}</span><div class="inv-fact-body"><p>${fact.statement}</p>${renderCitePills((fact.evidenceIds ?? []).map(id => ({ id })))}</div></li>`)}</ol>
-              </section>` : nothing}
-              ${hypotheses.length || claims.length || recommendations.length ? html`<div class="inv-subgrid">
-                ${hypotheses.length || claims.length ? html`<section class="inv-subpanel"><h3>假设与推断</h3><div class="inv-subitems">
-                  ${hypotheses.map(h => html`<div class="inv-subitem"><div class="inv-subitem-top"><app-badge variant=${h.status === 'supported' ? 'ok' : h.status === 'refuted' ? 'danger' : 'muted'}>${{ supported: '有证据支持', refuted: '已反驳', unknown: '待验证' }[h.status]}</app-badge>${renderStancedRefs(h.supportingEvidenceIds, h.contradictingEvidenceIds)}</div><p>${h.statement}</p></div>`)}
-                  ${claims.map(c => html`<div class="inv-subitem"><div class="inv-subitem-top"><app-badge variant=${c.kind === 'fact' ? 'info' : 'muted'}>${c.kind === 'fact' ? '事实' : '推断'}</app-badge>${renderStancedRefs(c.supportingEvidenceIds, c.contradictingEvidenceIds)}</div><p>${c.statement}</p></div>`)}
-                </div></section>` : nothing}
-                ${recommendations.length ? html`<section class="inv-subpanel"><h3>处置建议（按优先级）</h3><ul class="inv-rec-list">${recommendations.map(rec => {
-                  const p = priorityMeta[rec.priority] ?? { label: '常规', cls: 'prio-low' };
-                  return html`<li><span class="inv-prio ${p.cls}">${p.label}</span><span>${rec.action}</span></li>`;
-                })}</ul></section>` : nothing}
+          <div class="inv-analysis-col">
+            ${recommendations.length ? html`<section class="inv-block" aria-label="排查与处置建议">
+              <div class="inv-block-head"><h3>排查与处置建议</h3><span class="muted">按优先级排列 · 仅提供只读定位与人工处置参考</span></div>
+              <ul class="inv-rec-cards">${recommendations.map(rec => {
+                const p = priorityMeta[rec.priority] ?? { label: '常规', cls: 'prio-low' };
+                const cmd = extractReadonlyCommand(rec.action);
+                return html`<li class="inv-rec-card">
+                  <div class="inv-rec-top">
+                    <span class="inv-prio ${p.cls}">${p.label}</span>
+                    <span class="inv-rec-action">${rec.action}</span>
+                  </div>
+                  ${cmd ? html`<div class="inv-cmd-bar">
+                    <code class="inv-cmd-code">${cmd}</code>
+                    <button type="button" class="inv-cmd-copy" @click=${() => void copyReadonlyCommand(cmd)}>复制命令</button>
+                  </div>` : nothing}
+                </li>`;
+              })}</ul>
+            </section>` : nothing}
+
+            ${hasClaimsOrHypotheses ? html`<section class="inv-block" aria-label="关键发现与依据">
+              <div class="inv-block-head"><h3>关键发现与依据</h3><span class="muted">点击「证据 N」滑出右侧原始采集记录</span></div>
+              <ol class="inv-facts-cards">
+                ${claims.map((c, idx) => html`<li>
+                  <span class="inv-fact-idx">${idx + 1}</span>
+                  <div class="inv-fact-body">
+                    <div class="inv-finding-top">
+                      <app-badge variant=${c.kind === 'fact' ? 'info' : 'muted'}>${c.kind === 'fact' ? '事实' : '推断'}</app-badge>
+                      ${renderStancedRefs(c.supportingEvidenceIds, c.contradictingEvidenceIds)}
+                    </div>
+                    <p>${c.statement}</p>
+                  </div>
+                </li>`)}
+                ${hypotheses.map((h, idx) => html`<li>
+                  <span class="inv-fact-idx">${claims.length + idx + 1}</span>
+                  <div class="inv-fact-body">
+                    <div class="inv-finding-top">
+                      <app-badge variant=${h.status === 'supported' ? 'ok' : h.status === 'refuted' ? 'danger' : 'muted'}>${{ supported: '有证据支持', refuted: '已反驳', unknown: '待验证' }[h.status]}</app-badge>
+                      ${renderStancedRefs(h.supportingEvidenceIds, h.contradictingEvidenceIds)}
+                    </div>
+                    <p>${h.statement}</p>
+                  </div>
+                </li>`)}
+              </ol>
+            </section>` : dedupedFacts.length ? html`<section class="inv-block" aria-label="关键发现与依据">
+              <div class="inv-block-head"><h3>${analysisRejected || currentRoundState === 'partial' ? '已保留检查记录' : '关键发现与依据'}（${dedupedFacts.length}）</h3><span class="muted">每条记录均绑定原始只读采集证据</span></div>
+              <ol class="inv-facts-cards">${dedupedFacts.map((fact, idx) => html`<li>
+                <span class="inv-fact-idx">${idx + 1}</span>
+                <div class="inv-fact-body">
+                  <p>${fact.statement}${fact.count > 1 ? html` <span class="inv-repeat-badge">已归并 ${fact.count} 次同类采样</span>` : nothing}</p>
+                  ${renderCitePills(fact.evidenceIds.map(id => ({ id })))}
+                </div>
+              </li>`)}</ol>
+            </section>` : nothing}
+
+            ${hasClaimsOrHypotheses && dedupedFacts.length ? html`<details class="inv-context-fold" aria-label="原始核验事实明细">
+              <summary>原始核验事实明细（${dedupedFacts.length}）</summary>
+              <div class="inv-fold-body">
+                <ol class="inv-facts-cards">${dedupedFacts.map((fact, idx) => html`<li>
+                  <span class="inv-fact-idx">${idx + 1}</span>
+                  <div class="inv-fact-body">
+                    <p>${fact.statement}${fact.count > 1 ? html` <span class="inv-repeat-badge">已归并 ${fact.count} 次</span>` : nothing}</p>
+                    ${renderCitePills(fact.evidenceIds.map(id => ({ id })))}
+                  </div>
+                </li>`)}</ol>
+              </div>
+            </details>` : nothing}
+
+            ${gaps.length ? html`<section class="inv-gaps-box" aria-label="待核实缺口">
+              <div class="inv-gaps-head"><h3>▲ 待现场核实（${gaps.length}）</h3><span>工具关联不等于根因已验证</span></div>
+              <ul class="inv-gaps-list">${gapEntries.map((g) => html`<li><span>${g.text}</span>${canSupplement ? html`<button type="button" class="inv-gap-action" @click=${() => jumpToGap(g.index)}>立即补充 →</button>` : nothing}</li>`)}</ul>
+            </section>` : nothing}
+
+            ${!lifecycleEnded && !detail.legacyAnalysis ? html`<section class="inv-quick-followup" aria-label="补充现场线索或继续追问">
+              <div class="inv-quick-head">
+                <span class="inv-quick-title">补充现场线索或继续追问</span>
+                <span class="muted">${evidenceList.length > 0 ? `保留已有 ${evidenceList.length} 条有效证据，直接发起新一轮综合分析` : '补充现象或追问方向，发起新一轮分析'}</span>
+              </div>
+              ${continueDisabled && continueDisabledReason ? html`<div class="inv-banner inv-banner--warn inv-quick-banner" role="status">
+                <span>当前暂不可提交：${continueDisabledReason}</span>
+                ${canRefreshToUnlock ? html`<button type="button" class="inv-banner-link" @click=${() => void controller.select(detail.id, requestedResultVersion)}>立即刷新 →</button>` : nothing}
               </div>` : nothing}
-              ${detail.legacyAnalysis ? html`<details open class="inv-context-fold"><summary>历史分析原文（#${detail.legacyAnalysis.analysisId}）</summary><pre class="legacy-analysis-result" style="white-space:pre-wrap;overflow-wrap:anywhere">${detail.legacyAnalysis.view.summary}</pre></details>` : nothing}
-              ${detail.profileId === 'system' ? html`<system-investigation-facts .investigationId=${detail.id} .version=${detail.version} .disabled=${active || controller.busy || controller.operationForbidden || !controller.online || lifecycleEnded} @platform-verification-saved=${() => void controller.select(detail.id)}></system-investigation-facts>` : nothing}
-              ${options.sourceEvidence ? html`<details class="investigation-source inv-context-fold"><summary>原始事件与授权上下文</summary><div class="inv-fold-body">${options.sourceEvidence}</div></details>` : nothing}
-              <details class="inv-context-fold" aria-label="调查目标"><summary>调查目标</summary><div class="inv-fold-body"><p style="margin:0;white-space:pre-wrap;overflow-wrap:anywhere">${detail.goal}</p></div></details>
-            </div>
-            <div class="inv-evidence-col">${options.contextPanel ?? nothing}</div>
+              <div class="inv-quick-row">
+                <input type="text" aria-label="快捷追问" maxlength="2000" placeholder="补充现场排查现象、变更单号或进一步追问方向…"
+                  .value=${options.draft}
+                  @input=${(e: Event) => options.onDraft((e.target as HTMLInputElement).value)}
+                  @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing && !continueDisabled && options.draft.trim()) { e.preventDefault(); options.onContinue(); } }} />
+                <button type="button" class="btn-primary btn-sm" ?disabled=${continueDisabled || !options.draft.trim()} @click=${options.onContinue}>${execution === 'partial' ? '从部分结果继续' : '继续分析'}</button>
+              </div>
+            </section>` : nothing}
+
+            ${detail.legacyAnalysis ? html`<details open class="inv-context-fold"><summary>历史分析原文（#${detail.legacyAnalysis.analysisId}）</summary><pre class="legacy-analysis-result" style="white-space:pre-wrap;overflow-wrap:anywhere">${detail.legacyAnalysis.view.summary}</pre></details>` : nothing}
+            ${detail.profileId === 'system' ? html`<system-investigation-facts .investigationId=${detail.id} .version=${detail.version} .disabled=${active || controller.busy || controller.operationForbidden || !controller.online || lifecycleEnded} @platform-verification-saved=${() => void controller.select(detail.id)}></system-investigation-facts>` : nothing}
+            ${options.sourceEvidence ? html`<details class="investigation-source inv-context-fold"><summary>原始事件与授权上下文</summary><div class="inv-fold-body">${options.sourceEvidence}</div></details>` : nothing}
+            <details class="inv-context-fold" aria-label="调查目标"><summary>调查目标</summary><div class="inv-fold-body"><p style="margin:0;white-space:pre-wrap;overflow-wrap:anywhere">${detail.goal}</p></div></details>
           </div>
         ` : activeTab === 'actions' ? html`
           <div class="inv-tab-stack">
@@ -587,6 +948,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                 <div><dt>分析标识</dt><dd>${result.runId}</dd></div>
                 <div><dt>停止原因</dt><dd>${formatStopReason(result, reconciliation)}</dd></div>
                 ${result.result.execution?.rejectionReason ? html`<div><dt>校验拒发原因</dt><dd>${rejectionReasonLabels[result.result.execution.rejectionReason] ?? result.result.execution.rejectionReason}（<code>${result.result.execution.rejectionReason}</code>）</dd></div>` : nothing}
+                ${outputSha256 ? html`<div><dt>原始输出哈希</dt><dd><code>sha256:${outputSha256}</code></dd></div>` : nothing}
                 <div><dt>模型配置</dt><dd>${result.result.provenance.modelVersion === 'unavailable' ? '—' : result.result.provenance.modelVersion}</dd></div>
                 <div><dt>提示词版本</dt><dd>${result.result.provenance.promptVersion === 'unavailable' ? '—' : result.result.provenance.promptVersion}</dd></div>
                 <div><dt>用量记录</dt><dd>${({ available: '可用', unavailable: '不可用', partial: '部分可用' })[result.result.provenance.usageStatus] ?? '—'}</dd></div>

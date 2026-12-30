@@ -71,17 +71,19 @@ test('#1122: workspace displays a zero-evidence clarification without marking a 
   await expect(page.locator('.inv-title-row').getByText('待补充线索', { exact: true })).toBeVisible();
   const gaps = page.getByRole('region', { name: '待核实缺口' });
   await expect(gaps.getByText(gap, { exact: true })).toBeVisible();
-  const conclusion = page.locator('[aria-label="调查闭环进度"]').getByText('② 形成结论', { exact: true });
-  await expect(conclusion).toBeVisible(); await expect(conclusion).not.toHaveClass('done');
+  const conclusion = page.locator('[aria-label="调查闭环进度"]').getByRole('button', { name: /形成结论/ });
+  await expect(conclusion).toBeVisible(); await expect(conclusion).not.toHaveClass(/inv-step--done/);
   await gaps.getByRole('button', { name: '立即补充' }).click();
   await expect(page.getByRole('tab', { name: /^补充与协作/ })).toHaveAttribute('aria-selected', 'true');
 
+  await page.locator('.inv-hero-actions .inv-more-trigger').click();
   await page.locator('.inv-hero-actions').getByRole('button', { name: '交接草案', exact: true }).click();
   const draft = page.locator('investigation-handoff pre');
   await expect(draft).toContainText(`待澄清事项：${summary}`);
   await expect(draft).toContainText(`最近一条有效结论见 V1：${priorSummary}`);
   await page.keyboard.press('Escape');
   await page.getByRole('combobox', { name: '结果版本' }).selectOption('1');
+  await page.locator('.inv-hero-actions .inv-more-trigger').click();
   await page.locator('.inv-hero-actions').getByRole('button', { name: '交接草案', exact: true }).click();
   await expect(draft).toContainText(`当前判断（原结果）：${priorSummary}`);
   await expect(draft).not.toContainText('最新有效结论另有 V2');
@@ -184,7 +186,7 @@ test('workspace feedback uses actual results, HTTP revisions and live WS revocat
   await form.getByLabel('反馈与处理依据', { exact: true }).fill('人工在外部检查；平台未执行修复');
   await form.getByLabel('外部处理时间', { exact: true }).fill('2026-10-11T00:00');
   await form.getByRole('button', { name: '保存人工记录' }).click();
-  await expect(list).toContainText('外部处理记录'); await expect(page.locator('.inv-title-row')).toContainText('未确认');
+  await expect(list).toContainText('外部处理记录'); await expect(page.locator('[aria-label="调查闭环进度"]')).not.toContainText('已验证恢复');
 
   await form.getByLabel('记录类型', { exact: true }).selectOption('close');
   await form.getByLabel('业务问题状态', { exact: true }).selectOption('resolved');

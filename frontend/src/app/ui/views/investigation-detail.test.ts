@@ -18,10 +18,11 @@ it('renders outcome before process, wires citation/gap callbacks, labels active 
   const root = renderTpl(renderInvestigationDetail(c, { ...baseOpts, onSelectEvidence, onJumpToGap }));
   const first = root.querySelector('app-card')!;
   expect([first.querySelector('[aria-label="本次调查结果"]') !== null, first.textContent?.includes('时间范围超出工具上限'), root.querySelector('details[aria-label="调查目标"]')?.hasAttribute('open')]).toEqual([true, true, false]);
-  expect(root.querySelector('[aria-label="本次调查结果"]')?.textContent).toMatch(/时间范围.*缺少正式观测|缺少正式观测.*时间范围/s);
+  expect(root.querySelector('[aria-label="本次调查结果"]')?.textContent).toContain('时间范围超出工具上限');
+  expect(root.querySelector('[aria-label="待核实缺口"]')?.textContent).toContain('缺少正式观测');
   expect([...root.querySelectorAll('[role="tab"]')].find(t => t.textContent?.includes('执行过程'))?.getAttribute('aria-selected')).toBe('false');
   expect(root.textContent).not.toContain('technical-session');
-  expect(root.textContent!.indexOf('根因结论')).toBeLessThan(root.textContent!.indexOf('执行过程'));
+  expect(root.querySelector('[aria-label="本次调查结果"]')!.compareDocumentPosition(root.querySelector('[role="tablist"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   root.querySelector<HTMLButtonElement>('.inv-cite-pill')!.click(); expect(onSelectEvidence).toHaveBeenCalledWith('ev-1');
   root.querySelector<HTMLButtonElement>('.inv-gap-action')!.click(); expect(onJumpToGap).toHaveBeenCalledWith(0);
   render(renderInvestigationDetail(c, { ...baseOpts, detailTab: 'process' }), root);

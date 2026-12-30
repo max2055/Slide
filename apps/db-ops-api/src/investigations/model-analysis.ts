@@ -28,15 +28,20 @@ const providerSchema = tb.strictObject({
 });
 
 const MODEL_OUTPUT_POLICY = `
-zh JSON;8192t.<=4 claims/~2000t;inventory 1/id/~5000t.Use analysisVersion:1.
-FS:resource/mount/device/fs_type,raw used/size,unit,observed_at,quality/accuracy/coverage/freshness;pair id/win/time/unit;null/0/fail/stale/partial/unknown literal;size0 no ratio/health.
-Cite real tool_call_id from this investigation;nonempty supportingToolCallIds;no unauthorized resources.
-Never claim confirmed healthy/recovered/root-cause-resolved/auto-close;never mask firing/partial/truncated/degraded/active-lock/stale as 0 or available(stale may state last value+time+stale).
-Gaps->unresolvedQuestions;no proof:empty arrays,例「证据不足」「请补充时间范围」。
+输出严格中文 JSON（共享 8192 token 预算；常规 <=4 条 claims/~2000t，清点类每项 1 条/~5000t），使用 analysisVersion:1。
+面向运维的可读性要求：
+1. summary 必须按序号分点（2-3 条短句，如「1. 异常现状：…\\n2. 已确认与排除：…\\n3. 待定位/结论：…」），先说明对象、核心数值与持续时长，再说明已排除项与当前结论，禁止堆砌大段文字。
+2. 数值与时间使用可读口径：容量统一用 GiB/MiB 与百分比（如 62.8 / 81.9 GiB，剩余 14.9 GiB，81%）；时间用可读日期时间或相对时长（如持续 23 小时）。禁止在 summary 和 recommendations 中出现 13 位毫秒时间戳或 monitorId、series_index、staleAfterMs、maxGapMs、truncated=false、partial=false 等采集协议字段；仅在真实存在过期、截断或采样缺口时用一句话自然披露（如「CPU/内存指标滞后约 11 分钟，仅作参考」）。
+3. recommendations 按优先级给可落地运维动作；若只读工具未覆盖目录/文件级占用或明细，直接给出带具体路径的只读定位命令建议（如 du -xh --max-depth=2 / | sort -hr | head -n 20、lsof +L1）；禁止建议去补采无异常虚拟挂载点（/dev、/run、tmpfs 等）的监控序列。
+严格证据与红线约束：
+- 文件系统核对须保留 resource/mount/device/fs_type、同窗口/同时间/同单位配对、原始口径及质量/覆盖/新鲜度；保留 null、真 0、失败、过期、部分、未知语义；容量为 0 时不做除法或健康推断。
+- 必须引用本调查真实存在的 tool_call_id；每条 claim 的 supportingToolCallIds 不能为空；禁止引用未授权资源。
+- 严禁宣称已确认健康、业务已恢复、根因已消除或可自动关闭；严禁将 firing 告警、partial、truncated、降级、活跃锁等待或过期指标掩饰为 0 或正常可用（过期指标仅可陈述末次值、时间及已过期状态）。
+- 仅将真正需人工补充的业务问题写入 unresolvedQuestions；零有效证据时 claims/hypotheses/recommendations 置空，只输出简短澄清（如「现有证据不足」「请补充时间范围」）。
 Final schema (extra keys reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
 
 export const MONITORING_ANALYSIS_POLICY = `
-Read current values via get_resource_observations or discover the available monitoring IDs with query_metrics before querying one. Use explicit ID, dimension, unit and time in numeric claims. Discovery supplies definitions only. Preserve unsupported, stale and incomplete evidence. Published alert counts cover confirmed, authorized records.${MODEL_OUTPUT_POLICY}`;
+读取当前观测优先使用 get_resource_observations，或先用 query_metrics(mode=discover) 发现可用指标 ID 后再查询。数值型结论须给出明确对象、维度、单位与可读时间；discover 仅返回定义不含样本。诚实保留不支持、已过期与覆盖不完整的证据；已发布告警计数仅覆盖确认且已授权记录。${MODEL_OUTPUT_POLICY}`;
 
 const clarificationField = `(?:${[
   '调查对象', '目标(?:资源|实例|服务器|网络设备)', '(?:相关)?(?:实例|服务器|网络设备|服务)名称', '资源范围', '影响范围',

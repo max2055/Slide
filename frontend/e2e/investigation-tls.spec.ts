@@ -68,7 +68,7 @@ test('trusted HTTPS same-origin WSS authenticates, resumes without replay and wi
     if (!(await page.getByRole('textbox', { name: '资源标识', exact: true }).isVisible())) await page.getByText('高级：按资源标识补充', { exact: true }).click();
     await page.getByRole('textbox', { name: '资源标识', exact: true }).fill('instance:101');
     await page.getByRole('button', { name: '提交调查', exact: true }).click();
-    await expect(page.locator('.inv-title-row')).toContainText('已完成');
+    await expect(page.locator('[aria-label="调查闭环进度"] .inv-step--done').filter({ hasText: '形成结论' })).toBeVisible();
     const id = new URL(page.url()).searchParams.get('investigation')!; expect(id).toBeTruthy();
     const online = () => page.evaluate(() => (document.querySelector('investigations-page') as any)?.controller?.online === true);
     const resultCount = async () => Number((await env!.pool.query('SELECT COUNT(*) n FROM investigation_results WHERE investigation_id=?', [id]))[0][0].n);

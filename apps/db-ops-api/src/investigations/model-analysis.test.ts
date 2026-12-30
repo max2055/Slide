@@ -57,6 +57,8 @@ describe('strict final output contract and original B8 rejection', () => {
 
   it('advertises the actual strict schema and routes gaps into unresolvedQuestions, with executable limits', () => {
     const validate = new Ajv2020({ strict: false }).compile(JSON.parse(MONITORING_ANALYSIS_POLICY.split('analysis): ')[1]));
+    expect(MONITORING_ANALYSIS_POLICY).toContain('按序号分点');
+    expect(MONITORING_ANALYSIS_POLICY).toContain('禁止在 summary 和 recommendations 中出现 13 位毫秒时间戳');
     const answer = { analysisVersion: 1, summary: '网络来源未核验。', claims: [], hypotheses: [], unresolvedQuestions: ['缺少可信接口生命周期。'], recommendations: [] };
     expect(validate(answer)).toBe(true);
     expect(modelAnalysis(JSON.stringify(answer), [])).not.toBeNull();

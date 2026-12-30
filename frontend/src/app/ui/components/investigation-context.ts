@@ -3,6 +3,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import type { InvestigationEvidence, InvestigationResultPage } from '../controllers/investigation-api.ts';
 import { OperationsResource, authorizedJson } from '../controllers/operations-api.ts';
 import { displayTime } from '../views/diagnosis-presentation.ts';
+import { metricDisplayName } from './metric-display.ts';
 import './app-card.ts';
 import './app-badge.ts';
 import './app-empty-state.ts';
@@ -11,31 +12,45 @@ import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 const GENERIC_OBSERVATION_DISCLAIMER = '只读工具返回的原始观察；引用关联不代表根因已验证。';
 const isGenericSummary = (s: string | null | undefined) => { const t = (s ?? '').trim(); return !t || t === GENERIC_OBSERVATION_DISCLAIMER; };
 
+function humanizeMetricPrefix(summary: string): string {
+  const m = /^(?:监控指标|查询指标)（([a-z][a-z0-9_.-]+)）：(.+)$/.exec(summary);
+  if (!m) return summary;
+  const friendly = metricDisplayName(m[1]);
+  const valPart = m[2].includes(' · ') ? m[2].split(' · ').slice(1).join(' · ') : m[2];
+  return friendly !== m[1] ? `${friendly} · ${valPart}` : `${m[1]} · ${valPart}`;
+}
+
 function evidenceTitle(ev: InvestigationEvidence, index: number): string {
   const summary = (ev.summary ?? '').trim();
   if (!isGenericSummary(summary)) {
-    const first = summary.split(/[。！？\n]/)[0]?.trim() || summary, chars = Array.from(first);
-    return chars.length > 26 ? `${chars.slice(0, 26).join('')}…` : first;
+    const readable = humanizeMetricPrefix(summary);
+    const first = readable.split(/[。！？\n]/)[0]?.trim() || readable, chars = Array.from(first);
+    return chars.length > 36 ? `${chars.slice(0, 36).join('')}…` : first;
   }
   if (!ev.source.startsWith('tool:')) return ev.source;
   const raw = ev.source.slice(5);
   return raw && !raw.startsWith('call_') && raw.length <= 36 ? raw : `只读工具检查记录 ${index + 1}`;
 }
 
+const isOpaqueToolCallSource = (s: string) => /^tool:call_/.test(s);
 const evidenceSourceCaption = (s: string) => s.startsWith('tool:') && s.slice(5).length > 24 ? `tool:${s.slice(5, 25)}…` : s;
 
 const STYLES = `
 investigation-context{display:block;min-width:0;overflow-wrap:anywhere}
 investigation-context .ev-panel{border:1px solid var(--border);border-radius:var(--radius-md);background:#f8fafc;display:flex;flex-direction:column;overflow:hidden}
+investigation-context .ev-panel.ev-panel--drawer{border:0;border-radius:0;height:100%}
 investigation-context .ev-panel-head{padding:12px 14px;border-bottom:1px solid var(--border);background:var(--card)}
+investigation-context .ev-panel--drawer .ev-panel-head{padding:8px 14px;background:#fafbfd}
 investigation-context .ev-panel-title-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+investigation-context .ev-panel--drawer .ev-panel-title-row{margin-bottom:0}
 investigation-context .ev-panel-title{margin:0;font-size:14px;font-weight:600;color:var(--text-strong)}
 investigation-context .ev-panel-hint{margin:0;font-size:11.5px;color:var(--muted);line-height:1.45}
 investigation-context .ev-filter-pills{display:inline-flex;gap:2px;padding:2px;border-radius:var(--radius-sm);border:1px solid var(--border);background:#f8fafc}
 investigation-context .ev-filter-pills button{border:0;background:transparent;color:var(--muted);font-size:11.5px;font-weight:500;padding:2px 8px;border-radius:4px;cursor:pointer}
 investigation-context .ev-filter-pills button:hover{color:var(--text-strong)}
 investigation-context .ev-filter-pills button.active{background:var(--card);color:var(--text-strong);font-weight:600;box-shadow:0 1px 2px rgba(15,23,42,.06)}
-investigation-context .ev-list-scroll{padding:10px 12px;display:grid;gap:8px;max-height:580px;overflow-y:auto}
+investigation-context .ev-list-scroll{padding:10px 12px;display:grid;gap:8px;max-height:580px;overflow-y:auto;align-content:start}
+investigation-context .ev-panel--drawer .ev-list-scroll{max-height:none;flex:1 1 auto}
 investigation-context .ev-card{border:1px solid var(--border);border-radius:8px;background:var(--card);transition:border-color 140ms ease,box-shadow 140ms ease;scroll-margin-top:12px}
 investigation-context .ev-card:hover{border-color:var(--border-hover)}
 investigation-context .ev-card.selected{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 14%,transparent);background:#fbfdff}
@@ -71,6 +86,7 @@ export class InvestigationContext extends LitElement {
   @property({ attribute: false }) evidence: InvestigationEvidence[] = [];
   @property() evidenceState: 'pending' | 'unavailable' | 'ready' = 'pending';
   @property({ type: Boolean }) embedded = false;
+  @property({ type: Boolean }) drawer = false;
   @property() selectedEvidenceId = '';
   @property({ attribute: false }) onMore = () => {};
   @state() private selected = '';
@@ -123,16 +139,16 @@ export class InvestigationContext extends LitElement {
     const expiredCount = this.evidence.filter(e => e.status === 'expired').length;
     const visible = this.evidence.map((item, index) => ({ item, index })).filter(({ item }) => this.filter === 'all' || item.status === this.filter);
     return html`
-      <div class="ev-panel-head">
+      ${!this.drawer || this.evidence.length > 0 ? html`<div class="ev-panel-head">
         <div class="ev-panel-title-row">
-          <h3 class="ev-panel-title">证据索引${this.evidence.length ? `（${this.evidence.length}）` : ''}</h3>
+          ${this.drawer ? html`<span class="ev-panel-hint">筛选原文状态</span>` : html`<h3 class="ev-panel-title">原始只读证据${this.evidence.length ? `（${this.evidence.length}）` : ''}</h3>`}
           ${this.evidence.length > 0 ? html`<div class="ev-filter-pills" role="group" aria-label="按原文状态筛选证据">
             ${([['all', `全部 ${this.evidence.length}`], ['available', `可用 ${availableCount}`], ['expired', `已过期 ${expiredCount}`]] as const).map(([k, lbl]) =>
               html`<button type="button" class=${this.filter === k ? 'active' : ''} @click=${() => { this.filter = k; }}>${lbl}</button>`)}
           </div>` : nothing}
         </div>
-        <p class="ev-panel-hint">仅展示只读工具返回的原始观察；原文过期后仍保留摘要与内容哈希供追溯。</p>
-      </div>
+        ${this.drawer ? nothing : html`<p class="ev-panel-hint">展示只读工具返回的数值摘要；原文过期后仍保留摘要与内容哈希供追溯。</p>`}
+      </div>` : nothing}
       <div class="ev-list-scroll" aria-label="证据记录">
         ${this.evidenceState === 'pending' ? html`<p class="ev-status-text" role="status">正在核对可访问的证据…</p>`
           : this.evidenceState === 'unavailable' ? html`<p class="ev-error-text" role="alert">证据清单暂不可用，请刷新调查核对。</p>` : nothing}
@@ -145,8 +161,11 @@ export class InvestigationContext extends LitElement {
                 <div class="ev-card-top"><span class="ev-num">#${index + 1}</span><span class="ev-title">${evidenceTitle(ev, index)}</span>
                   ${ev.status === 'available' ? html`<app-badge variant="ok">原文可用</app-badge>` : html`<app-badge variant="warn">原文已过期</app-badge>`}</div>
                 ${!isGenericSummary(ev.summary) ? html`<p class="ev-summary ${isSelected ? 'expanded' : ''}">${ev.summary}</p>` : nothing}
-                <div class="ev-meta"><span class="ev-mono">${evidenceSourceCaption(ev.source)}</span><span>·</span><time datetime=${ev.collectedAt}>采集于 ${displayTime(ev.collectedAt)}</time>
-                  ${hasWindow ? html`<span>·</span><span>窗口 ${displayTime(ev.observedFrom)} — ${displayTime(ev.observedTo)}</span>` : nothing}</div>
+                <div class="ev-meta">
+                  ${!isOpaqueToolCallSource(ev.source) ? html`<span class="ev-mono">${evidenceSourceCaption(ev.source)}</span><span>·</span>` : nothing}
+                  <time datetime=${ev.collectedAt}>采集于 ${displayTime(ev.collectedAt)}</time>
+                  ${hasWindow ? html`<span>·</span><span>窗口 ${displayTime(ev.observedFrom)} — ${displayTime(ev.observedTo)}</span>` : nothing}
+                </div>
               </div><span class="ev-chevron" aria-hidden="true">${isSelected ? '▾' : '▸'}</span>
             </button>
             ${isSelected ? html`<div class="ev-card-detail">
@@ -175,7 +194,7 @@ export class InvestigationContext extends LitElement {
     const latest = this.results.items.reduce<(typeof this.results.items)[number] | undefined>((found, item) => !found || item.version > found.version ? item : found, undefined);
     const version = this.results.items.find(row => row.id === this.selected) ?? latest;
     const styles = html`<style>${sharedBtnStyles.cssText}${STYLES}</style>`;
-    if (this.embedded) return html`${styles}<div class="ev-panel">${this.renderEvidenceBody()}</div>`;
+    if (this.embedded) return html`${styles}<div class="ev-panel ${this.drawer ? 'ev-panel--drawer' : ''}">${this.renderEvidenceBody()}</div>`;
     return html`${styles}
       ${version ? html`<div class="ev-dialog-version"><label>结果版本
         <select aria-label="结果版本" .value=${version.id} @change=${(e: Event) => { this.selected = (e.target as HTMLSelectElement).value; }}>
@@ -183,6 +202,6 @@ export class InvestigationContext extends LitElement {
         </select></label>
         ${this.results.nextBefore ? html`<button class="btn btn-sm" @click=${this.onMore}>加载更早结果版本</button>` : nothing}
       </div>` : nothing}
-      <div class="ev-panel">${this.renderEvidenceBody()}</div>`;
+      <div class="ev-panel ${this.drawer ? 'ev-panel--drawer' : ''}">${this.renderEvidenceBody()}</div>`;
   }
 }

@@ -298,7 +298,7 @@ describe('investigation-detail audit fixes', () => {
     }
   });
 
-  it('renders three independent progress facts and does not check off conclusion on empty/no-evidence completed results', () => {
+  it('does not check off conclusion on empty/no-evidence completed results and omits redundant routine title badges', () => {
     const controller = makeController({
       results: {
         items: [makeResult({
@@ -309,25 +309,31 @@ describe('investigation-detail audit fixes', () => {
         nextBefore: null,
       },
     }, { derivedRunState: 'completed', lastRequestReconciliation: null });
-    const text = renderDetail(controller).textContent ?? '';
-    expect(text).not.toContain('② 形成结论 ✓');
-    expect(text).toContain('本轮执行：已生成');
-    expect(text).toContain('原因判断：原因待证');
-    expect(text).toContain('恢复验证：未复测');
+    const container = renderDetail(controller);
+    const steps = [...container.querySelectorAll('.inv-progress .inv-step')];
+    expect(steps[0].classList.contains('inv-step--done')).toBe(false);
+    expect(steps[1].classList.contains('inv-step--done')).toBe(false);
+    expect(steps[3].textContent).toContain('恢复验证');
+    expect(container.querySelector('.inv-conclusion-head app-badge')?.textContent?.trim()).toBe('根因待验证');
+    expect(container.querySelector('.inv-title-row app-badge')).toBeNull();
+    expect(container.querySelector('[aria-label="调查三态事实"]')).toBeNull();
   });
 
-  it('distinguishes not_improved, insufficient_evidence, recovered pending confirmation, and in_progress without retest (P1 #12)', () => {
+  it('distinguishes not_improved, insufficient_evidence, recovered pending confirmation, and in_progress without retest in closure stepper (P1 #12)', () => {
     const container = document.body.appendChild(document.createElement('div'));
-    const renderWith = (problemStatus: string, latestRetest: any = null) =>
-      renderDetail(makeController({}, { problemStatus, latestRetest }), {}, container).textContent ?? '';
+    const renderStepText = (problemStatus: string, latestRetest: any = null) =>
+      renderDetail(makeController({}, { problemStatus, latestRetest }), {}, container).querySelector('[aria-label="调查闭环进度"]')?.textContent ?? '';
     const retest = (version: number, conclusion: string, extra: Record<string, unknown> = {}) =>
       ({ version, scopeVersion: 's1', conclusion, gaps: [], createdAt: '2026-12-13T10:00:00Z', stale: false, ...extra });
 
-    expect(renderWith('in_progress')).toContain('恢复验证：处理中（未复测）');
-    expect(renderWith('in_progress', retest(2, 'not_improved'))).toContain('恢复验证：复测未改善');
-    expect(renderWith('unconfirmed', retest(3, 'insufficient_evidence', { gaps: ['INSUFFICIENT_SAMPLES'] }))).toContain('恢复验证：复测证据不足');
-    expect(renderWith('unconfirmed', retest(4, 'recovered'))).toContain('恢复验证：观测已恢复（待人工确认）');
-    expect(renderWith('unconfirmed', retest(4, 'recovered', { scopeVersion: 'old', stale: true }))).toContain('恢复验证：未复测');
+    expect(renderStepText('in_progress')).toContain('处置中');
+    expect(renderStepText('in_progress')).toContain('恢复验证');
+    expect(renderStepText('in_progress', retest(2, 'not_improved'))).toContain('复测未改善');
+    expect(renderStepText('unconfirmed', retest(3, 'insufficient_evidence', { gaps: ['INSUFFICIENT_SAMPLES'] }))).toContain('复测证据不足');
+    expect(renderStepText('unconfirmed', retest(4, 'recovered'))).toContain('观测已恢复（待人工确认）');
+    const staleText = renderStepText('unconfirmed', retest(4, 'recovered', { scopeVersion: 'old', stale: true }));
+    expect(staleText).toContain('恢复验证');
+    expect(staleText).not.toContain('观测已恢复');
   });
 
   it('demotes retired action-plan CTAs, wires DB -> SQL Workbench returnTo, unifies HertzBeat sources, and exposes top-bar close (#1161)', () => {
@@ -488,9 +494,9 @@ describe('investigation-detail audit fixes', () => {
     expect(banner.textContent).not.toContain('当前步骤：准备上下文');
     expect(banner.textContent).not.toContain('当前工具：');
 
-    const chips = [...container.querySelectorAll('.inv-title-row .inv-state-chip')];
-    expect(chips.slice(0, 2).map(c => [c.querySelector('.inv-state-label')?.textContent, c.querySelector('app-badge')?.textContent?.trim()]))
-      .toEqual([['本轮', '调查中'], ['调查', '进行中']]);
+    const badges = [...container.querySelectorAll('.inv-title-row app-badge')];
+    expect(badges.map(b => b.textContent?.trim())).toEqual(['调查中']);
+    expect(container.querySelectorAll('.inv-title-row .inv-state-chip')).toHaveLength(0);
 
     expect(container.textContent).toContain('未自动调用模型');
     [...container.querySelectorAll<HTMLButtonElement>('.inv-banner-link')].find(b => b.textContent?.trim() === '知道了')!.click();
@@ -729,7 +735,7 @@ describe('investigation-detail audit fixes', () => {
     expect(collapseB.querySelector('.chat-tool-msg-body')?.textContent).toContain('mysql-b');
   });
 
-  it('keeps left root-cause verification badge and right causeFactLabel consistent across unverified, supported, verified, conflict, and legacy missing status (#1259)', () => {
+  it('renders consistent root-cause verification and conflict badges across unverified, supported, verified, conflict, and legacy missing status (#1259)', () => {
     const container = document.body.appendChild(document.createElement('div'));
     const renderVer = (rootCauseVerification?: Record<string, unknown>, claims?: Array<Record<string, unknown>>) => {
       const controller = makeController({
@@ -753,35 +759,27 @@ describe('investigation-detail audit fixes', () => {
         },
       }, { derivedRunState: 'completed', lastRequestReconciliation: null });
       renderDetail(controller, {}, container);
-      return {
-        leftBadge: container.querySelector('.inv-conclusion-head app-badge')?.textContent?.trim() ?? '',
-        factsStrip: container.querySelector('[aria-label="调查三态事实"]')?.textContent ?? '',
-      };
+      return [...container.querySelectorAll('.inv-conclusion-head app-badge')].map(b => b.textContent?.trim() ?? '');
     };
 
     const verifiedBase = { from: '2026-12-22T09:50:00.000Z', to: '2026-12-22T10:00:00.000Z', evidenceIds: ['ev-1'], verifiedAt: '2026-12-22T10:05:00.000Z', verifiedBy: 1 };
-    const cases: Array<[Record<string, unknown> | undefined, Array<Record<string, unknown>> | undefined, string, string, boolean]> = [
-      [{ status: 'unverified' }, undefined, '根因待验证', '原因判断：原因待证', true],
-      [{ status: 'supported', evidenceIds: ['ev-1'] }, undefined, '有证据支持 · 待人工验证', '原因判断：证据支持', false],
-      [{ ...verifiedBase, status: 'human_confirmed', method: '人工核对' }, undefined, '人工已确认', '原因判断：已核实', false],
-      [{ ...verifiedBase, status: 'experimentally_verified', method: '复现验证' }, undefined, '实验已验证', '原因判断：已核实', false],
-      [undefined, undefined, '根因待验证', '原因判断：原因待证', true],
-      [{ status: 'unverified' }, [{ statement: '存在冲突指标。', kind: 'inference', supportingEvidenceIds: ['ev-1'], contradictingEvidenceIds: ['ev-2'] }], '根因待验证', '原因判断：证据冲突', true],
-    ];
-    for (const [ver, claims, expectedBadge, expectedFact, forbidSupported] of cases) {
-      const { leftBadge, factsStrip } = renderVer(ver, claims);
-      expect(leftBadge).toBe(expectedBadge);
-      expect(factsStrip).toContain(expectedFact);
-      if (forbidSupported) expect(factsStrip).not.toContain('原因判断：证据支持');
-    }
+    expect(renderVer({ status: 'unverified' })).toEqual(['根因待验证']);
+    expect(renderVer({ status: 'supported', evidenceIds: ['ev-1'] })).toEqual(['有证据支持 · 待人工验证']);
+    expect(renderVer({ ...verifiedBase, status: 'human_confirmed', method: '人工核对' })).toEqual(['人工已确认']);
+    expect(renderVer({ ...verifiedBase, status: 'experimentally_verified', method: '复现验证' })).toEqual(['实验已验证']);
+    expect(renderVer(undefined)).toEqual(['根因待验证']);
+    expect(renderVer({ status: 'unverified' }, [{ statement: '存在冲突指标。', kind: 'inference', supportingEvidenceIds: ['ev-1'], contradictingEvidenceIds: ['ev-2'] }]))
+      .toEqual(['根因待验证', '证据冲突']);
   });
 
-  it('renders Chinese stop label, warn badge, rejectionReason, filters legacy boilerplate gaps, and explains disabled continuation', () => {
+  it('hides raw SHA256/rejection codes on hero, surfaces step-2 warn & regenerate CTA, filters legacy boilerplate gaps, and explains disabled continuation', () => {
+    const hash = 'aa2393bee9a2743f15d6be0b298a0050a731eae96242714126fb2c343a52255d';
+    const onQuickContinue = vi.fn();
     const controller = makeController({
       continuationUnavailable: true,
       results: {
         items: [makeResult({
-          summary: '模型最终输出未通过格式或证据引用校验（引用了不存在、已过期或未授权的工具证据标识）；未发布判断与假设。',
+          summary: `模型最终输出未通过格式或证据引用校验；未发布判断与假设。原始输出 SHA256: ${hash}。`,
           unresolvedQuestions: [
             '以上仅表示工具检查与返回内容；观测范围、缺失或过期的证据仍需核对。',
             '模型分析未发布：最终输出格式、字段限制或本次有效证据引用不符合要求；原始回执已保留，不自动修复或重放。',
@@ -792,21 +790,23 @@ describe('investigation-detail audit fixes', () => {
       },
     }, { derivedRunState: 'completed', lastRequestReconciliation: null });
 
-    const evidenceView = renderDetail(controller, { detailTab: 'evidence' });
+    const evidenceView = renderDetail(controller, { detailTab: 'evidence', onQuickContinue });
     const text = evidenceView.textContent ?? '';
     expect(text).toContain('结论未发布');
-    expect(text).toContain('本轮执行：校验拦截');
-    expect(text).toContain('模型输出未通过格式或证据引用校验，未发布结论。');
+    expect(text).toContain('系统校验拦截');
+    expect(evidenceView.querySelector('[aria-label="调查闭环进度"]')?.textContent).toContain('形成结论（未发布）');
     expect(text).not.toContain('INVESTIGATION_ANALYSIS_REJECTED');
-    expect(text).not.toContain('待核实缺口');
+    expect(text).not.toContain(hash);
+    expect(text).not.toContain('待现场核实');
     expect(text).not.toContain('去补充缺口线索');
+    expect(evidenceView.querySelector('.inv-quick-followup')?.textContent).toContain('当前暂不可提交');
 
     const notesView = renderDetail(controller, { detailTab: 'notes', draft: '补充排查线索' });
     expect(notesView.textContent).toContain('当前暂不可提交：部分完成结果的实时快照尚未与最新版本同步');
     expect(notesView.querySelector('textarea[aria-label="继续调查"]')?.hasAttribute('disabled')).toBe(false);
     const submitBtn = [...notesView.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('提交新一轮分析'));
     expect(submitBtn?.hasAttribute('disabled')).toBe(true);
-    const refreshBtn = notesView.querySelector<HTMLButtonElement>('.inv-banner-link');
+    const refreshBtn = notesView.querySelector<HTMLButtonElement>('.inv-continue-card .inv-banner-link');
     expect(refreshBtn?.textContent).toContain('立即刷新');
     refreshBtn?.click();
     expect(controller.select).toHaveBeenCalledWith('inv-1', null);
@@ -814,5 +814,63 @@ describe('investigation-detail audit fixes', () => {
     const processView = renderDetail(controller, { detailTab: 'process' });
     expect(processView.textContent).toContain('校验拒发原因');
     expect(processView.textContent).toContain('UNKNOWN_TOOL_CALL_ID');
+    expect(processView.textContent).toContain(`sha256:${hash}`);
+  });
+
+  it('renders numbered summary points, readonly command bar, deduplicated facts, KPI strip, unified evidence trigger, and omits false truncation on newlines', () => {
+    const onEvidence = vi.fn();
+    const onQuickContinue = vi.fn();
+    const controller = makeController({
+      evidence: [
+        {
+          id: 'ev-ssh', investigationId: 'inv-1', requestId: 'req-1', runId: 'run-1', source: 'tool:call_1',
+          summary: 'Linux 现场快照：/ 81%（剩余 14.9 GiB，inode 6%）、/tpdata 69%；负载 8.18，Top 进程 observer（CPU 79.2%）',
+          resources: [{ type: 'server', id: 72 }], observedFrom: null, observedTo: null,
+          collectedAt: '2026-12-30T05:50:33.000Z', contentHash: 'b'.repeat(64), expiresAt: '2027-01-06T05:50:33.000Z', status: 'available',
+        },
+        {
+          id: 'ev-alert', investigationId: 'inv-1', requestId: 'req-1', runId: 'run-1', source: 'tool:call_2',
+          summary: '活跃告警：1 条 firing（#849，持续 23h 12m）',
+          resources: [{ type: 'server', id: 72 }], observedFrom: null, observedTo: null,
+          collectedAt: '2026-12-30T05:50:30.000Z', contentHash: 'c'.repeat(64), expiresAt: '2027-01-06T05:50:30.000Z', status: 'available',
+        },
+      ],
+      results: {
+        items: [makeResult({
+          summary: '1. 异常现状：根分区 / 持续 81%（剩余 14.9 GiB）。\n2. 已排除：inode 仅 6%，未见耗尽。',
+          facts: [
+            { statement: '监控指标（linux.disk.usage-by-mount）：1 项有样本', evidenceIds: ['ev-ssh'] },
+            { statement: '监控指标（linux.disk.usage-by-mount）：1 项有样本', evidenceIds: ['ev-alert'] },
+          ],
+          recommendations: [
+            { action: '在主机执行 `du -xh --max-depth=2 / | sort -hr | head -n 20` 定位大目录。', priority: 'high' },
+            { action: '切勿执行危险命令 `rm -rf /tmp/*`', priority: 'low' },
+          ],
+          execution: { state: 'completed', reasonCode: 'RUNTIME_RESPONSE_READY', source: 'runtime' },
+        })],
+        nextBefore: null,
+      },
+    }, { derivedRunState: 'completed', resources: [{ type: 'server', id: 72, role: 'primary' }], lastRequestReconciliation: null });
+
+    const container = renderDetail(controller, { detailTab: 'evidence', onEvidence, onQuickContinue });
+    expect(container.querySelectorAll('.inv-summary-list .inv-summary-item')).toHaveLength(2);
+    expect(container.querySelector('.investigation-full-result')).toBeNull();
+    expect(container.querySelector('.inv-kpi-strip')?.textContent).toContain('81%');
+    expect(container.querySelector('.inv-kpi-strip')?.textContent).toContain('14.9 GiB');
+    expect(container.querySelector('.inv-kpi-strip')?.textContent).toContain('observer');
+    // Only safe readonly command gets a copy bar; destructive rm -rf is strictly excluded
+    const cmdCodes = [...container.querySelectorAll('.inv-cmd-code')].map(el => el.textContent?.trim());
+    expect(cmdCodes).toEqual(['du -xh --max-depth=2 / | sort -hr | head -n 20']);
+    // Duplicate fallback facts collapse cleanly and humanize metric prefix
+    expect(container.querySelectorAll('.inv-facts-cards li')).toHaveLength(1);
+    expect(container.querySelector('.inv-facts-cards')?.textContent).toContain('已归并 2 次同类采样');
+    // Single unified evidence trigger in tab bar, no duplicate in hero actions
+    expect([...container.querySelectorAll('.inv-hero-actions button')].filter(b => b.textContent?.includes('查看证据'))).toHaveLength(0);
+    const evTrigger = container.querySelector<HTMLButtonElement>('.inv-evidence-trigger')!;
+    expect(evTrigger.textContent?.trim()).toBe('查看证据（2）');
+    evTrigger.click();
+    expect(onEvidence).toHaveBeenCalledOnce();
+    // No permanent right evidence column (Option B)
+    expect(container.querySelector('.inv-evidence-col')).toBeNull();
   });
 });

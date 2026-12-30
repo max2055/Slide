@@ -348,7 +348,7 @@ describe('query_metrics informative status summaries (#1259)', () => {
     read.mockResolvedValueOnce(mkRes('available', [{ id: 'mysql.threads.running', status: 'available', rows: [{ dimension: null, value: 12 }] }, { id: 'mysql.connections.active', status: 'available', rows: [{ dimension: null, value: 50 }] }]) as any);
     const availRes = await tool.handler({ instance_id: 1, metric_ids: ['mysql.threads.running', 'mysql.connections.active'] }, { actor: admin });
     expect(availRes.status).toBe('success');
-    expect(availRes.summary).toBe('监控指标（mysql.threads.running、mysql.connections.active）：2 项有样本');
+    expect(availRes.summary).toBe('监控指标（mysql.threads.running、mysql.connections.active）：2 项有样本 · mysql.threads.running 12、mysql.connections.active 50');
   });
 
   it('bounds long metric lists with truncation counts and omits untrusted/secret metric IDs', async () => {
