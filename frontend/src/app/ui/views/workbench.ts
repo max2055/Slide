@@ -1,4 +1,4 @@
-import { LitElement, html, nothing } from 'lit';
+import { LitElement, html, nothing, svg } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { keyed } from 'lit/directives/keyed.js';
 import { hasSlidePermission } from '../app-settings.ts';
@@ -136,7 +136,7 @@ export class WorkbenchPage extends LitElement {
           const h = val <= 0 ? 3 : Math.max(4, Math.round((val / maxVal) * 16));
           const y = 20 - h;
           const fill = val <= 0 ? '#dbe4f0' : i >= 10 ? '#0d9488' : i >= 6 ? '#265f99' : '#60a5fa';
-          return html`<rect x=${i * 6} y=${y} width="4" height=${h} rx="1.5" fill=${fill}><title>${12 - i} 小时前：${val} 条活跃告警</title></rect>`;
+          return svg`<rect x=${i * 6} y=${y} width="4" height=${h} rx="1.5" fill=${fill}><title>${12 - i} 小时前：${val} 条活跃告警</title></rect>`;
         })}
       </svg>
       <span class="wb-pulse-trend ${trendMeta.cls}">${trendMeta.label}</span>
