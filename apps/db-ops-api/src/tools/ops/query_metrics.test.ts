@@ -366,4 +366,34 @@ describe('query_metrics informative status summaries (#1259)', () => {
     for (const bad of ['10.20.30.40', 'SELECT', 'leaked']) expect(res.summary).not.toContain(bad);
     expect((res.summary ?? '').length).toBeLessThan(260);
   });
+
+  it('forwards valid dimension_value in realtime/history modes and rejects invalid or conflicting combinations', async () => {
+    const tool = createQueryMetricsTool(service() as any);
+    const read = vi.spyOn(monitoring, 'readInvestigationMetrics').mockResolvedValue(mkRes('available', [
+      { id: 'linux.disk.usage-by-mount', unit: '%', status: 'available', rows: [{ dimension: '/', value: 81 }] },
+    ]) as any);
+
+    const rt = await tool.handler({ resourceType: 'server', resourceId: 72, mode: 'realtime', metric_ids: ['linux.disk.usage-by-mount'], dimension_value: ' / ' }, { actor: admin });
+    expect(rt.success).toBe(true);
+    expect(read).toHaveBeenLastCalledWith(admin, { type: 'server', id: 72 }, expect.objectContaining({ ids: ['linux.disk.usage-by-mount'], dimensionValue: '/', seriesIndex: undefined }));
+
+    const hist = await tool.handler({ resourceType: 'server', resourceId: 72, mode: 'history', metric_ids: ['linux.disk.usage-by-mount'], dimension_value: '/tpdata', period: '1h' }, { actor: admin });
+    expect(hist.success).toBe(true);
+    expect(read).toHaveBeenLastCalledWith(admin, { type: 'server', id: 72 }, expect.objectContaining({ ids: ['linux.disk.usage-by-mount'], dimensionValue: '/tpdata', range: '1h' }));
+
+    read.mockClear();
+    for (const badArgs of [
+      { resourceType: 'server', resourceId: 72, mode: 'realtime', metric_ids: ['linux.disk.usage-by-mount'], dimension_value: '   ' },
+      { resourceType: 'server', resourceId: 72, mode: 'realtime', metric_ids: ['linux.disk.usage-by-mount'], dimension_value: '/\n/etc' },
+      { resourceType: 'server', resourceId: 72, mode: 'realtime', metric_ids: ['linux.disk.usage-by-mount'], dimension_value: 'a'.repeat(129) },
+      { resourceType: 'server', resourceId: 72, mode: 'realtime', metric_ids: ['linux.disk.usage-by-mount'], dimension_value: '/', series_index: 0 },
+      { resourceType: 'server', resourceId: 72, mode: 'realtime', metric_ids: ['linux.disk.usage-by-mount', 'linux.cpu.usage'], dimension_value: '/' },
+      { resourceType: 'server', resourceId: 72, mode: 'realtime', dimension_value: '/' },
+      { resourceType: 'server', resourceId: 72, mode: 'discover', metric_ids: ['linux.disk.usage-by-mount'], dimension_value: '/' },
+    ]) {
+      const denied = await tool.handler(badArgs, { actor: admin });
+      expect(denied).toMatchObject({ success: false, errorCode: 'INVALID_ARGUMENTS' });
+    }
+    expect(read).not.toHaveBeenCalled();
+  });
 });

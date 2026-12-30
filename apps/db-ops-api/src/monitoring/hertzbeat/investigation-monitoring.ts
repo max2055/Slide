@@ -1,6 +1,7 @@
 import { actorContextService, type ActorContext } from '../../auth/actor-context.js';
 import { dbConnection } from '../../db-connection.js';
 import type { ResourceRef } from '../../resources/types.js';
+import { redactSensitiveText } from '../../security/log-redaction.js';
 import type { HertzBeatBinding } from './bindings.js';
 import { boundMetricSource, hertzBeatTarget, openBoundMetrics } from './bound-metrics.js';
 import type { HertzBeatMetricRange } from './contract.js';
@@ -81,6 +82,7 @@ type Selection = {
   window?: Window;
   range?: HertzBeatMetricRange;
   seriesIndex?: number;
+  dimensionValue?: string;
   limit?: number;
   focus?: ProjectionFocus;
   threshold?: number;
@@ -89,11 +91,72 @@ type Selection = {
 };
 
 const investigationAccess = { allowService: true } as const;
+const MAX_AVAILABLE_DIMENSIONS_SAMPLE = 16;
+const REALTIME_HIGH_WATER_SORT_LIMIT = 256;
 
-function pickSeries<T>(items: readonly T[], seriesIndex: number | undefined) {
-  const sliced = seriesIndex === undefined ? items : items.slice(seriesIndex, seriesIndex + 1);
-  if (!sliced.length && items.length && seriesIndex !== undefined) throw new Error('SERIES_INDEX_UNAVAILABLE');
-  return { sliced, meta: seriesIndex !== undefined ? { totalSeries: items.length, seriesIndex } : {} };
+function matchesDimensionValue(dimension: string | null | undefined, target: string): boolean {
+  if (typeof dimension !== 'string' || !dimension) return false;
+  if (dimension === target) return true;
+  return dimension.split(',').some(segment => {
+    const eq = segment.indexOf('=');
+    return eq > 0 && segment.slice(eq + 1).trim() === target;
+  });
+}
+
+function collectAvailableDimensions<T extends { dimension?: string | null }>(items: readonly T[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (typeof item.dimension !== 'string' || !item.dimension) continue;
+    const cleaned = redactSensitiveText(item.dimension.replace(/[\u0000-\u001F\u007F]+/g, '').trim()).slice(0, 128);
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+    if (out.length >= MAX_AVAILABLE_DIMENSIONS_SAMPLE) break;
+  }
+  return out;
+}
+
+function selectSeries<T extends { dimension?: string | null }>(
+  items: readonly T[],
+  seriesIndex: number | undefined,
+  dimensionValue: string | undefined,
+) {
+  if (seriesIndex !== undefined) {
+    const sliced = items.slice(seriesIndex, seriesIndex + 1);
+    if (!sliced.length && items.length) throw new Error('SERIES_INDEX_UNAVAILABLE');
+    return { sliced, unmatchedDimension: false, meta: { totalSeries: items.length, seriesIndex } };
+  }
+  if (dimensionValue !== undefined) {
+    const exact = items.filter(item => item.dimension === dimensionValue);
+    const matched = exact.length ? exact : items.filter(item => matchesDimensionValue(item.dimension, dimensionValue));
+    const unmatchedDimension = items.length > 0 && matched.length === 0;
+    return {
+      sliced: matched,
+      unmatchedDimension,
+      meta: {
+        totalSeries: items.length,
+        dimensionValue,
+        ...(unmatchedDimension ? { availableDimensions: collectAvailableDimensions(items) } : {}),
+      },
+    };
+  }
+  return { sliced: [...items], unmatchedDimension: false, meta: {} };
+}
+
+function sortRealtimeDimensionalRows<T extends { dimension?: string | null; value: string | number | null }>(rows: readonly T[]): T[] {
+  if (rows.length <= 1 || rows.length > REALTIME_HIGH_WATER_SORT_LIMIT) return [...rows];
+  if (!rows.some(r => typeof r.dimension === 'string' && r.dimension.length > 0)) return [...rows];
+  return rows
+    .map((row, idx) => ({ row, idx }))
+    .sort((a, b) => {
+      const aFinite = typeof a.row.value === 'number' && Number.isFinite(a.row.value);
+      const bFinite = typeof b.row.value === 'number' && Number.isFinite(b.row.value);
+      if (aFinite && bFinite) return (b.row.value as number) - (a.row.value as number) || a.idx - b.idx;
+      if (aFinite !== bFinite) return aFinite ? -1 : 1;
+      return a.idx - b.idx;
+    })
+    .map(entry => entry.row);
 }
 
 export async function discoverInvestigationMetrics(actor: ActorContext, resource: ResourceRef, signal?: AbortSignal) {
@@ -133,7 +196,11 @@ export async function readInvestigationMetrics(actor: ActorContext, resource: Re
           metrics.push({ ...definition, status: 'unsupported', reason: 'HERTZBEAT_HISTORY_UNAVAILABLE' });
           continue;
         }
-        const { sliced: series, meta } = pickSeries(result.series, selection.seriesIndex);
+        const { sliced: series, unmatchedDimension, meta } = selectSeries(result.series, selection.seriesIndex, selection.dimensionValue);
+        if (unmatchedDimension) {
+          metrics.push({ ...definition, status: 'empty', reason: 'DIMENSION_VALUE_NOT_FOUND', series: [], ...meta });
+          continue;
+        }
         const budget = Math.max(1, Math.floor(rowsLeft / (selected.length - index)));
         const rawTotalPoints = series.reduce((sum, entry) => sum + entry.points.length, 0);
         let projected: Array<{ dimension?: string | null; points: Array<{ time: number; value: number | null }>; [key: string]: unknown }>;
@@ -163,7 +230,14 @@ export async function readInvestigationMetrics(actor: ActorContext, resource: Re
       } else {
         const result = await reader.query(binding, { operation: 'latest', metricId: id }, reauthorize);
         if (!result || result.operation !== 'latest') throw unavailable();
-        const { sliced: candidates, meta } = pickSeries(result.rows, selection.seriesIndex);
+        const { sliced: picked, unmatchedDimension, meta } = selectSeries(result.rows, selection.seriesIndex, selection.dimensionValue);
+        if (unmatchedDimension) {
+          metrics.push({ ...definition, status: 'empty', reason: 'DIMENSION_VALUE_NOT_FOUND', time: result.time, staleAfterMs: result.staleAfterMs, rows: [], ...meta });
+          continue;
+        }
+        const candidates = selection.seriesIndex === undefined && selection.dimensionValue === undefined
+          ? sortRealtimeDimensionalRows(picked)
+          : picked;
         const rows = candidates.slice(0, rowsLeft);
         rowsLeft -= rows.length;
         if (rows.length < candidates.length) truncated = true;

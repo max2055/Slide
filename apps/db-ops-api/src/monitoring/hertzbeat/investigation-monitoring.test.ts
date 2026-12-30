@@ -65,8 +65,8 @@ const dmBinding: HertzBeatBinding = Object.freeze({
   managed: true,
 });
 
-function stubLiveRuntime(binding: HertzBeatBinding, mockFetch: typeof fetch) {
-  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(actor);
+function stubLiveRuntime(binding: HertzBeatBinding, mockFetch: typeof fetch, liveActor = actor) {
+  vi.spyOn(actorContextService, 'revalidateActor').mockResolvedValue(liveActor);
   vi.spyOn(resourceAccess, 'canReadHertzBeatResource').mockResolvedValue(true);
   const client = new HertzBeatClient({
     origin: 'http://127.0.0.1:1157',
@@ -247,5 +247,117 @@ describe('investigation HertzBeat error classification and propagation', () => {
       .mockResolvedValueOnce(true)
       .mockResolvedValueOnce(false);
     await expect(readInvestigationMetrics(actor, { type: 'instance', id: 7 })).rejects.toBeInstanceOf(HertzBeatAccessChanged);
+  });
+
+  it('filters dimensional realtime & history metrics by exact dimensionValue, surfaces availableDimensions on miss, and sorts realtime dimensional rows high-water first', async () => {
+    const linuxBinding = {
+      ...oracleBinding,
+      resourceKind: 'server' as const,
+      resourceId: 72,
+      monitorId: 72001,
+      app: 'linux' as const,
+      monitorHost: '10.17.104.16',
+      monitorPort: 22,
+      monitorInstance: '10.17.104.16:22',
+      historyFromMs: 1,
+    };
+    const sampleTime = Date.now() - 10_000;
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === `/api/monitor/${linuxBinding.monitorId}`) {
+        return okData({
+          monitor: { id: linuxBinding.monitorId, app: 'linux', instance: linuxBinding.monitorInstance, status: 1, intervals: 60, scheduleType: 'interval', type: 0, scrape: 'static' },
+          params: [{ field: 'host', paramValue: linuxBinding.monitorHost }, { field: 'port', paramValue: String(linuxBinding.monitorPort) }],
+        });
+      }
+      if (url.pathname === '/api/monitors') {
+        return okData({ last: true, content: [{ id: linuxBinding.monitorId, app: 'linux', instance: linuxBinding.monitorInstance }] });
+      }
+      if (url.pathname.endsWith('/metrics/disk_free')) {
+        return okData({
+          id: linuxBinding.monitorId, app: 'linux', metrics: 'disk_free', time: sampleTime,
+          fields: [{ name: 'mounted', type: 1, label: true }, { name: 'usage', type: 0, label: false, unit: '%' }],
+          valueRows: [
+            { labels: { mounted: '/dev' }, values: [{ origin: '/dev' }, { origin: '0' }] },
+            { labels: { mounted: '/boot' }, values: [{ origin: '/boot' }, { origin: '19' }] },
+            { labels: { mounted: '/tpdata' }, values: [{ origin: '/tpdata' }, { origin: '69' }] },
+            { labels: { mounted: '/' }, values: [{ origin: '/' }, { origin: '81' }] },
+            { labels: { mounted: '/run/user/1001' }, values: [{ origin: '/run/user/1001' }, { origin: '' }] },
+          ],
+        });
+      }
+      if (url.pathname.includes('/metric/') || url.pathname.includes('/history')) {
+        return okData({
+          instance: linuxBinding.monitorInstance,
+          app: 'linux',
+          metrics: 'disk_free',
+          field: { name: 'usage', type: 0, label: false, unit: '%' },
+          values: {
+            '{"mounted":"/run"}': [{ origin: '2', time: sampleTime - 60_000 }],
+            '{"mounted":"/"}': [{ origin: '80', time: sampleTime - 60_000 }, { origin: '81', time: sampleTime }],
+            '{"mounted":"/tpdata"}': [{ origin: '69', time: sampleTime }],
+          },
+        });
+      }
+      return new Response('nope', { status: 404 });
+    });
+    const serverActor = createTestActor({
+      userId: 1,
+      username: 'investigation-actor-server',
+      roles: [],
+      permissions: ['servers:view', 'metric:view'],
+      instanceScopes: {},
+      requestId: 'inv-hertzbeat-linux',
+      resourceBoundary: { instanceIds: [], serverIds: [72], networkDeviceIds: [] },
+    });
+    stubLiveRuntime(linuxBinding, mockFetch, serverActor);
+    // 1. Unfiltered realtime dimensional read sorts numeric values high-water first and keeps null at tail
+    const allRt = await readInvestigationMetrics(serverActor, { type: 'server', id: 72 }, { ids: ['linux.disk.usage-by-mount'] });
+    expect(allRt.metrics[0]).toMatchObject({
+      id: 'linux.disk.usage-by-mount',
+      status: 'available',
+      rows: [
+        { dimension: '/', value: 81 },
+        { dimension: '/tpdata', value: 69 },
+        { dimension: '/boot', value: 19 },
+        { dimension: '/dev', value: 0 },
+        { dimension: '/run/user/1001', value: null },
+      ],
+    });
+
+    // 2. Exact dimensionValue "/" matches ONLY "/" (never substring-matching "/tpdata" or "/boot")
+    const rootRt = await readInvestigationMetrics(serverActor, { type: 'server', id: 72 }, { ids: ['linux.disk.usage-by-mount'], dimensionValue: '/' });
+    expect(rootRt.metrics[0]).toMatchObject({
+      id: 'linux.disk.usage-by-mount',
+      status: 'available',
+      dimensionValue: '/',
+      totalSeries: 5,
+      rows: [{ dimension: '/', value: 81 }],
+    });
+
+    // 3. Unmatched dimensionValue returns honest empty with DIMENSION_VALUE_NOT_FOUND + availableDimensions
+    const missRt = await readInvestigationMetrics(serverActor, { type: 'server', id: 72 }, { ids: ['linux.disk.usage-by-mount'], dimensionValue: '/data' });
+    expect(missRt.status).toBe('empty');
+    expect(missRt.metrics[0]).toMatchObject({
+      id: 'linux.disk.usage-by-mount',
+      status: 'empty',
+      reason: 'DIMENSION_VALUE_NOT_FOUND',
+      dimensionValue: '/data',
+      totalSeries: 5,
+      rows: [],
+      availableDimensions: ['/dev', '/boot', '/tpdata', '/', '/run/user/1001'],
+    });
+
+    // 4. History mode supports exact dimensionValue without unstable series_index guessing
+    const rootHist = await readInvestigationMetrics(serverActor, { type: 'server', id: 72 }, {
+      ids: ['linux.disk.usage-by-mount'], range: '1h', dimensionValue: '/',
+    });
+    expect(rootHist.metrics[0]).toMatchObject({
+      id: 'linux.disk.usage-by-mount',
+      status: 'available',
+      dimensionValue: '/',
+      totalSeries: 3,
+      series: [{ dimension: '/', points: expect.arrayContaining([expect.objectContaining({ value: 80 }), expect.objectContaining({ value: 81 })]) }],
+    });
   });
 });

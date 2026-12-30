@@ -12,7 +12,7 @@ const monitoringDescriptions: Record<string, string> = {
   get_server_metrics: 'Monitoring samples for this server. Use the metric ID from query_metrics discover.',
   list_active_alerts: 'Confirmed firing database alerts in the investigation scope, with severity and since filters.',
   query_metrics: 'Discover the resource monitoring catalog first, then select a returned metric_ids ID. ' + METRIC_HISTORY_TIME_GUIDANCE
-    + ' History keeps source sample timestamps and dimensions. Use series_index to select one dimension. Never replace gaps with zero. inventory: attributes.',
+    + ' History keeps timestamps and dimensions. Use dimension_value (e.g. "/") or series_index to pick one dimension. Never replace gaps with zero. inventory: attributes.',
 };
 
 /** Shared model policy belongs once in the request, not in every schema.

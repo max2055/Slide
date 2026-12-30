@@ -17,7 +17,7 @@ class QueryMetricsArgumentError extends Error {
 type Mode = 'realtime' | 'history' | 'discover' | 'inventory';
 interface QueryMetricsArgs {
   instance_id?: number; resourceType?: 'instance' | 'server' | 'network_device'; resourceId?: number; mode: Mode;
-  metric_ids?: string[]; series_index?: number; discovery_offset?: number; discovery_limit?: number;
+  metric_ids?: string[]; series_index?: number; dimension_value?: string; discovery_offset?: number; discovery_limit?: number;
   from?: string; to?: string; period?: '1h' | '6h' | '24h' | '7d'; interval?: '1m' | '5m' | '15m' | '1h';
   focus?: 'balanced' | 'peak' | 'trough' | 'onset'; threshold?: number;
 }
@@ -28,6 +28,7 @@ const QueryMetricsArgsSchema = Type.Object({
   mode: Type.Optional(Type.Union([Type.Literal('realtime'), Type.Literal('history'), Type.Literal('discover'), Type.Literal('inventory')])),
   metric_ids: Type.Optional(Type.Array(Type.String({ pattern: '^[a-z][a-z0-9_.-]{0,127}$' }), { minItems: 1, maxItems: 32 })),
   series_index: Type.Optional(Type.Integer({ minimum: 0, maximum: 99 })),
+  dimension_value: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   discovery_offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 100000 })),
   discovery_limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 64 })),
   from: Type.Optional(Type.String()), to: Type.Optional(Type.String()),
@@ -39,12 +40,21 @@ const QueryMetricsArgsSchema = Type.Object({
 
 const ISO_UTC_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const isIsoDateTime = (v: string) => ISO_UTC_DATETIME_RE.test(v) && Number.isFinite(Date.parse(v));
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 
 function parseQueryMetricsArgs(input: unknown): QueryMetricsArgs {
   if (!Value.Check(QueryMetricsArgsSchema, input)) throw new QueryMetricsArgumentError('INVALID_ARGUMENTS');
   const a: QueryMetricsArgs = { ...input, mode: input.mode ?? 'realtime' };
+  const singleMetricRead = a.metric_ids?.length === 1 && ['realtime', 'history'].includes(a.mode);
+  if (a.dimension_value !== undefined) {
+    const trimmed = a.dimension_value.trim();
+    if (!trimmed || CONTROL_CHAR_RE.test(a.dimension_value) || !singleMetricRead || a.series_index !== undefined) {
+      throw new QueryMetricsArgumentError('INVALID_ARGUMENTS');
+    }
+    a.dimension_value = trimmed;
+  }
   if ((a.from !== undefined && !isIsoDateTime(a.from)) || (a.to !== undefined && !isIsoDateTime(a.to))
-    || (a.series_index !== undefined && !(a.metric_ids?.length === 1 && ['realtime', 'history'].includes(a.mode)))
+    || (a.series_index !== undefined && !singleMetricRead)
     || ((a.discovery_offset !== undefined || a.discovery_limit !== undefined) && !(a.mode === 'discover' && !a.metric_ids))
     || (a.mode === 'discover' && a.metric_ids && a.metric_ids.length !== 1)) {
     throw new QueryMetricsArgumentError('INVALID_ARGUMENTS');
@@ -73,7 +83,7 @@ type MetricReadData = Awaited<ReturnType<typeof readInvestigationMetrics>>;
 export type HistoryPoint = { time: number; value: number | null; min?: number; max?: number };
 type HistorySeries = { dimension: string | null; points: HistoryPoint[] };
 
-const NARROW_METRICS = '使用一个明确的 metric_ids，必要时使用 series_index 指定维度序列';
+const NARROW_METRICS = '使用明确 metric_ids，按 dimension_value 或 series_index 筛选';
 const nextActions: Record<Mode, string[]> = {
   realtime: [NARROW_METRICS], history: [NARROW_METRICS, '缩短 from/to 或 period'],
   discover: ['减少 discovery_limit 并按 next_offset 翻页；查看单个定义时使用一个明确的 metric_ids'],
@@ -161,7 +171,8 @@ export function createQueryMetricsTool(service: ResourceInventoryReader = defaul
         resourceType: { type: 'string', enum: ['instance', 'server', 'network_device'] }, resourceId: { type: 'number' },
         mode: { type: 'string', enum: ['realtime', 'history', 'discover', 'inventory'] },
         metric_ids: { type: 'array', items: { type: 'string' }, description: '使用 discover 返回的指标 ID；不传则查询资源的核心指标' },
-        series_index: { type: 'integer', minimum: 0, maximum: 99, description: '仅选择一个明确指标的一条维度序列，0起始；响应保留真实dimensions和总序列数' },
+        series_index: { type: 'integer', minimum: 0, maximum: 99, description: '仅选择一个明确指标的一条维度序列，0起始；与 dimension_value 互斥' },
+        dimension_value: { type: 'string', description: '按精确维度值定向筛选单个指标序列（如挂载点 "/" 或网卡名 "eth0"，1–128 字符），与 series_index 互斥；未命中时返回可用维度列表' },
         discovery_offset: { type: 'integer', minimum: 0, maximum: 100000, description: '仅discover索引分页，默认0；按next_offset接续，配置revision改变时重新发现' },
         discovery_limit: { type: 'integer', minimum: 1, maximum: 64, description: '仅discover索引页大小，默认64；discover配一个metric_ids读取完整定义，不能同时分页' },
         from: { type: 'string', description: 'UTC ISO 窗口起点，与 to 同时指定' }, to: { type: 'string', description: 'UTC ISO 窗口终点（不含）' },
@@ -200,7 +211,7 @@ export function createQueryMetricsTool(service: ResourceInventoryReader = defaul
           const window = args.from && args.to ? { from: Date.parse(args.from), to: Date.parse(args.to) } : undefined;
           const range = args.mode === 'history' && !window ? ({ '1h': '1h', '6h': '6h', '24h': '1d', '7d': '1w' } as const)[args.period ?? '24h'] : undefined;
           const data = await readInvestigationMetrics(context.actor, resource, {
-            ids: args.metric_ids, window, range, seriesIndex: args.series_index, focus: args.focus, threshold: args.threshold, signal: context.signal,
+            ids: args.metric_ids, window, range, seriesIndex: args.series_index, dimensionValue: args.dimension_value, focus: args.focus, threshold: args.threshold, signal: context.signal,
           });
           return chatMetricResult({ success: true, status: data.status === 'available' ? 'success' : 'warning', data, summary: formatQueryMetricsSummary(data, args.metric_ids) }, args.mode, context.policyDecision);
         } catch (error) { return monitoringToolFailure(error); }

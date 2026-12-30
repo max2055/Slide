@@ -1,3 +1,4 @@
+import { redactSensitiveText } from '../security/log-redaction.js';
 import type { InvestigationResult } from './contracts.js';
 import { analyzeModelOutput, isZeroEvidenceClarification, type ModelAnalysisRejectionReason } from './model-analysis.js';
 
@@ -89,14 +90,16 @@ export function stopExplanation(code: string, execution?: any): string {
 const SAFE_METRIC_ID_RE = /^[a-z][a-z0-9_.-]{0,127}$/;
 const SAFE_DIM_RE = /^[A-Za-z0-9_./:@-]{1,48}$/;
 const SAFE_UNIT_RE = /^(?:%|ms|s|B|KB|MB|GB|TB|KiB|MiB|GiB|TiB|ops\/s|qps|req\/s|bytes\/s|KB\/s|MB\/s)$/i;
-const VIRTUAL_FS_DEVICE_RE = /^(?:tmpfs|devtmpfs|proc|sysfs|cgroup2?|overlay|squashfs|udev|shm|mqueue|debugfs|tracefs|securityfs|pstore|efivarfs|autofs|fusectl)$/i;
+const VIRTUAL_FS_DEVICE_RE = /^(?:tmpfs|devtmpfs|proc|sysfs|cgroup2?|overlay|squashfs|udev|shm|mqueue|debugfs|tracefs|securityfs|pstore|efivarfs|autofs|fusectl|rootfs)$/i;
+const SENSITIVE_DIM_RE = /(?:token|pass(?:wd|word)?|pwd|secret|api[_-]?key|x-api-key|subscription[_-]?key|client[_-]?secret|bearer|[^/\s:]+:[^/\s@]+@)/i;
 const DETAILED_QUERY_METRICS_SUMMARY_RE = /^(?:监控指标|查询指标|查询监控指标)/;
 const GENERIC_QUERY_METRICS_SUMMARIES = new Set(['已读取监控指标', '监控样本缺失、过期或覆盖不完整', 'query_metrics 执行完成']);
 const sanitizeMetricId = (v: unknown): string | null => typeof v === 'string' && SAFE_METRIC_ID_RE.test(v.trim()) ? v.trim() : null;
 const sanitizeDimension = (v: unknown): string | null => {
   if (typeof v !== 'string') return null;
   const t = v.trim();
-  if (!t || !SAFE_DIM_RE.test(t) || t.includes('..') || /(?:token|password|secret|apikey)/i.test(t)) return null;
+  if (!t || !SAFE_DIM_RE.test(t) || t.includes('..') || SENSITIVE_DIM_RE.test(t)) return null;
+  if (redactSensitiveText(t) !== t) return null;
   return t;
 };
 const sanitizeUnit = (v: unknown): string => typeof v === 'string' && SAFE_UNIT_RE.test(v.trim()) ? v.trim() : '';
@@ -288,6 +291,27 @@ export function formatLinuxDiagnosticsSummary(data: unknown): string | null {
     const comm = sanitizeDimension(top?.comm);
     if (comm && typeof top?.cpu_percent === 'number' && Number.isFinite(top.cpu_percent)) {
       segments.push(`Top 进程 ${comm}（CPU ${formatCompactNum(top.cpu_percent)}%）`);
+    }
+  }
+  const hs = obj.disk_hotspots && typeof obj.disk_hotspots === 'object' && !Array.isArray(obj.disk_hotspots) ? obj.disk_hotspots as Record<string, unknown> : null;
+  if (hs) {
+    if (Array.isArray(hs.mounts)) {
+      for (const m of hs.mounts) {
+        if (!m || typeof m !== 'object' || !Array.isArray((m as any).top_directories) || !(m as any).top_directories.length) continue;
+        const topDir = (m as any).top_directories[0];
+        const dirPath = sanitizeDimension(topDir?.path);
+        if (dirPath && typeof topDir?.size_bytes === 'number' && Number.isFinite(topDir.size_bytes) && topDir.size_bytes >= 0) {
+          segments.push(`热点目录 ${dirPath} ${formatBytesReadable(topDir.size_bytes)}`);
+          break;
+        }
+      }
+    }
+    if (Array.isArray(hs.deleted_open_files) && hs.deleted_open_files.length > 0) {
+      const topDel = hs.deleted_open_files[0] as Record<string, unknown>;
+      const delComm = sanitizeDimension(topDel?.comm);
+      if (delComm && typeof topDel?.deleted_bytes === 'number' && Number.isFinite(topDel.deleted_bytes) && topDel.deleted_bytes > 0) {
+        segments.push(`已删未释放 ${delComm} ${formatBytesReadable(topDel.deleted_bytes)}`);
+      }
     }
   }
   if (!segments.length) return null;
