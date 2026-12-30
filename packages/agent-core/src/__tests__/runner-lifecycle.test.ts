@@ -90,4 +90,93 @@ describe('AgentRunner lifecycle', () => {
     expect([warn.mock.calls.length, warn.mock.calls[0][1]]).toEqual([1, expect.objectContaining({ signature: '{"credential_ref":"[REDACTED]"}' })]);
     warn.mockRestore();
   });
+
+  it('runs at most one tool-disabled repair turn when validateFinalResponse rejects a candidate', async () => {
+    const tools = new ToolRegistry();
+    tools.register(makeTool('probe', async () => 'ok'));
+    const seenToolCounts: number[] = [];
+    const seenPrompts: string[] = [];
+    let attempt = 0;
+    const provider = makeProvider({
+      chat: async (messages, defs) => {
+        attempt++;
+        seenToolCounts.push(defs.length);
+        seenPrompts.push(messages.map(m => String(m.content ?? '')).join('\n'));
+        return {
+          content: attempt === 1 ? '{"bad":true}' : '{"analysisVersion":1,"summary":"repaired"}',
+          finishReason: 'stop', toolCalls: [], hasToolCalls: false, shouldExecuteTools: false,
+          usage: { prompt_tokens: 10, completion_tokens: 10 },
+        };
+      },
+    });
+    const phases: string[] = [];
+    const res = await new AgentRunner(provider).run(makeRunSpec({
+      tools, maxIterations: 4, maxToolResultChars: 1024,
+      checkpointCallback: async p => { if (typeof p.phase === 'string') phases.push(p.phase); },
+      validateFinalResponse: content => content.includes('analysisVersion')
+        ? { ok: true }
+        : { ok: false, repairPrompt: '[Runtime 修复] 缺少 analysisVersion', disableTools: true },
+    }));
+    expect(res.stopReason).toBe('completed');
+    expect(res.finalContent).toBe('{"analysisVersion":1,"summary":"repaired"}');
+    expect(attempt).toBe(2);
+    expect(seenToolCounts).toEqual([1, 0]);
+    expect(seenPrompts[1]).toContain('[Runtime 修复] 缺少 analysisVersion');
+    expect(phases).toContain('repair_final_response');
+    expect(phases.at(-1)).toBe('final_response');
+
+    // Never loops past 1 repair attempt even if candidate stays invalid
+    let badAttempts = 0;
+    const alwaysBad = makeProvider({
+      chat: async () => {
+        badAttempts++;
+        return { content: 'still-bad', finishReason: 'stop', toolCalls: [], hasToolCalls: false, shouldExecuteTools: false, usage: { prompt_tokens: 10, completion_tokens: 10 } };
+      },
+    });
+    const res2 = await new AgentRunner(alwaysBad).run(makeRunSpec({
+      tools, maxIterations: 5, maxToolResultChars: 1024,
+      validateFinalResponse: () => ({ ok: false, repairPrompt: 'fix json', disableTools: true }),
+    }));
+    expect(res2.stopReason).toBe('completed');
+    expect(badAttempts).toBe(2);
+    expect(res2.finalContent).toBe('still-bad');
+
+    // §2.2 Review Defect #6a: insufficient token budget skips repair instead of degrading completed run into partial TOKEN_BUDGET
+    let lowBudgetCalls = 0;
+    const lowBudgetProvider = makeProvider({
+      chat: async () => {
+        lowBudgetCalls++;
+        return { content: '{"bad":true}', finishReason: 'stop', toolCalls: [], hasToolCalls: false, shouldExecuteTools: false, usage: { prompt_tokens: 900, completion_tokens: 90 } };
+      },
+    });
+    const resLow = await new AgentRunner(lowBudgetProvider).run(makeRunSpec({
+      tools, maxIterations: 4, maxToolResultChars: 1024,
+      budgetLimits: { maxToolCalls: 4, maxProviderAttempts: 4, maxTotalTokens: 1050, maxNoProgressSteps: 4 },
+      validateFinalResponse: () => ({ ok: false, repairPrompt: 'fix json', disableTools: true }),
+    }));
+    expect(resLow.stopReason).toBe('completed');
+    expect(lowBudgetCalls).toBe(1);
+
+    // §2.2 Review Defect #6b: resuming from a repair_final_response checkpoint preserves attempts=1, forceAnswerOnly=true, and reminder
+    let resumedCalls = 0;
+    let resumedDefs = -1;
+    let resumedSawReminder = false;
+    const resumeProvider = makeProvider({
+      chat: async (msgs, defs) => {
+        resumedCalls++;
+        resumedDefs = defs.length;
+        resumedSawReminder = msgs.some(m => String(m.content ?? '').includes('PERSISTED_REPAIR_HINT'));
+        return { content: 'still-invalid-after-resume', finishReason: 'stop', toolCalls: [], hasToolCalls: false, shouldExecuteTools: false, usage: { prompt_tokens: 10, completion_tokens: 10 } };
+      },
+    });
+    const resResume = await new AgentRunner(resumeProvider).run(makeRunSpec({
+      tools, maxIterations: 5, maxToolResultChars: 1024,
+      resumeCheckpoint: { phase: 'repair_final_response', final_repair_v1: { attempts: 1, forceAnswerOnly: true, repairPrompt: 'PERSISTED_REPAIR_HINT' } },
+      validateFinalResponse: () => ({ ok: false, repairPrompt: 'should-not-run-twice', disableTools: true }),
+    }));
+    expect(resResume.stopReason).toBe('completed');
+    expect(resumedCalls).toBe(1);
+    expect(resumedDefs).toBe(0);
+    expect(resumedSawReminder).toBe(true);
+  });
 });

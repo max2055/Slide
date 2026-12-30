@@ -42,9 +42,107 @@ describe('durable investigation execution summary', () => {
       if (mode === 'unbound') v.claims[0].supportingToolCallIds = ['another-run'];
       const term = completedAnalysis(v); if (mode === 'truncated') term.result_json.event.finalContent = '{"analysisVersion":1';
       const pub = executionSummary(term, subject as any, analysisEvidence);
-      expect([pub.claims, pub.hypotheses, pub.summary.includes('模型最终输出未通过'), pub.summary.includes('evidenceGaps'), pub.unresolvedQuestions.join().includes('未发布'), pub.facts.length], mode).toEqual([[], [], true, false, true, 1]);
+      expect([pub.claims, pub.hypotheses, pub.summary.includes('模型最终输出未通过'), pub.summary.includes('evidenceGaps'), pub.unresolvedQuestions, pub.facts.length, Boolean(pub.execution?.rejectionReason)], mode)
+        .toEqual([[], [], true, false, [], 1, true]);
       expect(term.result_json.event.finalContent).toBe(mode === 'truncated' ? '{"analysisVersion":1' : JSON.stringify(v));
     }
+
+    // Cross-run priorEvidence allows V2 summaries to cite V1 tool calls (including 0-new-tool V2 summaries)
+    const priorEv = [{ id: 'e-prior-1', metadata_json: { source: 'tool:prior-ssh', summary: 'Linux 现场快照：/ 81%，inode 6%' } }];
+    const crossRunAnalysis = {
+      analysisVersion: 1,
+      summary: '根分区持续 81%，inode 6%，根因待确认。',
+      claims: [
+        { statement: 'V1 SSH 快照确认根分区 81%、inode 6%。', supportingToolCallIds: ['prior-ssh'], contradictingToolCallIds: [] },
+        { statement: 'V2 实时检查与历史一致。', supportingToolCallIds: ['read-1'], contradictingToolCallIds: [] },
+      ],
+      hypotheses: [], unresolvedQuestions: ['根分区目录占用待排查。'], recommendations: [{ action: '排查根分区大目录。', priority: 'medium' }],
+    };
+    const completedReady = (value: unknown) => ({ ...run, state: 'completed', result_json: { ...run.result_json, resolution: { kind: 'response_ready', reasonCode: 'RUNTIME_RESPONSE_READY' }, event: { finalContent: JSON.stringify(value) } } });
+    const crossRunOk = executionSummary(completedReady(crossRunAnalysis), subject as any, analysisEvidence, priorEv);
+    expect(crossRunOk.execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(crossRunOk.facts).toHaveLength(1);
+    expect(crossRunOk.claims.map(c => c.supportingEvidenceIds)).toEqual([['e-prior-1'], ['e1']]);
+
+    const pureSummaryOfPrior = executionSummary(
+      completedReady({ ...crossRunAnalysis, claims: [crossRunAnalysis.claims[0]] }),
+      subject as any, [], priorEv,
+    );
+    expect(pureSummaryOfPrior.execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(pureSummaryOfPrior.facts).toEqual([]);
+    expect(pureSummaryOfPrior.claims[0].supportingEvidenceIds).toEqual(['e-prior-1']);
+
+    // Zero new evidence + zero cited prior evidence: clarification stays INVESTIGATION_CLARIFICATION_ONLY (#1122),
+    // and uncited non-clarification replies are still rejected even when prior evidence exists.
+    const clarificationWithPrior = executionSummary(completedReady(clarification), subject as any, [], priorEv);
+    expect(clarificationWithPrior).toMatchObject({
+      summary: clarification.summary, facts: [], claims: [], hypotheses: [], recommendations: [],
+      execution: { state: 'completed', reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' },
+    });
+    const uncitedNonClarificationWithPrior = executionSummary(
+      completedReady({ ...clarification, summary: '服务工作如常。', unresolvedQuestions: [] }),
+      subject as any, [], priorEv,
+    );
+    expect(uncitedNonClarificationWithPrior.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(uncitedNonClarificationWithPrior.execution?.rejectionReason).toBe('ZERO_EVIDENCE_NOT_CLARIFICATION');
+
+    const expiredPrior = executionSummary(
+      completedReady({ ...crossRunAnalysis, claims: [crossRunAnalysis.claims[0]] }),
+      subject as any, [], [{ ...priorEv[0], expired_at: new Date() }],
+    );
+    expect(expiredPrior.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(expiredPrior.execution?.rejectionReason).toBe('UNKNOWN_TOOL_CALL_ID');
+
+    // §2.2 Review Defect #3: ambiguous prior tool_call_id collisions fail closed; current-run supersedes deterministically
+    const ambigPrior = [
+      { id: 'e-p1', metadata_json: { source: 'tool:call_0', summary: 'V1 alert' }, raw_json: { success: true, data: { resource: { type: 'instance', id: 101 }, total: 1, partial: false, truncated: false, alerts: [{ id: 1, status: 'firing', instanceId: 101 }] } } },
+      { id: 'e-p2', metadata_json: { source: 'tool:call_0', summary: 'V1b alert' }, raw_json: { success: true, data: { resource: { type: 'instance', id: 101 }, total: 1, partial: false, truncated: false, alerts: [{ id: 2, status: 'firing', instanceId: 101 }] } } },
+    ];
+    const ambigRes = executionSummary(completedReady({
+      analysisVersion: 1, summary: '存在 firing 告警，待人工核查。',
+      claims: [{ statement: '引用冲突 call_0。', supportingToolCallIds: ['call_0'], contradictingToolCallIds: [] }],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [],
+    }), subject as any, [], ambigPrior);
+    expect(ambigRes.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(ambigRes.execution?.rejectionReason).toBe('UNKNOWN_TOOL_CALL_ID');
+
+    // §2.2 Review Defect #4: fresh post-remediation V2 receipt supersedes prior V1 fault in summary/current claims,
+    // while citing V1's firing receipt to claim 0 alerts is still rejected.
+    const priorFiring = [{
+      id: 'e-v1-firing', metadata_json: { source: 'tool:tc-v1-alerts', summary: '1 firing alert' },
+      raw_json: { success: true, data: { resource: { type: 'instance', id: 101 }, total: 1, partial: false, truncated: false, alerts: [{ id: 9001, status: 'firing', instanceId: 101 }] } },
+    }];
+    const currentClean = [{
+      id: 'e-v2-clean', metadata_json: { source: 'tool:tc-v2-alerts', summary: '0 active alerts' },
+      raw_json: { success: true, data: { resource: { type: 'instance', id: 101 }, total: 0, partial: false, truncated: false, alerts: [] } },
+    }];
+    const postRemediationOk = executionSummary(completedReady({
+      analysisVersion: 1, summary: '实例 101 当前活跃告警为 0 条；根因与业务恢复仍待人工核实。',
+      claims: [
+        { statement: 'V1 期间存在 firing 告警 9001。', supportingToolCallIds: ['tc-v1-alerts'], contradictingToolCallIds: [] },
+        { statement: 'V2 复查显示实例 101 当前活跃告警为 0 条。', supportingToolCallIds: ['tc-v2-alerts'], contradictingToolCallIds: [] },
+      ],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [{ action: '人工核验恢复后关闭。', priority: 'medium' }],
+    }), subject as any, currentClean, priorFiring);
+    expect(postRemediationOk.execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(postRemediationOk.claims).toHaveLength(2);
+
+    const maskedPriorFiring = executionSummary(completedReady({
+      analysisVersion: 1, summary: '实例 101 存在历史记录待核实。',
+      claims: [{ statement: 'V1 快照显示实例 101 活跃告警为 0 条。', supportingToolCallIds: ['tc-v1-alerts'], contradictingToolCallIds: [] }],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [],
+    }), subject as any, currentClean, priorFiring);
+    expect(maskedPriorFiring.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(maskedPriorFiring.execution?.rejectionReason).toBe('ALL_CLAIMS_REJECTED');
+
+    // §2.2 Review Non-blocking #4: authority violation takes precedence over repairable UNKNOWN_TOOL_CALL_ID
+    const authAndBadRef = executionSummary(completedReady({
+      analysisVersion: 1, summary: '已确认业务恢复正常，可自动关闭。',
+      claims: [{ statement: '待核实。', supportingToolCallIds: ['missing-id'], contradictingToolCallIds: [] }],
+      hypotheses: [], unresolvedQuestions: [], recommendations: [],
+    }), subject as any, currentClean);
+    expect(authAndBadRef.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(authAndBadRef.execution?.rejectionReason).toBe('SUMMARY_REDLINE_AUTHORITY');
 
     const clr = executionSummary(completedAnalysis(clarification), subject as any, []);
     expect(clr).toMatchObject({ summary: clarification.summary, unresolvedQuestions: clarification.unresolvedQuestions, facts: [], claims: [], hypotheses: [], recommendations: [], rootCauseVerification: { status: 'unverified' }, problemStatus: 'unconfirmed', execution: { state: 'completed', reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' } });
@@ -90,7 +188,7 @@ describe('durable investigation execution summary', () => {
     const empty = executionSummary(run, subject as any, []);
     const exp = executionSummary(run, subject as any, [{ id: 'old', expired_at: new Date(), metadata_json: { summary: 'expired' } }]);
     const comp = executionSummary({ ...run, state: 'completed', result_json: { event: { finalContent: '已检查，仍需验证。' } } }, subject as any, []);
-    expect([empty.facts, empty.unresolvedQuestions.join().includes('证据'), exp.facts, comp.summary.includes('模型最终输出未通过'), comp.provenance.modelVersion, comp.problemStatus]).toEqual([[], true, [], true, 'unavailable', 'unconfirmed']);
+    expect([empty.facts, empty.unresolvedQuestions, exp.facts, comp.summary.includes('模型最终输出未通过'), comp.execution?.rejectionReason, comp.provenance.modelVersion, comp.problemStatus]).toEqual([[], [], [], true, 'INVALID_JSON', 'unavailable', 'unconfirmed']);
 
     // #1259 distinct query_metrics summaries
     const pA = { source: 'hertzbeat', status: 'partial', truncated: false, metrics: [{ id: 'mysql.threads.running', status: 'available', series: [{ dimension: null, points: [{ time: 1, value: 12 }] }] }, { id: 'mysql.connections.active', status: 'available', series: [{ dimension: null, points: [{ time: 1, value: 64 }] }] }, { id: 'mysql.innodb.lock_waits', status: 'empty', series: [] }] };

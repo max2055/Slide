@@ -1,11 +1,25 @@
 import type { InvestigationResult } from './contracts.js';
-import { isZeroEvidenceClarification, modelAnalysis } from './model-analysis.js';
-import { responseHash } from '@slide/agent-core';
+import { analyzeModelOutput, isZeroEvidenceClarification, type ModelAnalysisRejectionReason } from './model-analysis.js';
 
 const decode = (v: any) => typeof v === 'string' ? JSON.parse(v) : v;
 export const rejectedAnalysisCode = 'INVESTIGATION_ANALYSIS_REJECTED';
 export const rejectedAnalysisPrefix = '模型最终输出未通过格式或证据引用校验；未发布判断与假设。';
 export interface InvestigationStop { stopReason: string; reasonCode: string; source: 'runtime' | 'tool_receipt' | 'checkpoint' | 'legacy'; }
+
+const REJECTION_REASON_LABELS: Record<ModelAnalysisRejectionReason | 'MISSING_FINAL_CONTENT', string> = {
+  OVERSIZED: '输出超过大小限制',
+  INVALID_JSON: '输出不是合法 JSON',
+  SCHEMA_INVALID: '字段结构或长度不符合输出规范',
+  UNKNOWN_TOOL_CALL_ID: '引用了不存在、已过期或未授权的工具证据标识',
+  EMPTY_CLAIM_BASIS: '存在未绑定任何支持证据的推断',
+  UNGROUNDED_SUMMARY: '无有效证据支持下输出了具体数值或归因结论',
+  SUMMARY_REDLINE_AUTHORITY: '摘要包含越权确认恢复/健康或自动关闭断言',
+  SUMMARY_REDLINE_HARD: '摘要与已采集工具回执存在冲突或越界资源引用',
+  ALL_CLAIMS_REJECTED: '全部推断均未通过证据一致性校验',
+  ALL_HYPOTHESES_REJECTED: '全部假设均未通过证据一致性校验',
+  ZERO_EVIDENCE_NOT_CLARIFICATION: '尚无有效取证时输出了非澄清性结论',
+  MISSING_FINAL_CONTENT: '模型未返回有效文本内容',
+};
 
 const STOP_CODES: Record<string, string> = {
   completed: 'RUNTIME_RESPONSE_READY', response_ready: 'RUNTIME_RESPONSE_READY', tool_error: 'TOOL_EXECUTION_FAILED',
@@ -187,25 +201,41 @@ function resolveUsageStatus(e: any): 'available' | 'unavailable' | 'partial' {
   return u && Number(u.totalTokens ?? (Number(u.inputTokens ?? 0) + Number(u.outputTokens ?? 0))) > 0 ? 'partial' : 'unavailable';
 }
 
-export function executionSummary(run: any, subject: InvestigationResult['subject'], evidence: any[]): InvestigationResult {
+const isAvailableEvidence = (e: any, nowMs: number) => !e.expired_at && (!e.expires_at || new Date(e.expires_at).getTime() > nowMs);
+
+export function executionSummary(run: any, subject: InvestigationResult['subject'], evidence: any[], priorEvidence: any[] = []): InvestigationResult {
   const result = decode(run.result_json) ?? {}, execution = result.investigationExecution, terminal = execution?.terminal;
   const reasonCode = result.resolution?.reasonCode ?? terminal?.reasonCode ?? (run.state === 'completed' ? 'RUNTIME_RESPONSE_READY' : 'INVESTIGATION_RUNTIME_PARTIAL');
-  const available = evidence.filter(e => !e.expired_at && (!e.expires_at || new Date(e.expires_at).getTime() > Date.now())).slice(0, 100);
+  const nowMs = Date.now();
+  const available = evidence.filter(e => isAvailableEvidence(e, nowMs)).slice(0, 100);
+  const availablePrior = priorEvidence.filter(e => isAvailableEvidence(e, nowMs)).slice(0, 200);
   const facts = available.map(e => ({ statement: String(decode(e.metadata_json).summary).slice(0, 4000), evidenceIds: [e.id] }));
-  const parsed = run.state === 'completed' && typeof result.event?.finalContent === 'string' ? modelAnalysis(result.event.finalContent, available) : null;
-  const clarificationOnly = !available.length && parsed !== null && isZeroEvidenceClarification(parsed);
-  const analysis = available.length || clarificationOnly ? parsed : null, rejected = run.state === 'completed' && !analysis;
-  const summary = run.state === 'completed' ? analysis?.summary ?? `${rejectedAnalysisPrefix}原始输出 SHA256：${responseHash(result.event?.finalContent ?? null)}。` : `${stopExplanation(reasonCode, execution)}。`;
+  const outcome = run.state === 'completed' && typeof result.event?.finalContent === 'string'
+    ? analyzeModelOutput(result.event.finalContent, available, availablePrior)
+    : null;
+  const parsed = outcome && outcome.ok === true ? outcome.analysis : null;
+  const citedEvidenceCount = parsed
+    ? parsed.claims.reduce((n, c) => n + c.supportingEvidenceIds.length + c.contradictingEvidenceIds.length, 0)
+      + parsed.hypotheses.reduce((n, h) => n + h.supportingEvidenceIds.length + h.contradictingEvidenceIds.length, 0)
+    : 0;
+  const hasAnalysisEvidence = available.length > 0 || citedEvidenceCount > 0;
+  const clarificationOnly = !hasAnalysisEvidence && parsed !== null && isZeroEvidenceClarification(parsed);
+  const analysis = hasAnalysisEvidence || clarificationOnly ? parsed : null;
+  const rejected = run.state === 'completed' && !analysis;
+  const rejectionReason: (ModelAnalysisRejectionReason | 'MISSING_FINAL_CONTENT') | undefined = rejected
+    ? (outcome && outcome.ok === false ? outcome.reason : !hasAnalysisEvidence && parsed !== null ? 'ZERO_EVIDENCE_NOT_CLARIFICATION' : 'MISSING_FINAL_CONTENT')
+    : undefined;
+  const rejectionHint = rejectionReason ? `（${REJECTION_REASON_LABELS[rejectionReason]}）` : '';
+  const summary = run.state === 'completed'
+    ? analysis?.summary ?? `${rejectedAnalysisPrefix.replace(/。$/, '')}${rejectionHint}。`
+    : `${stopExplanation(reasonCode, execution)}。`;
   return {
     schemaVersion: 2, subject, summary: `${summary}\n已保留 ${facts.length} 项检查记录；根因与业务恢复尚未验证。`,
     facts, hypotheses: [], claims: [], rootCauseVerification: { status: 'unverified' }, problemStatus: 'unconfirmed',
-    unresolvedQuestions: [
-      facts.length ? '以上仅表示工具检查与返回内容；观测范围、缺失或过期的证据仍需核对。' : '没有可引用的有效检查证据，不能判断资源健康、根因或恢复。',
-      ...(rejected ? ['模型分析未发布：最终输出格式、字段限制或本次有效证据引用不符合要求；原始回执已保留，不自动修复或重放。'] : []),
-      ...(run.state === 'completed' ? [] : ['本次未完成后续分析；执行部分完成与业务问题未解决分别记录。']),
-    ],
+    unresolvedQuestions: [],
     recommendations: [{
-      action: reasonCode === 'INVESTIGATION_TOOL_WINDOW_LIMIT' ? '按当前时间缩小只读检查窗口，核对采集状态和有效观测；需要时提交新的调查请求。'
+      action: rejected ? '已保留本次只读检查记录；可检查执行过程详情后重新生成结论，无需补充业务缺口。'
+        : reasonCode === 'INVESTIGATION_TOOL_WINDOW_LIMIT' ? '按当前时间缩小只读检查窗口，核对采集状态和有效观测；需要时提交新的调查请求。'
         : reasonCode === 'CONTEXT_UNRECOVERABLE' ? contextRecommendation(contextStopKind(execution))
         : /UNKNOWN/.test(reasonCode) ? '先核对原请求及用量，不重放结果未知的模型或工具调用。'
         : '核对证据覆盖、采集时间和检查失败项；需要时提交新的只读调查，保留原执行记录。',
@@ -214,7 +244,9 @@ export function executionSummary(run: any, subject: InvestigationResult['subject
     execution: {
       state: run.state, stopReason: terminal?.stopReason ?? (run.state === 'completed' ? 'completed' : 'unknown'),
       reasonCode: rejected ? rejectedAnalysisCode : clarificationOnly ? 'INVESTIGATION_CLARIFICATION_ONLY' : reasonCode,
-      source: terminal?.source ?? 'legacy', ...(reasonCode === 'CONTEXT_UNRECOVERABLE' ? { dispatchStatus: contextDispatchStatus(execution) } : {}),
+      source: terminal?.source ?? 'legacy',
+      ...(reasonCode === 'CONTEXT_UNRECOVERABLE' ? { dispatchStatus: contextDispatchStatus(execution) } : {}),
+      ...(rejectionReason ? { rejectionReason } : {}),
     },
     provenance: {
       modelVersion: execution?.provenance?.modelVersion ?? 'unavailable', promptVersion: execution?.provenance?.promptVersion ?? 'unavailable',

@@ -287,4 +287,36 @@ describe('investigation observation, authority, and timeline', () => {
     if (kind === 'active') c.detail!.activeRequestId = 'in-flight';
     await c.continue('不应发送'); expect(api).not.toHaveBeenCalled();
   });
+
+  it('handles out-of-order run.terminal before run.started without locking partialContinuation and auto-refreshes stale partial snapshot', async () => {
+    const snap = { ...snapshot(), runs: [], watermark: 0, metadata: { version: 2, lifecycle: 'open', problemStatus: 'unconfirmed' } };
+    const afterTerminal = applyInvestigationEvent(snap as any, {
+      schemaVersion: 1, investigationId: 'one', sequence: 1, occurredAt: '2026-12-30T05:50:44.000Z',
+      type: 'run.terminal', requestId: 'req-1', runId: 'run-1', payload: { state: 'partial', resolution: 'known' },
+    } as any);
+    expect(afterTerminal.runs).toEqual([{ requestId: 'req-1', runId: 'run-1', state: 'partial', resolution: 'known' }]);
+
+    const afterLateStart = applyInvestigationEvent(afterTerminal, {
+      schemaVersion: 1, investigationId: 'one', sequence: 2, occurredAt: '2026-12-30T05:50:26.000Z',
+      type: 'run.started', requestId: 'req-1', runId: 'run-1', payload: {},
+    } as any);
+    expect(afterLateStart.runs).toEqual([{ requestId: 'req-1', runId: 'run-1', state: 'partial', resolution: 'known' }]);
+
+    let recv!: (e: any) => void;
+    const refreshInvestigation = vi.fn();
+    api.mockReset();
+    api.mockImplementation(p => Promise.resolve(
+      p.endsWith('/facts') ? { documents: [], nextBefore: null }
+        : p.endsWith('/results') ? { items: [{ id: 'res-1', version: 1, requestId: 'req-1', runId: 'run-1', result: { facts: [] } }], nextBefore: null }
+        : { id: 'one', version: 3, derivedRunState: 'partial', activeRequestId: null, lifecycle: 'waiting' },
+    ) as any);
+    const client = { ...obsClient(cb => recv = cb), refreshInvestigation } as any;
+    const c = new InvestigationsController(() => {}, client);
+    await c.select('one');
+    recv({ ...snapshot(), runs: [{ requestId: 'req-1', runId: 'run-1', state: 'running', resolution: 'known' }], metadata: { version: 2, lifecycle: 'open', problemStatus: 'unconfirmed' }, type: 'investigation.snapshot' });
+    await (c as any).refreshing;
+    expect(c.continuationUnavailable).toBe(true);
+    expect(refreshInvestigation).toHaveBeenCalledTimes(1);
+    expect(refreshInvestigation).toHaveBeenCalledWith('one');
+  });
 });

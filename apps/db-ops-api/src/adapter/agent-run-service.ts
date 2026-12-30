@@ -57,6 +57,9 @@ export class AgentRunService {
       [randomUUID(), actor.userId, access.sessionId, access.messageId, `investigation:${binding.requestId}`]);
     const [rows] = await connection.query<any[]>(`SELECT ${runColumns} FROM agent_runs WHERE actor_id = ? AND idempotency_key = ? FOR UPDATE`, [actor.userId, `investigation:${binding.requestId}`]);
     if (!rows[0] || rows[0].session_id !== access.sessionId || rows[0].message_id !== access.messageId) throw new Error('INVESTIGATION_RUN_INVALID');
+    await captureObservation(connection as unknown as PoolConnection, binding.investigationId, `run:${rows[0].id}:started`, {
+      type: 'run.started', requestId: binding.requestId, runId: rows[0].id, occurredAt: new Date(rows[0].created_at).toISOString(), payload: {},
+    });
     await canonical.assertInvestigationLease(connection, binding);
     return this.map(rows[0]);
   }
@@ -152,6 +155,9 @@ export class AgentRunService {
   private async persistInvestigationTerminal(connection: InvestigationConnection, actor: ActorContext, binding: InvestigationExecutionBinding): Promise<void> {
     const [rows] = await connection.query<any[]>('SELECT * FROM agent_runs WHERE id = ?', [binding.runId]);
     const run = rows[0], c = connection as unknown as PoolConnection;
+    await captureObservation(c, binding.investigationId, `run:${run.id}:started`, {
+      type: 'run.started', requestId: binding.requestId, runId: run.id, occurredAt: new Date(run.created_at).toISOString(), payload: {},
+    });
     if (run.state !== 'cancelled') {
       try { await new InvestigationResultStore(this.poolProvider as never, this.authorization).persistExecutionSummary(c, actor, binding); }
       catch (error) {
@@ -164,6 +170,13 @@ export class AgentRunService {
       type: 'run.terminal', requestId: binding.requestId, runId: run.id, occurredAt: new Date(run.finished_at).toISOString(),
       payload: { state: run.state, resolution: unknown ? 'outcome_unknown' : 'known' },
     });
+    const [invRows] = await connection.query<any[]>('SELECT version, lifecycle, problem_status, updated_at FROM investigations WHERE id = ?', [binding.investigationId]);
+    if (invRows[0]) {
+      await captureObservation(c, binding.investigationId, 'metadata', {
+        type: 'investigation.changed', occurredAt: new Date(invRows[0].updated_at).toISOString(),
+        payload: { version: Number(invRows[0].version), lifecycle: invRows[0].lifecycle, problemStatus: invRows[0].problem_status },
+      });
+    }
   }
 
   async findByIdempotencyKey(actorId: number, idempotencyKey: string): Promise<AgentRun | null> {

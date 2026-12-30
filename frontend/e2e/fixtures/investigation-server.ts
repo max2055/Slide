@@ -177,6 +177,7 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
     const provider = () => {
       if (optionsInput.realProvider) return optionsInput.realProvider;
       let call = 0;
+      let lastToolCallIds: string[] = [];
       return { getDefaultModel: () => 'controlled-fixture', getModelCapabilities: () => ({ model: 'controlled-fixture', contextWindowTokens: 32768, preferredOutputTokens: 2048, source: 'configuration', version: 'fixture/v1' }),
         countPromptTokens: optionsInput.systemPilot ? (messages:any[]) => {promptObservations.push({bytes:Buffer.byteLength(JSON.stringify(messages.map(({messageParts:_parts,...m})=>m))),messages:messages.length,roles:messages.map(m=>m.role),fields:messages.map(m=>Object.fromEntries(Object.entries(m).filter(([k])=>k!=='messageParts').map(([k,v])=>[k,Buffer.byteLength(JSON.stringify(v)??'')])))});return undefined;} : optionsInput.syntheticPromptTokens === undefined ? undefined : () => optionsInput.syntheticPromptTokens,
         chat: async (messages:any[]) => { providerCalls++;
@@ -187,12 +188,27 @@ export async function startInvestigationServer(optionsInput: { attentionPilot?: 
             systemConsumption.push({originalFact:values.some(v=>v?.name==='get_platform_observations'&&v.value.data?.facts?.some((f:any)=>f.event.stableErrorCode==='HTTP_503')),
               exactSource:values.some(v=>v?.name==='read_source_region'&&v.value.data?.quality==='good'&&v.value.data?.content?.includes('fixture-failure')&&v.value.data?.rootCauseVerified===false)});
           }
-          return ++call === 1 || exhaustProviderSteps ? { ...final, content: null, finishReason: 'tool_calls',
-          toolCalls: systemRun ? [
-            {id:randomUUID(),name:'get_platform_observations',arguments:{}},
-            {id:randomUUID(),name:'get_deployment_manifest',arguments:{}},
-            {id:randomUUID(),name:'read_source_region',arguments:{path:'src/system-fixture.ts',startLine:1,endLine:1}},
-          ] : optionsInput.resourcePilot ? [{id:randomUUID(),name:'get_resource_observations',arguments:{resourceType: JSON.stringify(messages).includes('network_device') ? 'network_device' : JSON.stringify(messages).includes('server:') || JSON.stringify(messages).includes('服务器') ? 'server' : 'instance',resourceId:101}}] : [{ id: randomUUID(), name: 'get_instance_summary', arguments: { instance_id: 101 } }], hasToolCalls: true, shouldExecuteTools: true } : final; },
+          if (++call === 1 || exhaustProviderSteps) {
+            const toolCalls = systemRun ? [
+              {id:randomUUID(),name:'get_platform_observations',arguments:{}},
+              {id:randomUUID(),name:'get_deployment_manifest',arguments:{}},
+              {id:randomUUID(),name:'read_source_region',arguments:{path:'src/system-fixture.ts',startLine:1,endLine:1}},
+            ] : optionsInput.resourcePilot ? [{id:randomUUID(),name:'get_resource_observations',arguments:{resourceType: JSON.stringify(messages).includes('network_device') ? 'network_device' : JSON.stringify(messages).includes('server:') || JSON.stringify(messages).includes('服务器') ? 'server' : 'instance',resourceId:101}}] : [{ id: randomUUID(), name: 'get_instance_summary', arguments: { instance_id: 101 } }];
+            lastToolCallIds = toolCalls.map(t => t.id);
+            return { ...final, content: null, finishReason: 'tool_calls', toolCalls, hasToolCalls: true, shouldExecuteTools: true };
+          }
+          return {
+            ...final,
+            content: JSON.stringify({
+              analysisVersion: 1,
+              summary: '合成调查摘要：证据已保存，根因待验证。',
+              claims: lastToolCallIds.length ? [{ statement: '已采集只读证据，根因待验证。', supportingToolCallIds: [lastToolCallIds[0]], contradictingToolCallIds: [] }] : [],
+              hypotheses: [],
+              unresolvedQuestions: [],
+              recommendations: [{ action: '核对已保存的只读证据并继续核实。', priority: 'medium' }],
+            }),
+          };
+        },
         chatStream: async (_messages: unknown, _tools: unknown, callbacks: any, options: any) => { providerCalls++;
           if (holdChat) await new Promise<void>((done, reject) => { const signal = options?.signal; if (signal?.aborted) reject(signal.reason); else signal?.addEventListener('abort', () => reject(signal.reason), { once: true }); }); await callbacks.onContentDelta('普通对话合成回答'); return { ...final, content: '普通对话合成回答' }; },
       } as any;

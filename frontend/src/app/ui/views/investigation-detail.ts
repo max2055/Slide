@@ -44,12 +44,35 @@ export const lifecycleLabels = { open: '进行中', waiting: '待处理', closed
 const stopLabels: Record<string, string> = {
   INVESTIGATION_TOOL_WINDOW_LIMIT: '时间范围超出工具上限，已保留部分结果。',
   INVESTIGATION_PROVIDER_UNKNOWN: '模型请求回执未知；已停止且不会自动重放。',
+  INVESTIGATION_ANALYSIS_REJECTED: '模型输出未通过格式或证据引用校验，未发布结论。',
   INVESTIGATION_CLARIFICATION_ONLY: '已保留待澄清事项。',
   CONTEXT_UNRECOVERABLE: '执行前上下文预算校验未通过（模型请求未发送，本次未消耗额度）。',
   MAX_TOOL_CALLS: '已达到工具调用上限。', MAX_MODEL_STEPS: '已达到分析步骤上限。',
   RUN_DEADLINE: '已达到单次分析时限。', RECOVERY_LIMIT: '已达到重试次数上限。',
   CANCELLED_BY_ACTOR: '用户已取消分析。', RUNTIME_RESPONSE_READY: '分析已完成。',
 };
+const rejectionReasonLabels: Record<string, string> = {
+  OVERSIZED: '输出超过大小限制',
+  INVALID_JSON: '输出不是合法 JSON',
+  SCHEMA_INVALID: '字段结构或长度不符合规范',
+  UNKNOWN_TOOL_CALL_ID: '引用了无效或无权限的工具证据标识',
+  EMPTY_CLAIM_BASIS: '存在未绑定支持证据的推断',
+  UNGROUNDED_SUMMARY: '无有效证据支持下输出了具体数值或归因',
+  SUMMARY_REDLINE_AUTHORITY: '摘要越权断言恢复/健康或自动关闭',
+  SUMMARY_REDLINE_HARD: '摘要与工具回执冲突或越界引用资源',
+  ALL_CLAIMS_REJECTED: '全部推断未通过证据一致性校验',
+  ALL_HYPOTHESES_REJECTED: '全部假设未通过证据一致性校验',
+  ZERO_EVIDENCE_NOT_CLARIFICATION: '零证据状态下输出了非澄清性结论',
+  MISSING_FINAL_CONTENT: '模型未返回有效文本内容',
+};
+// COMPAT(PR1-historical-fallback-rows): 历史库表在 PR 1 前将系统免责声明与校验失败说明写入 unresolvedQuestions；
+// 新版本后端已清空兜底缺口，前端过滤存量固定套话以防历史记录继续误导点击「去补充缺口线索」，待存量数据归档后可移除。
+const LEGACY_SYSTEM_GAPS = new Set([
+  '以上仅表示工具检查与返回内容；观测范围、缺失或过期的证据仍需核对。',
+  '没有可引用的有效检查证据，不能判断资源健康、根因或恢复。',
+  '模型分析未发布：最终输出格式、字段限制或本次有效证据引用不符合要求；原始回执已保留，不自动修复或重放。',
+  '本次未完成后续分析；执行部分完成与业务问题未解决分别记录。',
+]);
 const problemLabels = { unconfirmed: '未确认', in_progress: '处理中', resolved: '已恢复', not_applicable: '不适用' };
 const verificationLabels: Record<string, { label: string; variant: 'ok' | 'info' | 'warn' | 'muted' }> = {
   unverified: { label: '根因待验证', variant: 'warn' },
@@ -259,8 +282,13 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const clarificationOnly = result?.result.execution?.reasonCode === 'INVESTIGATION_CLARIFICATION_ONLY';
   const summary = result?.result.summary || '';
   const summaryPreview = summary ? recordExcerpt(summary, 280) : '';
-  const gaps = (result?.result.unresolvedQuestions ?? []).filter(q => q.trim());
+  const gapEntries = (result?.result.unresolvedQuestions ?? [])
+    .map((text, index) => ({ text, index }))
+    .filter(g => g.text.trim() && !LEGACY_SYSTEM_GAPS.has(g.text.trim()));
+  const gaps = gapEntries.map(g => g.text);
+  const gapIndices = gapEntries.map(g => g.index);
   const gap = gaps[0];
+  const firstGapIndex = gapEntries[0]?.index ?? 0;
   const priorities = ['critical', 'high', 'medium', 'low'];
   const recommendations = [...(result?.result.recommendations ?? [])].sort((a, b) => priorities.indexOf(a.priority) - priorities.indexOf(b.priority));
   const firstRec = recommendations[0]?.action;
@@ -310,6 +338,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const step2Done = Boolean(result && currentRoundComplete && !clarificationOnly && (currentRoundHasEvidence || causeVerified));
   const step3Active = step2Done && !lifecycleEnded && !recoveryVerified;
   const executionFactLabel = active ? '取证中'
+    : analysisRejected ? '校验拦截'
     : currentRoundState === 'completed' ? (clarificationOnly ? '待补证' : '已生成')
     : currentRoundState === 'partial' ? '部分完成'
     : currentRoundState === 'cancelled' || currentRoundState === 'failed' ? '已中断'
@@ -342,6 +371,16 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
   const displayExecution = isHistorical && result?.result.execution ? result.result.execution.state : execution;
   const displayClarification = clarificationOnly && displayExecution === 'completed';
   const continueDisabled = active || unknownBlocker || controller.continuationUnavailable || controller.busy || controller.operationForbidden || controller.acceptanceUnknown || !controller.online || lifecycleEnded;
+  const continueDisabledReason = !continueDisabled ? ''
+    : lifecycleEnded ? '当前调查已关闭或归档；如需继续排查，请先点击右上角「重新打开调查」。'
+    : active ? '当前分析正在执行中，请等待本轮结束或取消后再提交。'
+    : unknownBlocker ? `存在未决模型请求回执${reconciliation?.requestId ? `（${reconciliation.requestId}）` : ''}，需先核对用量账本后才可继续。`
+    : controller.operationForbidden ? '当前账号仅有只读权限，无权发起新一轮分析。'
+    : !controller.online ? '实时连接已断开，请检查网络或点击「立即刷新」恢复同步后再继续。'
+    : controller.acceptanceUnknown ? '上一条请求的受理状态尚未确认，请先刷新核对后再继续。'
+    : controller.continuationUnavailable ? '部分完成结果的实时快照尚未与最新版本同步，请点击「立即刷新」同步后再继续。'
+    : '正在提交或刷新调查数据，请稍候…';
+  const canRefreshToUnlock = continueDisabled && !active && !controller.busy && !lifecycleEnded && !controller.operationForbidden && !unknownBlocker;
   const tabs: Array<{ id: InvestigationDetailTab; label: string; count?: string; warn?: boolean }> = [
     { id: 'evidence', label: '结论与证据', count: evidenceList.length || facts.length ? String(evidenceList.length || facts.length) : undefined },
     { id: 'actions', label: '处置与复测' },
@@ -357,7 +396,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           <div style="min-width:0;">
             <div class="inv-title-row">
               <h2 class="investigation-detail-title" tabindex="-1">${investigationSubject(detail.title, detail.context?.entry)}</h2>
-              <span class="inv-state-chip"><span class="inv-state-label">本轮</span><app-badge variant=${displayClarification ? 'warn' : executionBadgeVariant(displayExecution)}>${displayClarification ? '待补充线索' : displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge></span>
+              <span class="inv-state-chip"><span class="inv-state-label">本轮</span><app-badge variant=${displayClarification || analysisRejected ? 'warn' : executionBadgeVariant(displayExecution)}>${displayClarification ? '待补充线索' : analysisRejected ? '结论未发布' : displayExecution ? executionLabels[displayExecution] ?? '未知' : '未开始'}</app-badge></span>
               <span class="inv-state-chip"><span class="inv-state-label">调查</span><app-badge variant="muted">${lifecycleLabels[detail.lifecycle]}</app-badge></span>
               ${detail.problemStatus !== 'not_applicable' ? html`<span class="inv-state-chip"><span class="inv-state-label">问题</span><app-badge variant=${recoveryVerified ? 'ok' : 'warn'}>${problemLabels[detail.problemStatus]}</app-badge></span>` : nothing}
             </div>
@@ -430,7 +469,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             ${summaryPreview !== summary ? html`<details class="investigation-full-result"><summary>展开完整结论</summary><p class="investigation-result-summary">${summary}</p></details>` : nothing}
             <div class="inv-chips">
               <button type="button" class="inv-stat-chip" @click=${() => setTab('evidence')}><span class="inv-dot inv-dot--accent"></span>本版引用 ${facts.length} 条事实</button>
-              ${gap ? html`<button type="button" class="inv-stat-chip inv-stat-chip--warn" @click=${() => jumpToGap(0)}><span class="inv-dot inv-dot--warn"></span>缺口：${recordExcerpt(gap, 72)}</button>` : nothing}
+              ${gap ? html`<button type="button" class="inv-stat-chip inv-stat-chip--warn" @click=${() => jumpToGap(firstGapIndex)}><span class="inv-dot inv-dot--warn"></span>缺口：${recordExcerpt(gap, 72)}</button>` : nothing}
               ${evidenceList.length > 0 ? html`<span class="inv-stat-chip inv-stat-chip--muted">调查累计 ${evidenceList.length} 条证据（${availEvidenceCount} 可用 · ${expiredEvidenceCount} 原文已过期）</span>` : nothing}
               ${result.result.execution?.reasonCode && result.result.execution.reasonCode !== 'RUNTIME_RESPONSE_READY' ? html`<app-badge variant="muted">${formatStopReason(result, reconciliation)}</app-badge>` : nothing}
             </div>
@@ -445,7 +484,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           <div class="inv-next-text">${recommendation}</div>
           <div class="investigation-next-actions">
             ${recoveryVerified ? html`<button class="btn btn-sm" type="button" @click=${() => setTab('actions')}>查看恢复验证回执</button>`
-              : gap && canSupplement ? html`<button class="btn btn-sm inv-next-btn" type="button" @click=${() => jumpToGap(0)}>去补充缺口线索</button>`
+              : gap && canSupplement ? html`<button class="btn btn-sm inv-next-btn" type="button" @click=${() => jumpToGap(firstGapIndex)}>去补充缺口线索</button>`
               : !primaryDbInstance ? html`<button class="btn btn-sm" type="button" @click=${options.onEvidence}>查看完整证据</button>` : nothing}
             ${primaryDbInstance && !lifecycleEnded && !active && !recoveryVerified && canOpenSql ? html`<a class="btn btn-sm inv-next-btn" href=${sqlConsoleHref(primaryDbInstance.id)}>前往 SQL 工作台处置</a>` : nothing}
             ${sourceEvents[0] ? renderEventLink(sourceEvents[0], 'btn-ghost btn-sm') : nothing}
@@ -478,7 +517,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
             <div class="inv-analysis-col">
               ${gaps.length ? html`<section class="inv-gaps-box" aria-label="待核实缺口">
                 <div class="inv-gaps-head"><h3>▲ 待核实缺口（${gaps.length}）</h3><span>工具关联不等于根因已验证</span></div>
-                <ul class="inv-gaps-list">${gaps.map((q, idx) => html`<li><span>${q}</span>${canSupplement ? html`<button type="button" class="inv-gap-action" @click=${() => jumpToGap(idx)}>立即补充 →</button>` : nothing}</li>`)}</ul>
+                <ul class="inv-gaps-list">${gapEntries.map((g) => html`<li><span>${g.text}</span>${canSupplement ? html`<button type="button" class="inv-gap-action" @click=${() => jumpToGap(g.index)}>立即补充 →</button>` : nothing}</li>`)}</ul>
               </section>` : nothing}
               ${facts.length ? html`<section class="inv-block" aria-label="核验事实">
                 <div class="inv-block-head"><h3>核验事实（${facts.length}）</h3><span class="muted">每条事实均绑定原始只读采集证据</span></div>
@@ -519,8 +558,12 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                 <button type="button" class=${mode === 'freeform' ? 'btn btn-sm active' : 'btn-ghost btn-sm'} aria-pressed=${String(mode === 'freeform')} @click=${() => options.onContinueMode?.('freeform')}>自由追问</button>
                 <button type="button" class=${mode === 'gap' ? 'btn btn-sm active' : 'btn-ghost btn-sm'} aria-pressed=${String(mode === 'gap')} @click=${() => options.onContinueMode?.('gap')}>针对缺口补充（${gaps.length}）</button>
               </div>` : nothing}
+              ${continueDisabled && continueDisabledReason ? html`<div class="inv-banner inv-banner--warn" role="status" style="margin-bottom:10px;">
+                <span>当前暂不可提交：${continueDisabledReason}</span>
+                ${canRefreshToUnlock ? html`<button type="button" class="inv-banner-link" @click=${() => void controller.select(detail.id, requestedResultVersion)}>立即刷新 →</button>` : nothing}
+              </div>` : nothing}
               ${mode === 'gap' && result ? html`<investigation-supplement .embedded=${true} .investigationId=${detail.id} .resultId=${result.id} .resultVersion=${result.version}
-                .gaps=${result.result.unresolvedQuestions} .selectedGapIndex=${options.selectedGapIndex} .disabled=${continueDisabled}
+                .gaps=${gaps} .gapIndices=${gapIndices} .selectedGapIndex=${options.selectedGapIndex} .disabled=${continueDisabled}
                 .submit=${(message: string, supplement: NonNullable<InvestigationRequest['supplement']>) => controller.continue(message, supplement)}></investigation-supplement>`
               : html`<div class="inv-continue-box">
                 <app-form-field label="补充新现象或追问方向" hint=${active ? '当前分析结束后可提交补充问题。' : '系统将保留历史结果与证据，并基于新线索启动新一轮分析。'}>
@@ -528,7 +571,6 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                 </app-form-field>
                 <div class="inv-continue-actions">
                   <button class="btn-primary btn-sm" ?disabled=${continueDisabled || !options.draft.trim()} @click=${options.onContinue}>${execution === 'partial' ? '从部分结果继续' : '提交新一轮分析'}</button>
-                  ${unknownBlocker ? html`<span class="muted" role="status">存在未决模型请求回执${reconciliation?.requestId ? ` (${reconciliation.requestId})` : ''}，需先核对账本后才可继续。</span>` : nothing}
                 </div>
               </div>`}
             </app-card></div>
@@ -544,6 +586,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
               ${result ? html`
                 <div><dt>分析标识</dt><dd>${result.runId}</dd></div>
                 <div><dt>停止原因</dt><dd>${formatStopReason(result, reconciliation)}</dd></div>
+                ${result.result.execution?.rejectionReason ? html`<div><dt>校验拒发原因</dt><dd>${rejectionReasonLabels[result.result.execution.rejectionReason] ?? result.result.execution.rejectionReason}（<code>${result.result.execution.rejectionReason}</code>）</dd></div>` : nothing}
                 <div><dt>模型配置</dt><dd>${result.result.provenance.modelVersion === 'unavailable' ? '—' : result.result.provenance.modelVersion}</dd></div>
                 <div><dt>提示词版本</dt><dd>${result.result.provenance.promptVersion === 'unavailable' ? '—' : result.result.provenance.promptVersion}</dd></div>
                 <div><dt>用量记录</dt><dd>${({ available: '可用', unavailable: '不可用', partial: '部分可用' })[result.result.provenance.usageStatus] ?? '—'}</dd></div>

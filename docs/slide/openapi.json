@@ -16180,6 +16180,12 @@
                 "pattern": "\\S",
                 "type": "string"
               },
+              "rejectionReason": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
               "source": {
                 "anyOf": [
                   {
@@ -16874,6 +16880,12 @@
                           ]
                         },
                         "reasonCode": {
+                          "maxLength": 128,
+                          "minLength": 1,
+                          "pattern": "\\S",
+                          "type": "string"
+                        },
+                        "rejectionReason": {
                           "maxLength": 128,
                           "minLength": 1,
                           "pattern": "\\S",
@@ -27948,6 +27960,12 @@
                     ]
                   },
                   "reasonCode": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "pattern": "\\S",
+                    "type": "string"
+                  },
+                  "rejectionReason": {
                     "maxLength": 128,
                     "minLength": 1,
                     "pattern": "\\S",

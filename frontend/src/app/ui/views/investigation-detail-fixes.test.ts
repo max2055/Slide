@@ -775,4 +775,44 @@ describe('investigation-detail audit fixes', () => {
       if (forbidSupported) expect(factsStrip).not.toContain('原因判断：证据支持');
     }
   });
+
+  it('renders Chinese stop label, warn badge, rejectionReason, filters legacy boilerplate gaps, and explains disabled continuation', () => {
+    const controller = makeController({
+      continuationUnavailable: true,
+      results: {
+        items: [makeResult({
+          summary: '模型最终输出未通过格式或证据引用校验（引用了不存在、已过期或未授权的工具证据标识）；未发布判断与假设。',
+          unresolvedQuestions: [
+            '以上仅表示工具检查与返回内容；观测范围、缺失或过期的证据仍需核对。',
+            '模型分析未发布：最终输出格式、字段限制或本次有效证据引用不符合要求；原始回执已保留，不自动修复或重放。',
+          ],
+          execution: { state: 'completed', stopReason: 'completed', reasonCode: 'INVESTIGATION_ANALYSIS_REJECTED', source: 'runtime', rejectionReason: 'UNKNOWN_TOOL_CALL_ID' },
+        })],
+        nextBefore: null,
+      },
+    }, { derivedRunState: 'completed', lastRequestReconciliation: null });
+
+    const evidenceView = renderDetail(controller, { detailTab: 'evidence' });
+    const text = evidenceView.textContent ?? '';
+    expect(text).toContain('结论未发布');
+    expect(text).toContain('本轮执行：校验拦截');
+    expect(text).toContain('模型输出未通过格式或证据引用校验，未发布结论。');
+    expect(text).not.toContain('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(text).not.toContain('待核实缺口');
+    expect(text).not.toContain('去补充缺口线索');
+
+    const notesView = renderDetail(controller, { detailTab: 'notes', draft: '补充排查线索' });
+    expect(notesView.textContent).toContain('当前暂不可提交：部分完成结果的实时快照尚未与最新版本同步');
+    expect(notesView.querySelector('textarea[aria-label="继续调查"]')?.hasAttribute('disabled')).toBe(false);
+    const submitBtn = [...notesView.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('提交新一轮分析'));
+    expect(submitBtn?.hasAttribute('disabled')).toBe(true);
+    const refreshBtn = notesView.querySelector<HTMLButtonElement>('.inv-banner-link');
+    expect(refreshBtn?.textContent).toContain('立即刷新');
+    refreshBtn?.click();
+    expect(controller.select).toHaveBeenCalledWith('inv-1', null);
+
+    const processView = renderDetail(controller, { detailTab: 'process' });
+    expect(processView.textContent).toContain('校验拒发原因');
+    expect(processView.textContent).toContain('UNKNOWN_TOOL_CALL_ID');
+  });
 });

@@ -149,8 +149,8 @@ export class InvestigationFeedbackStore extends InvestigationObservationDatabase
   private async references(c: PoolConnection, actor: ActorContext, inv: Readonly<AdmissionInvestigation>, result: VersionedInvestigationResult, command: InvestigationFeedbackRequest, available: boolean) {
     const ids = feedbackEvidenceIds(command);
     if ('verification' in command && command.verification?.actionReport) throw invalidObservation();
-    await this.results.authorizedBindings(c, actor, inv, result, [...new Set([...resultEvidenceIds(result.result), ...ids])]);
-    await this.results.authorizedBindings(c, actor, inv, result, ids, available);
+    await this.results.authorizedBindings(c, actor, inv, result, resultEvidenceIds(result.result), false, true);
+    await this.results.authorizedBindings(c, actor, inv, result, ids, available, false);
     const references: InvestigationFeedbackRecord['references'] = [], metadata = [], raws: unknown[] = [];
     for (const id of ids) {
       const [row] = await observationRows(c, `SELECT content_hash, metadata_json, CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document, expires_at, expired_at FROM investigation_evidence WHERE id = ? FOR SHARE`, [id]);

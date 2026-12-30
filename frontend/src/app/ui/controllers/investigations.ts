@@ -61,7 +61,11 @@ export function applyInvestigationEvent(snapshot: InvestigationSnapshot, event: 
       break;
     case 'run.terminal': {
       const run = next.runs.find(r => r.runId === event.runId);
-      if (run && run.state === 'running') Object.assign(run, event.payload);
+      if (run) {
+        if (run.state === 'running') Object.assign(run, event.payload);
+      } else {
+        next.runs.push({ requestId: event.requestId ?? '', runId: event.runId, state: event.payload.state, resolution: event.payload.resolution ?? 'known' });
+      }
       const projection = next.projection.runs[event.runId] ?? createMessageProjection(event.runId);
       if (!projection.terminal) { projection.terminal = event.payload.state; projection.runState = event.payload.state; }
       next.projection.runs[event.runId] = projection;
@@ -127,6 +131,7 @@ export class InvestigationsController {
   private id = '';
   private disconnected = false;
   private disconnectedWaitingRestore = false;
+  private partialHealVersionKey = '';
 
   constructor(
     private update: () => void,
@@ -145,7 +150,7 @@ export class InvestigationsController {
     if (clearSubscription) { this.unsubscribe?.(); this.unsubscribe = undefined; }
     this.detail = null; this.snapshot = null; this.history = []; this.evidence = []; this.historyBefore = null;
     this.results = emptyResults(); this.cancelRequested = false; this.refreshAgain = false;
-    this.disconnected = false; this.disconnectedWaitingRestore = false;
+    this.disconnected = false; this.disconnectedWaitingRestore = false; this.partialHealVersionKey = '';
   }
 
   private fail(error: unknown) {
@@ -319,6 +324,13 @@ export class InvestigationsController {
       if (!this.history.length) this.historyBefore = facts.nextBefore;
       this.history = [...new Map([...this.history, ...factMessages(facts)].map(m => [m.id, m])).values()];
       if (!detail.activeRequestId) this.cancelRequested = false;
+      if (!detail.activeRequestId && detail.derivedRunState === 'partial' && !this.partialContinuation && this.online && this.client) {
+        const healKey = `${detail.id}:${detail.version}`;
+        if (this.partialHealVersionKey !== healKey) {
+          this.partialHealVersionKey = healKey;
+          this.client.refreshInvestigation(id);
+        }
+      }
       const restored = this.disconnectedWaitingRestore && this.online;
       if (restored) this.disconnectedWaitingRestore = false;
       this.update();
