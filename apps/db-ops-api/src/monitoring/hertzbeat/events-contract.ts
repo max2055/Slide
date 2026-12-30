@@ -19,6 +19,7 @@ const summary = {
   id, title: Type.String(), status: lit(['firing', 'resolved', 'unknown', 'pending']),
   sourceStatus: lit(['firing', 'resolved', 'unknown']), startedAt: id, activeAt: instant, endedAt: instant,
   lastSeenAt: id, sourceHref: Type.Optional(Type.String()), resource: Type.Union([resource, Type.Null()]),
+  resourceName: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   severity: Type.Union([Type.Literal('emergency'), Type.Literal('critical'), Type.Literal('warning'), Type.Literal('info'), Type.Null()]),
 };
 const investigationLink = { investigationId: Type.Optional(uuid), investigationStatus: Type.Optional(Type.String()) };
@@ -45,6 +46,15 @@ export const HertzBeatEventListQuery = Type.Object({
   to: Type.Optional(Type.String({ format: 'date-time' })),
   offset: offsetProp, limit: limitProp,
 }, { ...strict, $id: 'HertzBeatEventListQuery' });
+export const AlertPulse12h = Type.Object({
+  buckets: Type.Array(count, { minItems: 12, maxItems: 12 }),
+  peak: count,
+  trend: lit(['rising', 'steady', 'falling', 'quiet']),
+  criticalCount: count,
+  warningCount: count,
+  openTotal: count,
+}, { ...strict, $id: 'AlertPulse12h' });
+
 export const HertzBeatEventList = Type.Object({
   enabled: Type.Boolean(), sourceId: Type.Union([Type.String(), Type.Null()]),
   upstreamStatus: lit(['fresh', 'stale', 'unavailable', 'disabled']),
@@ -52,6 +62,14 @@ export const HertzBeatEventList = Type.Object({
   scanStatus: Type.Optional(lit(['complete', 'incomplete', 'unavailable'])),
   items: Type.Array(Type.Object(item, strict), { maxItems: 50 }), nextOffset: instant,
   total: Type.Optional(count),
+  pulse12h: Type.Optional(Type.Object({
+    buckets: Type.Array(count, { minItems: 12, maxItems: 12 }),
+    peak: count,
+    trend: lit(['rising', 'steady', 'falling', 'quiet']),
+    criticalCount: count,
+    warningCount: count,
+    openTotal: count,
+  }, strict)),
 }, { ...strict, $id: 'HertzBeatEventList' });
 
 export const HertzBeatInvestigationLaunch = Type.Object({
@@ -102,6 +120,7 @@ export const HertzBeatEventSchemas = {
   HertzBeatIntegrationIncidentItem, HertzBeatIntegrationIncidentListQuery, HertzBeatIntegrationIncidentList,
 };
 export type HertzBeatEventItem = Static<typeof HertzBeatEventItem>;
+export type AlertPulse12hSummary = Static<typeof AlertPulse12h>;
 export type HertzBeatInvestigationLaunch = Static<typeof HertzBeatInvestigationLaunch>;
 export type HertzBeatIntegrationIncidentItem = Static<typeof HertzBeatIntegrationIncidentItem>;
 export type HertzBeatIntegrationIncidentList = Static<typeof HertzBeatIntegrationIncidentList>;

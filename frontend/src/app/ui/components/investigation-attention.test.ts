@@ -35,20 +35,53 @@ it('renders concise follow-up summary without inventing chart samples', async()=
  await vi.waitFor(()=>expect(view.shadowRoot!.textContent).toContain('授权旧结果的结论'));
  const text=view.shadowRoot!.textContent!;
  expect(text).toContain('审批计划');
- expect(text).toContain(displayTime(item.updatedAt));
+ const timeEl=view.shadowRoot!.querySelector('time[datetime]')!;
+ expect(timeEl.getAttribute('datetime')).toBe(item.updatedAt);
+ expect(timeEl.getAttribute('title')).toContain(displayTime(item.updatedAt));
  expect(view.shadowRoot!.querySelector('svg,canvas')).toBeNull();
 });
 
-it('displays concise subject and action button for long conclusions', async () => {
+it('displays concise subject, metadata, and contextual action button for long conclusions', async () => {
  const conclusion = '事件 #22899 的触发与恢复均可用本次正式历史观测复核：' + '观测与冻结快照核对记录。'.repeat(40);
  const api = vi.mocked(authFetch);
  api.mockResolvedValue(reply({items:[{...item,
+  derivedRunState:'completed',evidenceCount:8,gapCount:2,
+  primaryResource:{type:'instance',id:7,name:'mysql3306',kindLabel:'MySQL'},
   context:{entry:{sourceEventIds:[22899],metric:{id:'linux.filesystem.discovered_used_bytes'}}},
   decisionSummary:{conclusion, recommendation:'补采最新样本', sourceRef:null}}], nextCursor:null}));
  const view = new InvestigationAttention();
  document.body.append(view);
  await vi.waitFor(() => expect(view.shadowRoot!.querySelector('h3')?.textContent).toBe('事件 #22899 · 文件系统已用空间'));
- expect(view.shadowRoot!.querySelector('a[data-workbench-key="inv"]')?.textContent).toBe('继续调查');
+ expect(view.shadowRoot!.querySelector('a[data-workbench-key="inv"]')?.textContent).toBe('进入核实');
+ expect(view.shadowRoot!.textContent).toContain('mysql3306');
+ expect(view.shadowRoot!.textContent).toContain('8 项证据');
+ expect(view.shadowRoot!.textContent).toContain('2 项待核实');
+ expect(view.shadowRoot!.querySelectorAll('.mini-step-bar').length).toBe(4);
+ expect(view.shadowRoot!.querySelector('svg,canvas')).toBeNull();
+});
+
+it('filters by statusFilter and emits summary counts and clear-filter event', async () => {
+ const verifyItem: WorkspaceAttentionItem = { ...item, investigationId: 'inv-v', title: '待核实项', derivedRunState: 'completed' };
+ const partialItem: WorkspaceAttentionItem = { ...item, investigationId: 'inv-p', title: '部分完成项', derivedRunState: 'partial' };
+ const api = vi.mocked(authFetch);
+ api.mockResolvedValue(reply({ items: [verifyItem, partialItem], nextCursor: null, unavailable: false }));
+ const summaries: unknown[] = [];
+ let cleared = false;
+ const view = new InvestigationAttention();
+ view.addEventListener('attention-summary', (e) => summaries.push((e as CustomEvent).detail));
+ view.addEventListener('attention-clear-filter', () => { cleared = true; });
+ document.body.append(view);
+ await vi.waitFor(() => expect(view.shadowRoot!.textContent).toContain('部分完成项'));
+ expect(summaries.at(-1)).toMatchObject({ loaded: true, total: 2, verifyCount: 1, partialCount: 1 });
+
+ view.statusFilter = 'partial';
+ await view.updateComplete;
+ expect(view.shadowRoot!.textContent).toContain('部分完成项');
+ expect(view.shadowRoot!.textContent).not.toContain('待核实项');
+ expect(view.shadowRoot!.querySelector('a[data-workbench-key="inv-p"]')?.textContent).toBe('继续分析');
+
+ view.shadowRoot!.querySelector<HTMLButtonElement>('.filter-clear-chip')!.click();
+ expect(cleared).toBe(true);
 });
 
 const badgeText = (el: Element | null) =>

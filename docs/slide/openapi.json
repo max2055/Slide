@@ -3937,6 +3937,11 @@
                     }
                   ]
                 },
+                "resourceName": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
                 "severity": {
                   "anyOf": [
                     {
@@ -4095,6 +4100,11 @@
                 "type": "null"
               }
             ]
+          },
+          "resourceName": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
           },
           "ruleId": {
             "anyOf": [
@@ -4423,6 +4433,11 @@
                           }
                         ]
                       },
+                      "resourceName": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
                       "severity": {
                         "anyOf": [
                           {
@@ -4582,6 +4597,11 @@
                     }
                   ]
                 },
+                "resourceName": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
                 "ruleId": {
                   "anyOf": [
                     {
@@ -4723,6 +4743,70 @@
                 "type": "null"
               }
             ]
+          },
+          "pulse12h": {
+            "additionalProperties": false,
+            "properties": {
+              "buckets": {
+                "items": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxItems": 12,
+                "minItems": 12,
+                "type": "array"
+              },
+              "criticalCount": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "openTotal": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "peak": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "trend": {
+                "anyOf": [
+                  {
+                    "const": "rising",
+                    "type": "string"
+                  },
+                  {
+                    "const": "steady",
+                    "type": "string"
+                  },
+                  {
+                    "const": "falling",
+                    "type": "string"
+                  },
+                  {
+                    "const": "quiet",
+                    "type": "string"
+                  }
+                ]
+              },
+              "warningCount": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "buckets",
+              "peak",
+              "trend",
+              "criticalCount",
+              "warningCount",
+              "openTotal"
+            ],
+            "type": "object"
           },
           "scanStatus": {
             "anyOf": [

@@ -189,7 +189,7 @@ for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
     const tracker = await setupProductionWorkbenchFixture(page);
     await page.setViewportSize({ width, height });
     await page.goto('/workbench');
-    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'AI 值班态势', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '新建调查', exact: true })).toBeVisible();
     await expect(page.locator('investigation-attention')).toBeVisible();
     await expect(page.locator('details investigation-attention')).toHaveCount(0);
@@ -254,7 +254,7 @@ test('standard ops end-to-end loop: /workbench -> DB investigation -> SQL Workbe
 
   await page.locator('.sidebar-nav a[href="/workbench"]').click();
   await expect(page).toHaveURL(/\/workbench$/);
-  await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'AI 值班态势', exact: true })).toBeVisible();
 
   await page.goto('/dashboard');
   const dashboard = page.locator('dashboard-page');
@@ -286,7 +286,7 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     await page.setViewportSize({ width, height });
     await page.goto('/workbench');
-    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'AI 值班态势', exact: true })).toBeVisible();
     await expect(page.getByRole('tablist', { name: '工作台页签' })).toBeVisible();
     await expectNoOverflow(page);
     await capture1162(page, `01-home-${width}x${height}`);
@@ -299,7 +299,7 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   await expect(page.getByRole('tab', { name: '调查', exact: true })).toBeFocused();
   await page.getByRole('tab', { name: '调查', exact: true }).click();
   await expect(page).toHaveURL(/workspaceTab=investigations/);
-  await expect(page.getByRole('heading', { name: '调查', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '调查档案与闭环总览', exact: true })).toBeVisible();
   const table = page.locator('investigations-page table');
   await expect(table).toContainText('结论与缺口摘要');
   await expect(table).toContainText('mysql-prod-1');
@@ -308,12 +308,13 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   await expect(table).not.toContainText('旧轮次摘要（不应用于运行中行）');
   await capture1162(page, '02-investigations-list-1440x900');
 
+  await page.locator('.workspace-advanced-toggle').click();
   await page.getByRole('combobox', { name: '执行态筛选', exact: true }).selectOption('running');
   await expect(page.locator('button[data-investigation]')).toHaveCount(1);
   await expect(page.locator('button[data-investigation]').first()).toHaveAttribute('data-investigation', INV_RUNNING_ID);
   await expect(table).toContainText('MySQL 主库连接数突发打满');
   await page.getByRole('tab', { name: '待处理', exact: true }).click();
-  await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'AI 值班态势', exact: true })).toBeVisible();
   await page.getByRole('tab', { name: '调查', exact: true }).click();
   await expect(page).toHaveURL(/exec=running/);
   await expect(page.locator('button[data-investigation]')).toHaveCount(1);
@@ -327,7 +328,7 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   await page.locator('.inv-banner--info').getByRole('button', { name: /查看过程/ }).click();
   await expect(page.getByRole('tab', { name: /^执行过程/ })).toHaveAttribute('aria-selected', 'true');
   await page.getByRole('tab', { name: '待处理', exact: true }).click();
-  await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'AI 值班态势', exact: true })).toBeVisible();
   await page.getByRole('tab', { name: '调查', exact: true }).click();
   await expect(page).toHaveURL(/exec=running/);
   await expect(page.locator('button[data-investigation]')).toHaveCount(1);

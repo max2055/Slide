@@ -183,7 +183,7 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
   }
 
   async latestPageSummaries(caller: ActorContext, investigationIds: readonly string[]) {
-    const result = new Map<string, { canOperate: boolean; latestOutcome: { resultId: string; resultVersion: number; summary: string; gaps: string[] } | null; derivedRunState: string | null }>();
+    const result = new Map<string, { canOperate: boolean; latestOutcome: { resultId: string; resultVersion: number; summary: string; gaps: string[] } | null; derivedRunState: string | null; evidenceCount: number }>();
     if (!investigationIds.length) return result;
     const actor = freezeInvestigationCaller(caller), pool = this.poolProvider();
     if (!pool) throw new InvestigationStoreError('INVESTIGATION_QUEUE_UNAVAILABLE');
@@ -192,13 +192,15 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
       await c.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
       await c.beginTransaction();
       const ph = investigationIds.map(() => '?').join(', ');
-      const [latestRows, invRows, runRows] = await Promise.all([
+      const [latestRows, invRows, runRows, evCountRows] = await Promise.all([
         observationRows(c, `SELECT r.* FROM investigation_results r INNER JOIN (SELECT investigation_id, MAX(version) AS max_version FROM investigation_results WHERE investigation_id IN (${ph}) GROUP BY investigation_id) m ON r.investigation_id = m.investigation_id AND r.version = m.max_version`, [...investigationIds]),
         observationRows(c, `SELECT id, active_request_id FROM investigations WHERE id IN (${ph})`, [...investigationIds]),
         observationRows(c, `SELECT ir.investigation_id, ir.id AS request_id, ar.state, JSON_EXTRACT(ar.result_json, '$.resolution') AS resolution_json FROM investigation_requests ir JOIN investigations inv ON inv.id = ir.investigation_id JOIN agent_runs ar ON ar.session_id = inv.session_id AND ar.message_id = ir.message_id AND ar.actor_id = ir.actor_id AND ar.idempotency_key = CONCAT('investigation:', ir.id) WHERE ir.investigation_id IN (${ph}) ORDER BY ir.investigation_id, ir.accepted_version, ar.created_at, ar.id`, [...investigationIds]),
+        observationRows(c, `SELECT investigation_id, COUNT(*) AS n FROM investigation_evidence WHERE investigation_id IN (${ph}) GROUP BY investigation_id`, [...investigationIds]),
       ]);
       const latestByInv = new Map(latestRows.map(r => [String(r.investigation_id), r]));
       const activeByInv = new Map(invRows.map(r => [String(r.id), r.active_request_id ? String(r.active_request_id) : null]));
+      const evCountByInv = new Map(evCountRows.map(r => [String(r.investigation_id), Number(r.n ?? 0)]));
       const runsByInv = new Map<string, Array<{ requestId: string; state: string; unknown: boolean }>>();
       for (const r of runRows) {
         const res = decode(r.resolution_json), invId = String(r.investigation_id), list = runsByInv.get(invId) ?? [];
@@ -224,7 +226,7 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
           }
           const activeId = activeByInv.get(id) ?? null, invRuns = runsByInv.get(id) ?? [];
           const matched = activeId ? invRuns.find(r => r.requestId === activeId) : invRuns.at(-1);
-          result.set(id, { canOperate, latestOutcome, derivedRunState: matched ? (matched.unknown ? 'unknown' : matched.state) : activeId ? 'queued' : null });
+          result.set(id, { canOperate, latestOutcome, derivedRunState: matched ? (matched.unknown ? 'unknown' : matched.state) : activeId ? 'queued' : null, evidenceCount: evCountByInv.get(id) ?? 0 });
         } catch (e) { if (e instanceof InvestigationStoreError && [403, 404].includes(e.statusCode)) continue; throw e; }
       }
       await c.commit();

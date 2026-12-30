@@ -9,7 +9,7 @@ import { InvestigationStoreError } from '../../investigations/store.js';
 import type { TransactionConnection } from '../../workflows/outbox-service.js';
 import { ALLOWED_HERTZBEAT_APPS } from './app-profiles.js';
 import { canReadHertzBeatResource, canReadHertzBeatResourceScope, hasHertzBeatResourceGrant } from './resource-access.js';
-import { canReadEvent, countEventWindow, eventExecutor, eventResource, linkGroupMemberInvestigations, linkKeys, readEventProfiles, readLinkedInvestigation, type EventListKind, type EventWindow, type ManagedEventResource, type Tier2AlertFilter } from './events-read.js';
+import { canReadEvent, countEventWindow, eventExecutor, eventResource, linkGroupMemberInvestigations, linkKeys, readEventProfiles, readLinkedInvestigation, readOpenAlertPulse12h, resolveAlertResourceNames, type EventListKind, type EventWindow, type ManagedEventResource, type Tier2AlertFilter } from './events-read.js';
 import type { AlertAssociationBinding } from './events-source.js';
 import { createHertzBeatEventInvestigation } from './events-investigations.js';
 import { HertzBeatIntegrationIncidentList, hertzBeatIntegrationIncidentStatusFilters, type HertzBeatAlertListStatus, type HertzBeatIntegrationIncidentStatusFilter } from './events-contract.js';
@@ -175,12 +175,16 @@ export function registerHertzBeatEventRoutes(
         const link = kind !== 'unmapped' && profile.item.investigationBlock !== 'tier2' ? await readLinkedInvestigation(conn, linkKeys(opts.sourceId, profile, actor), live) : undefined;
         items.push(link ? { ...profile.item, investigationId: link.investigationId, investigationStatus: link.status } : profile.item);
       }
+      if (kind !== 'unmapped' && items.length) await resolveAlertResourceNames(conn, items);
+      const pulse12h = kind === 'alert' && statusFilter === 'open' && !window && offset === 0 && status.upstreamStatus !== 'unavailable'
+        ? await readOpenAlertPulse12h(conn, opts.sourceId, allowed, now(), allowTier2 ? buildTier2Filter(configured, opts) : undefined)
+        : undefined;
       const final = await liveActor(actor, kind, conn);
       if ((scope && !await access.readScope(final, scope, conn)) || !sameBindings(configured, configuredAlertBindings(opts))
         || (kind !== 'unmapped' && !sameBindings(allowed, await visibleBindings(opts, actor, final, conn, window)))
         || (kind === 'unmapped' && allowPlatform && !canReadPlatform(actor, final)) || (allowTier2 && !canReadTier2(actor, final))
         || (items.some((i) => i.investigationId) && !canReadEvent(final, 'chat:view'))) throw absent();
-      return { enabled: true, sourceId: opts.sourceId, ...status, items, nextOffset: profiles.length > limit && offset + limit <= 100_000 ? offset + limit : null, ...(total !== undefined ? { total } : {}) };
+      return { enabled: true, sourceId: opts.sourceId, ...status, items, nextOffset: profiles.length > limit && offset + limit <= 100_000 ? offset + limit : null, ...(total !== undefined ? { total } : {}), ...(pulse12h ? { pulse12h } : {}) };
     });
   });
 
@@ -208,10 +212,12 @@ export function registerHertzBeatEventRoutes(
       const { profile, live, allowed, allowTier2 } = await read(conn);
       const link = profile.item.investigationBlock !== 'tier2' ? await readLinkedInvestigation(conn, linkKeys(sourceId, profile, actor), live) : undefined;
       const members = profile.item.members && await linkGroupMemberInvestigations(conn, sourceId, profile.item.members, live);
+      const detailItem = { ...profile.item, ...(members ? { members } : {}), ...(link ? { investigationId: link.investigationId, investigationStatus: link.status } : {}) };
+      await resolveAlertResourceNames(conn, [detailItem, ...(detailItem.members ?? [])]);
       const final = await read(conn);
       if (!sameBindings(allowed, final.allowed) || !profile.snapshotKey.equals(final.profile.snapshotKey)
         || (allowTier2 && !final.allowTier2) || ((link || members?.some((m) => m.investigationId)) && !canReadEvent(final.live, 'chat:view'))) throw absent();
-      return { ...profile.item, ...(members ? { members } : {}), ...(link ? { investigationId: link.investigationId, investigationStatus: link.status } : {}) };
+      return detailItem;
     });
   });
 

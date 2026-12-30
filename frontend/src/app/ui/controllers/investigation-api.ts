@@ -11,6 +11,7 @@ export interface InvestigationRecord {
   resources: InvestigationCreateRequest['resourceRefs']; owner: { kind: string; id: number };
   canOperate?:boolean;
   latestOutcome?: {resultId:string;resultVersion:number;summary:string;gaps:string[]}|null;
+  evidenceCount?: number;
   derivedRunState?: InvestigationExecutionState | null; createdAt: string; updatedAt: string;
   context?: {from?:string;to?:string;entry?:{sourceEventIds:number[];returnTo:string}};
   sourceEventIds?: number[];

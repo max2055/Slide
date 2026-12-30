@@ -64,16 +64,36 @@ it('renders investigation list subjects, HertzBeat sources, and outcome states w
     const list = page.querySelector('investigations-page') as HTMLElement;
     const row = (id: string) => list.querySelector(`[data-investigation="${id}"]`)?.closest('tr');
     await vi.waitFor(() => expect(row('active')).toBeTruthy());
+    expect(list.querySelector('h1')?.textContent).toContain('调查档案与闭环总览');
     expect(row('active')?.cells[0].textContent).toMatch(/事件 #22899.*服务器 #9|服务器 #9.*事件 #22899/s);
-    expect(row('active')?.cells[1].textContent).toMatch(/创建.+更新/s);
-    expect(row('active')?.cells[2].textContent).toContain('调查中');
-    expect(row('active')?.cells[3].textContent).toMatch(/当前采集样本缺失.*来自上次已保存结果/s);
+    expect(row('active')?.cells[1].textContent).toContain('调查中');
+    expect(row('active')?.cells[2].textContent).toMatch(/当前采集样本缺失.*来自上次已保存结果/s);
+    expect(row('active')?.cells[3].textContent).toMatch(/更新.*创建/s);
     expect(row('active')?.textContent).not.toContain('历史观测显示使用量回落。');
-    expect(row('failed')?.cells[2].textContent).toContain('失败');
-    expect(row('missing')?.cells[2].textContent).toContain('执行状态未提供');
-    expect(row('missing')?.cells[3].textContent).toContain('暂无已保存结果');
+    expect(row('failed')?.cells[1].textContent).toContain('失败');
+    expect(row('missing')?.cells[1].textContent).toContain('执行状态未提供');
+    expect(row('missing')?.cells[2].textContent).toContain('暂无已保存结果');
     expect(row('hb-list-1')?.cells[0].textContent).toContain('告警 #42');
     expect(vi.mocked(authFetch).mock.calls.map(([u]) => String(u))).toEqual(['/api/investigations?limit=20']);
+
+    // Top status stat-as-filter chips & orthogonal asset-type filter pills
+    const runningChip = [...list.querySelectorAll<HTMLButtonElement>('.inv-kpi-chip')].find(b => b.textContent?.includes('调查中'))!;
+    runningChip.click();
+    await (list as any).updateComplete;
+    expect(row('active')).toBeTruthy();
+    expect(row('failed')).toBeFalsy();
+    runningChip.click(); // toggle back to all
+    await (list as any).updateComplete;
+    expect(row('failed')).toBeTruthy();
+
+    const dbPill = [...list.querySelectorAll<HTMLButtonElement>('.workspace-asset-pill')].find(b => b.textContent?.includes('数据库'))!;
+    dbPill.click();
+    await (list as any).updateComplete;
+    expect(row('hb-list-1')).toBeTruthy();
+    expect(row('active')).toBeFalsy();
+    [...list.querySelectorAll<HTMLButtonElement>('.workspace-asset-pill')].find(b => b.textContent?.includes('全部资产'))!.click();
+    await (list as any).updateComplete;
+    expect(row('active')).toBeTruthy();
 
     page.permissions = new Set(['chat:view']);
     await vi.waitFor(() => {
@@ -84,31 +104,57 @@ it('renders investigation list subjects, HertzBeat sources, and outcome states w
   });
 });
 
-it('renders /workbench On-Duty Home with live HertzBeat alerts, quick-launch flow, badge states, and stale snapshots', async () => {
+it('renders /workbench On-Duty Home with live HertzBeat alerts, 12h pulse, stat-as-filter, quick-launch flow, badge states, and stale snapshots', async () => {
   const now = Date.parse('2026-12-16T00:00:00.000Z');
   const hbId = '11111111-1111-4111-8111-111111111142';
-  const alertItem = (id: number, title: string) => ({ id, kind: 'alert', status: 'firing', severity: 'critical', title, resource: { type: 'instance', id: 7 }, startedAt: now - 300_000, endedAt: null, lastSeenAt: now });
+  const alertItem = (id: number, title: string, severity: 'critical' | 'warning' = 'critical') => ({
+    id, kind: 'alert', status: 'firing', severity, title, resource: { type: 'instance', id: 7 }, resourceName: 'mysql-prod-7',
+    startedAt: now - 300_000, endedAt: null, lastSeenAt: now,
+  });
+  const samplePulse = { buckets: [0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 2, 2], peak: 3, trend: 'steady', criticalCount: 1, warningCount: 1, openTotal: 2 };
 
   await vi.mocked(authFetch).withImplementation(async (url, init) => {
     const s = String(url);
     if (s.startsWith('/api/monitoring/hertzbeat/events/alert/42/investigation') && init?.method === 'POST') return okRes({ investigationId: hbId }, 202);
-    if (s.startsWith('/api/monitoring/hertzbeat/events?')) return okRes({ enabled: true, upstreamStatus: 'fresh', lastSuccessAt: now, items: [alertItem(42, 'MySQL 主库锁等待飙升')], total: 1, nextOffset: null });
+    if (s.startsWith('/api/monitoring/hertzbeat/events?')) return okRes({
+      enabled: true, upstreamStatus: 'fresh', lastSuccessAt: now,
+      items: [alertItem(42, 'MySQL 主库锁等待飙升', 'critical'), alertItem(43, 'MySQL 慢查询告警', 'warning')],
+      total: 2, nextOffset: null, pulse12h: samplePulse,
+    });
     if (s === `/api/investigations/${hbId}`) return okRes({ id: hbId, title: 'MySQL 主库锁等待飙升', goal: '排查锁等待', version: 1, lifecycle: 'open', problemStatus: 'unconfirmed', resources: [{ type: 'instance', id: 7, role: 'primary' }], createdAt: '2026-12-15T10:00:00.000Z', updatedAt: '2026-12-15T10:05:00.000Z' });
     return okRes({ items: [], partial: false, nextCursor: null });
   }, async () => {
     const page = await mount('/workbench', ['chat:view', 'alert:view', 'instance:query']);
-    expect(page.querySelector('h1')?.textContent).toContain('待处理');
+    expect(page.querySelector('h1')?.textContent).toContain('AI 值班态势');
     expect(page.querySelector('investigation-attention')?.closest('details')).toBeNull();
     expect(page.querySelector('workbench-event-queue')).toBeNull();
-    expect(page.querySelector('a[href="/events?view=active"]')).not.toBeNull();
-    expect(page.querySelector('a[href="/sql-console"]')).not.toBeNull();
+    expect(page.querySelector('a[href="/sql-console"]')).toBeNull();
 
     [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('新建调查'))!.click();
     await page.updateComplete; expect((page.querySelector('investigation-create') as any)?.open).toBe(true);
 
     const alertsRoot = page.querySelector('workbench-active-alerts')!.shadowRoot!;
     await vi.waitFor(() => expect(alertsRoot.textContent).toContain('MySQL 主库锁等待飙升'));
-    expect([...alertsRoot.querySelectorAll('a')].find(a => a.textContent?.trim() === '查看事件')?.getAttribute('href')).toMatch(/^\/events\?view=active&hertzbeat=alert(?:%3A|:)42/);
+    expect(alertsRoot.textContent).toContain('mysql-prod-7');
+    expect(alertsRoot.querySelector('a.alert-title-link')?.getAttribute('href')).toMatch(/^\/events\?view=active&hertzbeat=alert(?:%3A|:)42/);
+    expect(alertsRoot.querySelector('a[href="/events?view=active"]')).not.toBeNull();
+
+    // 12h pulse island renders centered with peak & trend
+    await vi.waitFor(() => expect(page.querySelector('.wb-pulse-island')).not.toBeNull());
+    expect(page.querySelector('.wb-pulse-island')?.textContent).toContain('12h 峰值');
+    expect(page.querySelector('.wb-pulse-island')?.textContent).toContain('3');
+    expect(page.querySelector('.wb-pulse-island')?.textContent).toContain('稳态');
+    expect(page.querySelectorAll('.wb-pulse-bars rect').length).toBe(12);
+
+    // Top severity chip filters right card, clicking again clears
+    const critChip = [...page.querySelectorAll<HTMLButtonElement>('.wb-kpi-chip')].find(b => b.textContent?.includes('严重告警'))!;
+    critChip.click();
+    await page.updateComplete;
+    await vi.waitFor(() => expect(alertsRoot.textContent).not.toContain('MySQL 慢查询告警'));
+    expect(alertsRoot.textContent).toContain('MySQL 主库锁等待飙升');
+    critChip.click();
+    await page.updateComplete;
+    await vi.waitFor(() => expect(alertsRoot.textContent).toContain('MySQL 慢查询告警'));
 
     const urls = vi.mocked(authFetch).mock.calls.map(([u]) => String(u));
     expect(urls.some(u => u.includes('/api/alerts/events') || u.includes('/api/metrics/template-events'))).toBe(false);
@@ -127,7 +173,7 @@ it('renders /workbench On-Duty Home with live HertzBeat alerts, quick-launch flo
     page.remove();
   });
 
-  // Unavailable -> 待核对, total -> 12, total=null -> 6+, 503 -> expired snapshot warning
+  // Unavailable -> 待核对 & no fake pulse, total -> 12, total=null -> 6+, 503 -> expired snapshot warning
   const six = Array.from({ length: 6 }, (_, i) => alertItem(i + 1, `活跃告警 #${i + 1}`));
   let calls = 0;
   await vi.mocked(authFetch).withImplementation(async (url) => {
@@ -141,6 +187,7 @@ it('renders /workbench On-Duty Home with live HertzBeat alerts, quick-launch flo
     const page = await mount('/workbench', ['chat:view', 'alert:view']);
     const alertsRoot = page.querySelector('workbench-active-alerts')!.shadowRoot!;
     await vi.waitFor(() => expect(badgeText(alertsRoot.querySelector('.alerts-title app-badge'))).toBe('待核对'));
+    expect(page.querySelector('.wb-pulse-island')).toBeNull();
     expect(alertsRoot.querySelector('app-empty-state')?.getAttribute('title')).toBe('实时告警状态待核对');
 
     alertsRoot.querySelector<HTMLButtonElement>('button.btn-refresh')!.click();

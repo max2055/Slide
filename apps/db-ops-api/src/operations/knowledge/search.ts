@@ -32,7 +32,7 @@ export function caseTokens(text: string, query = false): string[] {
   return [...tokens].sort();
 }
 
-const cursorSchema = tb.strictObject({ after: tb.string().uuid(), asOf: tb.iso.datetime({ precision: 3 }),
+const cursorSchema = tb.strictObject({ after: tb.string().uuid(), afterUpdatedAt: tb.iso.datetime({ precision: 3 }).optional(), asOf: tb.iso.datetime({ precision: 3 }),
   filter: tb.string().length(64), authority: tb.string().length(64), expires: tb.number().int() });
 export type SearchPosition = TbInfer<typeof cursorSchema>;
 /** Encrypt keyset identity as well as authenticating it: cursors reveal no
