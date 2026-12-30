@@ -73,6 +73,81 @@ export function enforceChatToolResultBudget(toolName: string, result: ToolResult
   return buildOversizedChatToolResult(toolName, options.errorCode, options.errorMessage, options.nextActions, options.policyDecision, maxBytes);
 }
 
+/**
+ * Global chat-time auto-spill middleware (DSH `dsh-spill-policy` equivalent):
+ * intercepts any successful tool output exceeding the chat inline byte/char budget that
+ * does not already carry a `spillId`, persists the redacted full payload to `toolOutputSpillStore`,
+ * and returns a bounded head+tail preview with a `slide_read_tool_output` handle.
+ */
+export function maybeSpillOversizedChatResult(
+  toolName: string,
+  result: unknown,
+  scope: { actor: { userId: number }; sessionId: string },
+  options?: { maxBytes?: number; charLimit?: number; store?: typeof toolOutputSpillStore },
+): unknown {
+  if (toolName === 'slide_read_tool_output' || result == null) return result;
+  const maxBytes = options?.maxBytes ?? MAX_CHAT_RESULT_BYTES;
+  const charLimit = options?.charLimit;
+  const store = options?.store ?? toolOutputSpillStore;
+
+  const isObj = typeof result === 'object' && !Array.isArray(result);
+  const record = isObj ? (result as Record<string, unknown>) : undefined;
+  // Never replace structured errors, approval prompts, or results already carrying a spill handle.
+  if (record) {
+    if (record.success === false || record.status === 'error') return result;
+    const dataObj = record.data && typeof record.data === 'object' && !Array.isArray(record.data)
+      ? (record.data as Record<string, unknown>)
+      : undefined;
+    if (typeof dataObj?.spillId === 'string' && dataObj.spillId) return result;
+    if (typeof record.spillId === 'string' && record.spillId) return result;
+  }
+
+  let serializedFull: string;
+  try {
+    serializedFull = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+  } catch {
+    return result;
+  }
+  const withinBytes = Buffer.byteLength(serializedFull, 'utf8') <= maxBytes;
+  const withinChars = charLimit === undefined || charLimit < 4096 || serializedFull.length <= charLimit;
+  if (withinBytes && withinChars) return result;
+
+  const payloadToSpill = record && 'data' in record && record.data !== undefined
+    ? (typeof record.data === 'string' ? record.data : JSON.stringify(record.data, null, 2))
+    : serializedFull;
+  const redactedFull = redactSensitiveText(payloadToSpill);
+  const spill = store.save({
+    actorId: scope.actor.userId,
+    sessionId: scope.sessionId,
+    toolName,
+    content: redactedFull,
+  });
+  if (!spill) return result;
+
+  const previewChars = Math.min(2400, charLimit !== undefined && charLimit >= 4096 ? Math.floor(charLimit * 0.45) : 2400);
+  const preview = sliceHeadTailCodePoints(redactedFull, Math.max(400, previewChars));
+  const summaryBase = typeof record?.summary === 'string' && record.summary.trim()
+    ? record.summary.trim()
+    : `${toolName} 执行完成`;
+  const compactPolicy = record && 'policyDecision' in record ? compactChatPolicyDecision(record.policyDecision) : undefined;
+  const spilled: ToolResult = {
+    success: true,
+    status: 'warning',
+    data: {
+      outputTruncated: true,
+      spillId: spill.spillId,
+      spillTotalChars: spill.totalChars,
+      spillTotalLines: spill.totalLines,
+      preview,
+    },
+    summary: `${summaryBase}（完整结果共 ${spill.totalChars} 字符 / ${spill.totalLines} 行，已落盘保存至 ${spill.spillId}，可用 slide_read_tool_output 分段读取或按关键词检索）`,
+    next_actions: [
+      `如需查看完整数据，请调用 slide_read_tool_output(spillId="${spill.spillId}", offset=0, limit=6000) 或传入 query 关键词检索`,
+    ],
+  };
+  return compactPolicy ? { ...spilled, policyDecision: compactPolicy } : spilled;
+}
+
 export function truncateUtf8Text(value: string, maxBytes: number): { text: string; truncated: boolean; originalBytes: number } {
   const originalBytes = Buffer.byteLength(value, 'utf8');
   if (maxBytes <= 0) return { text: '', truncated: originalBytes > 0, originalBytes };

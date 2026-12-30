@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { StreamBoundary, type StreamSnapshot } from './stream-boundary.js';
 import { progressValue, rememberEvidence } from './progress-evidence.js';
 import { currentTime, projectContextBlocks, runtimeBlock } from '../context-block.js';
-import { fitOutputCap } from '../model-context.js';
+import { fitOutputCap, stepDownReasoningEffort } from '../model-context.js';
 import { runtimeEvents, type CompactionTelemetry } from './events.js';
 import { consumedTokens, assertRequestBudget, assertTokenBudget, assertToolBudget, withBudgetContext, planRequestBudget } from './budget.js';
 import type { AgentHookContext, AgentRunResult, AgentRunSpec, LLMProvider, LLMResponse, Message, ToolCallRequest } from "../types.js";
@@ -80,6 +80,7 @@ export class TurnLoop {
     const continuation = new OutputContinuation(typeof spec.resumeCheckpoint?.continuation_content === 'string' ? spec.resumeCheckpoint.continuation_content : '');
     const compact = new RapidRefill(spec.resumeCheckpoint?.context_state_v1, cacheFriendly ? 5 : 3);
     let manager: ContextManager | undefined, forceCompact = false, pressureCompactFailures = 0, overflowRetries = 0, lastPromptTokens: number | undefined, checkpoint = spec.resumeCheckpoint ?? {};
+    let retryReasoningEffort: string | undefined, retryMaxTokens: number | undefined, reasoningExhaustionCount = 0;
     const saveCheckpoint = spec.checkpointCallback;
 
     spec = {
@@ -344,6 +345,8 @@ export class TurnLoop {
       let reservation: number, requestSpec: AgentRunSpec;
       try { ({ reservation, spec: requestSpec } = planRequestBudget(manager, messagesForModel, recovery.state)); }
       catch (error) { stopForBudget(error); break; }
+      if (retryReasoningEffort !== undefined) requestSpec = { ...requestSpec, reasoningEffort: retryReasoningEffort };
+      if (retryMaxTokens !== undefined) requestSpec = { ...requestSpec, maxTokens: retryMaxTokens };
       if (spec.contextPolicy?.dynamicOutputCap) {
         const estimatedInput = manager.tokens(messagesForModel);
         const fittedMax = fitOutputCap(requestSpec.maxTokens ?? manager.contextConfig.maxTokens, manager.contextConfig.contextWindowTokens, estimatedInput);
@@ -402,6 +405,7 @@ export class TurnLoop {
 
       const replayOwner = { model: spec.model, provider: this.getProvider().getProviderIdentity?.() };
       if (!response.error && !response.errorKind && response.finishReason !== 'error' && response.finishReason !== 'length' && response.shouldExecuteTools && response.toolCalls.length > 0) {
+        retryReasoningEffort = undefined; retryMaxTokens = undefined; reasoningExhaustionCount = 0;
         try {
           assertToolBudget(spec, recovery.state, response.toolCalls.length);
           if (answerOnly) throw new RuntimeError('MAX_PROVIDER_ATTEMPTS', 'Final answer request cannot admit another tool batch');
@@ -534,6 +538,45 @@ export class TurnLoop {
         state.stopReason = spec.signal?.aborted ? 'cancelled' : 'error'; state.error = reasonCode; state.runtimeError = new RuntimeError(reasonCode, reasonCode);
         if (recovery.state.total >= recovery.limits.total) state.resolution.reasonCode = 'RECOVERY_LIMIT';
         break;
+      }
+      if (decision === 'reasoning_exhausted') {
+        reasoningExhaustionCount++;
+        await hook.onCandidateRejected?.(context, safeContent + continuation.content, 'REASONING_EXHAUSTED');
+        if (recovery.consume('empty')) {
+          emit('recovery.start');
+          const modelCaps = this.getProvider().getModelCapabilities?.(spec.model);
+          const currentCap = requestSpec.maxTokens ?? manager.contextConfig.maxTokens;
+          const capCeiling = Math.min(32_768, modelCaps?.maxOutputTokens ?? 32_768, Math.max(1024, manager.contextConfig.contextWindowTokens - 1025));
+          const estimatedInput = manager.tokens(messagesForModel);
+          const candidateBoost = fitOutputCap(Math.min(capCeiling, currentCap * 2), manager.contextConfig.contextWindowTokens, estimatedInput);
+          if (candidateBoost > currentCap) retryMaxTokens = candidateBoost;
+          const stepped = stepDownReasoningEffort(retryReasoningEffort ?? spec.reasoningEffort, modelCaps?.reasoning?.levels, reasoningExhaustionCount >= 2);
+          if (stepped !== undefined) retryReasoningEffort = stepped;
+          reminder = '[Runtime: Your previous response exhausted the output token limit during internal reasoning before producing any answer or tool call. Keep reasoning brief and directly emit your tool call or final answer now.]';
+          state = transition(state, 'recovering'); await persistCounters();
+          if (hook.wantsStreaming()) await hook.onStreamEnd(context, false);
+          await hook.afterIteration(context); continue;
+        }
+        state.finalContent = continuation.content; state.stopReason = 'output_limit'; state.error = 'REASONING_EXHAUSTED';
+        state.runtimeError = new RuntimeError('REASONING_EXHAUSTED', 'Model exhausted output token limit during reasoning without producing a visible answer');
+        state.resolution = { kind: 'failed', reasonCode: recovery.state.total >= recovery.limits.total ? 'RECOVERY_LIMIT' : 'REASONING_EXHAUSTED', retryable: false, safePartialContent: safeContent + continuation.content };
+        context.finalContent = state.finalContent; context.error = state.error; context.stopReason = state.stopReason;
+        await hook.afterIteration(context); break;
+      }
+      if (decision === 'reasoning_only') {
+        await hook.onCandidateRejected?.(context, safeContent + continuation.content, 'REASONING_ONLY');
+        if (recovery.consume('empty')) {
+          emit('recovery.start');
+          reminder = '[Runtime: Your previous turn produced internal reasoning only, with no user-facing answer or tool call. Provide a concise substantive response or call the needed tool now.]';
+          state = transition(state, 'recovering'); await persistCounters();
+          if (hook.wantsStreaming()) await hook.onStreamEnd(context, false);
+          await hook.afterIteration(context); continue;
+        }
+        state.finalContent = continuation.content; state.stopReason = 'empty_final_response'; state.error = EMPTY_FINAL_RESPONSE_MESSAGE;
+        state.runtimeError = new RuntimeError('EMPTY_RESPONSE', state.error);
+        state.resolution = { kind: 'failed', reasonCode: recovery.state.total >= recovery.limits.total ? 'RECOVERY_LIMIT' : 'EMPTY_RESPONSE', retryable: false, safePartialContent: safeContent + continuation.content };
+        context.finalContent = state.finalContent; context.error = state.error; context.stopReason = state.stopReason;
+        await hook.afterIteration(context); break;
       }
       if (decision === 'empty') {
         await hook.onCandidateRejected?.(context, safeContent + continuation.content, 'EMPTY_RESPONSE');

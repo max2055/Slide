@@ -6,7 +6,7 @@ export { AgentRuntime } from './runtime/agent-runtime.js';
 export { MAX_TIMEOUT_MS } from './runtime/timeout-policy.js';
 export { conservativePromptEstimate, conservativeTextTokens, estimateAdaptiveTextTokens, estimateAdaptivePromptTokens, estimateWithProvider, FamilyTokenCounter, tokenPayload } from './token-estimation.js';
 export type { PromptTokenEstimate, TokenMethod } from './token-estimation.js';
-export { resolveContextConfig, fitOutputCap, UNKNOWN_CONTEXT_WINDOW, openAIModelCapabilities, isNativeOpenAIEndpoint, REASONING_PROTOCOLS, isValidReasoningLevelToken, isDisableReasoningLevel } from './model-context.js';
+export { resolveContextConfig, fitOutputCap, UNKNOWN_CONTEXT_WINDOW, openAIModelCapabilities, isNativeOpenAIEndpoint, REASONING_PROTOCOLS, isValidReasoningLevelToken, isDisableReasoningLevel, stepDownReasoningEffort } from './model-context.js';
 export type { ModelCapabilities, ReasoningProtocol, ModelReasoningConfig } from './model-context.js';
 export { ContextManager, DEFAULT_PRUNE_LEVELS, compactionEntryHash, pruneToolResults, sliceHeadTailCodePoints } from './runtime/context-manager.js';
 export type { ElasticSplitResult, ToolResultPruneOptions } from './runtime/context-manager.js';

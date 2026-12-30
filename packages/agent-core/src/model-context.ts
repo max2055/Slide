@@ -18,6 +18,7 @@ export interface ModelReasoningConfig {
 
 const REASONING_LEVEL_TOKEN_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const DISABLE_REASONING_LEVELS = new Set(['none', 'off', 'disabled', 'false']);
+const REASONING_LADDER_DESC = ['max', 'xhigh', 'high', 'medium', 'low', 'minimal'] as const;
 
 export function isValidReasoningLevelToken(value: unknown): value is string {
   return typeof value === 'string' && REASONING_LEVEL_TOKEN_RE.test(value.trim());
@@ -25,6 +26,35 @@ export function isValidReasoningLevelToken(value: unknown): value is string {
 
 export function isDisableReasoningLevel(level: string): boolean {
   return DISABLE_REASONING_LEVELS.has(level.trim().toLowerCase());
+}
+
+/**
+ * Steps reasoning effort down one level after a reasoning-exhausted (`finishReason='length'`
+ * with empty content) turn, honoring model-declared levels when available.
+ */
+export function stepDownReasoningEffort(
+  current: string | undefined,
+  supportedLevels?: readonly string[],
+  allowDisable = false,
+): string | undefined {
+  const norm = current?.trim().toLowerCase();
+  if (norm && isDisableReasoningLevel(norm)) return current;
+  const supported = supportedLevels?.map(l => l.trim().toLowerCase()).filter(Boolean) ?? [];
+  const disableCandidate = supported.find(l => isDisableReasoningLevel(l));
+  const activeLadder = supported.length > 0
+    ? REASONING_LADDER_DESC.filter(l => supported.includes(l))
+    : [...REASONING_LADDER_DESC];
+  if (!activeLadder.length) {
+    return allowDisable ? disableCandidate : current;
+  }
+  if (!norm) {
+    // Unknown/default thinking level -> move directly to 'low' or lowest active level.
+    return activeLadder.includes('low') ? 'low' : activeLadder[activeLadder.length - 1];
+  }
+  const idx = activeLadder.indexOf(norm as (typeof REASONING_LADDER_DESC)[number]);
+  if (idx >= 0 && idx < activeLadder.length - 1) return activeLadder[idx + 1];
+  if (idx === -1) return activeLadder.includes('low') ? 'low' : activeLadder[activeLadder.length - 1];
+  return allowDisable && disableCandidate ? disableCandidate : activeLadder[activeLadder.length - 1];
 }
 
 export interface ModelCapabilities {

@@ -1,6 +1,13 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { ToolRegistry } from '@slide/agent-core';
 import { ToolOutputSpillStore, toolOutputSpillStore } from './tool-output-spill.js';
 import { readToolOutputTool } from './ops/read_tool_output.js';
+import { MAX_CHAT_RESULT_BYTES } from './tool-result-budget.js';
+import { ChatExecution, guardedChatTools, withChatExecution } from '../auth/chat-execution.js';
+import { recordVerifiedCredential } from '../auth/chat-credential.js';
 import type { ActorContext } from '../auth/actor-context.js';
 
 const actor = (userId: number): ActorContext => ({
@@ -90,5 +97,95 @@ describe('ToolOutputSpillStore & slide_read_tool_output', () => {
       bounded.save({ actorId: 2, sessionId: `sb-${i}`, toolName: 't', content: 'B'.repeat(180), now: 1000 + i });
     }
     expect(bounded.read({ actorId: 1, sessionId: 'sa', spillId: aSpill.spillId, now: 1100 }).ok).toBe(true);
+  });
+
+  it('persists redacted spills to controlled local disk directory across restart and removes on clearSession or expiry', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slide-spill-test-'));
+    try {
+      const store1 = new ToolOutputSpillStore({ ttlMs: 60_000, persistDir: tmpDir });
+      const saved = store1.save({
+        actorId: 7,
+        sessionId: 'sess-restart',
+        toolName: 'slide_oracle_awr_report',
+        content: 'AWR_LINE_1\npassword=RestartSecret99\nAWR_LINE_3: Buffer Busy Waits',
+        now: 10_000,
+      })!;
+      expect(saved.spillId).toMatch(/^spill_[a-f0-9]{16}$/);
+      const persistedFile = path.join(tmpDir, `${saved.spillId}.json`);
+      expect(fs.existsSync(persistedFile)).toBe(true);
+      expect(fs.readFileSync(persistedFile, 'utf8')).not.toContain('RestartSecret99');
+
+      // Brand-new store instance (simulating process restart) hydrates from disk with actor/session guards
+      const store2 = new ToolOutputSpillStore({ ttlMs: 60_000, persistDir: tmpDir });
+      expect(store2.read({ actorId: 8, sessionId: 'sess-restart', spillId: saved.spillId, now: 15_000 }))
+        .toMatchObject({ ok: false, errorCode: 'SPILL_NOT_FOUND' });
+      const restored = store2.read({ actorId: 7, sessionId: 'sess-restart', spillId: saved.spillId, query: 'Buffer Busy', now: 15_000 });
+      expect(restored.ok).toBe(true);
+      if (restored.ok) {
+        expect(restored.content).toContain('3: AWR_LINE_3: Buffer Busy Waits');
+      }
+
+      // Path traversal spillId fails closed
+      expect(store2.read({ actorId: 7, sessionId: 'sess-restart', spillId: '../etc/passwd', now: 15_000 }))
+        .toMatchObject({ ok: false, errorCode: 'SPILL_NOT_FOUND' });
+
+      // clearSession removes disk files cleanly
+      store2.clearSession('sess-restart');
+      expect(fs.existsSync(persistedFile)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-spills oversized successful tool outputs globally via guardedChatTools without intercepting errors or slide_read_tool_output', async () => {
+    const verified = recordVerifiedCredential(actor(55), 'cred-spill-global', Date.now() / 1000 + 3600);
+    const scope = new ChatExecution(verified, 'sess-global-spill', 'run-global-spill', async () => undefined);
+    const registry = new ToolRegistry();
+    const bigPayload = Array.from({ length: 450 }, (_, i) => `ROW_${i}: table=orders_${i} wait_event=LWLock:buffer_mapping`).join('\n');
+    registry.register({
+      name: 'slide_oracle_awr_report',
+      description: 'big diagnostic report',
+      parameters: { type: 'object', properties: {} },
+      readOnly: true, concurrencySafe: true, exclusive: false,
+      execute: async () => ({
+        success: true,
+        status: 'success',
+        data: { reportText: bigPayload, secretNote: 'password=InlineLeakValue42' },
+        summary: 'AWR 报告已生成',
+      }),
+    });
+    registry.register({
+      name: 'failing_tool',
+      description: 'returns structured error',
+      parameters: { type: 'object', properties: {} },
+      readOnly: true, concurrencySafe: true, exclusive: false,
+      execute: async () => ({ success: false, status: 'error', errorCode: 'EXPLICIT_ERROR', error: 'E'.repeat(20_000) }),
+    });
+    try {
+      const guarded = guardedChatTools(registry);
+      const res = await withChatExecution(scope, () => guarded.execute('slide_oracle_awr_report', {})) as any;
+      expect(res.success).toBe(true);
+      expect(res.status).toBe('warning');
+      expect(res.data.outputTruncated).toBe(true);
+      expect(res.data.spillId).toMatch(/^spill_[a-f0-9]{16}$/);
+      expect(Buffer.byteLength(JSON.stringify(res, null, 2), 'utf8')).toBeLessThanOrEqual(MAX_CHAT_RESULT_BYTES);
+      expect(JSON.stringify(res)).not.toContain('InlineLeakValue42');
+
+      // Model can immediately retrieve the full spilled rows via slide_read_tool_output
+      const readBack = await readToolOutputTool.handler(
+        { spillId: res.data.spillId, query: 'ROW_449' },
+        { actor: verified, sessionId: 'sess-global-spill' },
+      );
+      expect(readBack.success).toBe(true);
+      expect((readBack.data as any).content).toContain('ROW_449');
+      expect((readBack.data as any).content).not.toContain('InlineLeakValue42');
+
+      // Structured tool errors pass through untouched (never turned into success=true spill)
+      const errRes = await withChatExecution(scope, () => guarded.execute('failing_tool', {})) as any;
+      expect(errRes).toMatchObject({ success: false, errorCode: 'EXPLICIT_ERROR' });
+    } finally {
+      toolOutputSpillStore.clearSession('sess-global-spill');
+      scope.release();
+    }
   });
 });

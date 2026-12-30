@@ -1,7 +1,7 @@
 import type { LLMResponse } from '../types.js';
 import { AnomalyGuard } from './anomaly-guard.js';
 
-export type CandidateDecision = 'error' | 'truncated_tool_call' | 'unresolved_tools' | 'empty' | 'repetition' | 'length' | 'accept';
+export type CandidateDecision = 'error' | 'truncated_tool_call' | 'unresolved_tools' | 'reasoning_exhausted' | 'reasoning_only' | 'empty' | 'repetition' | 'length' | 'accept';
 export class CompletionSupervisor {
   private guard = new AnomalyGuard();
   private rejected = 0;
@@ -12,7 +12,12 @@ export class CompletionSupervisor {
     if (response.finishReason === 'length' && (response.toolCalls.length || response.hasToolCalls)) return 'truncated_tool_call';
     if (response.toolCalls.length || response.hasToolCalls || response.finishReason === 'tool_calls') return 'unresolved_tools';
     if (!['stop', 'end_turn', 'stop_sequence', 'length'].includes(response.finishReason)) return 'error';
-    if (!content.trim()) return 'empty';
+    if (!content.trim()) {
+      if (response.reasoningContent?.trim()) {
+        return response.finishReason === 'length' ? 'reasoning_exhausted' : 'reasoning_only';
+      }
+      return 'empty';
+    }
     const anomaly = this.guard.inspect(content, request, epoch);
     this.observedRepetition = anomaly.repeated;
     if (anomaly.repeated && mode === 'enforce') return 'repetition';
