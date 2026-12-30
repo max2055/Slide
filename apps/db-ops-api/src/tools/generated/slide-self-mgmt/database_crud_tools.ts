@@ -9,6 +9,7 @@ import { managedInventoryService } from '../../../monitoring/hertzbeat/inventory
 import { probeInstanceOnDemand } from '../../../on-demand-db.js';
 import { credentialReferenceService } from '../../../security/credential-reference-service.js';
 import { toolCatalog } from '../../catalog.js';
+import { rejectRedactedCredentialPlaceholder } from '../../credential-guard.js';
 import type { AnyAgentTool, ToolResult } from '../../types.js';
 import {
   MONITOR_OVERRIDE_SCHEMA_PROPS, STANDARD_ENVIRONMENTS, createDeleteResourceTool, extractCredentialInput, guardCrudActor,
@@ -308,6 +309,8 @@ export const batchAddDatabasesTool: AnyAgentTool = {
         if (typeof item.password !== 'string' || !item.password.trim()) {
           return invalidArg(`targets[${index}].password 不能为空`);
         }
+        const placeholderErr = rejectRedactedCredentialPlaceholder(`targets[${index}].password`, item.password);
+        if (placeholderErr) return placeholderErr;
         if (!isDatabasePasswordWithinLimit(item.password)) {
           return toolError(`批量纳管失败：${DATABASE_PASSWORD_TOO_LONG}`, DATABASE_PASSWORD_TOO_LONG, {
             details: { retryable: false },

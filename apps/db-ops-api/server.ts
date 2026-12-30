@@ -11,6 +11,7 @@ import { createRegisteredInstanceLoader, probeInstanceOnDemand } from './src/on-
 import { evaluateSqlWritePolicy, isSqlWorkbenchWriteEnabled, approvalService } from './src/approval-service.js';
 import { resolveEffectiveTargetDatabase } from './src/security/sql-target-binding.js';
 import { recordSshTrustRequest } from './src/security/ssh-trust-audit.js';
+import { effectiveKeySshTrustMode } from './src/security/ssh-host-key.js';
 import { SystemEventWorkflow } from './src/investigations/system-event-workflow.js';
 import { registerResourceIdentityRoutes } from './src/resources/resource-identity-routes.js';
 import { registerServerCredentialRoutes } from './src/resources/server-credential-routes.js';
@@ -937,7 +938,7 @@ async function start() {
       const check = strictBody(request.body as Record<string, unknown>, ['host', 'port', 'credential_type', 'credential_username', 'credential_value', 'host_key_fingerprint', 'ssh_trust_mode'], 'POST /api/servers/test-connection');
       if (check.error) return reply.code(400).send(check.error);
       const { host, port, credential_type, credential_username, credential_value, host_key_fingerprint, ssh_trust_mode } = check.body as { host: string; port: number; credential_type: string; credential_username: string; credential_value: string; host_key_fingerprint?: string; ssh_trust_mode?: string };
-      if (credential_type === 'key') await recordSshTrustRequest(Number((request as any).user?.userId), 'server_probe', String(host), ssh_trust_mode);
+      if (credential_type === 'key') await recordSshTrustRequest(Number((request as any).user?.userId), 'server_probe', String(host), effectiveKeySshTrustMode(ssh_trust_mode, host_key_fingerprint));
       return reply.send(await serverDatabaseService.testConnection(String(host), Number(port), String(credential_type), String(credential_value), String(credential_username), host_key_fingerprint, ssh_trust_mode));
     } catch (error: any) { return reply.code(500).send({ error: '测试连接失败：' + error.message }); }
   });

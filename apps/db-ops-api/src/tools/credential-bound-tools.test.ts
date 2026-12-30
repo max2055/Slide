@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { loadPlatformTools } from '../adapter/get-agent-engine.js';
 import { toolCatalog } from './catalog.js';
-import { ALLOWED_NON_SECRET_METADATA_FIELDS, findPlaintextCredentialArgViolations, isForbiddenCredentialFieldName, rejectPlaintextCredentialArgs } from './credential-guard.js';
+import { ALLOWED_NON_SECRET_METADATA_FIELDS, findPlaintextCredentialArgViolations, isForbiddenCredentialFieldName, isRedactedCredentialPlaceholder, rejectPlaintextCredentialArgs, rejectRedactedCredentialPlaceholder } from './credential-guard.js';
 import { getToolSecurityDefinition, isActorFacingTool } from './security-catalog.js';
 import { updateDbConfigTool } from './generated/slide-self-mgmt/update_db_config.js';
 
@@ -98,6 +98,18 @@ describe('credential-bearing and approval-gated Agent tools', () => {
         expect(t.parameters.required ?? [], t.name).not.toContain('approvalId');
       }
       if (sec!.approval === 'always' || sec!.approval === 'mandatory') expect(t.requiresApproval, t.name).toBe(true);
+    }
+
+    for (const placeholder of [
+      '[REDACTED]', '[REDACTED_PRIVATE_KEY]', '[redacted_password]', '<REDACTED>', '[已脱敏]', '【已脱敏】', '[已隐藏]', '[MASKED]',
+      '***', '********', '••••••', 'REDACTED', ['-----BEGIN RSA ', 'PRIVATE KEY-----\n[REDACTED_PRIVATE_KEY]\n-----END RSA ', 'PRIVATE KEY-----'].join(''),
+    ]) {
+      expect(isRedactedCredentialPlaceholder(placeholder), placeholder).toBe(true);
+      expect(rejectRedactedCredentialPlaceholder('password', placeholder)).toMatchObject({ success: false, errorCode: 'REDACTED_CREDENTIAL_PLACEHOLDER' });
+    }
+    for (const realPassword of ['Abc*123!', 'My***Pass2026', 'P@ss[123]', 'root_prod_2026!', 'a*b*c']) {
+      expect(isRedactedCredentialPlaceholder(realPassword), realPassword).toBe(false);
+      expect(rejectRedactedCredentialPlaceholder('password', realPassword)).toBeNull();
     }
   });
 });

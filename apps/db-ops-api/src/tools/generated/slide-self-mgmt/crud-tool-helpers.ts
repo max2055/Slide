@@ -1,7 +1,7 @@
 import type { ActorContext } from '../../../auth/actor-context.js';
 import type { DeleteOutcome } from '../../../monitoring/hertzbeat/inventory-service.js';
 import { withOnDemandDatabaseConnection } from '../../../on-demand-db.js';
-import { rejectPlaintextCredentialArgs } from '../../credential-guard.js';
+import { rejectPlaintextCredentialArgs, rejectRedactedCredentialPlaceholder } from '../../credential-guard.js';
 import type { AnyAgentTool, ToolExecutionContext, ToolResult } from '../../types.js';
 
 export const STANDARD_ENVIRONMENTS = new Set(['development', 'testing', 'staging', 'production']);
@@ -83,10 +83,14 @@ export function extractCredentialInput(
   }
   if (hasPassword) {
     if (typeof args.password !== 'string' || !args.password.trim()) return { error: invalidArg('password 不能为空') };
+    const placeholderErr = rejectRedactedCredentialPlaceholder('password', args.password);
+    if (placeholderErr) return { error: placeholderErr };
     return { kind: 'plaintext', secret: args.password, field: 'password' };
   }
   if (hasPrivateKey) {
     if (typeof args.private_key !== 'string' || !args.private_key.trim()) return { error: invalidArg('private_key 不能为空') };
+    const placeholderErr = rejectRedactedCredentialPlaceholder('private_key', args.private_key);
+    if (placeholderErr) return { error: placeholderErr };
     return { kind: 'plaintext', secret: args.private_key, field: 'private_key' };
   }
   return { kind: 'none' };

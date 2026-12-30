@@ -5,7 +5,7 @@ import type { TransactionConnection } from '../workflows/outbox-service.js';
 import { InvestigationAuthorization, type InvestigationAuthoritySnapshot } from '../investigations/authorization.js';
 import type { ActorContext } from '../auth/actor-context.js';
 import { memoryHash, readMessageParts, type MemoryInput, type SessionEntry, type MessagePart } from '@slide/agent-core';
-import { messageContentHash, persistedMessageParts, recordMessageParts, sanitizePersistedCheckpoint, sanitizePersistedToolEntry } from './message-parts.js';
+import { messageContentHash, persistedMessageParts, recordMessageParts, sanitizePersistedCheckpoint, sanitizePersistedToolEntry, type PersistedSanitizeOptions } from './message-parts.js';
 
 interface Executor { query<T = any>(sql: string, values?: unknown[]): Promise<[T, unknown?]>; }
 interface Connection extends Executor { beginTransaction(): Promise<void>; commit(): Promise<void>; rollback(): Promise<void>; release(): void; }
@@ -77,8 +77,8 @@ export class CanonicalStore {
     private readonly authorization = new InvestigationAuthorization()) {}
   private pool(): Pool { const pool = this.poolProvider(); if (!pool) throw new Error('Canonical database unavailable'); return pool; }
 
-  private serializeCheckpoint(checkpoint: Record<string, unknown> | null): string {
-    const safeCheckpoint = checkpoint ? sanitizePersistedCheckpoint(checkpoint) : null;
+  private serializeCheckpoint(checkpoint: Record<string, unknown> | null, sanitizeOptions?: PersistedSanitizeOptions): string {
+    const safeCheckpoint = checkpoint ? sanitizePersistedCheckpoint(checkpoint, sanitizeOptions) : null;
     let json: string;
     try { json = JSON.stringify(safeCheckpoint); }
     catch (error) { if (error instanceof RangeError) throw new Error('CANONICAL_CAPACITY_EXCEEDED'); throw error; }
@@ -86,10 +86,15 @@ export class CanonicalStore {
     return json;
   }
 
-  async saveCheckpoint(actor: ActorContext, sessionId: string, checkpoint: Record<string, unknown> | null): Promise<void> {
+  async saveCheckpoint(
+    actor: ActorContext,
+    sessionId: string,
+    checkpoint: Record<string, unknown> | null,
+    sanitizeOptions?: PersistedSanitizeOptions,
+  ): Promise<void> {
     const [result] = await this.pool().query<{ affectedRows: number }>(
       `UPDATE chat_sessions SET metadata = JSON_SET(COALESCE(metadata, JSON_OBJECT()), '$.canonicalRuntimeCheckpoint', CAST(? AS JSON)) WHERE session_id = ? AND user_id = ?`,
-      [this.serializeCheckpoint(checkpoint), sessionId, actor.userId]);
+      [this.serializeCheckpoint(checkpoint, sanitizeOptions), sessionId, actor.userId]);
     if (result.affectedRows !== 1) throw new Error('Chat session not found');
   }
 
@@ -109,7 +114,15 @@ export class CanonicalStore {
     return result.affectedRows === 1;
   }
 
-  async appendToolFacts(actor: ActorContext, sessionId: string, userId: string, entries: SessionEntry[], iteration: number, checkpoint?: Record<string, unknown>): Promise<void> {
+  async appendToolFacts(
+    actor: ActorContext,
+    sessionId: string,
+    userId: string,
+    entries: SessionEntry[],
+    iteration: number,
+    checkpoint?: Record<string, unknown>,
+    sanitizeOptions?: PersistedSanitizeOptions,
+  ): Promise<void> {
     if (!entries.length) return;
     if (!Number.isSafeInteger(iteration) || iteration < 0 || iteration > 100_000) throw new Error('INVALID_CANONICAL_ORDINAL');
     const scope = currentChatExecution();
@@ -119,26 +132,39 @@ export class CanonicalStore {
       await connection.beginTransaction();
       const [owners] = await connection.query<any[]>('SELECT session_id FROM chat_sessions WHERE session_id = ? AND user_id = ? AND NOT EXISTS (SELECT 1 FROM investigations i WHERE i.session_id = chat_sessions.session_id) FOR UPDATE', [sessionId, actor.userId]);
       if (!owners.length) throw new Error('Chat session not found');
-      await this.writeToolFacts(connection, sessionId, userId, entries, iteration);
-      if (checkpoint) await this.writeCheckpoint(connection, sessionId, checkpoint);
+      await this.writeToolFacts(connection, sessionId, userId, entries, iteration, sanitizeOptions);
+      if (checkpoint) await this.writeCheckpoint(connection, sessionId, checkpoint, true, sanitizeOptions);
       await connection.commit();
     } catch (error) { try { await connection.rollback(); } catch { /* retain original */ } throw error; }
     finally { connection.release(); }
   }
 
-  private async writeCheckpoint(connection: Executor, sessionId: string, checkpoint: Record<string, unknown> | null, bounded = true): Promise<void> {
-    const safeCheckpoint = checkpoint ? sanitizePersistedCheckpoint(checkpoint) : null;
+  private async writeCheckpoint(
+    connection: Executor,
+    sessionId: string,
+    checkpoint: Record<string, unknown> | null,
+    bounded = true,
+    sanitizeOptions?: PersistedSanitizeOptions,
+  ): Promise<void> {
+    const safeCheckpoint = checkpoint ? sanitizePersistedCheckpoint(checkpoint, sanitizeOptions) : null;
     await connection.query("UPDATE chat_sessions SET metadata = JSON_SET(COALESCE(metadata, JSON_OBJECT()), '$.canonicalRuntimeCheckpoint', CAST(? AS JSON)) WHERE session_id = ?",
-      [bounded ? this.serializeCheckpoint(safeCheckpoint) : JSON.stringify(safeCheckpoint), sessionId]);
+      [bounded ? this.serializeCheckpoint(safeCheckpoint, sanitizeOptions) : JSON.stringify(safeCheckpoint), sessionId]);
   }
 
-  private async writeToolFacts(connection: Executor, sessionId: string, userId: string, entries: SessionEntry[], iteration: number): Promise<void> {
+  private async writeToolFacts(
+    connection: Executor,
+    sessionId: string,
+    userId: string,
+    entries: SessionEntry[],
+    iteration: number,
+    sanitizeOptions?: PersistedSanitizeOptions,
+  ): Promise<void> {
     if (!Number.isSafeInteger(iteration) || iteration < 0 || iteration > 100_000 || entries.length > 10_000) throw new Error('INVALID_CANONICAL_ORDINAL');
     const [turns] = await connection.query<any[]>("SELECT id FROM chat_messages WHERE session_id = ? AND message_id = ? AND role = 'user'", [sessionId, userId]);
     if (!turns.length) throw new Error('CANONICAL_TURN_NOT_FOUND');
     const [counts] = await connection.query<any[]>('SELECT COUNT(*) AS total FROM agent_canonical_facts WHERE session_id = ?', [sessionId]);
     for (let index = 0; index < entries.length; index++) {
-      const sanitizedEntry = sanitizePersistedToolEntry(entries[index]);
+      const sanitizedEntry = sanitizePersistedToolEntry(entries[index], sanitizeOptions);
       const supplied = sanitizedEntry.messageParts;
       const badBoundary = (b: { status: string; durable?: { kind: string; reference: string } }) =>
         b.status === 'failed' || b.status === 'discarded' || (b.durable && (b.durable.kind !== 'checkpoint' || b.durable.reference !== sanitizedEntry.id));
@@ -146,7 +172,7 @@ export class CanonicalStore {
         || (supplied.contentHash !== undefined && supplied.contentHash !== messageContentHash(sanitizedEntry.content))
         || supplied.parts?.some(badBoundary))) throw new Error('CANONICAL_ID_CONFLICT');
       const pending = sanitizedEntry.tool_calls?.some(call => !entries.some(r => r.role === 'tool' && r.tool_call_id === call.id));
-      const entry = persistedMessageParts(sanitizedEntry, 'checkpoint', pending ? 'partial' : 'completed');
+      const entry = persistedMessageParts(sanitizedEntry, 'checkpoint', pending ? 'partial' : 'completed', sanitizeOptions);
       if (!entry.id || (entry.source && entry.source !== 'fact') || !(entry.role === 'tool' || (entry.role === 'assistant' && entry.tool_calls?.length))) throw new Error('INVALID_CANONICAL_FACT');
       const json = JSON.stringify(entry);
       if (Buffer.byteLength(json) > MAX_FACT_BYTES) throw new Error('CANONICAL_CAPACITY_EXCEEDED');
@@ -162,7 +188,7 @@ export class CanonicalStore {
             part.tool.persistedAt = receipt.persistedAt;
           }
         }
-        if (stable(prior) === stable(persisted) || stable(persistedMessageParts(prior, 'checkpoint', prior.messageParts?.status)) === stable(persisted)) continue;
+        if (stable(prior) === stable(persisted) || stable(persistedMessageParts(prior, 'checkpoint', prior.messageParts?.status, sanitizeOptions)) === stable(persisted)) continue;
         if (!successor(prior, persisted)) throw new Error('CANONICAL_ID_CONFLICT');
         const advancedJson = JSON.stringify(persisted);
         if (Buffer.byteLength(advancedJson) > MAX_FACT_BYTES) throw new Error('CANONICAL_CAPACITY_EXCEEDED');
@@ -207,7 +233,11 @@ export class CanonicalStore {
     const record = await this.authorization.load(connection, binding.investigationId);
     await this.authorization.authorize(connection, caller, record, 'continue', [], snapshot.authority);
     if (Number.isFinite(Number(job.lease_expires_ms)) && Date.now() >= Number(job.lease_expires_ms)) throw new Error('INVESTIGATION_FENCE_LOST');
-    return { sessionId, messageId: request.message_id, authority: snapshot.authority, request, checkpoint: decode(sessions[0].metadata)?.canonicalRuntimeCheckpoint ?? null };
+    const rawCheckpoint = decode(sessions[0].metadata)?.canonicalRuntimeCheckpoint ?? null;
+    const checkpoint = rawCheckpoint && typeof rawCheckpoint === 'object' && !Array.isArray(rawCheckpoint)
+      ? sanitizePersistedCheckpoint(rawCheckpoint as Record<string, unknown>)
+      : null;
+    return { sessionId, messageId: request.message_id, authority: snapshot.authority, request, checkpoint };
   }
 
   async lockInvestigationExecution(connection: InvestigationConnection, caller: ActorContext,
@@ -281,14 +311,27 @@ export class CanonicalStore {
     return rows.map(row => ({ id: row.message_id, content: row.content, hash: memoryHash(row.content) }));
   }
 
-  async getPage(actor: ActorContext, sessionId: string, limit = 200, before?: string): Promise<{ messages: SessionEntry[]; nextBefore: string | null }> {
+  async getPage(
+    actor: ActorContext,
+    sessionId: string,
+    limit = 200,
+    before?: string,
+    sanitizeOptions?: PersistedSanitizeOptions,
+  ): Promise<{ messages: SessionEntry[]; nextBefore: string | null }> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error('INVALID_CANONICAL_PAGE');
     if (before && !/^\d+:\d+:\d+$/.test(before)) throw new Error('INVALID_CANONICAL_CURSOR');
     await chatDatabaseService.authorizeSession(actor, sessionId, 'history');
-    return this.readPage(this.pool(), sessionId, limit, before, actor);
+    return this.readPage(this.pool(), sessionId, limit, before, actor, sanitizeOptions);
   }
 
-  private async readPage(connection: Executor, sessionId: string, limit: number, before?: string, actor?: ActorContext): Promise<{ messages: SessionEntry[]; nextBefore: string | null }> {
+  private async readPage(
+    connection: Executor,
+    sessionId: string,
+    limit: number,
+    before?: string,
+    actor?: ActorContext,
+    sanitizeOptions?: PersistedSanitizeOptions,
+  ): Promise<{ messages: SessionEntry[]; nextBefore: string | null }> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error('INVALID_CANONICAL_PAGE');
     if (before && !/^\d+:\d+:\d+$/.test(before)) throw new Error('INVALID_CANONICAL_CURSOR');
     const cursor = before?.split(':').map(Number);
@@ -313,7 +356,7 @@ export class CanonicalStore {
       messages: page.reverse().map(row => {
         if (row.entry_json) {
           const entry = decode(row.entry_json);
-          return persistedMessageParts(entry, 'checkpoint', entry.messageParts?.status);
+          return persistedMessageParts(entry, 'checkpoint', entry.messageParts?.status, sanitizeOptions);
         }
         return recordMessageParts(row, { runId: `legacy_run_${sessionId}_${row.turn_sequence}`, turnId: `legacy_turn_${sessionId}_${row.turn_sequence}` });
       }),

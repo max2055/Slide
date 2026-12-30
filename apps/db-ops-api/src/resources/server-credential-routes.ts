@@ -5,6 +5,7 @@ import { auditLogManager } from '../audit/audit-log.js';
 import { CredentialRotationRequiredError } from '../credential-rotation.js';
 import { sensitiveOperationRateLimitConfig } from '../security/http-security.js';
 import { recordSshTrustRequest } from '../security/ssh-trust-audit.js';
+import { effectiveKeySshTrustMode } from '../security/ssh-host-key.js';
 import { serverDatabaseService, type DecryptedCredentials, type ServerRow } from '../server-database-service.js';
 import { strictBody } from '../utils/strict-body.js';
 
@@ -210,7 +211,7 @@ export async function registerServerCredentialRoutes(
       }
 
       if (effectiveType === 'key') {
-        await recordSshTrust(liveActor.userId, 'server_probe', effectiveHost, effectiveTrustMode);
+        await recordSshTrust(liveActor.userId, 'server_probe', effectiveHost, effectiveKeySshTrustMode(effectiveTrustMode, effectiveFingerprint));
       }
       return reply.send(await serverService.testConnection(
         effectiveHost,

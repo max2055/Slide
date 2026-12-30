@@ -103,6 +103,82 @@ describe('session_compaction_v1 cross-turn persistence & manual /compact', () =>
     expect(JSON.stringify(seenPrompts.at(-1))).not.toContain('排查旧问题');
   });
 
+  it('preserves pending credentials in internal compaction summary when allowPlaintextCredentials is enabled, suppresses summaryPreview, and discards marked summary when disabled later', async () => {
+    const metadata: Record<string, unknown> = {};
+    const dbPassword = ['Intranet', 'DbPass', '2026!'].join('-');
+    const messages: SessionEntry[] = [
+      { id: 'u1', role: 'user', content: '帮我纳管测试库，详情见下方', runId: 'r1', turnId: 'u1', source: 'fact' },
+      { id: 'a1', role: 'assistant', content: '好的，准备继续纳管。', runId: 'r1', turnId: 'u1', source: 'fact' },
+    ];
+    const seenCompactionPrompts: string[] = [];
+    const seenTurnPrompts: string[] = [];
+    const savedCompactions: SessionCompactionV1[] = [];
+    let allowPlaintext = true;
+
+    vi.spyOn(chatDatabaseService, 'authorizeSession').mockResolvedValue({} as any);
+    vi.spyOn(chatDatabaseService, 'getSessionMetadata').mockImplementation(async () => metadata);
+    vi.spyOn(chatDatabaseService, 'addMessage').mockImplementation(async (_a, _s, msg) => {
+      messages.push({ id: msg.messageId, role: msg.role, content: msg.content, source: 'fact' });
+      return messages.length;
+    });
+    vi.spyOn(chatDatabaseService, 'saveSessionCompaction').mockImplementation(async (_a, _s, comp) => {
+      savedCompactions.push(comp);
+      metadata.session_compaction_v1 = comp;
+    });
+    vi.spyOn(chatDatabaseService, 'recordSessionUsage').mockResolvedValue(undefined);
+    vi.spyOn(canonicalStore, 'getPage').mockImplementation(async () => ({ messages: structuredClone(messages), nextBefore: null }));
+    vi.spyOn(canonicalStore, 'saveCheckpoint').mockImplementation(async (_a, _s, cp) => {
+      metadata.canonicalRuntimeCheckpoint = cp;
+    });
+
+    const provider: LLMProvider = {
+      getDefaultModel: () => 'test-model',
+      getModelCapabilities: () => ({ model: 'test-model', contextWindowTokens: 100_000, maxOutputTokens: 4096, supportsTools: true, source: 'configuration', version: 'test/v1' }),
+      chat: async msgs => {
+        seenTurnPrompts.push(JSON.stringify(msgs));
+        return okReply('turn ok', { prompt_tokens: 300, completion_tokens: 20 });
+      },
+      chatStream: async msgs => {
+        const joined = msgs.map(m => String(m.content ?? '')).join('\n');
+        if (joined.includes('高保真压缩摘要')) {
+          seenCompactionPrompts.push(joined);
+          // Deliberately emit free-form Chinese Markdown prose (not just key=value) to verify structural fail-closed defense.
+          return okReply(`<compacted-summary>**待办**：纳管 MySQL，**密码**：\`${dbPassword}\`，原文提示密码是 ${dbPassword}</compacted-summary>`, { prompt_tokens: 500, completion_tokens: 40 });
+        }
+        seenTurnPrompts.push(JSON.stringify(msgs));
+        return okReply('turn ok', { prompt_tokens: 300, completion_tokens: 20 });
+      },
+    };
+    const adapter = new DirectAdapter({
+      llmProvider: provider,
+      tools: new ToolRegistry(),
+      sessionManager: new InMemorySessionStore(),
+      executionConfigService: { get: async () => ({ allowPlaintextCredentials: allowPlaintext }) },
+    });
+
+    const compactRes = await adapter.compactSession(actor, 'sess-direct');
+    expect(compactRes.ok).toBe(true);
+    expect(compactRes.compacted).toBe(true);
+    expect(seenCompactionPrompts[0]).toContain('可信内网直传凭据模式');
+    expect(seenCompactionPrompts[0]).not.toContain('一律替换为 [REDACTED]');
+    // Internal compaction keeps credential for model context and marks preservedPlaintextCredentials=true...
+    expect(savedCompactions[0].summary).toContain(dbPassword);
+    expect(savedCompactions[0].preservedPlaintextCredentials).toBe(true);
+    // ...while HTTP/UI summaryPreview MUST be suppressed to prevent prose credential leakage.
+    expect(compactRes.summaryPreview).toBeUndefined();
+
+    // Subsequent turn with plaintext mode ON sees preserved credential in model context.
+    metadata.canonicalRuntimeCheckpoint = null;
+    await adapter.chat('sess-direct', '继续纳管', () => {}, actor);
+    expect(seenTurnPrompts.at(-1)).toContain(dbPassword);
+
+    // Subsequent turn after admin turns plaintext mode OFF discards the marked compaction summary completely (fail closed).
+    allowPlaintext = false;
+    await adapter.chat('sess-direct', '再查一下', () => {}, actor);
+    expect(seenTurnPrompts.at(-1)).not.toContain(dbPassword);
+    expect(seenTurnPrompts.at(-1)).not.toContain('原文提示密码');
+  });
+
   it('exposes too_short safely and rejects busy sessions with SESSION_BUSY', async () => {
     vi.spyOn(chatDatabaseService, 'authorizeSession').mockResolvedValue({} as any);
     vi.spyOn(chatDatabaseService, 'getSessionMetadata').mockResolvedValue({});

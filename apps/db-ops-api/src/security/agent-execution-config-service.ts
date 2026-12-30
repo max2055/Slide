@@ -15,6 +15,12 @@ const DESCRIPTIONS = Object.freeze({
   directScanAllowedCidrs: 'Comma-separated IPv4 CIDR allowlist for in-process database/SSH network discovery',
 });
 
+export const DEFAULT_DIRECT_SCAN_ALLOWED_CIDRS: readonly string[] = Object.freeze([
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+]);
+
 const MAX_DIRECT_SCAN_CIDRS = 32;
 const IPV4_CIDR_RE = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\/(0|[1-9]\d?)$/;
 
@@ -105,8 +111,12 @@ export class AgentExecutionConfigService {
       }
       const approvalEnabled = strictBoolean(rawValues.get(AGENT_EXECUTION_CONFIG_KEYS.approvalEnabled));
       const restrictedNetworkEnabled = strictBoolean(rawValues.get(AGENT_EXECUTION_CONFIG_KEYS.restrictedNetworkEnabled));
-      const allowPlaintextCredentials = strictBoolean(rawValues.get(AGENT_EXECUTION_CONFIG_KEYS.allowPlaintextCredentials)) ?? false;
-      const directScanAllowedCidrs = parseStoredCidrs(rawValues.get(AGENT_EXECUTION_CONFIG_KEYS.directScanAllowedCidrs));
+      const allowPlaintextCredentials = rawValues.has(AGENT_EXECUTION_CONFIG_KEYS.allowPlaintextCredentials)
+        ? (strictBoolean(rawValues.get(AGENT_EXECUTION_CONFIG_KEYS.allowPlaintextCredentials)) ?? false)
+        : true;
+      const directScanAllowedCidrs = rawValues.has(AGENT_EXECUTION_CONFIG_KEYS.directScanAllowedCidrs)
+        ? parseStoredCidrs(rawValues.get(AGENT_EXECUTION_CONFIG_KEYS.directScanAllowedCidrs))
+        : [...DEFAULT_DIRECT_SCAN_ALLOWED_CIDRS];
       if (approvalEnabled === undefined || restrictedNetworkEnabled === undefined) {
         return {
           approvalEnabled: approvalEnabled ?? true,

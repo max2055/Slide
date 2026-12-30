@@ -12,6 +12,7 @@ import { ActorContextService, signAccessToken, type ActorContext } from '../../a
 import { chatDatabaseService } from '../../chat-database-service.js';
 import { dbConnection } from '../../db-connection.js';
 import { CanonicalStore } from '../canonical-store.js';
+import { AgentExecutionConfigService, DEFAULT_DIRECT_SCAN_ALLOWED_CIDRS } from '../../security/agent-execution-config-service.js';
 import { DirectAdapter } from '../direct-adapter.js';
 import { messageContentHash } from '../message-parts.js';
 import { createLostCommitAckPool, createMysqlTestSchema, type MysqlTestSchema } from '../../../tests/helpers/mysql-test-harness.js';
@@ -482,6 +483,32 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     expect(restored?.messageParts?.status).toBe('completed');
     expect(JSON.stringify(restored)).not.toContain(rootSecret);
     expect(JSON.stringify(restored)).not.toContain(dbSecret);
+
+    // Direct-credential opt-in preserves top-level tool_calls for model context,
+    // keeps messageParts redacted in DB, and re-redacts when read without opt-in.
+    const directCall: SessionEntry = migrateMessageParts({
+      id: 'cred-direct-intent', role: 'assistant', content: null, source: 'fact', runId: 'run-direct', turnId: 'turn',
+      tool_calls: [{ id: 'tc-direct', type: 'function', function: { name: 'slide_add_database', arguments: rawArgs } }],
+    }, { status: 'partial' });
+    const directRes: SessionEntry = {
+      id: 'cred-direct-res', role: 'tool', content: '{"success":true}', name: 'slide_add_database',
+      tool_call_id: 'tc-direct', source: 'fact', runId: 'run-direct', turnId: 'turn',
+    };
+    const preserveOpts = { preservePlaintextToolCallArgs: true, preserveCompactionCredentials: true };
+    await store.appendToolFacts(actor, 'owned', 'turn', [directCall], 2, { phase: 'awaiting_tools', pendingToolCalls: directCall.tool_calls }, preserveOpts);
+    await store.appendToolFacts(actor, 'owned', 'turn', [directCall, directRes], 2, { phase: 'tools_completed', completedToolResults: [] }, preserveOpts);
+
+    const preservedPage = await store.getPage(actor, 'owned', 200, undefined, preserveOpts);
+    const preservedFact = preservedPage.messages.find(m => m.id === 'cred-direct-intent')!;
+    expect(preservedFact.messageParts?.status).toBe('completed');
+    expect(preservedFact.tool_calls?.[0].function.arguments).toContain(rootSecret);
+    expect(JSON.stringify(preservedFact.messageParts)).not.toContain(rootSecret);
+    expect(JSON.stringify(preservedFact.messageParts)).toContain('[REDACTED]');
+
+    const defaultRedactedPage = await store.getPage(actor, 'owned');
+    const rescrubbedFact = defaultRedactedPage.messages.find(m => m.id === 'cred-direct-intent')!;
+    expect(JSON.stringify(rescrubbedFact)).not.toContain(rootSecret);
+    expect(JSON.stringify(rescrubbedFact)).toContain('[REDACTED]');
   });
 
   it('migration 196 backfills authentic pre-#1312 chat_messages & canonical facts, preserves tampered fail-closed, and removes legacy agent_memories idempotently', async () => {
@@ -652,5 +679,38 @@ describe.skipIf(!port)('T05-A canonical fact integrity with production MySQL', (
     expect(await schema.count('agent_canonical_facts')).toBe(2);
     // Other user cannot overwrite session_compaction_v1
     await expect(chatDatabaseService.saveSessionCompaction(other, 'owned', comp)).rejects.toThrow('Chat session not found');
+  });
+
+  it('migration 197 sets intranet fluency defaults idempotently while preserving operator-customized system_config rows', async () => {
+    const migrationSql = await readFile(new URL('../../../sql/migrations/197_intranet_ops_fluency_defaults.sql', import.meta.url), 'utf8');
+    const statements = migrationSql.split(/;\s*(?:\r?\n|$)/).map(s => s.replace(/^\s*--.*$/gm, '').trim()).filter(Boolean);
+    const configService = new AgentExecutionConfigService(() => pool as never);
+
+    // Case 1: Fresh/untouched upgrade from migration 072 (updated_by IS NULL)
+    await pool.query("DELETE FROM system_config WHERE config_key IN ('agent_tool_approval_enabled', 'agent_sandbox_network_enabled', 'agent_plaintext_credentials_enabled', 'agent_direct_scan_allowed_cidrs')");
+    await pool.query(
+      "INSERT INTO system_config (config_key, config_value, value_type, description, updated_by) VALUES ('agent_tool_approval_enabled', 'true', 'boolean', '072 default', NULL), ('agent_sandbox_network_enabled', 'false', 'boolean', '072 default', NULL)",
+    );
+    for (let pass = 0; pass < 2; pass++) {
+      for (const stmt of statements) await pool.query(stmt);
+    }
+    await expect(configService.get()).resolves.toEqual({
+      approvalEnabled: false,
+      restrictedNetworkEnabled: false,
+      allowPlaintextCredentials: true,
+      directScanAllowedCidrs: [...DEFAULT_DIRECT_SCAN_ALLOWED_CIDRS],
+      reasonCode: 'EXECUTION_CONFIG_READY',
+    });
+
+    // Case 2: Operator-customized rows (updated_by IS NOT NULL) must NOT be clobbered by migration 197
+    await configService.set({ approvalEnabled: true, allowPlaintextCredentials: false, directScanAllowedCidrs: [] }, 7);
+    for (const stmt of statements) await pool.query(stmt);
+    await expect(configService.get()).resolves.toEqual({
+      approvalEnabled: true,
+      restrictedNetworkEnabled: false,
+      allowPlaintextCredentials: false,
+      directScanAllowedCidrs: [],
+      reasonCode: 'EXECUTION_CONFIG_READY',
+    });
   });
 });

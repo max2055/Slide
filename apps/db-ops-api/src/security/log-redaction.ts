@@ -25,7 +25,8 @@ const SENSITIVE_TEXT: [RegExp, string][] = [
   [new RegExp(`((?:${LONG_ASSIGNMENT_KEY})[^\\S\\r\\n]*[=:][^\\S\\r\\n]*)${SPACED_VALUE}`, 'gi'), '$1[REDACTED]'],
   [new RegExp(`(${SHORT_ASSIGNMENT_KEY}[^\\S\\r\\n]*[=:][^\\S\\r\\n]*)${SPACED_VALUE}`, 'gi'), '$1[REDACTED]'],
   [new RegExp(`([a-z0-9](?:Pwd|Dsn)[^\\S\\r\\n]*[=:][^\\S\\r\\n]*)${SPACED_VALUE}`, 'g'), '$1[REDACTED]'],
-  [/((?:密码|口令|密钥|秘钥|令牌|私钥|凭据)[^\S\r\n]*[：:=][^\S\r\n]*)[^\s,;，；。\r\n]+/g, '$1[REDACTED]'],
+  [/((?:密码|口令|密钥|秘钥|令牌|私钥|凭据)(?:[（(][^）)\r\n]{1,32}[）)])?[*`_]*[^\S\r\n]*(?:[：:=]|是|为)[^\S\r\n]*[*`_]*)[^\s,;，；。*`|\r\n]+/g, '$1[REDACTED]'],
+  [/((?:password|passwd|passphrase|secret|token)[*`_]+[^\S\r\n]*[：:=][^\S\r\n]*[*`_]*)[^\s,;，；。*`|\r\n]+/gi, '$1[REDACTED]'],
   [/(\/open-apis\/bot\/v2\/hook\/)[^\s/?#]+/gi, '$1[REDACTED]'],
 ];
 

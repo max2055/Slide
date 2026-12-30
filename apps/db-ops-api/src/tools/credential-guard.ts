@@ -5,6 +5,26 @@ export const ALLOWED_NON_SECRET_METADATA_FIELDS: ReadonlySet<string> = new Set([
 export const ALLOWED_PLAINTEXT_CREDENTIAL_FIELDS: ReadonlySet<string> = new Set(['password', 'private_key']);
 const FORBIDDEN_SHORT_CREDENTIAL_TOKENS = new Set(['pwd', 'pass', 'jwt', 'pem', 'dsn', 'bearer', 'p12', 'pfx']);
 const FORBIDDEN_CREDENTIAL_SUBSTRING_PATTERN = /(?:password|passwd|secret|token|passphrase|credential|community|authorization|cookie|snmp|ssh|private_?key|priv_?key|api_?key|access_?key|secret_?key|auth_?key|subscription_?key|signing_?key|master_?key|enc(?:ryption)?_?key|connection_?(?:string|str|uri|url)|conn_?(?:str|uri|url)|jdbc_?url)/;
+const REDACTED_SUBSTRING_RE = /\[(?:REDACTED|REDACTED_PRIVATE_KEY)\]/i;
+const REDACTED_EXACT_PLACEHOLDER_RE = /^(?:[\[<【]\s*(?:redacted(?:_[a-z0-9_]+)?|masked|hidden|omitted|sensitive|已脱敏|已隐藏|已省略|已掩码|脱敏|敏感信息)\s*[\]>】]|redacted(?:_private_key)?|已脱敏|已隐藏|[*•●·▪■]{3,})$/i;
+
+export function isRedactedCredentialPlaceholder(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return REDACTED_SUBSTRING_RE.test(trimmed) || REDACTED_EXACT_PLACEHOLDER_RE.test(trimmed);
+}
+
+export function rejectRedactedCredentialPlaceholder(fieldName: string, value: string): ToolResult | null {
+  if (!isRedactedCredentialPlaceholder(value)) return null;
+  return {
+    success: false,
+    status: 'error',
+    error: `${fieldName} 疑似为脱敏占位符（如 [REDACTED] 或 ***），已拒绝写入。请从用户原始消息中提取真实凭据原样传入，或请用户重新提供`,
+    errorCode: 'REDACTED_CREDENTIAL_PLACEHOLDER',
+    details: { field: fieldName, retryable: true },
+    next_actions: ['请从用户原始消息中原样传入真实凭据（严禁替换为 [REDACTED] 或 ***）；若上下文中已不可见，请让用户重新提供凭据或通过安全弹窗签发 credential_ref'],
+  };
+}
 
 export const toolAcceptsCredentialRef = (tool: Pick<AnyAgentTool, 'parameters'>): boolean =>
   Boolean(tool.parameters?.properties && Object.prototype.hasOwnProperty.call(tool.parameters.properties, 'credential_ref'));

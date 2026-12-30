@@ -163,6 +163,16 @@ describe('log redaction', () => {
     expect(redactSensitiveText('Bearer abc.def')).not.toContain('abc.def');
     expect(redactSensitiveText('sk-secretvalue')).not.toContain('secretvalue');
     expect(redactSensitiveText('/open-apis/bot/v2/hook/tenant-secret')).toBe('/open-apis/bot/v2/hook/[REDACTED]');
+    for (const sample of [
+      '- **密码**：`MdSecret2026!`',
+      '- **password**: `MdSecret2026!`',
+      '帮我纳管 MySQL，密码是 MdSecret2026!，谢谢',
+      'MySQL 密码（10.0.0.5）：MdSecret2026!',
+    ]) {
+      const redacted = redactSensitiveText(sample);
+      expect(redacted, sample).not.toContain('MdSecret2026!');
+      expect(redacted, sample).toContain('[REDACTED]');
+    }
     expect(redactLogValue({ username: 'admin', password: 'secret', nested: new Error('token=abc') })).toEqual({ username: 'admin', password: '[REDACTED]', nested: { name: 'Error', message: 'token=[REDACTED]' } });
     const { target, orig } = makeConsole();
     target.error('password=secret');

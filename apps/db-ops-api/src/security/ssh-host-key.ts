@@ -40,19 +40,30 @@ export function createOptionalSshHostVerifier(expectedFingerprint: unknown) {
   return normalized ? createSshHostVerifier(normalized) : undefined;
 }
 
-/** Host identity and login authentication are independent. Password compatibility
- * is intentional; only private-key logins require the new explicit decision. */
+/** Resolves the effective SSH host-key trust mode for `credentialType === 'key'` when callers omit `mode`. */
+export function effectiveKeySshTrustMode(mode: unknown, expectedFingerprint: unknown): 'pinned' | 'insecure' | 'pending' | undefined {
+  if (mode === 'pinned' || mode === 'insecure' || mode === 'pending') return mode;
+  if (mode != null) return undefined;
+  const hasFingerprint = typeof expectedFingerprint === 'string' && expectedFingerprint.trim().length > 0;
+  return hasFingerprint ? 'pinned' : 'insecure';
+}
+
+/** Host identity and login authentication are independent.
+ * Both password and private-key logins skip host-key verification by default when
+ * no fingerprint is supplied (intranet ops fluency), while strictly enforcing any
+ * supplied fingerprint, explicit `pinned`, or explicit `pending` block. */
 export function createCredentialSshHostVerifier(credentialType: string, expectedFingerprint: unknown, mode?: unknown) {
   if (credentialType === 'password') return createOptionalSshHostVerifier(expectedFingerprint);
   if (credentialType !== 'key') throw new Error('SSH_CREDENTIAL_TYPE_INVALID');
   if (mode != null && mode !== 'pinned' && mode !== 'insecure' && mode !== 'pending') {
     throw new Error('SSH_TRUST_MODE_INVALID');
   }
-  if (typeof expectedFingerprint === 'string' && !expectedFingerprint.trim()) {
-    throw new Error('SSH_HOST_KEY_FINGERPRINT_REQUIRED');
+  if (mode === 'pending') {
+    throw new Error('SSH_TRUST_CONFIRMATION_REQUIRED');
   }
-  // Even explicit compatibility must not override a supplied fingerprint.
-  if (expectedFingerprint != null) return createSshHostVerifier(expectedFingerprint);
-  if (mode === 'insecure') return undefined;
-  throw new Error('SSH_TRUST_CONFIRMATION_REQUIRED');
+  if (mode === 'pinned') {
+    return createSshHostVerifier(expectedFingerprint);
+  }
+  // Even explicit 'insecure' or omitted mode must validate and enforce a supplied fingerprint.
+  return createOptionalSshHostVerifier(expectedFingerprint);
 }

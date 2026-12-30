@@ -447,4 +447,42 @@ describe('HertzBeat save sync toasts (#1266)', () => {
     readCurrentPermissions.mockResolvedValue([]);
     localStorage.clear();
   });
+
+  it('does not attach sshTrust on metadata-only edit of null-trust key devices or non-key devices', async () => {
+    localStorage.setItem('permissions', JSON.stringify(['network_devices:view', 'network_devices:manage']));
+    readCurrentPermissions.mockResolvedValue(['network_devices:view', 'network_devices:manage']);
+    const legacyKeyDevice = {
+      id: 61, name: 'sw-key-null', label: 'Core-1', host: '10.0.0.61', site: 'dc1', vendor: 'huawei' as const,
+      model: null, os_version: null, serial_number: null, snmp_port: 161, ssh_port: 22, status: 'online' as const,
+      last_check_at: null, collection_enabled: true, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+      snmpVersion: 2 as const, hasSnmpCredential: true, hasSshCredential: true,
+      sshCredentialType: 'key', sshTrustMode: null, hostKeyFingerprint: null,
+    };
+    const pwdDevice = { ...legacyKeyDevice, id: 62, name: 'sw-pwd', host: '10.0.0.62', sshCredentialType: 'password' };
+    authFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/network-devices') return res([legacyKeyDevice, pwdDevice]);
+      if (init?.method === 'PUT') return res({ id: 61 });
+      if (url === '/api/monitoring/hertzbeat/capabilities') return res({ configured: false, managedInventory: false });
+      return res({ items: [] });
+    });
+    const el = await mountPage() as any;
+
+    el.openEdit(legacyKeyDevice);
+    await settle(el);
+    el.updateForm('label', 'Core-1-renamed');
+    expect(el.requestPayload()).not.toHaveProperty('sshTrust');
+
+    // Explicitly changing trust mode on a key device DOES include sshTrust
+    el.updateForm('sshTrustMode', 'insecure');
+    expect(el.requestPayload()).toMatchObject({ sshTrust: { mode: 'insecure' } });
+
+    // Switching auth radio to key without providing SSH creds on a password device MUST NOT attach sshTrust
+    el.openEdit(pwdDevice);
+    await settle(el);
+    el.updateForm('sshCredentialType', 'key');
+    expect(el.requestPayload()).not.toHaveProperty('sshTrust');
+
+    readCurrentPermissions.mockResolvedValue([]);
+    localStorage.clear();
+  });
 });

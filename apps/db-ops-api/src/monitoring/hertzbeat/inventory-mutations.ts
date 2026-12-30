@@ -7,6 +7,7 @@ import { networkDeviceDatabaseService } from '../../network-devices/network-devi
 import { credentialReferenceService } from '../../security/credential-reference-service.js';
 import { authorizeDatabaseTarget } from '../../security/database-target-policy.js';
 import { recordSshTrustRequest } from '../../security/ssh-trust-audit.js';
+import { effectiveKeySshTrustMode } from '../../security/ssh-host-key.js';
 import { revokeServerSshSessions, serverDatabaseService, type ServerSshSessionTarget } from '../../server-database-service.js';
 import { DATABASE_PASSWORD_TOO_LONG, isDatabasePasswordWithinLimit } from './app-profiles.js';
 import { isDatabaseIdentityChanged } from './database-identity.js';
@@ -251,7 +252,11 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     const prep = await prepareMutation('server', input.body, (s) => Number(s.port ?? 22), 22);
     if ('failure' in prep) return prep.failure;
     const { stripped, overrides } = prep;
-    if (stripped.credential_type === 'key') await dep('recordSshTrustRequest', recordSshTrustRequest)(Number(input.actorUserId), 'server', String(stripped.host), stripped.ssh_trust_mode as string | undefined);
+    if (stripped.credential_type === 'key') {
+      if (stripped.ssh_trust_mode === null) return { success: false, statusCode: 400, error: 'SSH_TRUST_MODE_INVALID' };
+      const effectiveMode = effectiveKeySshTrustMode(stripped.ssh_trust_mode, stripped.host_key_fingerprint);
+      await dep('recordSshTrustRequest', recordSshTrustRequest)(Number(input.actorUserId), 'server', String(stripped.host), effectiveMode);
+    }
     const servers = dep('serverDatabaseService', serverDatabaseService);
     let serverId: number;
     if (input.credentialRef) {
@@ -284,7 +289,7 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
 
     const servers = dep('serverDatabaseService', serverDatabaseService);
     const credentialsChanged = Boolean(input.credentialRef) || (typeof stripped.credential_value === 'string' && stripped.credential_value.length > 0);
-    const needsBefore = Boolean(overrides.hasOverrideChange || stripped.ssh_trust_mode === 'insecure' || credentialsChanged || hasDefinedKey(stripped, ['host', 'port', 'os_type', 'credential_type', 'credential_username']) || Object.keys(stripped).length === 0);
+    const needsBefore = Boolean(overrides.hasOverrideChange || stripped.ssh_trust_mode !== undefined || credentialsChanged || hasDefinedKey(stripped, ['host', 'port', 'os_type', 'credential_type', 'credential_username']) || Object.keys(stripped).length === 0);
     const before = needsBefore && typeof servers.getServerById === 'function' ? await servers.getServerById(input.id) : null;
     const priorSyncNone = (!before?.hertzbeat_sync_status || before.hertzbeat_sync_status === 'none') && before?.hertzbeat_monitor_id == null;
 
@@ -294,7 +299,17 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
       try { await dep('managedInventoryService', managedInventoryService).assertMonitorHostAllowed('server', overrides.monitorHost, Number.isInteger(p) && p > 0 ? p : 22); }
       catch (error) { const mapped = resolveMutationError(error); if (mapped) return { success: false, ...mapped }; throw error; }
     }
-    if (stripped.ssh_trust_mode === 'insecure' && (stripped.credential_type ?? before?.credential_type) === 'key') {
+    const effectiveKeyType = (stripped.credential_type ?? before?.credential_type) === 'key';
+    if (effectiveKeyType && stripped.ssh_trust_mode === null) {
+      return { success: false, statusCode: 400, error: 'SSH_TRUST_MODE_INVALID' };
+    }
+    const effectiveFp = stripped.host_key_fingerprint !== undefined ? stripped.host_key_fingerprint : before?.host_key_fingerprint;
+    const effectiveUpdateTrustMode = stripped.ssh_trust_mode !== undefined
+      ? effectiveKeySshTrustMode(stripped.ssh_trust_mode, effectiveFp)
+      : (stripped.credential_type === 'key' && before?.credential_type !== 'key')
+        ? effectiveKeySshTrustMode(undefined, effectiveFp)
+        : undefined;
+    if (effectiveKeyType && effectiveUpdateTrustMode === 'insecure') {
       await dep('recordSshTrustRequest', recordSshTrustRequest)(Number(input.actorUserId), 'server', String(input.id), 'insecure');
     }
 
@@ -344,8 +359,10 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     const prep = await prepareMutation('network-device', input.body, (s) => Number(s.snmpPort ?? s.snmp_port ?? 161), 161);
     if ('failure' in prep) return prep.failure;
     const { stripped, overrides } = prep;
-    const ssh = stripped.ssh as { credentialType?: unknown; sshTrustMode?: string } | undefined;
-    if (ssh?.credentialType === 'key') await dep('recordSshTrustRequest', recordSshTrustRequest)(Number(input.actorUserId), 'network_device', String(stripped.host), ssh.sshTrustMode);
+    const ssh = stripped.ssh as { credentialType?: unknown; sshTrustMode?: string; hostKeyFingerprint?: string } | undefined;
+    if (ssh?.credentialType === 'key') {
+      await dep('recordSshTrustRequest', recordSshTrustRequest)(Number(input.actorUserId), 'network_device', String(stripped.host), effectiveKeySshTrustMode(ssh.sshTrustMode, ssh.hostKeyFingerprint));
+    }
     const created = await dep('networkDeviceDatabaseService', networkDeviceDatabaseService).createDevice(stripped);
     if (!created.success || !created.deviceId) return { success: false, statusCode: created.errorCode === 'NETWORK_DEVICE_EXISTS' || created.error?.includes('已被纳管') ? 409 : 400, error: created.error, errorCode: created.errorCode };
     return { success: true, deviceId: created.deviceId, hertzbeat: await safeSync(dep('managedInventoryService', managedInventoryService).syncNetworkDeviceCreate?.(created.deviceId, overrides)) };
@@ -372,8 +389,8 @@ export function createInventoryMutations(customDeps: InventoryMutationDeps = {})
     }
 
     const sshTrust = stripped.sshTrust as { mode?: string } | undefined;
-    const ssh = stripped.ssh as { credentialType?: unknown; sshTrustMode?: string } | undefined;
-    const trustMode = sshTrust?.mode ?? (ssh?.credentialType === 'key' ? ssh.sshTrustMode : undefined);
+    const ssh = stripped.ssh as { credentialType?: unknown; sshTrustMode?: string; hostKeyFingerprint?: string } | undefined;
+    const trustMode = sshTrust?.mode ?? (ssh?.credentialType === 'key' ? effectiveKeySshTrustMode(ssh.sshTrustMode, ssh.hostKeyFingerprint) : undefined);
     if (trustMode !== undefined) await dep('recordSshTrustRequest', recordSshTrustRequest)(Number(input.actorUserId), 'network_device', String(input.id), trustMode);
 
     if (Object.keys(stripped).length > 0) {

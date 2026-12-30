@@ -253,6 +253,7 @@ export class TurnLoop {
                 allowDeterministicFallback: allowFallback,
                 forceDeterministic: forceDet,
                 pruneOptions: forceCompact ? DEFAULT_PRUNE_LEVELS[Math.min(3, overflowRetries)] : elastic?.pruneOptions,
+                preservePlaintextCredentials: Boolean(spec.contextPolicy?.preservePlaintextCredentials),
               } : undefined);
               pressureCompactFailures = 0;
               state.usage = { ...recovery.state.usage };

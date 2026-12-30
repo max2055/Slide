@@ -38,6 +38,8 @@ export interface SessionCompactionV1 {
   tokensBefore?: number;
   tokensAfter?: number;
   model?: string;
+  /** True when summary was persisted under trusted intranet direct-credential mode. */
+  preservedPlaintextCredentials?: boolean;
 }
 
 export function validateSessionCompaction(raw: unknown): SessionCompactionV1 | null {
@@ -64,6 +66,7 @@ export function validateSessionCompaction(raw: unknown): SessionCompactionV1 | n
     ...(tokensBefore !== undefined ? { tokensBefore } : {}),
     ...(tokensAfter !== undefined ? { tokensAfter } : {}),
     ...(typeof raw.model === 'string' && raw.model.trim() ? { model: raw.model.trim().slice(0, 256) } : {}),
+    ...(raw.preservedPlaintextCredentials === true ? { preservedPlaintextCredentials: true } : {}),
   };
 }
 

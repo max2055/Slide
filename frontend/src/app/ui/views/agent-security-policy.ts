@@ -321,9 +321,9 @@ export class AgentSecurityPolicyPage extends LitElement {
           ${this.executionConfigLoading ? html`<div class="empty-block" role="status">正在读取执行控制配置…</div>`
             : this.executionConfig ? html`<div class="control-list">
               ${([
-                { key: 'approvalEnabled', action: 'approval-toggle', title: '执行审批', desc: '关闭后除不可逆删除操作外，绕过其余 Agent 工具执行审批（包括代码执行、网段发现、服务器引导与监控模板更新）；用户权限、沙箱隔离和审计仍然保留。', aria: 'Agent 执行审批开关' },
+                { key: 'approvalEnabled', action: 'approval-toggle', title: '执行审批', desc: '默认关闭以保持内网运维流畅；关闭时除 4 个不可逆删除工具外，其余 Agent 工具免人工审批（含纳管、引导、网段发现、代码执行与模板更新）；用户 RBAC、沙箱隔离和全链路审计仍然保留。', aria: 'Agent 执行审批开关' },
                 { key: 'restrictedNetworkEnabled', action: 'restricted-network-toggle', title: '受限网络', desc: '允许代码与网络发现请求预配置的受限 Sandbox 网络；仍需 Controller 配置专用网络和出口策略。', aria: 'Agent 受限网络开关' },
-                { key: 'allowPlaintextCredentials', action: 'plaintext-credentials-toggle', title: '对话直传凭据', desc: '仅限可信内网/本地部署大模型场景使用；开启后可在对话中直接提供 SSH 或数据库密码，无需每次弹窗签发 credential_ref。注意：用户在对话中输入的原文会按原样保存在会话记录中（不做原文脱敏），请勿对外部模型或共享会话开启；工具调用参数、运行检查点、审计日志与审批记录中的明文凭据均会自动脱敏清除，临时引导密码不会入库保存。', aria: 'Agent 对话直传凭据开关' },
+                { key: 'allowPlaintextCredentials', action: 'plaintext-credentials-toggle', title: '对话直传凭据', desc: '默认开启（面向可信企业内网/本地模型场景）：开启后可在对话中直接提供数据库或 SSH 密码/私钥，无需弹窗签发 credential_ref，且模型会话上下文（含工具重试与上下文压缩）保留原文以避免脱敏占位符污染；前端展示流、消息记录卡片、服务端日志、审计表、审批记录与长期记忆仍自动脱敏，临时引导凭据绝不入库。对外模型或共享场景可关闭回退到一次性 credential_ref。', aria: 'Agent 对话直传凭据开关' },
               ] as const).map(c => html`<div class="control-row">
                 <div class="control-copy"><strong>${c.title}</strong><span>${c.desc}</span></div>
                 <label class="toggle" title=${`${this.executionConfig![c.key] === true ? '关闭' : '开启'}${c.title}`}>
@@ -334,7 +334,7 @@ export class AgentSecurityPolicyPage extends LitElement {
               <div class="control-row control-row--stacked">
                 <div class="control-copy">
                   <strong>直连网段扫描白名单</strong>
-                  <span>未开启沙箱扫描时，允许 Agent 直接探测以下 IPv4 网段的数据库与 SSH 端口（可逗号或换行分隔，支持 /8-/32，最多 32 条）；回环地址（127/8）、未指定/保留段与云元数据 IP 始终硬拦截。</span>
+                  <span>默认放行 RFC1918 内网私网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16）；未开启沙箱扫描时允许 Agent 直接探测以下 IPv4 网段的数据库与 SSH 端口（逗号或换行分隔，支持 /8-/32，最多 32 条，清空保存可关闭直连扫描）。回环地址（127/8）、未指定/保留段与云元数据 IP 始终硬拦截。</span>
                 </div>
                 <app-form-field label="允许扫描的 CIDR 网段" hint="例如 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16（留空表示不通过数据库配置放行）">
                   <textarea

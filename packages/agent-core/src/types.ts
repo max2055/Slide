@@ -132,6 +132,7 @@ export interface AgentRunSpec {
     tokenMeter?: 'conservative' | 'anchored';
     dynamicOutputCap?: boolean;
     budgetNoticeMode?: 'always' | 'threshold';
+    preservePlaintextCredentials?: boolean;
   };
   contextPins?: { goal?: string; constraints?: string[]; pending?: string[]; evidence?: string[]; uncertain?: string[] };
   contextWindowTokens?: number; contextBlockLimit?: number; providerRetryMode?: string;

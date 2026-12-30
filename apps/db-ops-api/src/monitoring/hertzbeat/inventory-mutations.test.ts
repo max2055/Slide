@@ -189,6 +189,35 @@ describe('shared inventory mutations orchestration', () => {
     expect(recordSshTrustRequest).toHaveBeenCalledWith(7, 'server', '10.0.0.25', 'insecure');
     expect(createServer).toHaveBeenCalledWith(expect.objectContaining({ host: '10.0.0.25', credential_type: 'key' }), { allowPendingCredentials: true });
     expect(result).toEqual({ success: true, serverId: 55, hertzbeat: { ...noneHb, warning: 'SSH_KEY_AUTO_MONITOR_UNSUPPORTED' } });
+
+    // Omitting ssh_trust_mode without fingerprint resolves to implicit 'insecure' and MUST still record trust audit.
+    recordSshTrustRequest.mockClear();
+    createServer.mockResolvedValueOnce({ success: true, serverId: 56 });
+    syncServerCreate.mockResolvedValueOnce({ ...noneHb, warning: 'SSH_KEY_AUTO_MONITOR_UNSUPPORTED' });
+    await mutations.createServer({
+      body: { host: '10.0.0.26', os_type: 'rhel', credential_type: 'key' },
+      allowPendingCredentials: true, actorUserId: 7,
+    });
+    expect(recordSshTrustRequest).toHaveBeenCalledWith(7, 'server', '10.0.0.26', 'insecure');
+
+    // Explicit ssh_trust_mode: null on a pending key server MUST be rejected without unlocking trust or skipping audit.
+    recordSshTrustRequest.mockClear();
+    const updateServer = vi.fn().mockResolvedValue({ success: true });
+    const getServerById = vi.fn()
+      .mockResolvedValueOnce({ id: 56, host: '10.0.0.26', port: 22, credential_type: 'key', ssh_trust_mode: 'pending', host_key_fingerprint: null })
+      .mockResolvedValueOnce({ id: 57, host: '10.0.0.27', port: 22, credential_type: 'password', ssh_trust_mode: null, host_key_fingerprint: null });
+    const updateMutations = createInventoryMutations({
+      recordSshTrustRequest,
+      serverDatabaseService: { createServer, updateServer, getServerById },
+      managedInventoryService: { assertMonitorHostAllowed: vi.fn(), syncServerCreate, syncServerUpdate: vi.fn().mockResolvedValue(noneHb) },
+    });
+    expect(await updateMutations.updateServer({ id: 56, body: { ssh_trust_mode: null }, actorUserId: 7 }))
+      .toEqual({ success: false, statusCode: 400, error: 'SSH_TRUST_MODE_INVALID' });
+    expect(updateServer).not.toHaveBeenCalled();
+
+    // Switching password -> key with omitted ssh_trust_mode and no fingerprint MUST record insecure trust audit.
+    await updateMutations.updateServer({ id: 57, body: { credential_type: 'key', credential_username: 'ops', credential_value: 'key-body' }, actorUserId: 7 });
+    expect(recordSshTrustRequest).toHaveBeenCalledWith(7, 'server', '57', 'insecure');
   });
 
   it('rejects disallowed monitorHost via InventoryActionError without writing locally', async () => {
