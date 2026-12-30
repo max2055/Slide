@@ -5,13 +5,14 @@ export interface OperationsFlags {
 }
 const keys = { cases: 'OPERATIONS_CASES_ENABLED' } as const;
 
-/** Read at point of use, not module startup. Flags only gate new writes;
- * retained records and read-only lookups remain protected through their ACLs. */
+/** Read at point of use, not module startup. Trusted ops knowledge cases are enabled
+ * by default; set OPERATIONS_CASES_ENABLED=false to disable new API work while keeping
+ * governed withdrawals and direct detail lookups protected through their ACLs. */
 export function operationsFlags(env: Readonly<Record<string, string | undefined>> = process.env): Readonly<OperationsFlags> {
   const enabled = (key: string): boolean => {
     const value = env[key];
-    if (value === undefined || value === 'false') return false;
-    if (value === 'true') return true;
+    if (value === undefined || value === 'true') return true;
+    if (value === 'false') return false;
     throw new Error('OPERATIONS_FLAG_INVALID');
   };
   return Object.freeze({ cases: enabled(keys.cases) });

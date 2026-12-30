@@ -8,8 +8,8 @@ export interface DisplayStreamLimits {
   terminalTtlMs: number; textWindowMs: number; textBatchBytes: number; progressWindowMs: number;
 }
 const defaults: DisplayStreamLimits = {
-  maxRunOps: 2000, maxRunBytes: 1024 * 1024, maxRuns: 64, maxGlobalOps: 16_000, maxGlobalBytes: 16 * 1024 * 1024,
-  maxSnapshotParts: 256, maxSnapshotBytes: 256 * 1024, maxSubscriptionsPerPeer: 8,
+  maxRunOps: 4000, maxRunBytes: 2 * 1024 * 1024, maxRuns: 64, maxGlobalOps: 32_000, maxGlobalBytes: 32 * 1024 * 1024,
+  maxSnapshotParts: 512, maxSnapshotBytes: 1024 * 1024, maxSubscriptionsPerPeer: 8,
   terminalTtlMs: 600_000, textWindowMs: 40, textBatchBytes: 8192, progressWindowMs: 200,
 };
 
@@ -226,7 +226,7 @@ export class DisplayStreamAuthority<Peer extends object> {
     const rawSuffix = run && cursor && cursor.streamEpoch === run.epoch && cursor.runId === run.runId && cursor.turnId === run.turnId
       && Number.isSafeInteger(cursor.toSeq) && cursor.toSeq >= 0 && cursor.toSeq <= run.seq && cursor.toSeq >= (run.log[0]?.seq ?? run.seq + 1) - 1
       ? run.log.filter(e => e.seq > cursor.toSeq) : undefined;
-    const suffix = rawSuffix && rawSuffix.length <= 64 ? rawSuffix : undefined;
+    const suffix = rawSuffix && rawSuffix.length <= 256 ? rawSuffix : undefined;
     const baseline = run ? this.snapshot(run, id) : undefined;
     const coldRunId = typeof cursor?.runId === 'string' && cursor.runId.length > 0 && cursor.runId.length <= 512 ? cursor.runId : 'cold';
     const queued: DisplayStreamEvent[] = [];

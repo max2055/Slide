@@ -12,6 +12,8 @@ FROM node@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e
 ARG OJDBC8_VERSION=19.25.0.0
 ARG OJDBC8_URL=https://repo1.maven.org/maven2/com/oracle/database/jdbc/ojdbc8/${OJDBC8_VERSION}/ojdbc8-${OJDBC8_VERSION}.jar
 ARG OJDBC8_SHA256=
+ARG ORAI18N_URL=https://repo1.maven.org/maven2/com/oracle/database/nls/orai18n/${OJDBC8_VERSION}/orai18n-${OJDBC8_VERSION}.jar
+ARG ORAI18N_SHA256=
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends openjdk-17-jdk-headless curl ca-certificates \
@@ -22,6 +24,8 @@ RUN javac --release 17 -encoding UTF-8 -d /tmp/oracle-bridge-classes /tmp/Oracle
   && jar cfe /opt/oracle-bridge/oracle-jdbc-bridge.jar OracleJdbcBridge -C /tmp/oracle-bridge-classes . \
   && curl -fsSL "${OJDBC8_URL}" -o /opt/oracle-bridge/ojdbc8.jar \
   && if [ -n "${OJDBC8_SHA256}" ]; then echo "${OJDBC8_SHA256}  /opt/oracle-bridge/ojdbc8.jar" | sha256sum -c -; fi \
+  && curl -fsSL "${ORAI18N_URL}" -o /opt/oracle-bridge/orai18n.jar \
+  && if [ -n "${ORAI18N_SHA256}" ]; then echo "${ORAI18N_SHA256}  /opt/oracle-bridge/orai18n.jar" | sha256sum -c -; fi \
   && jlink \
     --add-modules java.base,java.sql,java.naming,java.logging,java.xml,java.management,jdk.crypto.ec \
     --strip-debug \
@@ -52,6 +56,7 @@ COPY packages/agent-core ./packages/agent-core
 ENV NODE_ENV=production
 ENV SLIDE_ORACLE_JDBC_JAVA_BIN=/opt/oracle-bridge/jre/bin/java
 ENV SLIDE_ORACLE_JDBC_JAR=/opt/oracle-bridge/ojdbc8.jar
+ENV SLIDE_ORACLE_JDBC_I18N_JAR=/opt/oracle-bridge/orai18n.jar
 ENV SLIDE_ORACLE_JDBC_BRIDGE_JAR=/opt/oracle-bridge/oracle-jdbc-bridge.jar
 WORKDIR /workspace/apps/db-ops-api
 USER 10001:10001

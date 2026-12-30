@@ -87,6 +87,7 @@ services:
       PORT: "3000"
       WORKFLOW_CONCURRENCY: ${WORKFLOW_CONCURRENCY:-3}
       ANALYSIS_DISPATCH_ENABLED: ${ANALYSIS_DISPATCH_ENABLED:-true}
+      OPERATIONS_CASES_ENABLED: ${OPERATIONS_CASES_ENABLED:-true}
       AGENT_WS_PORT: "28888"
       AGENT_WORKSPACE: /var/lib/slide-agent
       PROMPT_VERSIONS_DIR: /var/lib/slide-agent/prompts
@@ -118,6 +119,7 @@ services:
       LD_LIBRARY_PATH: ${LD_LIBRARY_PATH:-}
       SLIDE_ORACLE_JDBC_JAVA_BIN: ${SLIDE_ORACLE_JDBC_JAVA_BIN:-/opt/oracle-bridge/jre/bin/java}
       SLIDE_ORACLE_JDBC_JAR: ${SLIDE_ORACLE_JDBC_JAR:-/opt/oracle-bridge/ojdbc8.jar}
+      SLIDE_ORACLE_JDBC_I18N_JAR: ${SLIDE_ORACLE_JDBC_I18N_JAR:-/opt/oracle-bridge/orai18n.jar}
       SLIDE_ORACLE_JDBC_BRIDGE_JAR: ${SLIDE_ORACLE_JDBC_BRIDGE_JAR:-/opt/oracle-bridge/oracle-jdbc-bridge.jar}
       SANDBOX_CONTROLLER_URL: http://sandbox-controller:3010
       SANDBOX_CONTROLLER_SECRET: ${SANDBOX_CONTROLLER_SECRET:?SANDBOX_CONTROLLER_SECRET is required}

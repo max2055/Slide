@@ -160,5 +160,10 @@ describe('synchronous bounded display authority', () => {
       hub.unwatch(peer); expect(hub.stats().subscriptions).toBe(0);
       expect(() => loadDisplayStreamLimits({ maxSnapshotBytes: 1 })).toThrow();
     } finally { hub.dispose(); }
+
+    const defaultHub = new DisplayStreamAuthority();
+    try {
+      expect(defaultHub.limits).toMatchObject({ maxSnapshotParts: 512, maxSnapshotBytes: 1024 * 1024, maxRunBytes: 2 * 1024 * 1024, maxGlobalBytes: 32 * 1024 * 1024 });
+    } finally { defaultHub.dispose(); }
   });
 });
