@@ -101,6 +101,7 @@ export const InvestigationResultSchema = Type.Object({
   execution: Type.Optional(Type.Object({ state: text(32), stopReason: text(128), reasonCode: text(128),
     source: Type.Union([Type.Literal('runtime'), Type.Literal('tool_receipt'), Type.Literal('checkpoint'), Type.Literal('legacy')]),
     dispatchStatus: Type.Optional(Type.Union([Type.Literal('not_sent'), Type.Literal('dispatched'), Type.Literal('unknown')])),
+    rejectionReason: Type.Optional(text(128)),
   }, strict)),
   provenance: Type.Object({
     modelVersion: text(256), promptVersion: text(256), toolVersions: Type.Record(text(128), text(128), { maxProperties: 100 }),

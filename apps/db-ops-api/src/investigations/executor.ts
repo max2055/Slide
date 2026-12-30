@@ -21,7 +21,8 @@ import { redactSensitiveText } from '../security/log-redaction.js';
 import { redactSensitiveData } from '../security/sensitive-data.js';
 import { analysisProviderIdentity } from '../analysis/analysis-execution.js';
 import { allocationHash, readExecutionAllocation, taskExecutionConfiguration, type FrozenExecutionAllocation, type TaskExecutionConfiguration } from './execution-allocation.js';
-import { MONITORING_ANALYSIS_POLICY } from './model-analysis.js';
+import { analyzeModelOutput, buildAnalysisRepairPrompt, MONITORING_ANALYSIS_POLICY, shouldAttemptAnalysisRepair } from './model-analysis.js';
+import { loadEligiblePriorEvidence } from './result-schema.js';
 import { InvestigationAuthorization, type InvestigationAuthoritySnapshot } from './authorization.js';
 import { InvestigationSessionBridge } from './session-bridge.js';
 import { investigationPrompt, resolveInvestigationProfile } from './profiles.js';
@@ -345,6 +346,7 @@ interface ExecutionState {
   provenance?: { modelVersion: string; promptVersion: string; toolVersions?: Record<string, string>; providerId?: number; routeVersion?: string; inputHash?: string };
   runtimeContext?: import('./runtime-configuration.js').InvestigationRuntimeContext;
   profileBudget?: Readonly<InvestigationProfile['budget']>; terminal?: InvestigationStop;
+  consecutiveArgLimitErrors?: number;
   tools: Record<string, { name: string; inputHash: string; status: 'running' | 'returned'; result?: unknown }>;
 }
 
@@ -760,6 +762,7 @@ export class InvestigationExecutor {
       };
 
       const source = await scopedRegistry(effective.actor), tools = new ToolRegistry();
+      const RECOVERABLE_ARG_LIMIT_ERRORS = new Set(['INVESTIGATION_TOOL_WINDOW_LIMIT', 'INVESTIGATION_TOOL_ROW_LIMIT']);
       for (const name of effective.tools) {
         const tool = source.get(name), sec = getToolSecurityDefinition(name);
         if (!tool || !(profile.id === 'system' ? !!this.options.systemToolsForInvestigation && profile.toolAllowlist.includes(name) : BACKGROUND_SAFE.has(name))
@@ -779,7 +782,48 @@ export class InvestigationExecutor {
             let wrote = false, started = false;
             try {
               toolCtx?.signal?.throwIfAborted(); control.signal.throwIfAborted();
-              const { args, targets } = boundedInvestigationArguments(name, value, executionBudget, Date.now());
+              const nowMs = Date.now();
+              let args: Record<string, unknown>, targets: { type: 'instance' | 'server' | 'network_device'; id: number }[];
+              try {
+                ({ args, targets } = boundedInvestigationArguments(name, value, executionBudget, nowMs));
+              } catch (argErr) {
+                const errCode = argErr instanceof Error ? argErr.message : '';
+                if (!RECOVERABLE_ARG_LIMIT_ERRORS.has(errCode)) throw argErr;
+                const resolved = resolveToolResourceFromArgs(name, value);
+                if (resolved.error) throw new Error('INVESTIGATION_TARGET_INVALID');
+                const errTargets: { type: 'instance' | 'server' | 'network_device'; id: number }[] = [];
+                if (resolved.instanceId !== undefined) errTargets.push({ type: 'instance', id: resolved.instanceId });
+                if (resolved.serverId !== undefined) errTargets.push({ type: 'server', id: resolved.serverId });
+                if (resolved.networkDeviceId !== undefined) errTargets.push({ type: 'network_device', id: resolved.networkDeviceId });
+                const errAuthTargets = errTargets.length ? errTargets : sec.resource === 'instance' ? snapshot.resources.filter((r: any) => r.type === 'instance') : [];
+                const liveErr = await this.transaction(async c => {
+                  await this.canonical.lockInvestigationExecution(c, actor, binding); await readReceipt(c);
+                  return this.authorization.authorizeTool(c, actor, await this.authorization.load(c, investigationId), frozen, name, errAuthTargets);
+                });
+                const liveErrTool = (await scopedRegistry(liveErr.actor)).get(name);
+                if (!liveErrTool?.readOnly || liveErrTool.requiresApproval || liveErrTool.ownerOnly) throw new Error('INVESTIGATION_TOOL_FORBIDDEN');
+                if ((state.consecutiveArgLimitErrors ?? 0) >= 2) throw argErr;
+                const existingErr = state.tools[toolId];
+                if (existingErr) {
+                  if (existingErr.inputHash !== hash(value) || existingErr.name !== name || existingErr.status !== 'returned') throw new Error('INVESTIGATION_TOOL_UNKNOWN');
+                  await update(s => { s.consecutiveArgLimitErrors = (s.consecutiveArgLimitErrors ?? 0) + 1; });
+                  return contextToolResult(existingErr.result);
+                }
+                const recoverable = {
+                  success: false,
+                  status: 'error',
+                  errorCode: errCode,
+                  error: errCode === 'INVESTIGATION_TOOL_WINDOW_LIMIT'
+                    ? `查询时间范围超出调查限制（单次窗口上限 ${Math.round(executionBudget.maxWindowMs / 60_000)} 分钟，且结束时间不能晚于当前 UTC 时间 ${new Date(nowMs).toISOString()}）。请按当前时间调整 from/to 后重试，或基于已有证据完成总结。`
+                    : `查询行数上限超出调查限制（单次上限 ${executionBudget.maxRows} 行）。请调小 limit/maxRows 后重试。`,
+                  guidance: { currentTimeUtc: new Date(nowMs).toISOString(), maxWindowMs: executionBudget.maxWindowMs, maxRows: executionBudget.maxRows },
+                };
+                await update(s => {
+                  s.consecutiveArgLimitErrors = (s.consecutiveArgLimitErrors ?? 0) + 1;
+                  s.tools[toolId] = { name, inputHash: hash(value), status: 'returned', result: recoverable };
+                });
+                return recoverable;
+              }
               const authTargets = targets.length ? targets : sec.resource === 'instance' ? snapshot.resources.filter((r: any) => r.type === 'instance') : [];
               const live = await this.transaction(async c => {
                 await this.canonical.lockInvestigationExecution(c, actor, binding); await readReceipt(c);
@@ -790,7 +834,7 @@ export class InvestigationExecutor {
                 if (existing.inputHash !== hash(args) || existing.name !== name || existing.status !== 'returned') throw new Error('INVESTIGATION_TOOL_UNKNOWN');
                 return contextToolResult(existing.result);
               }
-              await update(s => { s.tools[toolId] = { name, inputHash: hash(args), status: 'running' }; });
+              await update(s => { s.consecutiveArgLimitErrors = 0; s.tools[toolId] = { name, inputHash: hash(args), status: 'running' }; });
               wrote = true; toolCtx?.signal?.throwIfAborted(); control.signal.throwIfAborted();
               const liveTool = (await scopedRegistry(live.actor)).get(name);
               if (!liveTool?.readOnly || liveTool.requiresApproval || liveTool.ownerOnly) throw new Error('INVESTIGATION_TOOL_FORBIDDEN');
@@ -868,7 +912,37 @@ export class InvestigationExecutor {
         concurrentTools: false, failOnToolError: true, hook, signal: control.signal, sessionKey: access.sessionId, idempotencyKey: `investigation:${requestId}`,
         resumeCheckpoint: crossRunResumeCheckpoint, recoveryLimits: { total: 0, empty: 0, continuation: 0, stream: 0, repetition: 0, context: 0 },
         contextPolicy: { summaryMaxTokens: runtimeContext.summaryMaxTokens, ...(profile.id === 'system' ? { watermark: 1, target: 0.5 } : profile.id === 'ops' ? { recentToolBatches: 1 as const, evidenceReferences: 'canonical' as const } : {}) },
-        ...(profile.id === 'ops' ? { contextEvidence: (src: readonly Message[], sum) => investigationExecutionEvidence(src, state, binding, initialMessages.length, sum) } : {}),
+        ...(profile.id === 'ops' ? {
+          contextEvidence: (src: readonly Message[], sum) => investigationExecutionEvidence(src, state, binding, initialMessages.length, sum),
+          validateFinalResponse: async (content: string) => {
+            if (control.signal.aborted) return { ok: true as const };
+            try {
+              const { curEvidence, prior } = await this.transaction(async c => {
+                const cur = await this.canonical.lockInvestigationExecution(c, actor, binding);
+                const inv = await this.authorization.load(c as never, investigationId);
+                const [curRows] = await c.query<any[]>(
+                  `SELECT id, metadata_json, CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document, expires_at, expired_at
+                   FROM investigation_evidence
+                   WHERE investigation_id = ? AND request_id = ? AND run_id = ? AND expired_at IS NULL AND expires_at > NOW(3)
+                   ORDER BY id LIMIT 100`,
+                  [investigationId, requestId, run.id]);
+                const acceptedVer = Number(cur.request.accepted_version);
+                const priorRows = await loadEligiblePriorEvidence(c as any, actor, inv, acceptedVer, this.authorization);
+                return { curEvidence: curRows, prior: priorRows };
+              });
+              if (!curEvidence.length && !prior.length) return { ok: true as const };
+              const checked = analyzeModelOutput(content, curEvidence, prior);
+              if (checked.ok === false && shouldAttemptAnalysisRepair(content, checked)) {
+                return { ok: false as const, repairPrompt: buildAnalysisRepairPrompt(checked), disableTools: true };
+              }
+              return { ok: true as const };
+            } catch {
+              // Best-effort pre-check: defer authoritative ACL/lease/persistence validation to stageInvestigationCompletion -> persistExecutionSummary
+              // so state.provider (already received with known usage) is never falsely stranded as outcome_unknown.
+              return { ok: true as const };
+            }
+          },
+        } : {}),
         onProviderRequest: observe, onToolExecution: observe,
         onToolEvent: async e => { if (e.phase === 'running' && !e.progress) fallbackToolId = e.toolCallId; },
         checkpointCallback: async payload => {
@@ -950,7 +1024,7 @@ export class InvestigationExecutor {
           || canonicalReceiptHash(p.response) !== rec.responseHash) throw new Error('INVESTIGATION_PROVIDER_UNKNOWN');
         st.lastProviderReceipt = { ...p, ...rec, response: p.response }; st.provider = null; dirty = true;
       }
-      if (['awaiting_tools', 'tools_completed', 'final_response', 'rejected_tool_batch'].includes(String(payload.phase))
+      if (['awaiting_tools', 'tools_completed', 'final_response', 'rejected_tool_batch', 'repair_final_response'].includes(String(payload.phase))
         && st?.provider?.purpose !== 'summary' && st?.provider?.status === 'received' && st.provider.messageId
         && (payload.assistantMessage as { id?: string } | undefined)?.id === st.provider.messageId) {
         st.provider = null; dirty = true;

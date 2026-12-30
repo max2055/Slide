@@ -380,35 +380,213 @@ describe.skipIf(!port)('T05 observation / real MySQL, JWT, HTTP and WebSocket', 
     binding = { ...binding, workerId: workerName, fencingToken: recovered!.fencingToken };
   }
 
-  it.each(['normal', 'crash-after-tool-receipt', 'crash-after-first-fatal-in-batch'])('preserves the fatal-tool window error and evidence without another send: %s', async mode => {
-    let calls = 0;
+  it.each(['normal', 'crash-after-tool-receipt', 'crash-after-first-fatal-in-batch'])('recovers from bounded window/row arg limits and enforces fatal stop once consecutive cap is exceeded: %s', async mode => {
+    let calls = 0, handlerCalls = 0;
     const provider: LLMProvider = {
-      getDefaultModel: () => 'controlled-regression', chatStream: async () => { throw Error('NO_EXTERNAL_MODEL'); },
+      getDefaultModel: () => 'controlled-regression',
+      getModelCapabilities: () => ({ model: 'controlled-regression', contextWindowTokens: 65536, preferredOutputTokens: 4096, maxOutputTokens: 4096, source: 'configuration', version: 'controlled-regression/v1' }),
+      chatStream: async () => { throw Error('NO_EXTERNAL_MODEL'); },
       chat: async () => {
-        calls++; const first = calls === 1;
+        calls++;
+        if (calls === 1) {
+          return {
+            content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true, usage: { prompt_tokens: 20, completion_tokens: 10 },
+            toolCalls: [{ id: 'summary', name: 'get_instance_summary', arguments: { instance_id: 101 } }],
+          };
+        }
+        // After 2 recoverable arg-limit receipts (calls 2 & 3), the 3rd consecutive arg-limit error stops the run cleanly as fatal.
+        if (calls === 2) {
+          return {
+            content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true, usage: { prompt_tokens: 20, completion_tokens: 10 },
+            toolCalls: [
+              { id: 'alerts-1', name: 'list_active_alerts', arguments: { since: new Date(Date.now() - 3_606_000).toISOString(), limit: 20 } },
+              { id: 'alerts-2', name: 'list_active_alerts', arguments: { since: new Date(Date.now() - 3_612_000).toISOString(), limit: 20 } },
+            ],
+          };
+        }
         return {
           content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true, usage: { prompt_tokens: 20, completion_tokens: 10 },
-          toolCalls: [{ id: first ? 'summary' : 'alerts', name: first ? 'get_instance_summary' : 'list_active_alerts', arguments: first ? { instance_id: 101 } : { since: new Date(Date.now() - 3_606_000).toISOString(), limit: 20 } },
-            ...(!first && mode === 'crash-after-first-fatal-in-batch' ? [{ id: 'row-limit', name: 'get_instance_summary', arguments: { instance_id: 101, limit: 100000 } }] : [])],
+          toolCalls: [
+            { id: 'alerts-fatal', name: 'list_active_alerts', arguments: { since: new Date(Date.now() - 3_618_000).toISOString(), limit: 20 } },
+            ...(mode === 'crash-after-first-fatal-in-batch' ? [{ id: 'row-limit', name: 'get_instance_summary', arguments: { instance_id: 101, limit: 100000 } }] : []),
+          ],
         };
       },
     };
     const tools = new ToolRegistry();
-    for (const name of ['get_instance_summary', 'list_active_alerts']) tools.register({ name, description: 'Controlled read', parameters: { type: 'object', properties: {} }, readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => ({ success: true, data: { observations: [] } }) });
-    const executor = new InvestigationExecutor({ pool: () => pool, authorization, providerForPurpose: async () => provider, toolsForActor: () => tools, budget: { domain: 't05-controlled-fixture', policy: investigationBudgetConfiguration().policy } });
+    for (const name of ['get_instance_summary', 'list_active_alerts']) tools.register({ name, description: 'Controlled read', parameters: { type: 'object', properties: {} }, readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => { handlerCalls++; return { success: true, data: { observations: [] } }; } });
+    const executor = new InvestigationExecutor({ pool: () => pool, authorization, providerForPurpose: async () => provider, runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 }, toolsForActor: () => tools, budget: { domain: 't05-controlled-fixture', policy: investigationBudgetConfiguration().policy } });
     if (mode !== 'normal') await crashOnErrorCheckpoint(executor, 't05-fatal-recovery');
     const terminal = await executor.execute(completionCommand());
     expect(terminal.state).toBe('partial'); expect(terminal.error).toMatchObject({ reasonCode: 'INVESTIGATION_TOOL_WINDOW_LIMIT' });
+    expect(handlerCalls).toBe(1); // Invalid window/row calls never invoke underlying tool handler
     const saved = (await results.list(owner, inv.id)).items[0].result;
     expect(saved.execution).toMatchObject({ reasonCode: 'INVESTIGATION_TOOL_WINDOW_LIMIT', source: 'tool_receipt' });
-    expect(saved.facts).toHaveLength(mode === 'crash-after-first-fatal-in-batch' ? 3 : 2);
+    expect(saved.facts).toHaveLength(mode === 'crash-after-first-fatal-in-batch' ? 5 : 4);
     expect(saved.summary).toContain('时间范围'); expect(saved.facts.map(f => f.statement).join()).toContain('0 条观测');
+    expect(saved.unresolvedQuestions).toEqual([]);
     expect(saved.provenance.modelVersion).toBe('controlled-regression');
     expect(saved.provenance.promptVersion).toMatch(/^ops@1\/prompt:1\/sha256:[a-f0-9]{64}$/);
     expect(saved.provenance.inputHash).toMatch(/^[a-f0-9]{64}$/);
     expect(saved.rootCauseVerification.status).toBe('unverified'); expect(saved.problemStatus).toBe('unconfirmed');
-    await executor.execute(completionCommand()); expect(calls).toBe(2);
+    const callsBeforeReplay = calls;
+    await executor.execute(completionCommand()); expect(calls).toBe(callsBeforeReplay);
     expect((await results.list(owner, inv.id)).items).toHaveLength(1);
+    const streamEvs = (await rows('SELECT event_json FROM investigation_stream_events WHERE investigation_id=? ORDER BY sequence', [inv.id])).map(r => r.event_json);
+    const startedSeq = streamEvs.find(e => e.type === 'run.started' && e.runId === terminal.id)?.sequence ?? 9999;
+    const terminalSeq = streamEvs.find(e => e.type === 'run.terminal' && e.runId === terminal.id)?.sequence ?? -1;
+    const changedEv = [...streamEvs].reverse().find(e => e.type === 'investigation.changed');
+    expect(startedSeq).toBeLessThan(terminalSeq);
+    expect(changedEv?.sequence).toBeGreaterThan(terminalSeq);
+    expect(changedEv?.payload.version).toBe((await bridge.storeFor(owner).detail({ kind: 'user', id: owner.userId }, inv.id)).version);
+  });
+
+  it('recovers from a single future-to window error, supports V1->V2 cross-run evidence citations, runs 1x format repair, and blocks future/foreign/revoked cross-run refs', async () => {
+    // Round 1 (V1): first query_metrics has to > now (20s rounding), returns recoverable guidance without invoking handler; model self-corrects and completes V1
+    let r1Calls = 0, r1ToolHits = 0;
+    const r1Provider: LLMProvider = {
+      getDefaultModel: () => 'v1-self-correct',
+      getModelCapabilities: () => ({ model: 'v1-self-correct', contextWindowTokens: 65536, preferredOutputTokens: 4096, maxOutputTokens: 4096, source: 'configuration', version: 'v1/v1' }),
+      chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
+      chat: async (msgs) => {
+        r1Calls++;
+        if (r1Calls === 1) {
+          return {
+            content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true, usage: { prompt_tokens: 20, completion_tokens: 10 },
+            toolCalls: [{ id: 'v1-bad-win', name: 'query_metrics', arguments: { resourceType: 'instance', resourceId: 101, mode: 'history', metric_ids: ['mysql.threads.running'], from: new Date(Date.now() - 3_000_000).toISOString(), to: new Date(Date.now() + 20_000).toISOString() } }],
+          };
+        }
+        if (r1Calls === 2) {
+          expect(msgs.some(m => m.role === 'tool' && String(m.content).includes('INVESTIGATION_TOOL_WINDOW_LIMIT') && String(m.content).includes('currentTimeUtc'))).toBe(true);
+          return {
+            content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true, usage: { prompt_tokens: 20, completion_tokens: 10 },
+            toolCalls: [{ id: 'v1-good-obs', name: 'get_instance_summary', arguments: { instance_id: 101 } }],
+          };
+        }
+        return {
+          content: JSON.stringify({
+            analysisVersion: 1,
+            summary: '实例 instance:101 V1 已完成基础只读检查，根因待进一步核实。',
+            claims: [{ statement: 'V1 读取到 instance:101 摘要观测。', supportingToolCallIds: ['v1-good-obs'] }],
+            hypotheses: [], unresolvedQuestions: ['需确认近期变更记录。'], recommendations: [{ action: '人工核对近期变更。', priority: 'medium' }],
+          }),
+          finishReason: 'stop', toolCalls: [], hasToolCalls: false, shouldExecuteTools: false, usage: { prompt_tokens: 20, completion_tokens: 20 },
+        };
+      },
+    };
+    const r1Tools = new ToolRegistry();
+    r1Tools.register({ name: 'query_metrics', description: 'metrics', parameters: { type: 'object', properties: { resourceType: { type: 'string' }, resourceId: { type: 'number' }, mode: { type: 'string' }, metric_ids: { type: 'array', items: { type: 'string' } }, from: { type: 'string' }, to: { type: 'string' } } }, readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => { r1ToolHits++; return { success: true, data: { metrics: [] } }; } });
+    r1Tools.register({ name: 'get_instance_summary', description: 'summary', parameters: { type: 'object', properties: { instance_id: { type: 'number' } } }, readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => { r1ToolHits++; return { success: true, data: { resource: { type: 'instance', id: 101 }, status: 'ok' } }; } });
+    const exec1 = new InvestigationExecutor({ pool: () => pool, authorization, providerForPurpose: async () => r1Provider, runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 }, toolsForActor: () => r1Tools, budget: { domain: 't05-pr1-r1', policy: investigationBudgetConfiguration().policy } });
+    const t1 = await exec1.execute(completionCommand());
+    expect(t1.state).toBe('completed');
+    expect(r1Calls).toBe(3);
+    expect(r1ToolHits).toBe(1); // v1-bad-win never invoked query_metrics handler
+    const v1Saved = (await results.list(owner, inv.id)).items[0];
+    expect(v1Saved.version).toBe(1);
+    expect(v1Saved.result.execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(v1Saved.result.claims).toHaveLength(1);
+    const v1EvId = v1Saved.result.claims[0].supportingEvidenceIds[0];
+
+    // Round 2 (V2): first final response has an invalid toolCallId -> 1x repair fixes it -> cites BOTH V1 ('v1-good-obs') and V2 ('v2-obs')!
+    const [curInv] = await rows('SELECT version FROM investigations WHERE id=?', [inv.id]);
+    const accepted2 = await bridge.admit(owner, { investigationId: inv.id, message: '结合 V1 证据总结根因', idempotencyKey: randomUUID(), expectedVersion: Number(curInv.version) });
+    const job2 = await new MysqlWorkflowStore(() => pool as never).claim('t05-pr1-v2', 60, { types: ['investigation.execute'], exclude: false });
+    const binding2 = { ...binding, requestId: accepted2.requestId, jobId: job2!.id, workerId: 't05-pr1-v2', fencingToken: job2!.fencingToken };
+    let r2Calls = 0;
+    const r2Provider: LLMProvider = {
+      getDefaultModel: () => 'v2-cross-run-repair',
+      getModelCapabilities: () => ({ model: 'v2-cross-run-repair', contextWindowTokens: 65536, preferredOutputTokens: 4096, maxOutputTokens: 4096, source: 'configuration', version: 'v2/v1' }),
+      chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
+      chat: async (msgs, defs) => {
+        r2Calls++;
+        if (r2Calls === 1) {
+          return {
+            content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true, usage: { prompt_tokens: 20, completion_tokens: 10 },
+            toolCalls: [{ id: 'v2-obs', name: 'get_instance_summary', arguments: { instance_id: 101 } }],
+          };
+        }
+        if (r2Calls === 2) {
+          // Deliberately emit a bad tool_call_id to exercise 1x in-run structural self-repair
+          return {
+            content: JSON.stringify({
+              analysisVersion: 1, summary: '综合 V1 与 V2 证据，实例 instance:101 根因待确认。',
+              claims: [{ statement: '误写引用测试。', supportingToolCallIds: ['typo-call-id'] }],
+              hypotheses: [], unresolvedQuestions: [], recommendations: [],
+            }),
+            finishReason: 'stop', toolCalls: [], hasToolCalls: false, shouldExecuteTools: false, usage: { prompt_tokens: 20, completion_tokens: 20 },
+          };
+        }
+        expect(defs).toEqual([]); // Repair turn disables tools
+        expect(msgs.some(m => String(m.content).includes('UNKNOWN_TOOL_CALL_ID') && String(m.content).includes('v1-good-obs'))).toBe(true);
+        return {
+          content: JSON.stringify({
+            analysisVersion: 1, summary: '综合 V1 与 V2 证据，实例 instance:101 根因待人工核实。',
+            claims: [
+              { statement: '复用 V1 摘要证据。', supportingToolCallIds: ['v1-good-obs'] },
+              { statement: '结合 V2 新摘要证据。', supportingToolCallIds: ['v2-obs'] },
+            ],
+            hypotheses: [], unresolvedQuestions: ['核对应用发布记录。'], recommendations: [{ action: '人工核查发布记录。', priority: 'medium' }],
+          }),
+          finishReason: 'stop', toolCalls: [], hasToolCalls: false, shouldExecuteTools: false, usage: { prompt_tokens: 20, completion_tokens: 25 },
+        };
+      },
+    };
+    const exec2 = new InvestigationExecutor({ pool: () => pool, authorization, providerForPurpose: async () => r2Provider, runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 }, toolsForActor: () => r1Tools, budget: { domain: 't05-pr1-r2', policy: investigationBudgetConfiguration().policy } });
+    const t2 = await exec2.execute({
+      investigationId: inv.id, requestId: accepted2.requestId,
+      job: { id: job2!.id, type: 'investigation.execute', payload: { investigationId: inv.id, requestId: accepted2.requestId }, attempts: 1, maxAttempts: 5, fencingToken: job2!.fencingToken },
+      context: { workerId: binding2.workerId, fencingToken: binding2.fencingToken, signal: new AbortController().signal },
+    });
+    expect(t2.state).toBe('completed');
+    expect(r2Calls).toBe(3);
+    const listAfterV2 = (await results.list(owner, inv.id)).items;
+    expect(listAfterV2).toHaveLength(2);
+    const v2Saved = listAfterV2[0];
+    expect(v2Saved.version).toBe(2);
+    expect(v2Saved.result.execution?.reasonCode).toBe('RUNTIME_RESPONSE_READY');
+    expect(v2Saved.result.facts).toHaveLength(1); // Only V2's own evidence in facts
+    expect(v2Saved.result.claims.map(c => c.supportingEvidenceIds)).toEqual([[v1EvId], [v2Saved.result.facts[0].evidenceIds[0]]]);
+
+    // Adversarial security check: V1 binding MUST NOT be allowed to cite V2's future evidence!
+    const v2EvId = v2Saved.result.facts[0].evidenceIds[0];
+    await expect(results.put(owner, { investigationId: inv.id, requestId: binding.requestId, runId: t1.id }, 'forged-future-ref', 2, {
+      ...v1Saved.result, facts: [{ statement: 'forged future ref', evidenceIds: [v2EvId] }], claims: [], hypotheses: [],
+    })).rejects.toMatchObject({ code: 'INVESTIGATION_NOT_FOUND' });
+
+    // §2.2 Review Defect #1: default authorizedBindings(allowPrior=false) rejects pre-V2 evidence as V2 recovery/closure proof!
+    await tx(async c => {
+      const invRec = await authorization.load(c as never, inv.id);
+      await expect(results.authorizedBindings(c as any, owner, invRec, { investigationId: inv.id, requestId: accepted2.requestId, runId: t2.id }, [v1EvId], true))
+        .rejects.toMatchObject({ code: 'INVESTIGATION_NOT_FOUND' });
+      const allowed = await results.authorizedBindings(c as any, owner, invRec, { investigationId: inv.id, requestId: accepted2.requestId, runId: t2.id }, [v1EvId, v2EvId], true, true);
+      expect([...allowed].sort()).toEqual([v1EvId, v2EvId].sort());
+    });
+  });
+
+  it('§2.2 Review Defect #2: persists consecutiveArgLimitErrors across reused tool_call_id and stops at cap while revalidating ACL', async () => {
+    let calls = 0, handlerHits = 0;
+    const provider: LLMProvider = {
+      getDefaultModel: () => 'reused-id-regression',
+      getModelCapabilities: () => ({ model: 'reused-id-regression', contextWindowTokens: 65536, preferredOutputTokens: 4096, maxOutputTokens: 4096, source: 'configuration', version: 'reused/v1' }),
+      chatStream: async () => { throw new Error('NO_EXTERNAL_MODEL'); },
+      chat: async () => {
+        calls++;
+        // Provider reuses deterministic tool_call_id "call_0" on every turn with the same invalid window!
+        return {
+          content: null, finishReason: 'tool_calls', hasToolCalls: true, shouldExecuteTools: true, usage: { prompt_tokens: 20, completion_tokens: 10 },
+          toolCalls: [{ id: 'call_0', name: 'list_active_alerts', arguments: { since: '2025-01-01T00:00:00.000Z', limit: 20 } }],
+        };
+      },
+    };
+    const tools = new ToolRegistry();
+    tools.register({ name: 'list_active_alerts', description: 'alerts', parameters: { type: 'object', properties: {} }, readOnly: true, concurrencySafe: true, exclusive: false, execute: async () => { handlerHits++; return { success: true, data: { alerts: [] } }; } });
+    const exec = new InvestigationExecutor({ pool: () => pool, authorization, providerForPurpose: async () => provider, runtimeContext: { contextWindowTokens: 65536, maxTokens: 4096, summaryMaxTokens: 2048 }, toolsForActor: () => tools, budget: { domain: 't05-defect2', policy: investigationBudgetConfiguration().policy } });
+    const terminal = await exec.execute(completionCommand());
+    expect(terminal.state).toBe('partial');
+    expect(terminal.error).toMatchObject({ reasonCode: 'INVESTIGATION_TOOL_WINDOW_LIMIT' });
+    expect(handlerHits).toBe(0);
+    expect(calls).toBe(3); // 2 recoverable receipts + 3rd hits durable cap and stops!
   });
 
   it.each(['normal', 'crash-after-guard', 'crash-after-returned-error'])('continues after per-call errors and retains only the eventual Run limit: %s', async mode => {

@@ -21,6 +21,7 @@ export class InvestigationSupplement extends LitElement {
   @property() resultId = '';
   @property({ type: Number }) resultVersion = 0;
   @property({ attribute: false }) gaps: string[] = [];
+  @property({ attribute: false }) gapIndices?: number[];
   @property({ type: Number }) selectedGapIndex?: number;
   @property({ type: Boolean }) disabled = false;
   @property({ type: Boolean }) embedded = false;
@@ -35,16 +36,20 @@ export class InvestigationSupplement extends LitElement {
   private clear() { this.gapIndex = 0; this.kind = this.numeric = this.source = this.observation = ''; }
   protected willUpdate(changed: Map<string, unknown>) {
     if (['investigationId', 'resultId', 'resultVersion'].some(k => changed.has(k))) this.clear();
-    if (changed.has('selectedGapIndex') && typeof this.selectedGapIndex === 'number' && this.selectedGapIndex >= 0 && this.selectedGapIndex < this.gaps.length && this.selectedGapIndex !== this.gapIndex) {
-      this.gapIndex = this.selectedGapIndex; this.kind = this.numeric = this.source = '';
+    if (changed.has('selectedGapIndex') && typeof this.selectedGapIndex === 'number') {
+      const mapped = this.gapIndices ? this.gapIndices.indexOf(this.selectedGapIndex) : this.selectedGapIndex;
+      if (mapped >= 0 && mapped < this.gaps.length && mapped !== this.gapIndex) {
+        this.gapIndex = mapped; this.kind = this.numeric = this.source = '';
+      }
     }
   }
   private answer(): Supplement['answer'] {
     if (!this.gaps[this.gapIndex]) return undefined;
-    if (this.kind === 'unknown') return { gapIndex: this.gapIndex, kind: 'unknown' };
-    if (this.kind === 'observed' || this.kind === 'not_observed') return { gapIndex: this.gapIndex, kind: 'choice', value: this.kind, source: 'user_observation' };
+    const rawIndex = this.gapIndices?.[this.gapIndex] ?? this.gapIndex;
+    if (this.kind === 'unknown') return { gapIndex: rawIndex, kind: 'unknown' };
+    if (this.kind === 'observed' || this.kind === 'not_observed') return { gapIndex: rawIndex, kind: 'choice', value: this.kind, source: 'user_observation' };
     if (this.kind === 'number' && this.numeric.trim() && Number.isFinite(Number(this.numeric)) && (this.source === 'user_measurement' || this.source === 'monitoring_display')) {
-      return { gapIndex: this.gapIndex, kind: 'number', value: Number(this.numeric), source: this.source };
+      return { gapIndex: rawIndex, kind: 'number', value: Number(this.numeric), source: this.source };
     }
     return undefined;
   }

@@ -792,7 +792,9 @@ describe.skipIf(!port)('T04 investigation workflow execution / real MySQL', () =
     expect(stored.result_json.claims).toEqual([]);
     expect(stored.result_json.hypotheses).toEqual([]);
     expect(stored.result_json.summary).toContain('模型最终输出未通过');
-    expect(stored.result_json.unresolvedQuestions.join()).toContain('未发布');
+    expect(stored.result_json.unresolvedQuestions).toEqual([]);
+    expect(stored.result_json.execution.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(stored.result_json.execution.rejectionReason).toBeTruthy();
     expect(stored.result_json.facts).toHaveLength(1);
     expect((await runRow()).result_json.event.finalContent).toBe(original);
     await execute(fixture());

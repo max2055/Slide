@@ -141,6 +141,7 @@ export interface AgentRunSpec {
   injectionCallback?: ((limit?: number) => Promise<Message[]>) | null;
   llmTimeoutS?: number; signal?: AbortSignal;
   onProviderRequest?: (request: Promise<LLMResponse>) => void;
+  validateFinalResponse?: (content: string) => Promise<{ ok: true } | { ok: false; repairPrompt: string; disableTools?: boolean }> | { ok: true } | { ok: false; repairPrompt: string; disableTools?: boolean };
   idempotencyKey?: string;
   toolProgressCallback?: ((event: Record<string, unknown>) => Promise<void> | void) | null;
 }

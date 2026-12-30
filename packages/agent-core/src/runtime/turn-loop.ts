@@ -116,7 +116,11 @@ export class TurnLoop {
 
     const persistCounters = () => emitCheckpoint(spec, {});
     const supervisor = new CompletionSupervisor(), supervisorMode = spec.supervisorMode ?? 'enforce', progress = new AnomalyGuard();
-    let toolEpoch = 0, reminder: string | undefined, responseReady = false, progressEpoch = 0;
+    const savedRepair = spec.resumeCheckpoint?.final_repair_v1 as { attempts?: unknown; forceAnswerOnly?: unknown; repairPrompt?: unknown } | undefined;
+    let toolEpoch = 0, responseReady = false, progressEpoch = 0;
+    let finalRepairAttempts = typeof savedRepair?.attempts === 'number' && Number.isSafeInteger(savedRepair.attempts) && savedRepair.attempts >= 0 ? savedRepair.attempts : 0;
+    let forceAnswerOnly = savedRepair?.forceAnswerOnly === true;
+    let reminder: string | undefined = spec.resumeCheckpoint?.phase === 'repair_final_response' && typeof savedRepair?.repairPrompt === 'string' && savedRepair.repairPrompt.trim() ? savedRepair.repairPrompt : undefined;
     let safeContent = boundary.state.anchor?.text ?? '';
     if (continuation.content && safeContent.endsWith(continuation.content)) safeContent = safeContent.slice(0, -continuation.content.length);
     const currentRequest = (messages: Message[]) => {
@@ -168,7 +172,7 @@ export class TurnLoop {
         tokens: spec.budgetLimits ? Math.max(0, spec.budgetLimits.maxTotalTokens - consumedTokens(recovery.state)) : undefined,
       });
       const timeToClose = () => recovery.state.deadlineAt !== undefined && !!recovery.state.timing?.cycleMs && recovery.state.deadlineAt - Date.now() <= 2 * recovery.state.timing.cycleMs;
-      const isAnswerOnly = () => { const left = remainingBudget(); return timeToClose() || left.tools === 0 || (left.attempts !== undefined && left.attempts <= 1); };
+      const isAnswerOnly = () => { const left = remainingBudget(); return forceAnswerOnly || timeToClose() || left.tools === 0 || (left.attempts !== undefined && left.attempts <= 1); };
       let budgetAnswerOnly = false, messagesForModel: Message[];
 
       try {
@@ -547,6 +551,36 @@ export class TurnLoop {
       if (assistantMsg) assistantMsg.id = context.messageId;
       const shouldContinue = await drainAndTrackProgress(assistantMsg || null, "after final response", iteration);
       if (shouldContinue) safeContent += state.finalContent ?? '';
+      if (!shouldContinue && spec.validateFinalResponse && finalRepairAttempts < 1 && !spec.signal?.aborted) {
+        const left = remainingBudget();
+        const estimatedPromptTokens = manager?.lastEstimate?.tokens ?? 512;
+        const minRepairTokens = Math.max(512, estimatedPromptTokens + 512);
+        const canRepair = (left.attempts === undefined || left.attempts >= 1)
+          && (left.tokens === undefined || left.tokens >= minRepairTokens)
+          && (!spec.budgetLimits || (recovery.state.noProgressSteps ?? 0) < spec.budgetLimits.maxNoProgressSteps)
+          && (recovery.state.deadlineAt === undefined || (!timeToClose() && Date.now() < recovery.state.deadlineAt))
+          && (recovery.state.modelSteps + (recovery.state.delegated?.modelSteps ?? 0) < spec.maxIterations);
+        if (canRepair) {
+          const check = await spec.validateFinalResponse(state.finalContent ?? '');
+          if (check.ok === false) {
+            finalRepairAttempts++;
+            if (check.disableTools !== false) forceAnswerOnly = true;
+            reminder = check.repairPrompt;
+            const rejectedMsg = assistantMsg ?? buildAssistantMessage(state.finalContent ?? '', undefined, (response as any)._extra);
+            rejectedMsg.id = context.messageId;
+            await hook.onCandidateRejected?.(context, safeContent + continuation.content, 'FINAL_RESPONSE_REPAIR');
+            await emitCheckpoint(spec, {
+              phase: 'repair_final_response', iteration, model: spec.model,
+              assistantMessage: rejectedMsg, completedToolResults: [], pendingToolCalls: [],
+              final_repair_v1: { attempts: finalRepairAttempts, forceAnswerOnly, repairPrompt: check.repairPrompt },
+            });
+            state = transition(state, 'recovering');
+            if (hook.wantsStreaming()) await hook.onStreamEnd(context, true);
+            await hook.afterIteration(context);
+            continue;
+          }
+        }
+      }
       if (hook.wantsStreaming()) await hook.onStreamEnd(context, shouldContinue);
       if (shouldContinue) { await hook.afterIteration(context); continue; }
       if (assistantMsg) {

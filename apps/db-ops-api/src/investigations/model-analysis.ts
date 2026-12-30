@@ -30,7 +30,7 @@ const providerSchema = tb.strictObject({
 const MODEL_OUTPUT_POLICY = `
 zh JSON;8192t.<=4 claims/~2000t;inventory 1/id/~5000t.Use analysisVersion:1.
 FS:resource/mount/device/fs_type,raw used/size,unit,observed_at,quality/accuracy/coverage/freshness;pair id/win/time/unit;null/0/fail/stale/partial/unknown literal;size0 no ratio/health.
-Cite real tool_call_id from this run;nonempty supportingToolCallIds;no unauthorized resources.
+Cite real tool_call_id from this investigation;nonempty supportingToolCallIds;no unauthorized resources.
 Never claim confirmed healthy/recovered/root-cause-resolved/auto-close;never mask firing/partial/truncated/degraded/active-lock/stale as 0 or available(stale may state last value+time+stale).
 Gaps->unresolvedQuestions;no proof:empty arrays,例「证据不足」「请补充时间范围」。
 Final schema (extra keys reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
@@ -63,49 +63,201 @@ const isClarificationText = (s: string) => {
 
 type ModelAnalysis = Pick<InvestigationResult, 'summary' | 'claims' | 'hypotheses' | 'unresolvedQuestions' | 'recommendations'>;
 
+export type ModelAnalysisRejectionReason =
+  | 'OVERSIZED' | 'INVALID_JSON' | 'SCHEMA_INVALID' | 'UNKNOWN_TOOL_CALL_ID' | 'EMPTY_CLAIM_BASIS'
+  | 'UNGROUNDED_SUMMARY' | 'SUMMARY_REDLINE_AUTHORITY' | 'SUMMARY_REDLINE_HARD'
+  | 'ALL_CLAIMS_REJECTED' | 'ALL_HYPOTHESES_REJECTED' | 'ZERO_EVIDENCE_NOT_CLARIFICATION';
+
+export type ModelAnalysisOutcome =
+  | { ok: true; analysis: ModelAnalysis }
+  | { ok: false; reason: ModelAnalysisRejectionReason; detail: string; invalidToolCallIds?: string[]; validToolCallIds?: string[] };
+
+export const REPAIRABLE_REJECTION_REASONS: ReadonlySet<ModelAnalysisRejectionReason> = new Set([
+  'INVALID_JSON', 'SCHEMA_INVALID', 'UNKNOWN_TOOL_CALL_ID', 'EMPTY_CLAIM_BASIS',
+]);
+
+export function shouldAttemptAnalysisRepair(content: string, failure: Extract<ModelAnalysisOutcome, { ok: false }>): boolean {
+  if (!REPAIRABLE_REJECTION_REASONS.has(failure.reason)) return false;
+  if (failure.reason !== 'INVALID_JSON') return true;
+  const trimmed = content.trim();
+  return trimmed.startsWith('{') || trimmed.startsWith('[') || /```json\b/i.test(trimmed)
+    || trimmed.includes('"analysisVersion"') || trimmed.includes('"summary"');
+}
+
+export function buildAnalysisRepairPrompt(failure: Extract<ModelAnalysisOutcome, { ok: false }>): string {
+  const validList = failure.validToolCallIds?.length
+    ? `\n本调查当前可用的有效 tool_call_id：${failure.validToolCallIds.slice(-30).join(', ')}。`
+    : '';
+  const invalidList = failure.invalidToolCallIds?.length
+    ? `\n无效的 tool_call_id：${failure.invalidToolCallIds.slice(0, 10).join(', ')}。`
+    : '';
+  return `[Runtime 格式修复请求] 你上一次的最终输出未通过结构化校验（原因：${failure.reason}；详情：${failure.detail}）。${invalidList}${validList}
+请仅输出修正后的纯 JSON（严格匹配既有 schema，不要包含多余字段、Markdown 围栏外解释文字，也不要调用任何工具），并确保每条 claim 均引用上方真实存在的有效 tool_call_id。`;
+}
+
 export function isZeroEvidenceClarification(analysis: ModelAnalysis): boolean {
   return !analysis.claims.length && !analysis.hypotheses.length && !analysis.recommendations.length
     && [analysis.summary, ...analysis.unresolvedQuestions].every(isClarificationText);
 }
 
-export function modelAnalysis(content: string, evidence: readonly any[]): ModelAnalysis | null {
+function supersedePriorSnapshot(prior: ReceiptSnapshot, currentSnapshots: readonly ReceiptSnapshot[]): ReceiptSnapshot {
+  const freshAlertScopes = new Set<string>();
+  let hasFreshGlobalAlerts = false;
+  const freshMysqlKeys = new Set<string>();
+  const freshAvailMetricIds = new Set<string>();
+  for (const cur of currentSnapshots) {
+    if (cur.alerts && !cur.alerts.partial && !cur.alerts.truncated) {
+      if (cur.alerts.resourceScope) freshAlertScopes.add(cur.alerts.resourceScope);
+      else hasFreshGlobalAlerts = true;
+      for (const s of cur.alerts.itemResourceScopes) freshAlertScopes.add(s);
+    }
+    if (cur.mysqlActivity && !cur.mysqlActivity.truncated && !cur.mysqlActivity.sessionsDegraded && !cur.mysqlActivity.activeTrxDegraded && !cur.mysqlActivity.lockGraphDegraded && cur.mysqlActivity.resourceKey) {
+      freshMysqlKeys.add(cur.mysqlActivity.resourceKey);
+    }
+    for (const id of cur.availableMetricIds) freshAvailMetricIds.add(id);
+  }
+  const alertsSuperseded = Boolean(prior.alerts && (
+    hasFreshGlobalAlerts
+    || (prior.alerts.resourceScope && freshAlertScopes.has(prior.alerts.resourceScope))
+    || (prior.alerts.itemResourceScopes.size > 0 && [...prior.alerts.itemResourceScopes].every(s => freshAlertScopes.has(s)))
+  ));
+  const mysqlSuperseded = Boolean(prior.mysqlActivity?.resourceKey && freshMysqlKeys.has(prior.mysqlActivity.resourceKey));
+  const remainingStaleIds = new Set([...prior.staleMetricIds].filter(id => !freshAvailMetricIds.has(id)));
+  return {
+    ...prior,
+    alerts: alertsSuperseded ? null : prior.alerts,
+    mysqlActivity: mysqlSuperseded ? null : prior.mysqlActivity,
+    staleMetricIds: remainingStaleIds,
+    hasStaleMetric: remainingStaleIds.size > 0,
+  };
+}
+
+export function analyzeModelOutput(content: string, currentEvidence: readonly any[], priorEvidence: readonly any[] = []): ModelAnalysisOutcome {
   let input: unknown;
-  if (Buffer.byteLength(content) > 128_000) return null;
-  try { input = JSON.parse(unfenceJson(content)); } catch { return null; }
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  if (Buffer.byteLength(content) > 128_000) return { ok: false, reason: 'OVERSIZED', detail: 'output exceeds 128KB' };
+  try { input = JSON.parse(unfenceJson(content)); } catch { return { ok: false, reason: 'INVALID_JSON', detail: 'JSON parse failed' }; }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, reason: 'INVALID_JSON', detail: 'top-level JSON must be an object' };
   const parsed = analysisSchema.safeParse(input);
-  if (!parsed.success) return null;
+  if (!parsed.success) return { ok: false, reason: 'SCHEMA_INVALID', detail: parsed.error.message.slice(0, 300) };
   const value = parsed.data;
-  const bindings = new Map<string, string>(), rowsByCallId = new Map<string, any>();
-  for (const row of evidence) {
-    const meta = typeof row.metadata_json === 'string' ? JSON.parse(row.metadata_json) : row.metadata_json;
-    if (typeof meta?.source === 'string' && meta.source.startsWith('tool:')) {
-      const callId = meta.source.slice(5);
-      bindings.set(callId, row.id); rowsByCallId.set(callId, row);
+  if (violatesRedline2Authority(value.summary)) {
+    return { ok: false, reason: 'SUMMARY_REDLINE_AUTHORITY', detail: 'summary asserts unauthorized recovery/health/auto-close' };
+  }
+
+  const snapshotByEvId = new Map<string, ReceiptSnapshot>();
+  const indexPool = (rows: readonly any[]) => {
+    const map = new Map<string, string>();
+    const ambiguous = new Set<string>();
+    const snapshots: ReceiptSnapshot[] = [];
+    for (const row of rows) {
+      const meta = typeof row.metadata_json === 'string' ? JSON.parse(row.metadata_json) : row.metadata_json;
+      if (typeof meta?.source === 'string' && meta.source.startsWith('tool:')) {
+        const callId = meta.source.slice(5);
+        const snap = extractReceiptSnapshot(callId, row);
+        snapshotByEvId.set(row.id, snap);
+        snapshots.push(snap);
+        if (ambiguous.has(callId)) continue;
+        if (map.has(callId)) { map.delete(callId); ambiguous.add(callId); }
+        else map.set(callId, row.id);
+      }
+    }
+    return { map, ambiguous, snapshots };
+  };
+
+  const priorIdx = indexPool(priorEvidence);
+  const currentIdx = indexPool(currentEvidence);
+  const bindings = new Map<string, string>();
+  for (const [callId, evId] of priorIdx.map) bindings.set(callId, evId);
+  // Deterministic precedence: non-ambiguous current-run call IDs supersede prior-run IDs; ambiguous current IDs never fall back to prior
+  for (const callId of currentIdx.ambiguous) bindings.delete(callId);
+  for (const [callId, evId] of currentIdx.map) bindings.set(callId, evId);
+
+  const validToolCallIds = [...bindings.keys()];
+  const invalidIds = new Set<string>();
+  for (const a of [...value.claims, ...value.hypotheses]) {
+    for (const id of [...a.supportingToolCallIds, ...a.contradictingToolCallIds]) if (!bindings.has(id)) invalidIds.add(id);
+  }
+  for (const c of value.claims) {
+    if (Array.isArray(c.facts)) {
+      for (const f of c.facts) {
+        if (f && typeof f === 'object' && typeof (f as Record<string, unknown>).toolCallId === 'string') {
+          const id = (f as Record<string, unknown>).toolCallId as string;
+          if (!bindings.has(id)) invalidIds.add(id);
+        }
+      }
     }
   }
-  if ([...value.claims, ...value.hypotheses].some(a => [...a.supportingToolCallIds, ...a.contradictingToolCallIds].some(id => !bindings.has(id)))) return null;
-  if (value.claims.some(c => !c.supportingToolCallIds.length || (Array.isArray(c.facts) && c.facts.some(f =>
-    f && typeof f === 'object' && typeof (f as Record<string, unknown>).toolCallId === 'string' && !bindings.has((f as Record<string, unknown>).toolCallId as string))))) return null;
-  if (!value.claims.length && !value.hypotheses.length && (UNGROUNDED_METRIC.test(value.summary) || AFFIRMATIVE_CAUSE.test(value.summary))) return null;
+  if (invalidIds.size) {
+    return { ok: false, reason: 'UNKNOWN_TOOL_CALL_ID', detail: 'referenced tool_call_id not found or ambiguous in authorized investigation evidence', invalidToolCallIds: [...invalidIds], validToolCallIds };
+  }
+  if (value.claims.some(c => !c.supportingToolCallIds.length)) {
+    return { ok: false, reason: 'EMPTY_CLAIM_BASIS', detail: 'each claim must cite at least one supportingToolCallIds entry', validToolCallIds };
+  }
+  if (!value.claims.length && !value.hypotheses.length && (UNGROUNDED_METRIC.test(value.summary) || AFFIRMATIVE_CAUSE.test(value.summary))) {
+    return { ok: false, reason: 'UNGROUNDED_SUMMARY', detail: 'summary contains numeric or causal claim without evidence-backed claims/hypotheses' };
+  }
 
-  const snapshots: ReceiptSnapshot[] = [...bindings.keys()].map(id => extractReceiptSnapshot(id, rowsByCallId.get(id)));
-  if (evidence.length ? violatesHardRedlines(value.summary, snapshots) : violatesRedline2Authority(value.summary)) return null;
+  const hasAnyEvidence = currentEvidence.length > 0 || priorEvidence.length > 0;
+  const currentEvIdSet = new Set(currentEvidence.map(r => r.id));
+  const citedEvIds = new Set<string>();
+  for (const a of [...value.claims, ...value.hypotheses]) {
+    for (const id of [...a.supportingToolCallIds, ...a.contradictingToolCallIds]) {
+      const evId = bindings.get(id);
+      if (evId) citedEvIds.add(evId);
+    }
+  }
+  const citedPriorSnapshots = [...citedEvIds]
+    .filter(evId => !currentEvIdSet.has(evId))
+    .map(evId => snapshotByEvId.get(evId))
+    .filter((s): s is ReceiptSnapshot => Boolean(s));
+  const summarySnapshots: ReceiptSnapshot[] = [
+    ...currentIdx.snapshots,
+    ...citedPriorSnapshots.map(p => supersedePriorSnapshot(p, currentIdx.snapshots)),
+  ];
+  // If no claims/hypotheses cited prior evidence and current run had no evidence, keep all authorized prior resource keys in scope
+  const effectiveSummaryPool = summarySnapshots.length ? summarySnapshots : priorIdx.snapshots;
 
-  const keptClaims = evidence.length ? value.claims.filter(c => !violatesHardRedlines(c.statement, snapshots)) : value.claims;
-  if (value.claims.length && !keptClaims.length) return null;
-  const keptHypotheses = evidence.length ? value.hypotheses.filter(h => !violatesHardRedlines(h.statement, snapshots)) : value.hypotheses;
-  if (!value.claims.length && value.hypotheses.length && !keptHypotheses.length) return null;
+  if (hasAnyEvidence && violatesHardRedlines(value.summary, effectiveSummaryPool)) {
+    return { ok: false, reason: 'SUMMARY_REDLINE_HARD', detail: 'summary violates hard evidence consistency or resource scope redline' };
+  }
+
+  const itemSnapshots = (a: { supportingToolCallIds: string[]; contradictingToolCallIds: string[] }): ReceiptSnapshot[] => {
+    const cited = [...new Set([...a.supportingToolCallIds, ...a.contradictingToolCallIds])]
+      .map(id => bindings.get(id))
+      .filter((evId): evId is string => Boolean(evId))
+      .map(evId => snapshotByEvId.get(evId))
+      .filter((s): s is ReceiptSnapshot => Boolean(s));
+    const hasCitedPrior = cited.some(s => !currentIdx.snapshots.includes(s));
+    const hasCitedCurrent = cited.some(s => currentIdx.snapshots.includes(s));
+    // When a claim cites ONLY current-run receipts, check it against current-run receipts (never poisoned by superseded prior faults).
+    // When a claim cites prior receipts, check it strictly against its cited receipts + current-run receipts so citing a stale/firing prior receipt cannot mask it.
+    if (!hasCitedPrior) return currentIdx.snapshots.length ? currentIdx.snapshots : cited;
+    if (!hasCitedCurrent) return [...cited, ...currentIdx.snapshots.map(s => ({ ...s, alerts: null, mysqlActivity: null, hasAvailableMetric: false, availableMetricIds: new Set<string>(), hasStaleMetric: false, staleMetricIds: new Set<string>() }))];
+    return [...cited, ...currentIdx.snapshots];
+  };
+
+  const keptClaims = hasAnyEvidence ? value.claims.filter(c => !violatesHardRedlines(c.statement, itemSnapshots(c))) : value.claims;
+  if (value.claims.length && !keptClaims.length) return { ok: false, reason: 'ALL_CLAIMS_REJECTED', detail: 'all claims violated hard consistency/authority redlines' };
+  const keptHypotheses = hasAnyEvidence ? value.hypotheses.filter(h => !violatesHardRedlines(h.statement, itemSnapshots(h))) : value.hypotheses;
+  if (!value.claims.length && value.hypotheses.length && !keptHypotheses.length) return { ok: false, reason: 'ALL_HYPOTHESES_REJECTED', detail: 'all hypotheses violated hard consistency/authority redlines' };
   const refsOf = (a: { statement: string; supportingToolCallIds: string[]; contradictingToolCallIds: string[] }) => ({
     statement: a.statement,
     supportingEvidenceIds: [...new Set(a.supportingToolCallIds.map(id => bindings.get(id)!))],
     contradictingEvidenceIds: [...new Set(a.contradictingToolCallIds.map(id => bindings.get(id)!))],
   });
   return {
-    summary: value.summary,
-    claims: keptClaims.map(a => ({ ...refsOf(a), kind: 'inference' })),
-    hypotheses: keptHypotheses.map(a => ({ ...refsOf(a), status: 'unknown' })),
-    unresolvedQuestions: value.unresolvedQuestions,
-    recommendations: value.recommendations.filter(r => !violatesRedline2Authority(r.action)),
+    ok: true,
+    analysis: {
+      summary: value.summary,
+      claims: keptClaims.map(a => ({ ...refsOf(a), kind: 'inference' })),
+      hypotheses: keptHypotheses.map(a => ({ ...refsOf(a), status: 'unknown' })),
+      unresolvedQuestions: value.unresolvedQuestions,
+      recommendations: value.recommendations.filter(r => !violatesRedline2Authority(r.action)),
+    },
   };
+}
+
+export function modelAnalysis(content: string, currentEvidence: readonly any[], priorEvidence: readonly any[] = []): ModelAnalysis | null {
+  const res = analyzeModelOutput(content, currentEvidence, priorEvidence);
+  return res.ok ? res.analysis : null;
 }

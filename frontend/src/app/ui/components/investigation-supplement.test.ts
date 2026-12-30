@@ -47,3 +47,16 @@ it('does not manufacture a gap when none exists', async () => {
   const view = await mount(); view.gaps = []; await view.updateComplete;
   expect(button(view).disabled).toBe(true); expect(view.shadowRoot!.querySelector('select')).toBeNull();
 });
+it('preserves original backend gapIndex when gapIndices maps filtered entries', async () => {
+  const view = await mount(), submit = vi.fn(async () => ({ requestId: 'next' }));
+  view.gaps = ['真实业务缺口 A', '真实业务缺口 B'];
+  view.gapIndices = [2, 4];
+  view.selectedGapIndex = 4;
+  view.submit = submit;
+  await view.updateComplete;
+  await select(view, '补充方式', 'observed');
+  button(view).click(); await view.updateComplete;
+  expect(submit).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+    answer: { gapIndex: 4, kind: 'choice', value: 'observed', source: 'user_observation' },
+  }));
+});

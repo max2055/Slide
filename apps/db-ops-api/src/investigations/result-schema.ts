@@ -3,7 +3,7 @@ import type { PoolConnection } from 'mysql2/promise';
 import { Value } from '@sinclair/typebox/value';
 import type { ActorContext } from '../auth/actor-context.js';
 import { evidenceHash, redactEvidence } from '../analysis/analysis-evidence.js';
-import { freezeInvestigationCaller } from './authorization.js';
+import { freezeInvestigationCaller, type InvestigationAuthorization } from './authorization.js';
 import { InvestigationResultSchema, validateInvestigationResult, readInvestigationResult, type InvestigationResult } from './contracts.js';
 import { executionSummary, contextDispatchStatus, contextStopKind, contextRecommendation, stopExplanation } from './execution-summary.js';
 import { InvestigationObservationDatabase, appendObservation, observationRows, decode, invalidObservation, absentObservation, type ResultBinding } from './observation-db.js';
@@ -37,6 +37,35 @@ export function resultView(value: unknown, bindings: ReadonlySet<string>, legacy
 
 export interface VersionedInvestigationResult extends ResultBinding { id: string; version: number; result: InvestigationResult; }
 
+export async function loadEligiblePriorEvidence(
+  c: PoolConnection, actor: ActorContext, inv: Readonly<AdmissionInvestigation>,
+  maxAcceptedVersion: number, authorization: InvestigationAuthorization,
+): Promise<any[]> {
+  if (!Number.isSafeInteger(maxAcceptedVersion) || maxAcceptedVersion <= 0) return [];
+  const rows = await observationRows(c,
+    `SELECT e.id, e.metadata_json, CAST(e.raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document, e.expires_at, e.expired_at
+     FROM investigation_evidence e
+     JOIN investigation_requests r ON r.id = e.request_id AND r.investigation_id = e.investigation_id
+     WHERE e.investigation_id = ? AND r.accepted_version < ?
+       AND e.expired_at IS NULL AND e.expires_at > NOW(3)
+     ORDER BY r.accepted_version DESC, e.id DESC LIMIT 200`,
+    [inv.id, maxAcceptedVersion]);
+  if (!rows.length) return [];
+  const uniqueResources = new Map<string, { type: 'instance' | 'server' | 'network_device'; id: number }>();
+  for (const row of rows) {
+    const res = decode(row.metadata_json)?.resources;
+    if (!Array.isArray(res)) throw absentObservation();
+    for (const r of res) {
+      if (!r || !['instance', 'server', 'network_device'].includes(r.type) || !Number.isSafeInteger(r.id) || r.id < 1) {
+        throw absentObservation();
+      }
+      uniqueResources.set(`${r.type}:${r.id}`, { type: r.type, id: r.id });
+    }
+  }
+  await authorization.authorize(c as never, actor, inv, 'content', [...uniqueResources.values()]);
+  return rows.reverse();
+}
+
 export class InvestigationResultStore extends InvestigationObservationDatabase {
   async put(caller: ActorContext, binding: ResultBinding, key: string, expectedVersion: number, value: unknown): Promise<VersionedInvestigationResult> {
     binding = { ...binding }; value = structuredClone(value);
@@ -52,7 +81,7 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
     if (!Value.Check(InvestigationResultSchema, value)) throw invalidObservation();
     const shape = validateMachineResult(value, new Set(resultEvidenceIds(value)));
     if (!shape.ok) throw invalidObservation();
-    const bound = await this.authorizedBindings(c, actor, inv, binding, resultEvidenceIds(shape.value), true);
+    const bound = await this.authorizedBindings(c, actor, inv, binding, resultEvidenceIds(shape.value), true, true);
     const validated = validateMachineResult(value, bound);
     if (!validated.ok) throw invalidObservation();
     const result = redactEvidence(validated.value) as InvestigationResult, payloadHash = evidenceHash({ binding, expectedVersion, result });
@@ -70,7 +99,7 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
   async persistExecutionSummary(c: PoolConnection, actor: ActorContext, binding: ResultBinding): Promise<void> {
     const inv = await this.authorization.load(c as never, binding.investigationId);
     await this.authorization.authorize(c as never, actor, inv, 'content');
-    const { run, snapshot } = await this.assertBinding(c, actor, inv, binding);
+    const { request, run, snapshot } = await this.assertBinding(c, actor, inv, binding);
     if (run.state === 'running' || run.state === 'cancelled') throw invalidObservation();
     const source = `execution-summary:${run.id}`;
     if ((await observationRows(c, 'SELECT id FROM investigation_results WHERE investigation_id = ? AND source_key = ?', [inv.id, Buffer.from(source)]))[0]) return;
@@ -79,20 +108,46 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
     if (!subject) throw invalidObservation();
     const [latest] = await observationRows(c, 'SELECT COALESCE(MAX(version), 0) AS version FROM investigation_results WHERE investigation_id = ?', [inv.id]);
     const evidence = await observationRows(c, `SELECT id, metadata_json, CAST(raw_json AS CHAR CHARACTER SET utf8mb4) AS raw_document, expires_at, expired_at FROM investigation_evidence WHERE investigation_id = ? AND request_id = ? AND run_id = ? ORDER BY id LIMIT 100`, [binding.investigationId, binding.requestId, binding.runId]);
-    await this.putOnConnection(c, actor, inv, binding, source, Number(latest.version), executionSummary(run, subject, evidence));
+    const acceptedVersion = request?.accepted_version !== undefined ? Number(request.accepted_version) : null;
+    const priorEvidence = acceptedVersion !== null
+      ? await loadEligiblePriorEvidence(c, actor, inv, acceptedVersion, this.authorization)
+      : [];
+    await this.putOnConnection(c, actor, inv, binding, source, Number(latest.version), executionSummary(run, subject, evidence, priorEvidence));
   }
 
   private view(row: any): VersionedInvestigationResult {
     return { id: row.id, investigationId: row.investigation_id, requestId: row.request_id, runId: row.run_id, version: Number(row.version), result: decode(row.result_json) };
   }
 
-  async authorizedBindings(c: PoolConnection, actor: ActorContext, inv: Readonly<AdmissionInvestigation>, binding: ResultBinding, refs: readonly string[], requireAvailable = false): Promise<Set<string>> {
+  async authorizedBindings(c: PoolConnection, actor: ActorContext, inv: Readonly<AdmissionInvestigation>, binding: ResultBinding, refs: readonly string[], requireAvailable = false, allowPrior = false): Promise<Set<string>> {
     const bound = new Set<string>();
+    if (!refs.length) return bound;
+    let maxVersion = 0;
+    if (allowPrior) {
+      const [bindingReq] = await observationRows(c, 'SELECT accepted_version FROM investigation_requests WHERE id = ? AND investigation_id = ? FOR SHARE', [binding.requestId, inv.id]);
+      maxVersion = bindingReq ? Number(bindingReq.accepted_version) : NaN;
+      if (!Number.isSafeInteger(maxVersion) || maxVersion <= 0) throw absentObservation();
+    }
     for (const ref of refs) {
-      const [row] = await observationRows(c, 'SELECT * FROM investigation_evidence WHERE id = ? AND investigation_id = ? AND request_id = ? AND run_id = ? FOR SHARE', [ref, inv.id, binding.requestId, binding.runId]);
+      const [row] = await observationRows(c,
+        allowPrior
+          ? `SELECT e.*, r.accepted_version AS request_accepted_version
+             FROM investigation_evidence e
+             JOIN investigation_requests r ON r.id = e.request_id AND r.investigation_id = e.investigation_id
+             WHERE e.id = ? AND e.investigation_id = ?
+             FOR SHARE`
+          : 'SELECT * FROM investigation_evidence WHERE id = ? AND investigation_id = ? AND request_id = ? AND run_id = ? FOR SHARE',
+        allowPrior ? [ref, inv.id] : [ref, inv.id, binding.requestId, binding.runId]);
       if (!row) throw absentObservation();
+      if (allowPrior) {
+        const sameRun = row.request_id === binding.requestId && row.run_id === binding.runId;
+        const evVer = Number(row.request_accepted_version);
+        const earlierRun = row.request_id !== binding.requestId && Number.isSafeInteger(evVer) && evVer > 0 && evVer < maxVersion;
+        if (!sameRun && !earlierRun) throw absentObservation();
+      }
       await this.authorization.authorize(c as never, actor, inv, 'content', decode(row.metadata_json).resources);
-      if (requireAvailable && (row.expired_at || new Date(row.expires_at).getTime() <= Date.now())) throw new InvestigationStoreError('EVIDENCE_EXPIRED');
+      const expMs = new Date(row.expires_at).getTime();
+      if (requireAvailable && (row.expired_at || !Number.isFinite(expMs) || expMs <= Date.now())) throw new InvestigationStoreError('EVIDENCE_EXPIRED');
       bound.add(ref);
     }
     return bound;
@@ -105,7 +160,7 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
       const items: VersionedInvestigationResult[] = [];
       for (const row of rows.slice(0, limit)) {
         const v = this.view(row);
-        await this.authorizedBindings(c, actor, inv, v, resultEvidenceIds(v.result));
+        await this.authorizedBindings(c, actor, inv, v, resultEvidenceIds(v.result), false, true);
         if (v.result.execution?.reasonCode === 'CONTEXT_UNRECOVERABLE' && (v.result.execution.dispatchStatus === undefined || v.result.execution.dispatchStatus === 'unknown')) {
           const [runRow] = await observationRows(c, 'SELECT result_json FROM agent_runs WHERE id = ? LIMIT 1', [v.runId]);
           const exec = runRow ? decode(runRow.result_json)?.investigationExecution : undefined, stopKind = contextStopKind(exec);
@@ -164,7 +219,7 @@ export class InvestigationResultStore extends InvestigationObservationDatabase {
           let latestOutcome: { resultId: string; resultVersion: number; summary: string; gaps: string[] } | null = null;
           if (lr) {
             const v = this.view(lr);
-            await this.authorizedBindings(c, actor, inv, v, resultEvidenceIds(v.result));
+            await this.authorizedBindings(c, actor, inv, v, resultEvidenceIds(v.result), false, true);
             latestOutcome = { resultId: v.id, resultVersion: v.version, summary: v.result.summary, gaps: v.result.unresolvedQuestions };
           }
           const activeId = activeByInv.get(id) ?? null, invRuns = runsByInv.get(id) ?? [];
