@@ -332,10 +332,9 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
 
   await page.goto(`/workbench?investigation=${INV_DB_ID}`);
   await expect(page.getByRole('heading', { name: 'MySQL 主库锁等待飙升' })).toBeVisible();
-  await expect(page.locator('.inv-title-row .inv-state-chip').nth(0)).toContainText('本轮');
-  await expect(page.locator('.inv-title-row app-badge').nth(0)).toHaveText('已完成', { useInnerText: true });
-  await expect(page.locator('.inv-title-row .inv-state-chip').nth(1)).toContainText('调查');
-  await expect(page.locator('.inv-title-row app-badge').nth(1)).toHaveText('进行中', { useInnerText: true });
+  await expect(page.locator('.inv-title-row app-badge')).toHaveCount(0);
+  await expect(page.locator('[aria-label="调查闭环进度"] .inv-step--done').filter({ hasText: '证据采集' })).toBeVisible();
+  await expect(page.locator('[aria-label="调查闭环进度"] .inv-step--done').filter({ hasText: '形成结论' })).toBeVisible();
   await expect(page.locator('.inv-meta')).toContainText('mysql-prod-1');
   await capture1162(page, '04-detail-evidence-1440x900');
 
@@ -356,6 +355,7 @@ test('workbench IA & UX upgrades: tabs, friendly names, running progress, unifie
   await capture1162(page, '07-detail-tab3-gap-1366x768');
 
   await page.setViewportSize({ width: 1440, height: 900 });
+  await page.locator('.inv-hero-actions .inv-more-trigger').click();
   await page.locator('.inv-hero-actions').getByRole('button', { name: '交接草案', exact: true }).click();
   const handoffDialog = page.locator('app-dialog[title="交接草案"]');
   await expect(handoffDialog).toContainText('orders 库存在长事务持有行锁');

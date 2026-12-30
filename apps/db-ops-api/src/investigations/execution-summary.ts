@@ -87,9 +87,31 @@ export function stopExplanation(code: string, execution?: any): string {
 }
 
 const SAFE_METRIC_ID_RE = /^[a-z][a-z0-9_.-]{0,127}$/;
+const SAFE_DIM_RE = /^[A-Za-z0-9_./:@-]{1,48}$/;
+const SAFE_UNIT_RE = /^(?:%|ms|s|B|KB|MB|GB|TB|KiB|MiB|GiB|TiB|ops\/s|qps|req\/s|bytes\/s|KB\/s|MB\/s)$/i;
+const VIRTUAL_FS_DEVICE_RE = /^(?:tmpfs|devtmpfs|proc|sysfs|cgroup2?|overlay|squashfs|udev|shm|mqueue|debugfs|tracefs|securityfs|pstore|efivarfs|autofs|fusectl)$/i;
 const DETAILED_QUERY_METRICS_SUMMARY_RE = /^(?:监控指标|查询指标|查询监控指标)/;
 const GENERIC_QUERY_METRICS_SUMMARIES = new Set(['已读取监控指标', '监控样本缺失、过期或覆盖不完整', 'query_metrics 执行完成']);
 const sanitizeMetricId = (v: unknown): string | null => typeof v === 'string' && SAFE_METRIC_ID_RE.test(v.trim()) ? v.trim() : null;
+const sanitizeDimension = (v: unknown): string | null => {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (!t || !SAFE_DIM_RE.test(t) || t.includes('..') || /(?:token|password|secret|apikey)/i.test(t)) return null;
+  return t;
+};
+const sanitizeUnit = (v: unknown): string => typeof v === 'string' && SAFE_UNIT_RE.test(v.trim()) ? v.trim() : '';
+const formatCompactNum = (n: number): string => Number.isInteger(n) ? String(n) : String(Number(n.toFixed(1)));
+const formatNumWithUnit = (n: number, unit: string): string => {
+  const num = formatCompactNum(n);
+  if (!unit) return num;
+  return unit === '%' ? `${num}%` : `${num} ${unit}`;
+};
+const formatBytesReadable = (bytes: number): string => {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${Math.trunc(bytes)} B`;
+};
 const formatMetricIdList = (ids: readonly string[], max: number) => {
   const u = [...new Set(ids)];
   return !u.length ? '' : u.length <= max ? u.join('、') : `${u.slice(0, max).join('、')} 等 ${u.length} 项`;
@@ -98,6 +120,61 @@ const hasValueItem = (arr: unknown) => Array.isArray(arr) && arr.some(x => x && 
 const metricEntryHasSamples = (m: Record<string, unknown>) =>
   Array.isArray(m.series) ? m.series.some(e => e && typeof e === 'object' && (hasValueItem((e as any).points) || hasValueItem((e as any).buckets))) : hasValueItem(m.rows);
 
+function extractMetricHighlights(m: Record<string, unknown>, id: string | null, includeId: boolean, maxItems: number): string[] {
+  const def = m.definition && typeof m.definition === 'object' && !Array.isArray(m.definition) ? m.definition as Record<string, unknown> : null;
+  const unit = sanitizeUnit(m.unit ?? def?.unit);
+  const candidates: Array<{ dim: string | null; min: number; max: number }> = [];
+  if (Array.isArray(m.rows)) {
+    for (const row of m.rows) {
+      if (!row || typeof row !== 'object') continue;
+      const val = (row as Record<string, unknown>).value;
+      if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+      candidates.push({ dim: sanitizeDimension((row as Record<string, unknown>).dimension), min: val, max: val });
+    }
+  } else if (Array.isArray(m.series)) {
+    for (const entry of m.series) {
+      if (!entry || typeof entry !== 'object') continue;
+      const pts = Array.isArray((entry as any).points) ? (entry as any).points : Array.isArray((entry as any).buckets) ? (entry as any).buckets : [];
+      let min = Infinity, max = -Infinity;
+      for (const pt of pts) {
+        const rawVal = pt && typeof pt === 'object' ? (pt as any).value : null;
+        const val = typeof rawVal === 'number' ? rawVal : rawVal && typeof rawVal === 'object' && typeof rawVal.value === 'number' ? rawVal.value : null;
+        if (val !== null && Number.isFinite(val)) {
+          if (val < min) min = val;
+          if (val > max) max = val;
+        }
+      }
+      if (Number.isFinite(min) && Number.isFinite(max)) {
+        candidates.push({ dim: sanitizeDimension((entry as Record<string, unknown>).dimension), min, max });
+      }
+    }
+  }
+  if (!candidates.length) return [];
+  candidates.sort((a, b) => b.max - a.max || (a.dim ?? '').localeCompare(b.dim ?? ''));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const c of candidates) {
+    const dedupeKey = c.dim ?? '__scalar__';
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const valStr = c.min === c.max
+      ? formatNumWithUnit(c.max, unit)
+      : unit === '%' ? `${formatCompactNum(c.min)}%–${formatCompactNum(c.max)}%`
+      : unit ? `${formatCompactNum(c.min)}–${formatCompactNum(c.max)} ${unit}`
+      : `${formatCompactNum(c.min)}–${formatCompactNum(c.max)}`;
+    const prefix = c.dim ? (includeId && id ? `${id}[${c.dim}] ` : `${c.dim} `) : (includeId && id ? `${id} ` : '');
+    out.push(`${prefix}${valStr}`);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function appendHighlights(base: string, highlights: readonly string[], label = ''): string {
+  if (!highlights.length) return base;
+  const suffix = ` · ${label}${highlights.join('、')}`;
+  return base.length + suffix.length <= 240 ? `${base}${suffix}` : base;
+}
+
 export function formatQueryMetricsSummary(data: unknown, requestedIds?: readonly string[]): string {
   const obj = data && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : null;
   const rawStatus = typeof obj?.status === 'string' ? obj.status.trim().toLowerCase() : '', truncated = obj?.truncated === true;
@@ -105,6 +182,8 @@ export function formatQueryMetricsSummary(data: unknown, requestedIds?: readonly
   const metricIds: string[] = [], idSet = new Set<string>();
   const buckets = { avail: [] as string[], partial: [] as string[], stale: [] as string[], empty: [] as string[], incomplete: [] as string[], unavail: [] as string[] };
   const counts = { avail: 0, partial: 0, stale: 0, empty: 0, incomplete: 0, unavail: 0 };
+  const sampledEntries: Array<{ m: Record<string, unknown>; id: string | null }> = [];
+  const staleEntries: Array<{ m: Record<string, unknown>; id: string | null }> = [];
   const bump = (k: keyof typeof counts, id: string | null) => { counts[k]++; if (id) buckets[k].push(id); };
 
   for (const m of metrics) {
@@ -112,15 +191,28 @@ export function formatQueryMetricsSummary(data: unknown, requestedIds?: readonly
     const id = sanitizeMetricId(m.id ?? def?.id ?? m.metricId);
     if (id && !idSet.has(id)) { idSet.add(id); metricIds.push(id); }
     const st = typeof m.status === 'string' ? m.status.trim().toLowerCase() : typeof m.state === 'string' ? m.state.trim().toLowerCase() : '';
-    if (st === 'available') bump('avail', id);
-    else if (st === 'stale') bump('stale', id);
-    else if (st === 'partial') bump(metricEntryHasSamples(m) ? 'partial' : 'incomplete', id);
-    else if (st === 'empty') bump('empty', id);
+    if (st === 'available') { bump('avail', id); sampledEntries.push({ m, id }); }
+    else if (st === 'stale') { bump('stale', id); staleEntries.push({ m, id }); }
+    else if (st === 'partial') {
+      if (metricEntryHasSamples(m)) { bump('partial', id); sampledEntries.push({ m, id }); }
+      else bump('incomplete', id);
+    } else if (st === 'empty') bump('empty', id);
     else bump('unavail', id);
   }
   const unqueriedIds = Array.isArray(requestedIds) ? [...new Set(requestedIds.map(sanitizeMetricId).filter((x): x is string => Boolean(x) && !idSet.has(x!)))] : [];
   const allIds = [...metricIds, ...unqueriedIds], idsParen = allIds.length ? `（${formatMetricIdList(allIds, 4)}）` : '';
   const sampled = counts.avail + counts.partial, missing = counts.empty + counts.unavail + counts.incomplete, unq = unqueriedIds.length;
+
+  const collectHighlights = (entries: readonly { m: Record<string, unknown>; id: string | null }[]) => {
+    const includeId = entries.length > 1;
+    const perMetric = entries.length === 1 ? 2 : 1;
+    const out: string[] = [];
+    for (const e of entries) {
+      out.push(...extractMetricHighlights(e.m, e.id, includeId, perMetric));
+      if (out.length >= 2) break;
+    }
+    return out.slice(0, 2);
+  };
 
   if ((rawStatus === 'empty' && !sampled && !counts.stale && !counts.unavail && !counts.incomplete) || (metrics.length > 0 && counts.empty === metrics.length && !truncated && !unq)) {
     const missingTotal = Math.max(counts.empty + unq, allIds.length), tn = truncated ? '，结果已截断' : '';
@@ -128,11 +220,13 @@ export function formatQueryMetricsSummary(data: unknown, requestedIds?: readonly
       : missingTotal > 0 ? `查询监控指标均无样本（0 项有样本，${missingTotal} 项缺失${tn}）` : `查询监控指标均无样本（0 项有样本${tn}）`;
   }
   if ((rawStatus === 'stale' && !sampled && !missing && !unq) || (metrics.length > 0 && counts.stale === metrics.length && !unq)) {
-    return counts.stale > 0 ? `查询指标${idsParen}样本已过期（0 项新鲜样本，${counts.stale} 项已过期${truncated ? '，结果已截断' : ''}）`
+    const base = counts.stale > 0 ? `查询指标${idsParen}样本已过期（0 项新鲜样本，${counts.stale} 项已过期${truncated ? '，结果已截断' : ''}）`
       : allIds.length ? `查询指标${idsParen}样本已过期` : '查询监控指标样本已过期';
+    return appendHighlights(base, collectHighlights(staleEntries), '末次 ');
   }
   if (rawStatus === 'available' && !truncated && !unq && !counts.stale && !missing && !counts.partial) {
-    return counts.avail > 0 ? `监控指标${idsParen}：${counts.avail} 项有样本` : allIds.length ? `监控指标${idsParen}：已读取（0 项返回）` : '已读取监控指标';
+    const base = counts.avail > 0 ? `监控指标${idsParen}：${counts.avail} 项有样本` : allIds.length ? `监控指标${idsParen}：已读取（0 项返回）` : '已读取监控指标';
+    return counts.avail > 0 ? appendHighlights(base, collectHighlights(sampledEntries)) : base;
   }
 
   const showIds = (Number(sampled > 0) + Number(counts.stale > 0) + Number(missing > 0) + Number(unq > 0)) > 1;
@@ -154,12 +248,79 @@ export function formatQueryMetricsSummary(data: unknown, requestedIds?: readonly
   if (unq > 0) parts.push(`另有 ${unq} 项未读取（结果已截断）`);
   else if (truncated) parts.push(!missing && !counts.stale && !counts.partial ? '结果已截断（覆盖不完整）' : '结果已截断');
   else if (!metrics.length) parts.push('样本缺失或覆盖不完整');
-  return `监控指标${idsParen}：${parts.join('，')}`;
+  const base = `监控指标${idsParen}：${parts.join('，')}`;
+  return sampled > 0 ? appendHighlights(base, collectHighlights(sampledEntries)) : base;
+}
+
+export function formatLinuxDiagnosticsSummary(data: unknown): string | null {
+  const obj = data && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : null;
+  if (!obj) return null;
+  const segments: string[] = [];
+  if (Array.isArray(obj.filesystems)) {
+    const rows = obj.filesystems.filter((f): f is Record<string, unknown> =>
+      Boolean(f && typeof f === 'object' && typeof (f as any).usage_percent === 'number' && Number.isFinite((f as any).usage_percent)));
+    const realRows = rows.filter(r => typeof r.device === 'string' && !VIRTUAL_FS_DEVICE_RE.test(r.device.trim()));
+    const pool = (realRows.length ? realRows : rows).slice().sort((a, b) => Number(b.usage_percent) - Number(a.usage_percent));
+    const fsParts: string[] = [];
+    for (const fs of pool.slice(0, 2)) {
+      const mount = sanitizeDimension(fs.mount);
+      if (!mount) continue;
+      const pct = `${formatCompactNum(Number(fs.usage_percent))}%`;
+      const details: string[] = [];
+      if (fsParts.length === 0) {
+        if (typeof fs.available_bytes === 'number' && Number.isFinite(fs.available_bytes) && fs.available_bytes >= 0) {
+          details.push(`剩余 ${formatBytesReadable(fs.available_bytes)}`);
+        }
+        if (typeof fs.inode_usage_percent === 'number' && Number.isFinite(fs.inode_usage_percent)) {
+          details.push(`inode ${formatCompactNum(fs.inode_usage_percent)}%`);
+        }
+      }
+      fsParts.push(details.length ? `${mount} ${pct}（${details.join('，')}）` : `${mount} ${pct}`);
+    }
+    if (fsParts.length) segments.push(fsParts.join('、'));
+  }
+  const ov = obj.overview && typeof obj.overview === 'object' && !Array.isArray(obj.overview) ? obj.overview as Record<string, unknown> : null;
+  if (ov && typeof ov.load_1m === 'number' && Number.isFinite(ov.load_1m)) {
+    segments.push(`负载 ${ov.load_1m.toFixed(2)}`);
+  }
+  if (Array.isArray(obj.top_processes) && obj.top_processes.length > 0) {
+    const top = obj.top_processes[0] as Record<string, unknown>;
+    const comm = sanitizeDimension(top?.comm);
+    if (comm && typeof top?.cpu_percent === 'number' && Number.isFinite(top.cpu_percent)) {
+      segments.push(`Top 进程 ${comm}（CPU ${formatCompactNum(top.cpu_percent)}%）`);
+    }
+  }
+  if (!segments.length) return null;
+  const flags: string[] = [];
+  if (Array.isArray(obj.degraded_sections) && obj.degraded_sections.length > 0) flags.push('部分分组降级');
+  if (obj.truncated === true) flags.push('部分结果已截断');
+  return `Linux 现场快照：${segments.join('；')}${flags.length ? `（${flags.join('，')}）` : ''}`;
+}
+
+export function formatAlertsSummary(data: unknown): string | null {
+  const obj = data && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : null;
+  if (!obj || !Array.isArray(obj.alerts)) return null;
+  const alerts = obj.alerts.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'));
+  const partial = obj.partial === true, truncated = obj.truncated === true;
+  const total = typeof obj.total === 'number' && Number.isFinite(obj.total) ? obj.total : null;
+  const caveat = partial && truncated ? '（结果不完整且已截断）' : partial ? '（结果不完整）' : truncated ? '（结果已截断）' : '';
+  if (!alerts.length) {
+    return partial ? `告警检查：返回 0 条${caveat}` : '告警检查：当前 0 条活跃告警';
+  }
+  const first = alerts[0];
+  const idPart = typeof first.id === 'number' && Number.isSafeInteger(first.id) ? `#${first.id} ` : '';
+  const rawTitle = typeof first.title === 'string' ? first.title.replace(/[\r\n\t]+/g, ' ').trim() : '';
+  const titlePart = rawTitle && !/(?:token|password|secret)=/i.test(rawTitle) ? Array.from(rawTitle).slice(0, 36).join('') : '';
+  const sample = idPart || titlePart ? `（${idPart}${titlePart}${alerts.length > 1 ? ` 等` : ''}）` : '';
+  const countText = total !== null ? `${total} 条活跃告警` : `返回 ${alerts.length} 条活跃告警`;
+  return `告警检查：${countText}${sample}${caveat}`;
 }
 
 const TOOL_LABELS: Record<string, string> = {
   query_metrics: '指标检查', get_instance_summary: '资源信息检查', get_resource_observations: '正式观测检查',
   list_active_alerts: '告警检查', get_server_metrics: '服务器指标检查', get_server_alerts: '服务器告警检查', get_resource_relations: '资源关系检查',
+  read_linux_diagnostics: 'Linux 现场快照', read_mysql_activity: 'MySQL 现场诊断', read_postgres_activity: 'PostgreSQL 现场诊断',
+  read_oracle_activity: 'Oracle 现场诊断', read_dameng_activity: '达梦现场诊断', read_network_device_status: '网络设备现场状态',
 };
 
 export function toolReceiptSummary(name: string | undefined, raw: any): string {
@@ -171,6 +332,14 @@ export function toolReceiptSummary(name: string | undefined, raw: any): string {
     const s = typeof raw?.summary === 'string' ? raw.summary.trim() : '';
     if (s && DETAILED_QUERY_METRICS_SUMMARY_RE.test(s) && !GENERIC_QUERY_METRICS_SUMMARIES.has(s)) return s.slice(0, 1000);
     if (raw?.data && typeof raw.data === 'object' && Array.isArray(raw.data.metrics)) return formatQueryMetricsSummary(raw.data).slice(0, 1000);
+  }
+  if (name === 'read_linux_diagnostics') {
+    const linuxSum = formatLinuxDiagnosticsSummary(raw?.data);
+    if (linuxSum) return linuxSum.slice(0, 1000);
+  }
+  if ((name === 'list_active_alerts' || name === 'get_server_alerts') && !raw?.summary) {
+    const alertSum = formatAlertsSummary(raw?.data);
+    if (alertSum) return alertSum.slice(0, 1000);
   }
   return `${label}已返回${raw?.status === 'warning' ? '（存在证据缺口）' : ''}。${typeof raw?.summary === 'string' ? `工具报告：${raw.summary.slice(0, 1000)}` : '具体观测见关联证据。'}`;
 }

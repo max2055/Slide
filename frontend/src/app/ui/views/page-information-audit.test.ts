@@ -25,14 +25,18 @@ describe('Page information audit regressions (2026-11-29)', () => {
     });
     const opts = { permissions: new Set(['chat:view']), draft: '', onDraft: () => {}, onContinue: () => {}, onEvidence: () => {} };
 
-    const c1 = renderTpl(renderInvestigationDetail(ctrl() as any, opts as any)).textContent!;
-    expect(c1).toContain('④ 已关闭（未验证恢复）');
+    const root1 = renderTpl(renderInvestigationDetail(ctrl() as any, opts as any));
+    const c1 = root1.textContent!;
+    expect(c1).toContain('已关闭（未验证恢复）');
+    expect(root1.querySelector('.inv-progress .inv-step--warn')?.textContent).toContain('已关闭（未验证恢复）');
     expect(c1).toContain('调查已关闭，未生成分析结果');
     expect(c1).not.toContain('点击右上角「开始分析」');
     expect(c1).not.toContain('已完成闭环');
 
-    const c2 = renderTpl(renderInvestigationDetail(ctrl([], [], { lifecycle: 'open', problemStatus: 'resolved' }) as any, opts as any)).textContent!;
-    expect(c2).toContain('④ 已验证恢复（待关闭）✓');
+    const root2 = renderTpl(renderInvestigationDetail(ctrl([], [], { lifecycle: 'open', problemStatus: 'resolved' }) as any, opts as any));
+    const c2 = root2.textContent!;
+    expect(c2).toContain('已验证恢复（待关闭）');
+    expect(root2.querySelectorAll('.inv-progress .inv-step--done')).toHaveLength(2);
     expect(c2).toContain('查看恢复验证回执');
 
     const c3 = renderTpl(renderInvestigationDetail(ctrl(

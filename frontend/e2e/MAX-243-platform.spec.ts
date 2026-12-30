@@ -52,7 +52,7 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   await expect(details.getByRole('dialog', { name: '异常详情' })).toBeVisible();
   await details.getByRole('button', { name: '创建调查草稿', exact: true }).click();
   await expect(page.locator('system-investigation-facts')).toContainText('HTTP_503');
-  await expect(page.locator('.inv-title-row')).toContainText('未开始');
+  await expect(page.getByRole('button', { name: '开始分析', exact: true })).toBeVisible();
   await expect.poll(() => page.evaluate(() => (document.querySelector('investigations-page') as any)?.controller?.online)).toBe(true);
   const id = new URL(page.url()).searchParams.get('investigation')!;
   expect(id).toBeTruthy();
@@ -77,7 +77,7 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   await expect(page.locator('system-investigation-facts')).toContainText('仍有失败信号');
   expect(retryKeys).toHaveLength(2); expect(retryKeys[1]).toBe(retryKeys[0]);
   await page.unroute(verificationPath);
-  await expect(page.locator('.inv-title-row')).toContainText('处理中');
+  await expect(page.locator('[aria-label="调查闭环进度"]')).toContainText('处置中');
 
   env.setSystemFailureStatus(200);
   const originalCommit = process.env.SLIDE_COMMIT_SHA!;
@@ -86,7 +86,7 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   process.env.SLIDE_COMMIT_SHA = originalCommit;
   await page.getByRole('button', { name: '复测原异常', exact: true }).click();
   await expect(page.locator('system-investigation-facts')).toContainText('证据不足，状态未知');
-  await expect(page.locator('.inv-title-row')).toContainText('未确认');
+  await expect(page.locator('[aria-label="调查闭环进度"]')).not.toContainText('已验证恢复');
 
   await fetch(`${env.apiUrl}/fixture/system-failure?private=never-store`);
   const detail = await (await api(`/api/investigations/${id}`)).json(), key = crypto.randomUUID(), body = { investigationId: id, expectedVersion: detail.version };
@@ -109,7 +109,7 @@ test('MAX243 real 503 → durable event → no-model System draft → three veri
   const recovery = await (await api(`/api/platform/system-events/${second}/verifications`, { investigationId: next.id, expectedVersion: 1 }, crypto.randomUUID())).json();
   expect(recovery).toMatchObject({ conclusion: 'recovered', gaps: [], originalHash: expect.any(String), modelInvoked: false });
   await page.goto(`${env.url}/investigations?investigation=${next.id}`);
-  await expect(page.locator('.inv-title-row')).toContainText('已恢复');
+  await expect(page.locator('[aria-label="调查闭环进度"]')).toContainText('已验证恢复');
   await expect(page.locator('system-investigation-facts')).toContainText('后续观测支持恢复');
   await captureViewports('platform');
   await page.reload(); await expect(page.locator('system-investigation-facts')).toContainText('后续观测支持恢复');

@@ -42,11 +42,13 @@ for(const type of ['instance','server','network_device'] as const)test(`${type}:
   expect(started.status()).toBe(202);
   const startedBody=await started.json();expect(startedBody.investigationId).toBeTruthy();
   await page.goto(`${env.url}/investigations?investigation=${startedBody.investigationId}`);
-  await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});
+  await expect(page.locator('[aria-label="调查闭环进度"] .inv-step--done').filter({ hasText: '形成结论' })).toBeVisible({ timeout: 90_000 });
   const id=new URL(page.url()).searchParams.get('investigation')!;expect(id).toBeTruthy();receipts[type]={alert:row.insertId,investigation:id};
   const again=await page.request.post(`${env.url}/api/investigations`,{headers:{authorization:`Bearer ${env.token()}`,'idempotency-key':idempotencyKey},data:payload});
   expect(again.status()).toBe(202);expect((await again.json()).investigationId).toBe(id);
-  await expect(page.locator('investigation-context [data-evidence]').first()).toBeAttached();
+  await page.getByRole('button', { name: /^查看证据/ }).click();
+  await expect(page.locator('[role="dialog"][aria-label="查看证据"] investigation-context [data-evidence]').first()).toBeVisible();
+  await page.keyboard.press('Escape');
   await page.getByRole('tab', { name: /^执行过程/ }).click();
   await expect(page.locator('.investigation-messages')).toContainText('get_resource_observations');
   await expect.poll(()=>page.evaluate(()=>{const c=(document.querySelector('investigations-page') as any)?.controller;return c?.online===true;})).toBe(true);
@@ -57,7 +59,7 @@ for(const type of ['instance','server','network_device'] as const)test(`${type}:
   await page.getByRole('textbox',{name:'继续调查',exact:true}).fill(`${type}:101 请调用 get_resource_observations（resourceType=${type}，resourceId=101）再次读取本资源观测；缺指标不推断设备正常或宕机。`);
   await page.getByRole('button',{name:'提交新一轮分析',exact:true}).click();
   await expect.poll(async()=>{const [rows]=await env.pool.query('SELECT COUNT(*) AS n FROM investigation_results WHERE investigation_id=?',[id]);return Number(rows[0].n);},{timeout:90_000}).toBe(2);
-  await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});
+  await expect(page.locator('[aria-label="调查闭环进度"] .inv-step--done').filter({ hasText: '形成结论' })).toBeVisible({ timeout: 90_000 });
   const friendlyName = { instance: '数据库实例 #101', server: '服务器 #101', network_device: '网络设备 #101' }[type];
   await page.getByRole('link',{name:friendlyName,exact:true}).click();
   const links=page.locator('resource-investigation-links');
@@ -92,7 +94,7 @@ for(const type of ['instance','server','network_device'] as const)test(`${type}:
   }).toBe(true);
   const before=env.counts();
   await record.click();
-  await expect(page.locator('.inv-title-row')).toContainText('已完成',{timeout:90_000});
+  await expect(page.locator('[aria-label="调查闭环进度"] .inv-step--done').filter({ hasText: '形成结论' })).toBeVisible({ timeout: 90_000 });
   expect(new URL(page.url()).searchParams.get('investigation')).toBe(id);expect(env.counts()).toEqual(before);
   const [runs]=await env.pool.query('SELECT state FROM agent_runs WHERE session_id=(SELECT session_id FROM investigations WHERE id=?)',[id]);
   expect(runs).toHaveLength(2);expect(runs.every((r:any)=>r.state==='completed')).toBe(true);

@@ -28,15 +28,15 @@ const providerSchema = tb.strictObject({
 });
 
 const MODEL_OUTPUT_POLICY = `
-zh JSON;8192t.<=4 claims/~2000t;inventory 1/id/~5000t.Use analysisVersion:1.
-FS:resource/mount/device/fs_type,raw used/size,unit,observed_at,quality/accuracy/coverage/freshness;pair id/win/time/unit;null/0/fail/stale/partial/unknown literal;size0 no ratio/health.
-Cite real tool_call_id from this investigation;nonempty supportingToolCallIds;no unauthorized resources.
-Never claim confirmed healthy/recovered/root-cause-resolved/auto-close;never mask firing/partial/truncated/degraded/active-lock/stale as 0 or available(stale may state last value+time+stale).
-Gaps->unresolvedQuestions;no proof:empty arrays,例「证据不足」「请补充时间范围」。
+输出严格中文 JSON（8192t 预算；常规<=4 claims，清点类每项1条），analysisVersion:1。
+可读规范：
+1. summary 用2-3条序号短句（如「1. 现状：…\\n2. 排除/关联：…\\n3. 结论：…」），容量用 GiB/MiB/%，时间用可读日期或时长；禁在 summary/recommendations 出现13位毫秒、monitorId、series_index、staleAfterMs、maxGapMs、truncated=false/partial=false；真实过期/截断/缺口用一句话说明。
+2. recommendations 给可落地运维动作；未采目录明细时直接附具体路径只读命令（如 du -xh --max-depth=2 / | sort -hr | head -n 20、lsof +L1）；禁建议补采 /dev、/run、tmpfs 等无异常虚拟挂载点。
+红线：FS核对保留 mount/device/fs_type、同窗同单位及质量/覆盖/新鲜度，保留 null/真0/失败/过期/部分/未知，容量0不做除法；须引用真实 tool_call_id，每条 claim 须有 supportingToolCallIds，禁引未授权资源；禁宣称健康/恢复/消除/自动关闭，禁将 firing/partial/truncated/降级/锁等待/过期掩饰为0或正常（过期仅述末次值与时间）；unresolvedQuestions 仅放真实业务待核实项；零有效证据时 claims/hypotheses/recommendations 置空并仅输出简短澄清。
 Final schema (extra keys reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
 
 export const MONITORING_ANALYSIS_POLICY = `
-Read current values via get_resource_observations or discover the available monitoring IDs with query_metrics before querying one. Use explicit ID, dimension, unit and time in numeric claims. Discovery supplies definitions only. Preserve unsupported, stale and incomplete evidence. Published alert counts cover confirmed, authorized records.${MODEL_OUTPUT_POLICY}`;
+优先 get_resource_observations，或先 query_metrics(mode=discover) 再查；数值结论须明对象/维度/单位/时间，discover 无样本；诚实保留不支持/过期/不完整，告警计数仅含已确认授权项。${MODEL_OUTPUT_POLICY}`;
 
 const clarificationField = `(?:${[
   '调查对象', '目标(?:资源|实例|服务器|网络设备)', '(?:相关)?(?:实例|服务器|网络设备|服务)名称', '资源范围', '影响范围',

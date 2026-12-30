@@ -81,7 +81,7 @@ test('in-flight tool cancellation leaves an unknown receipt and blocks a new Run
     expect(pending[0].cancel_requested_at).not.toBeNull(); expect(pending[0].state).toBe('running');
   } finally { cancellation.release(); env.hold(false); }
   await expect(page.locator('.inv-title-row')).toContainText('已取消');
-  await expect(page.locator('.inv-title-row')).toContainText('未确认');
+  await expect(page.locator('[aria-label="调查闭环进度"]')).not.toContainText('已验证恢复');
   await expect(page.getByRole('button', { name: '取消中…', exact: true })).toHaveCount(0);
   await expect.poll(async () => (await query('SELECT state FROM investigation_budget_ledger WHERE request_id=?', [requestId]))[0]?.state).toBe('unknown');
   const terminal = await query('SELECT state, result_json FROM agent_runs WHERE id=?', [runId]);
@@ -136,7 +136,7 @@ test('queued cancellation permits a new Run and keeps result versions separate a
   expect(admitted.status()).toBe(202);
   const firstRequestId = (await admitted.json()).requestId;
   expect(firstRequestId).toBeTruthy(); expect(firstRequestId).not.toBe(cancelledRequestId);
-  await expect(page.locator('.inv-title-row')).toContainText('已完成');
+  await expect(page.locator('[aria-label="调查闭环进度"] .inv-step--done').filter({ hasText: '形成结论' })).toBeVisible();
   expect(await query('SELECT state FROM agent_runs WHERE idempotency_key=?', [`investigation:${firstRequestId}`])).toEqual([{ state: 'completed' }]);
   await page.getByRole('tab', { name: /^补充与协作/ }).click();
   await draft.fill(secondPrompt); await submit.click();
@@ -144,7 +144,7 @@ test('queued cancellation permits a new Run and keeps result versions separate a
   const versions = await query('SELECT version, request_id, run_id FROM investigation_results WHERE investigation_id=? ORDER BY version', [id]);
   expect(versions.map((v: any) => v.version)).toEqual([1, 2]);
   expect(versions[0].request_id).toBe(firstRequestId); expect(versions[1].run_id).not.toBe(versions[0].run_id);
-  await page.reload(); await expect(page.locator('.inv-title-row')).toContainText('已完成');
+  await page.reload(); await expect(page.locator('[aria-label="调查闭环进度"] .inv-step--done').filter({ hasText: '形成结论' })).toBeVisible();
   const version = page.getByRole('combobox', { name: '结果版本' }); await expect(version).toHaveValue('2');
   await openProcess(page);
   const process = page.locator('.investigation-messages');
@@ -164,10 +164,15 @@ test('desktop layout and evidence tab keyboard access', async ({ page }) => {
     await expect(page.getByRole('textbox', { name: '继续调查', exact: true })).toBeVisible();
     await expectNoOverflow(page);
     expect(await page.evaluate(() => { const r = document.querySelector('investigations-page')!.getBoundingClientRect(), n = document.querySelector('.shell-nav')!.getBoundingClientRect(); return r.left >= n.right && r.right <= innerWidth; })).toBe(true);
-    const evidenceTab = page.getByRole('tab', { name: /^结论与证据/ });
+    const evidenceTab = page.getByRole('tab', { name: /^结论与排查/ });
     await evidenceTab.focus(); await page.keyboard.press('Enter');
     await expect(evidenceTab).toBeFocused(); await expect(evidenceTab).toHaveAttribute('aria-selected', 'true');
-    await expect(page.locator('investigation-context')).toBeVisible();
+    const viewEvidenceBtn = page.getByRole('button', { name: /^查看证据/ });
+    await expect(viewEvidenceBtn).toBeVisible();
+    await viewEvidenceBtn.click();
+    await expect(page.locator('[role="dialog"][aria-label="查看证据"] investigation-context')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[role="dialog"][aria-label="查看证据"]')).toHaveCount(0);
     await page.screenshot({ path: test.info().outputPath(`workspace-${width}.png`), fullPage: true });
   }
 });
@@ -188,7 +193,7 @@ test('ordinary Chat sends directly; conversion preserves Session and message IDs
   expect(messages.length).toBeGreaterThan(1);
   await page.getByRole('button', { name: '转为调查', exact: true }).click();
   await fillCreateForm(page, '对话关联调查', investigationPrompt);
-  await openProcess(page); await expect(page.locator('.inv-title-row')).toContainText('已完成');
+  await openProcess(page); await expect(page.locator('[aria-label="调查闭环进度"] .inv-step--done').filter({ hasText: '形成结论' })).toBeVisible();
   const id = new URL(page.url()).searchParams.get('investigation');
   expect((await query('SELECT session_id FROM investigations WHERE id=?', [id]))[0].session_id).toBe(session.session_id);
   const after = await query('SELECT message_id FROM chat_messages WHERE session_id=? ORDER BY id', [session.session_id]);
@@ -229,9 +234,9 @@ test('unknown is partial/outcome_unknown; no automatic rerun or recovery claim',
   const id = await env.unknown(), before = env.counts();
   await login(page); await page.goto(`${env.url}/investigations?investigation=${id}`);
   const stateBadge = page.locator('.inv-title-row app-badge').first();
-  await expect(stateBadge).toHaveText('未知', { useInnerText: true });
-  await expect(page.locator('.inv-title-row')).toContainText('未确认');
-  await page.reload(); await expect(stateBadge).toHaveText('未知', { useInnerText: true });
+  await expect(stateBadge).toHaveText('回执未知', { useInnerText: true });
+  await expect(page.locator('[aria-label="调查闭环进度"]')).not.toContainText('已验证恢复');
+  await page.reload(); await expect(stateBadge).toHaveText('回执未知', { useInnerText: true });
   await page.getByRole('tab', { name: /^补充与协作/ }).click();
   await page.getByRole('textbox', { name: '继续调查', exact: true }).fill('未知结果不能继续');
   await expect(page.getByRole('button', { name: '提交新一轮分析', exact: true })).toBeDisabled();
@@ -589,12 +594,14 @@ test('expired evidence retains tombstone/hash, raw HTTP 410 and unverified resul
   await env.pool.query('UPDATE investigation_evidence SET expires_at=DATE_SUB(NOW(3), INTERVAL 1 SECOND) WHERE id=?', [evidence.id]);
   await login(page); await page.goto(`${env.url}/investigations?investigation=${investigationId}`);
   await page.setViewportSize({ width: 1600, height: 950 });
-  const context = page.locator('.inv-evidence-col investigation-context'), entry = context.locator(`[data-evidence="${evidence.id}"]`);
+  await page.getByRole('button', { name: /^查看证据/ }).click();
+  const context = page.locator('[role="dialog"][aria-label="查看证据"] investigation-context'), entry = context.locator(`[data-evidence="${evidence.id}"]`);
   await expect(entry).toContainText('原文已过期');
   const disclosure = entry.getByRole('button', { expanded: false });
   if (await disclosure.isVisible()) await disclosure.click();
   await entry.getByText('技术标识与哈希', { exact: true }).click();
   await expect(context.getByText(evidence.content_hash, { exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
   await expect(page.locator('.inv-conclusion')).toContainText('根因待验证');
   const response = await page.request.get(`${env.url}/api/investigations/${investigationId}/evidence/${evidence.id}?raw=true`, { headers: authHeaders() });
   expect(response.status()).toBe(410);
@@ -603,7 +610,7 @@ test('expired evidence retains tombstone/hash, raw HTTP 410 and unverified resul
   expect(tombstone.evidence.raw).toBeUndefined(); expect(tombstone.evidence.status).toBe('expired');
   const stored = await query('SELECT raw_json,expired_at,content_hash FROM investigation_evidence WHERE id=?', [evidence.id]);
   expect(stored[0].raw_json).toBeNull(); expect(stored[0].expired_at).not.toBeNull(); expect(stored[0].content_hash).toBe(evidence.content_hash);
-  await page.reload(); await expect(context).toContainText('原文已过期'); await expect(page.locator('.inv-conclusion')).toContainText('根因待验证');
+  await page.reload(); await page.getByRole('button', { name: /^查看证据/ }).click(); await expect(context).toContainText('原文已过期'); await page.keyboard.press('Escape'); await expect(page.locator('.inv-conclusion')).toContainText('根因待验证');
 });
 
 test('more than 20 durable result versions page, remain after snapshot, and reconnect', async ({ page }) => {
@@ -720,7 +727,7 @@ test('MAX-212 partial outcome is readable before collapsed process at desktop si
   const resultSection = page.locator('[aria-label="本次调查结果"]');
   await expect(resultSection).toContainText('已保留'); await expect(resultSection).toContainText('运行限制');
   await expect(resultSection).not.toContainText('执行已停止');
-  await expect(page.locator('.inv-title-row')).toContainText('部分完成'); await expect(page.locator('.inv-title-row')).toContainText('未确认');
+  await expect(page.locator('[aria-label="调查闭环进度"]')).toContainText('形成结论（部分）'); await expect(page.locator('[aria-label="调查闭环进度"]')).not.toContainText('已验证恢复');
   const process = page.getByRole('tab', { name: /^执行过程/ });
   await expect(process).toHaveAttribute('aria-selected', 'false');
   for (const width of [1366, 1440, 1920]) {
@@ -734,9 +741,12 @@ test('MAX-212 partial outcome is readable before collapsed process at desktop si
   await process.focus(); await page.keyboard.press('Enter');
   await expect(process).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('.inv-tech-dl')).toContainText('controlled-fixture');
-  const evidence = page.getByRole('tab', { name: /^结论与证据/ });
+  const evidence = page.getByRole('tab', { name: /^结论与排查/ });
   await evidence.focus(); await page.keyboard.press('Enter');
-  await expect(evidence).toBeFocused(); await expect(page.locator('investigation-context')).toBeVisible();
+  await expect(evidence).toBeFocused();
+  await page.getByRole('button', { name: /^查看证据/ }).click();
+  await expect(page.locator('[role="dialog"][aria-label="查看证据"] investigation-context')).toBeVisible();
+  await page.keyboard.press('Escape');
   const counts = env.counts(); await page.reload(); await expect(resultSection).toContainText('已保留'); expect(env.counts()).toEqual(counts);
   await page.getByRole('tab', { name: /^补充与协作/ }).click(); await expect(page.locator('investigation-feedback')).toBeVisible();
 });
@@ -755,8 +765,9 @@ test('MAX-683 reads three independent long evidence records through authorized H
   page.on('response', (r) => { if (r.status() === 200 && r.url().includes('/evidence/')) reads.add(r.url().split('/').pop()!); });
   const before = env.counts();
   await login(page); await page.goto(`${env.url}/workbench?investigation=${investigationId}`); await observed(page);
+  await page.getByRole('button', { name: /^查看证据/ }).click();
   for (const proof of proofs) {
-    const entry = page.locator(`.inv-evidence-col [data-evidence="${proof.id}"]`), disclosure = entry.locator('.ev-card-trigger');
+    const entry = page.locator(`[role="dialog"][aria-label="查看证据"] [data-evidence="${proof.id}"]`), disclosure = entry.locator('.ev-card-trigger');
     await expect(disclosure).toContainText(proof.source);
     if ((await disclosure.getAttribute('aria-expanded')) === 'false') await disclosure.click();
     await expect(entry.getByText(/不能推广为真实目标采集结论/)).toBeVisible();
