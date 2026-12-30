@@ -60,7 +60,7 @@ test('trusted HTTPS same-origin WSS authenticates, resumes without replay and wi
     await expect(page.getByRole('log')).toContainText('普通对话合成回答');
 
     await page.goto(`${env.url}/investigations`); expect(await page.evaluate(() => isSecureContext)).toBe(true);
-    await page.getByRole('button', { name: '+ 新建调查', exact: true }).click();
+    await page.getByRole('button', { name: '新建调查', exact: true }).click();
     await page.getByText('自定义标题（选填）', { exact: true }).click();
     await page.getByRole('textbox', { name: '调查标题', exact: true }).fill('可信 TLS 调查');
     await page.getByLabel('常见场景', { exact: true }).selectOption('custom');

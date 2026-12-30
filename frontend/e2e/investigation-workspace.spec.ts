@@ -49,7 +49,7 @@ async function fillCreateForm(page: Page, title: string, goal: string) {
 }
 
 async function create(page: Page, title: string) {
-  await page.getByRole('button', { name: '+ 新建调查' }).click();
+  await page.getByRole('button', { name: '新建调查', exact: true }).click();
   await fillCreateForm(page, title, '读取合成只读指标，根因待验证');
   await expect(page.locator('.investigation-detail-title')).toHaveText(title);
   return new URL(page.url()).searchParams.get('investigation')!;
@@ -349,7 +349,7 @@ for (const entry of ['creation', 'conversion'] as const) {
     const messageId = crypto.randomUUID();
     if (session) await service.addMessage(env.owner, session.session_id, { messageId, role: 'user', content: '撤权前的原消息' });
     await page.goto(`${env.url}/${session ? `chat?session=${session.session_id}` : 'investigations'}`);
-    await page.getByRole('button', { name: session ? '转为调查' : '+ 新建调查', exact: true }).click();
+    await page.getByRole('button', { name: session ? '转为调查' : '新建调查', exact: true }).click();
     await page.getByText('自定义标题（选填）', { exact: true }).click();
     await page.getByLabel('常见场景', { exact: true }).selectOption('custom');
     if (!(await page.getByRole('textbox', { name: '资源标识', exact: true }).isVisible())) await page.getByText('高级：按资源标识补充', { exact: true }).click();
@@ -804,7 +804,7 @@ test('same-event investigations are distinguishable by recorded time and open re
   page.on('request', (r) => { if (r.method() !== 'GET' && /\/api\/(investigations|operations)\b/.test(new URL(r.url()).pathname)) writes.push(r.url()); });
   await login(page); await page.goto(`${env.url}/workbench`);
   await page.getByRole('tab', { name: '调查', exact: true }).click();
-  const createBtn = page.getByRole('button', { name: '+ 新建调查', exact: true });
+  const createBtn = page.getByRole('button', { name: '新建调查', exact: true });
   await createBtn.focus(); await page.keyboard.press('Enter');
   await expect(page.getByRole('dialog', { name: '创建手动调查' })).toBeVisible();
   const form = page.locator('investigation-create');
@@ -815,7 +815,7 @@ test('same-event investigations are distinguishable by recorded time and open re
   await expect(rows).toHaveCount(2);
   await expect(rows.first().getByText(title, { exact: true })).toBeVisible();
   await expect(rows.last().getByText(title, { exact: true })).toBeVisible();
-  const time = await rows.locator('td:nth-child(2)').allTextContents(); expect(time[0]).not.toBe(time[1]);
+  const time = await rows.locator('td:nth-child(4)').allTextContents(); expect(time[0]).not.toBe(time[1]);
   await expect(table.getByRole('columnheader', { name: '结论与缺口摘要' })).toBeVisible();
   await page.locator(`[data-investigation="${later.investigation.id}"]`).focus(); await page.keyboard.press('Enter');
   await expect(page).toHaveURL(new RegExp(later.investigation.id));
