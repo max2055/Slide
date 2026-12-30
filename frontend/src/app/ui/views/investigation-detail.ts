@@ -35,8 +35,11 @@ const runPhaseLabels: Record<string, string> = {
 };
 const toolFriendlyLabels: Record<string, string> = {
   query_metrics: '查询监控指标', read_mysql_activity: '读取 MySQL 会话与锁链', list_active_alerts: '查询活跃告警',
-  get_resource_observations: '读取资源观测', list_resource_relations: '查询资源关系', read_database_logs: '读取数据库日志',
+  get_resource_observations: '读取资源观测', get_resource_relations: '查询资源关系', list_resource_relations: '查询资源关系',
+  get_instance_summary: '读取资源基本信息', read_database_logs: '读取数据库日志',
   read_host_metrics: '读取主机指标', read_sql_explain: '分析 SQL 执行计划', read_linux_diagnostics: '读取 Linux 现场快照',
+  read_postgres_activity: '读取 PostgreSQL 会话与锁链', read_oracle_activity: '读取 Oracle 会话与锁链',
+  read_dameng_activity: '读取达梦会话与锁链', read_network_device_status: '读取网络设备状态',
 };
 export const executionLabels: Record<string, string> = {
   queued: '排队中', running: '调查中', completed: '已完成', failed: '失败', cancelled: '已取消',
@@ -243,8 +246,11 @@ function describeActiveRunProgress(projection?: MessageProjection): string {
     const raw = r?.part.type === 'tool_call' ? (r.part.tool?.name || r.part.call.function.name) : '';
     return raw ? (toolFriendlyLabels[raw] ? `${toolFriendlyLabels[raw]}（${raw}）` : raw) : '';
   };
-  const phaseText = projection.phase === 'preparing' && projection.parts.length > 0 && !activeTool
-    ? '当前阶段：分析进行中（实时阶段未同步）' : `当前步骤：${runPhaseLabels[projection.phase] ?? '执行分析'}`;
+  const phaseText = activeTool
+    ? '当前步骤：执行只读取证工具'
+    : projection.phase === 'preparing' && projection.parts.length > 0
+      ? '当前步骤：整理取证结果，继续分析'
+      : `当前步骤：${runPhaseLabels[projection.phase] ?? '执行分析'}`;
   const activeText = formatTool(activeTool), lastText = formatTool(finished.at(-1)), count = finished.length;
   const suffix = activeText ? ` · 当前工具：${activeText}${count ? `（已完成 ${count} 项取证）` : ''}`
     : lastText ? ` · 最近一次取证：${lastText}（已完成 ${count} 项取证）`
@@ -643,6 +649,13 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
 
   const hasConflictingClaims = claims.some(c => (c.contradictingEvidenceIds?.length ?? 0) > 0);
   const hasClaimsOrHypotheses = claims.length > 0 || hypotheses.length > 0;
+  const nextBoxShowsSqlPrimary = Boolean(
+    !recoveryVerified
+    && !(analysisRejected && !active && !lifecycleEnded)
+    && !(currentRoundState === 'partial' && !active && !lifecycleEnded)
+    && !(displayClarification && gap && canSupplement)
+    && primaryDbInstance && !lifecycleEnded && !active && canOpenSql,
+  );
 
   return html`
     <app-card class="investigation-decision" .compact=${true}>
@@ -672,7 +685,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
           ${!active && !result && !detail.legacyAnalysis && !lifecycleEnded ? html`<button class="btn-primary btn-sm" ?disabled=${continueDisabled} @click=${() => void controller.continue(detail.goal)}>开始分析</button>` : nothing}
           ${active ? html`<button class="btn btn-sm" ?disabled=${controller.busy || controller.operationForbidden || controller.cancelRequested || !controller.online} @click=${() => void controller.cancel()}>${controller.cancelRequested ? '取消中…' : '取消分析'}</button>` : nothing}
           ${lifecycleEnded && !active && !controller.operationForbidden && controller.online ? html`<button class="btn btn-sm" type="button" ?disabled=${controller.busy} @click=${() => void controller.reopen()}>重新打开调查</button>` : nothing}
-          ${primaryDbInstance && !lifecycleEnded && !active && canOpenSql ? html`<a class="btn-primary btn-sm" href=${sqlConsoleHref(primaryDbInstance.id)}>前往 SQL 工作台处置</a>` : nothing}
+          ${primaryDbInstance && !lifecycleEnded && !active && canOpenSql && !nextBoxShowsSqlPrimary ? html`<a class="btn btn-sm" href=${sqlConsoleHref(primaryDbInstance.id)}>前往 SQL 工作台处置</a>` : nothing}
           ${!lifecycleEnded && !detail.legacyAnalysis && !controller.operationForbidden ? html`<button class="btn btn-sm" type="button" ?disabled=${active || controller.busy || !controller.online}
             title=${active ? '分析进行中，请等待结束或取消分析后再关闭调查' : !controller.online ? '连接中断，暂不可关闭调查' : '关闭当前调查'}
             @click=${() => options.onRequestClose?.()}>关闭调查</button>` : nothing}

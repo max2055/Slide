@@ -30,9 +30,9 @@ const providerSchema = tb.strictObject({
 const MODEL_OUTPUT_POLICY = `
 输出严格中文 JSON（8192t 预算；常规<=4 claims，清点类每项1条），analysisVersion:1。
 可读规范：
-1. summary 用2-3条序号短句（如「1. 现状：…\\n2. 排除/关联：…\\n3. 结论：…」），容量用 GiB/MiB/%，时间用可读日期或时长；禁在 summary/recommendations 出现13位毫秒、monitorId、series_index、staleAfterMs、maxGapMs、truncated=false/partial=false；真实过期/截断/缺口用一句话说明。
+1. summary 用2-3条序号短句（如「1. 现状：…\\n2. 排除/关联：…\\n3. 结论：…」），容量用 GiB/MiB/%，时间用相对时长或可读时间（禁直出 Z/UTC 原始串与13位毫秒）；正文与建议禁出现内部字段或英文状态词（monitorId、series_index、staleAfterMs、maxGapMs、graph_complete=true、partial/truncated/firing），一律改写为自然中文（如“覆盖不完整”“锁等待链路完整”）；真实过期/截断/缺口用一句话说明。
 2. recommendations 给可落地运维动作；未采目录明细时直接附具体路径只读命令（如 du -xh --max-depth=2 / | sort -hr | head -n 20、lsof +L1）；禁建议补采 /dev、/run、tmpfs 等无异常虚拟挂载点。
-红线：FS核对保留 mount/device/fs_type、同窗同单位及质量/覆盖/新鲜度，保留 null/真0/失败/过期/部分/未知，容量0不做除法；须引用真实 tool_call_id，每条 claim 须有 supportingToolCallIds，禁引未授权资源；禁宣称健康/恢复/消除/自动关闭，禁将 firing/partial/truncated/降级/锁等待/过期掩饰为0或正常（过期仅述末次值与时间）；unresolvedQuestions 仅放真实业务待核实项；零有效证据时 claims/hypotheses/recommendations 置空并仅输出简短澄清。
+红线：FS核对保留 mount/device/fs_type、同窗同单位及质量/覆盖/新鲜度，保留 null/真0/失败/过期/部分/未知，容量0不做除法；须引用真实 tool_call_id，每条 claim 须有 supportingToolCallIds，禁引未授权资源；禁宣称健康/恢复/消除/自动关闭，禁将告警触发中/覆盖不完整/截断/降级/锁等待/过期掩饰为0或正常（过期仅述末次值与时间）；unresolvedQuestions 仅放真实业务待核实项；零有效证据时 claims/hypotheses/recommendations 置空并仅输出简短澄清。
 Final schema (extra keys reject analysis): ${JSON.stringify(tb.toJSONSchema(providerSchema))}`;
 
 export const MONITORING_ANALYSIS_POLICY = `

@@ -218,7 +218,9 @@ test('standard ops end-to-end loop: /workbench -> DB investigation -> SQL Workbe
   await expect(page.locator('.inv-meta')).toContainText('告警 #42');
   await expect(page.getByText('创建行动计划')).toHaveCount(0);
   await expect(page.getByText('整理行动计划')).toHaveCount(0);
-  const sqlLink = page.locator('.inv-hero-actions a[href^="/sql-console?"]').first();
+  const sqlLinks = page.locator('a[href^="/sql-console?"]', { hasText: '前往 SQL 工作台处置' });
+  await expect(sqlLinks).toHaveCount(1);
+  const sqlLink = page.locator('.inv-next-box a[href^="/sql-console?"]').first();
   await expect(sqlLink).toContainText('前往 SQL 工作台处置');
   await sqlLink.click();
 
