@@ -15,16 +15,29 @@ describe('Oracle JDBC subprocess bridge', () => {
       isOracle11gThinUnsupportedError(Object.assign(new Error('NJS-518: service NJS-138'), { code: 'NJS-518' })),
     ]).toEqual([true, true, true, false, false, false]);
 
-    const nativeFiles = new Set(['/opt/oracle-bridge/jre/bin/java', '/opt/oracle-bridge/ojdbc8.jar', '/opt/oracle-bridge/oracle-jdbc-bridge.jar']);
+    const nativeFiles = new Set(['/opt/oracle-bridge/jre/bin/java', '/opt/oracle-bridge/ojdbc8.jar', '/opt/oracle-bridge/orai18n.jar', '/opt/oracle-bridge/oracle-jdbc-bridge.jar']);
     const nativeSpec = resolveOracleJdbcRuntime({ NODE_ENV: 'production' }, { exists: p => nativeFiles.has(p), checkJava: b => b === '/opt/oracle-bridge/jre/bin/java', checkDockerImage: () => false });
     expect(nativeSpec).toMatchObject({ mode: 'native', command: '/opt/oracle-bridge/jre/bin/java' });
-    expect([nativeSpec!.args.includes('OracleJdbcBridge'), nativeSpec!.args.join(' ').includes('/opt/oracle-bridge/oracle-jdbc-bridge.jar'), nativeSpec!.args.join(' ').includes('/opt/oracle-bridge/ojdbc8.jar')]).toEqual([true, true, true]);
+    expect([
+      nativeSpec!.args.includes('OracleJdbcBridge'),
+      nativeSpec!.args.join(' ').includes('/opt/oracle-bridge/oracle-jdbc-bridge.jar'),
+      nativeSpec!.args.join(' ').includes('/opt/oracle-bridge/ojdbc8.jar'),
+      nativeSpec!.args.join(' ').includes('/opt/oracle-bridge/orai18n.jar'),
+    ]).toEqual([true, true, true, true]);
 
     const devFiles = new Set(['/tmp/bridge/ojdbc8.jar', '/tmp/bridge/oracle-jdbc-bridge.jar']);
     const jars = { SLIDE_ORACLE_JDBC_JAR: '/tmp/bridge/ojdbc8.jar', SLIDE_ORACLE_JDBC_BRIDGE_JAR: '/tmp/bridge/oracle-jdbc-bridge.jar' };
     const devSpec = resolveOracleJdbcRuntime({ NODE_ENV: 'development', ...jars }, { exists: p => devFiles.has(p), checkJava: () => false, checkDockerImage: () => true });
     expect(devSpec).toMatchObject({ mode: 'docker-dev', command: 'docker' });
     expect(devSpec?.args).toEqual(expect.arrayContaining(['--network', 'host']));
+
+    const devI18nFiles = new Set(['/tmp/bridge/ojdbc8.jar', '/tmp/bridge/oracle-jdbc-bridge.jar', '/tmp/nls/orai18n.jar']);
+    const devI18nSpec = resolveOracleJdbcRuntime(
+      { NODE_ENV: 'development', ...jars, SLIDE_ORACLE_JDBC_I18N_JAR: '/tmp/nls/orai18n.jar' },
+      { exists: p => devI18nFiles.has(p), checkJava: () => false, checkDockerImage: () => true },
+    );
+    expect(devI18nSpec?.args).toEqual(expect.arrayContaining(['/tmp/nls:/i18n:ro', '/rt/oracle-jdbc-bridge.jar:/rt/ojdbc8.jar:/i18n/orai18n.jar']));
+
     expect(resolveOracleJdbcRuntime({ NODE_ENV: 'production', ...jars }, { exists: p => devFiles.has(p), checkJava: () => false, checkDockerImage: () => true })).toBeNull();
     expect(resolveOracleJdbcRuntime({ SLIDE_ORACLE_JDBC_BRIDGE_ENABLED: 'false' }, { exists: () => true, checkJava: () => true, checkDockerImage: () => true })).toBeNull();
   });

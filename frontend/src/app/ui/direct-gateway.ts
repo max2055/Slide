@@ -1,4 +1,4 @@
-import { applyChatRecoveryNotice, clearChatRecoveryNotice, markChatRecoveryInterruption } from "./chat/recovery-notice.ts";
+import { applyChatRecoveryNotice, clearChatBoundedPreviewNotice, clearChatRecoveryNotice, markChatRecoveryInterruption } from "./chat/recovery-notice.ts";
 import { clearPersistedChatQueues } from "./chat/queue-storage.ts";
 import { reportServiceUnavailable, subscribeServiceRecovery } from "../../api/service-recovery.js";
 import { PARTS_STREAM_CAPABILITY, readDisplayStreamEvent, inspectDisplayWatermark, type DisplayCursor, type DisplayStreamState, type DisplayStreamEvent } from "../../../../packages/agent-core/src/display-stream.ts";
@@ -1060,18 +1060,28 @@ export function handleDirectAdapterEvent(host: Record<string, unknown>, event: A
     const id = streamEvent.stream.runId;
     if ((host.chatRunId && host.chatRunId !== id) || !acceptChatDisplayStream(host, streamEvent)) return;
     const state = getChatProjection(host, id)!;
-    if (host.chatRunId !== id) clearChatRecoveryNotice(host as unknown as Parameters<typeof clearChatRecoveryNotice>[0]);
-    host.chatRunId = id; host.chatStreamRecovery = streamEvent.recovery; host.chatRuntimePhase = state.phase;
+    if (host.chatRunId !== id) {
+      clearChatRecoveryNotice(host as unknown as Parameters<typeof clearChatRecoveryNotice>[0]);
+      host.chatStreamRecovery = undefined;
+    }
+    host.chatRunId = id;
+    if (streamEvent.recovery !== undefined) host.chatStreamRecovery = streamEvent.recovery;
+    host.chatRuntimePhase = state.phase;
     applyChatRecoveryNotice(host as unknown as Parameters<typeof applyChatRecoveryNotice>[0], streamEvent);
     const barrier = streamEvent.type === "stream.snapshot" || state.terminal || streamEvent.projection?.operations.some((op) => op.type !== "part.append");
     if (barrier) { flushDirectStreamUpdates(host); renderChatProjection(host, id); }
     else { pendingStreamUpdateFor(host).projectionRunId = id; scheduleDirectStreamFlush(host); }
     if (state.terminal) {
+      const wasTruncated = Boolean((host.chatStreamRecovery as { truncated?: boolean } | undefined)?.truncated);
       host.chatCancelRequested = false;
+      host.chatStreamRecovery = undefined;
+      if (state.terminal === "completed") {
+        clearChatBoundedPreviewNotice(host as unknown as Parameters<typeof clearChatBoundedPreviewNotice>[0]);
+      }
       const payload = terminalProjectionPayload(state, id, sessionKey);
       handleChatGatewayEvent(host, payload);
       if (!host.chatRunId || host.chatRunId === id) host.chatMessageProjection = state;
-      if (state.terminal !== "completed") void loadChatHistory(host as unknown as ChatState);
+      if (state.terminal !== "completed" || wasTruncated) void loadChatHistory(host as unknown as ChatState);
     }
     return;
   }

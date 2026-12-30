@@ -21,6 +21,21 @@ Slide 详情页原生渲染核心 KPI 摘要，并提供跳转链接在新标签
 - 已存在于 HertzBeat 的监控任务可在 **「系统设置 → HertzBeat 集成 → 未纳管监控导入」** 进行新建认领、关联认领（关联瞬间不覆盖远端密码）或清理远端残留任务。
 - 支持的 9 类 HertzBeat 应用模板：`mysql`、`postgresql`、`oracle`、`dm`、`linux`、`ubuntu`、`centos`、`huawei_switch`、`snmp_if_mib`。
 
+## Oracle 驱动与 ZHS16GBK 字符集打包（`ojdbc8` + `orai18n`）
+
+HertzBeat 上游镜像默认不内置 Oracle JDBC 驱动；当目标 Oracle 库使用 `ZHS16GBK` 等非 Unicode 字符集时，仅放入 `ojdbc8.jar` 会报错 `Query Error: Non supported character set (add orai18n.jar in your classpath): ZHS16GBK (Code: 17056)`。
+
+打包 HertzBeat 发行目录或为现有 HertzBeat 容器补齐驱动时，**必须成对安装同版本的 `ojdbc8` 与 `orai18n`** 到 `/opt/hertzbeat/ext-lib/`：
+
+```bash
+# 为镜像构建目录（如 distribution/ext-lib）或宿主机挂载目录下载匹配版本的 ojdbc8 + orai18n
+bash deploy/hertzbeat/install-oracle-drivers.sh ./distribution/ext-lib 19.33.0.0
+```
+
+若测试环境已有运行中的 HertzBeat 容器仅含 `ojdbc8-19.33.0.0.jar`，可将下载出的 `orai18n-19.33.0.0.jar` 复制或只读挂载到容器 `/opt/hertzbeat/ext-lib/` 并重启 HertzBeat 容器即可生效。
+
+Slide API 自身的内置 Oracle 11g JDBC 桥接（`apps/db-ops-api/Dockerfile` 与 `apps/db-ops-api/src/oracle-jdbc-bridge.ts`）同样要求在 `/opt/oracle-bridge/` 中配对打包 `ojdbc8.jar` 与 `orai18n.jar`（已通过 `SLIDE_ORACLE_JDBC_I18N_JAR` 自动加入 classpath）。
+
 ## 告警自动关联
 
 Slide 自动将 HertzBeat 同步过来的告警关联到已纳管或已认领的资源，无需再手工维护告警规则绑定（旧版 `hertzbeat.alert_rule_bindings` 接口、配置页与 `SLIDE_HERTZBEAT_ALERT_RULE_BINDINGS` 环境变量已退役移除）：

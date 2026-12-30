@@ -92,4 +92,39 @@ describe('DirectGateway recovery notices', () => {
     await vi.waitFor(() => expect(s5.chatLoading).toBe(false));
     expect([s5.chatSending, s5.chatStream, s5.chatMessages]).toEqual([false, null, [{ role: 'assistant', content: 'saved history' }]]);
   });
+
+  it('clears bounded-preview notice and hydrates full history when a truncated run completes, while ignoring already-completed truncated snapshots', async () => {
+    const s1 = host();
+    handleDirectAdapterEvent(s1, snap(false, true));
+    expect(s1.chatRecoveryNotice).toContain('完整已保存内容');
+    // Intermediate delta must not lose truncated tracking before terminal completion
+    handleDirectAdapterEvent(s1, {
+      type: 'stream.delta', sessionKey: 'one',
+      stream: { ...snap().stream, fromSeq: 1, toSeq: 1 },
+      projection: { version: 1, runId: 'run', sequence: 1, attempt: 0, operations: [{ type: 'run.status', phase: 'generating' }] },
+    });
+    expect(s1.chatRecoveryNotice).toContain('完整已保存内容');
+    handleDirectAdapterEvent(s1, {
+      type: 'stream.delta', sessionKey: 'one',
+      stream: { ...snap().stream, fromSeq: 2, toSeq: 2 },
+      projection: { version: 1, runId: 'run', sequence: 2, attempt: 0, operations: [{ type: 'run.terminal', outcome: 'completed', durable: { kind: 'checkpoint', reference: 'msg-1' } }] },
+    });
+    expect(s1.chatRecoveryNotice).toBeNull();
+    await vi.waitFor(() => expect(s1.client.request).toHaveBeenCalledWith('chat.history', expect.objectContaining({ sessionKey: 'one' })));
+
+    // Returning to an already-completed truncated snapshot silently hydrates history without a stale banner
+    const s2 = host();
+    const completedSnap = snap(false, true);
+    completedSnap.snapshot = { ...completedSnap.snapshot!, phase: 'saving', runState: 'completed', terminal: 'completed', durable: { kind: 'checkpoint', reference: 'msg-1' } };
+    handleDirectAdapterEvent(s2, completedSnap);
+    expect(s2.chatRecoveryNotice).toBeNull();
+    await vi.waitFor(() => expect(s2.client.request).toHaveBeenCalledWith('chat.history', expect.objectContaining({ sessionKey: 'one' })));
+
+    // Cold lost-tail warning is still preserved even if a completed snapshot arrives for the same interrupted run
+    const s3 = host(); s3.chatRunId = 'run'; markChatRecoveryInterruption(s3);
+    handleDirectAdapterEvent(s3, snap(true, true));
+    expect(s3.chatRecoveryNotice).toContain('未保存的流尾部可能丢失');
+    handleDirectAdapterEvent(s3, completedSnap);
+    expect(s3.chatRecoveryNotice).toContain('未保存的流尾部可能丢失');
+  });
 });

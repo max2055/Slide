@@ -40,6 +40,14 @@ export function dismissChatRecoveryNotice(host: Host): void {
   chatSessionHost(host).chatRecoveryNotice = null;
 }
 
+/** Clear transient bounded-preview notice once a run completes and authoritative saved history applies,
+ * while preserving any unresolved cold lost-tail warning. */
+export function clearChatBoundedPreviewNotice(host: Host): void {
+  const state = recoveryFor(host);
+  if (state.lostTailRun) return;
+  chatSessionHost(host).chatRecoveryNotice = null;
+}
+
 export function applyChatRecoveryNotice(host: Host, event: DisplayStreamEvent): void {
   const state = recoveryFor(host);
   const cold = event.recovery?.cold;
@@ -50,6 +58,10 @@ export function applyChatRecoveryNotice(host: Host, event: DisplayStreamEvent): 
   if (!cold && !event.recovery?.truncated) {
     state.interruptedRun = undefined;
     return; // Full replay/snapshot has recovered; no lasting success notice.
+  }
+  if (!cold && event.snapshot?.terminal === 'completed') {
+    clearChatBoundedPreviewNotice(host);
+    return; // Completed runs hydrate authoritative saved history; avoid stale preview banner.
   }
   const runId = cold ? interruptedRun! : event.stream.runId;
   if (!cold && state.lostTailRun === runId && chatSessionHost(host).chatRecoveryNotice) return;

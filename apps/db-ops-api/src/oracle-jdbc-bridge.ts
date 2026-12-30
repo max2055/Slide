@@ -50,6 +50,12 @@ export function resolveOracleJdbcRuntime(
   const exists = checks.exists ?? existsSync, checkJava = checks.checkJava ?? isUsableJavaBinary, checkDocker = checks.checkDockerImage ?? hasLocalDockerImage;
   const ojdbcJar = firstExisting([env.SLIDE_ORACLE_JDBC_JAR?.trim() || undefined, resolve(DEFAULT_RUNTIME_DIR, 'ojdbc8.jar'), resolve(DEFAULT_CONTAINER_DIR, 'ojdbc8.jar')], exists);
   if (!ojdbcJar) return null;
+  const orai18nJar = firstExisting([
+    env.SLIDE_ORACLE_JDBC_I18N_JAR?.trim() || undefined,
+    resolve(dirname(ojdbcJar), 'orai18n.jar'),
+    resolve(DEFAULT_RUNTIME_DIR, 'orai18n.jar'),
+    resolve(DEFAULT_CONTAINER_DIR, 'orai18n.jar'),
+  ], exists);
   const bridgeJar = firstExisting([env.SLIDE_ORACLE_JDBC_BRIDGE_JAR?.trim() || undefined, resolve(DEFAULT_RUNTIME_DIR, 'oracle-jdbc-bridge.jar'), resolve(DEFAULT_CONTAINER_DIR, 'oracle-jdbc-bridge.jar')], exists);
   const bridgeSource = exists(BRIDGE_SOURCE_PATH) ? BRIDGE_SOURCE_PATH : null;
   if (!bridgeJar && !bridgeSource) return null;
@@ -61,9 +67,10 @@ export function resolveOracleJdbcRuntime(
   ];
   const nativeJava = javaCandidates.find((c): c is string => Boolean(c && exists(c) && checkJava(c))) ?? (checkJava('java') ? 'java' : null);
   if (nativeJava) {
+    const cp = (bridgeJar ? [bridgeJar, ojdbcJar] : [ojdbcJar]).concat(orai18nJar ? [orai18nJar] : []).join(delimiter);
     return {
       mode: 'native', command: nativeJava,
-      args: bridgeJar ? [...JVM_FLAGS, '-cp', `${bridgeJar}${delimiter}${ojdbcJar}`, 'OracleJdbcBridge'] : [...JVM_FLAGS, '-cp', ojdbcJar, bridgeSource!],
+      args: bridgeJar ? [...JVM_FLAGS, '-cp', cp, 'OracleJdbcBridge'] : [...JVM_FLAGS, '-cp', cp, bridgeSource!],
       description: `native(${nativeJava}, ${bridgeJar ? 'jar' : 'source'})`,
     };
   }
@@ -71,15 +78,26 @@ export function resolveOracleJdbcRuntime(
   const dockerImage = env.SLIDE_ORACLE_JDBC_DOCKER_IMAGE?.trim() || (env.NODE_ENV !== 'production' ? DEFAULT_DEV_DOCKER_IMAGE : '');
   if (!dockerImage || !checkDocker(dockerImage)) return null;
   const ojdbcDir = dirname(ojdbcJar), ojdbcName = ojdbcJar.slice(ojdbcDir.length + 1), mounts = ['-v', `${ojdbcDir}:/rt:ro`];
-  let javaArgs: string[];
+  const cpEntries: string[] = [];
+  let bridgeDir: string | null = null;
   if (bridgeJar) {
-    const jarDir = dirname(bridgeJar), jarName = bridgeJar.slice(jarDir.length + 1);
-    if (jarDir === ojdbcDir) javaArgs = [...JVM_FLAGS, '-cp', `/rt/${jarName}:/rt/${ojdbcName}`, 'OracleJdbcBridge'];
-    else { mounts.push('-v', `${jarDir}:/bridge:ro`); javaArgs = [...JVM_FLAGS, '-cp', `/bridge/${jarName}:/rt/${ojdbcName}`, 'OracleJdbcBridge']; }
+    bridgeDir = dirname(bridgeJar);
+    const jarName = bridgeJar.slice(bridgeDir.length + 1);
+    if (bridgeDir === ojdbcDir) cpEntries.push(`/rt/${jarName}`, `/rt/${ojdbcName}`);
+    else { mounts.push('-v', `${bridgeDir}:/bridge:ro`); cpEntries.push(`/bridge/${jarName}`, `/rt/${ojdbcName}`); }
   } else {
     mounts.push('-v', `${dirname(bridgeSource!)}:/src:ro`);
-    javaArgs = [...JVM_FLAGS, '-cp', `/rt/${ojdbcName}`, '/src/OracleJdbcBridge.java'];
+    cpEntries.push(`/rt/${ojdbcName}`);
   }
+  if (orai18nJar) {
+    const i18nDir = dirname(orai18nJar), i18nName = orai18nJar.slice(i18nDir.length + 1);
+    if (i18nDir === ojdbcDir) cpEntries.push(`/rt/${i18nName}`);
+    else if (bridgeDir && i18nDir === bridgeDir) cpEntries.push(`/bridge/${i18nName}`);
+    else { mounts.push('-v', `${i18nDir}:/i18n:ro`); cpEntries.push(`/i18n/${i18nName}`); }
+  }
+  const javaArgs = bridgeJar
+    ? [...JVM_FLAGS, '-cp', cpEntries.join(':'), 'OracleJdbcBridge']
+    : [...JVM_FLAGS, '-cp', cpEntries.join(':'), '/src/OracleJdbcBridge.java'];
   return { mode: 'docker-dev', command: 'docker', args: ['run', '--rm', '-i', '--network', 'host', ...mounts, dockerImage, 'java', ...javaArgs], description: `docker-dev(${dockerImage})` };
 }
 
@@ -290,4 +308,5 @@ export const resetOracleJdbcDetectionCachesForTest = () => { javaBinaryCheckCach
 export const oracleBridgeArtifactPaths = () => ({
   runtimeDir: DEFAULT_RUNTIME_DIR, containerDir: DEFAULT_CONTAINER_DIR, sourcePath: BRIDGE_SOURCE_PATH,
   ojdbcPath: firstExisting([process.env.SLIDE_ORACLE_JDBC_JAR?.trim() || undefined, resolve(DEFAULT_RUNTIME_DIR, 'ojdbc8.jar'), resolve(DEFAULT_CONTAINER_DIR, 'ojdbc8.jar')]),
+  orai18nPath: firstExisting([process.env.SLIDE_ORACLE_JDBC_I18N_JAR?.trim() || undefined, resolve(DEFAULT_RUNTIME_DIR, 'orai18n.jar'), resolve(DEFAULT_CONTAINER_DIR, 'orai18n.jar')]),
 });
