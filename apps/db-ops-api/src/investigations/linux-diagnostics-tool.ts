@@ -15,13 +15,25 @@ import { sanitizeDiagnosticText } from './activity-redaction.js';
 import { raceWithAbort } from './activity-tool-runtime.js';
 
 const denied = { success: false, errorCode: 'LINUX_INVESTIGATION_FORBIDDEN', error: '当前调查无权直连此 Linux 服务器' };
-export const LINUX_DIAGNOSTIC_SECTIONS = ['overview', 'services', 'listening_ports', 'top_processes', 'filesystems', 'interface_errors', 'recent_warnings'] as const;
+export const LINUX_DIAGNOSTIC_SECTIONS = ['overview', 'services', 'listening_ports', 'top_processes', 'filesystems', 'interface_errors', 'recent_warnings', 'disk_hotspots'] as const;
 export type LinuxDiagnosticSection = typeof LINUX_DIAGNOSTIC_SECTIONS[number];
 export const DEFAULT_LINUX_DIAGNOSTIC_SECTIONS: readonly LinuxDiagnosticSection[] = ['overview', 'top_processes', 'filesystems', 'interface_errors'];
+export const DISK_HOTSPOT_THRESHOLD_PERCENT = 70;
 
 const SECTION_SET = new Set<string>(LINUX_DIAGNOSTIC_SECTIONS);
 const ALLOWED_ARGS = new Set(['serverId', 'sections']);
-const LIMITS = { connectMs: 3_500, cmdMs: 2_000, totalMs: 8_000, outBytes: 32 * 1024, services: 30, ports: 40, procs: 15, fs: 25, ifaces: 25, warnings: 20 };
+const LIMITS = {
+  connectMs: 3_500, cmdMs: 2_000, hotspotCmdMs: 2_800, totalMs: 8_000, hotspotTotalMs: 8_500,
+  outBytes: 32 * 1024, services: 30, ports: 40, procs: 15, fs: 25, ifaces: 25, warnings: 20,
+  hotspotMounts: 2, hotspotDirs: 10, hotspotDeleted: 10, lsofMaxLines: 1000, lsofMaxBytes: 24 * 1024,
+};
+export const SAFE_MOUNT_PATH_RE = /^\/(?:[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*)?$/;
+const EXCLUDED_HOTSPOT_DEVICES = new Set([
+  'tmpfs', 'devtmpfs', 'proc', 'sysfs', 'cgroup', 'cgroup2', 'overlay', 'overlayfs', 'squashfs',
+  'devpts', 'mqueue', 'hugetlbfs', 'debugfs', 'tracefs', 'securityfs', 'pstore', 'bpf', 'configfs',
+  'fusectl', 'ramfs', 'autofs', 'nsfs', 'efivarfs', 'none', 'udev', 'shm', 'fuse.lxcfs', 'rootfs',
+]);
+const EXCLUDED_HOTSPOT_MOUNT_PREFIXES = ['/proc', '/sys', '/dev', '/run', '/snap', '/var/lib/docker/overlay2', '/var/lib/containerd'];
 
 export const LINUX_DIAGNOSTIC_COMMANDS = Object.freeze({
   uname: 'LC_ALL=C LANG=C uname -s',
@@ -36,6 +48,7 @@ export const LINUX_DIAGNOSTIC_COMMANDS = Object.freeze({
   dfInodes: 'LC_ALL=C LANG=C df -i -P',
   netDev: 'LC_ALL=C LANG=C cat /proc/net/dev',
   recentWarnings: 'LC_ALL=C LANG=C journalctl --no-pager --quiet --output=json --output-fields=MESSAGE,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER --since="-10 minutes" --priority=warning --lines=25',
+  deletedOpenFiles: 'LC_ALL=C LANG=C sh -c \'command -v lsof >/dev/null 2>&1 || exit 127; uid=$(id -u 2>/dev/null || printf 1); if command -v timeout >/dev/null 2>&1; then out=$(timeout 2 lsof +L1 -nP -F pcs 2>/dev/null); rc=$?; else out=$(lsof +L1 -nP -F pcs 2>/dev/null); rc=$?; fi; [ "$rc" -eq 124 ] && exit 124; [ "$rc" -gt 1 ] && exit "$rc"; printf "__LSOF_UID__=%s\\n" "$uid"; if [ -n "$out" ]; then printf "%s\\n" "$out" | head -n 1000 | head -c 24576; fi\'',
 });
 
 export interface LinuxOverviewSnapshot {
@@ -55,6 +68,22 @@ export interface LinuxInterfaceErrorRow {
   rx_errors: number | string; tx_errors: number | string; rx_drops: number | string; tx_drops: number | string;
 }
 export interface LinuxWarningLogRow { timestamp: string | null; severity: string; unit: string | null; identifier: string | null; message: string; }
+export interface LinuxDiskHotspotDirRow { path: string; size_bytes: number; }
+export interface LinuxDiskHotspotMountReport {
+  mount: string; usage_percent: number; available_bytes: number;
+  top_directories: LinuxDiskHotspotDirRow[] | null; partial: boolean; truncated: boolean;
+  reason?: string;
+}
+export interface LinuxDeletedOpenFileRow { pid: number; comm: string; deleted_bytes: number; deleted_count: number; }
+export type DeletedOpenFilesScope = 'host' | 'self_only' | 'unknown';
+export interface LinuxDiskHotspotsSnapshot {
+  threshold_percent: number;
+  max_mounts: number;
+  omitted_high_usage_mounts: number;
+  mounts: LinuxDiskHotspotMountReport[];
+  deleted_open_files: LinuxDeletedOpenFileRow[] | null;
+  deleted_open_files_scope?: DeletedOpenFilesScope;
+}
 export interface LinuxDiagnosticsSshPoolLike {
   getConnection(host: string, port: number, username: string, credentialType: string, credentialValue: string, hostKeyFingerprint?: string | null, sshTrustMode?: string | null): Promise<Client>;
   execCommands(client: Client, commands: string[], options?: ExecCommandOptions): Promise<ExecCommandResult[]>;
@@ -195,6 +224,122 @@ export function parseLinuxRecentWarnings(stdout: string): { items: LinuxWarningL
   return { items, malformedLines: parsed.malformedLines, truncated: parsed.truncated || parsed.entries.length > LIMITS.warnings };
 }
 
+export function isSafeHotspotMountPath(mount: string): boolean {
+  if (!mount || mount.length > 96 || !SAFE_MOUNT_PATH_RE.test(mount)) return false;
+  if (mount === '/') return true;
+  if (mount.split('/').some(seg => seg === '.' || seg === '..')) return false;
+  return sanitizeDiagnosticText(mount, 96) === mount;
+}
+
+function isExcludedHotspotFilesystem(fs: Pick<LinuxFilesystemRow, 'mount' | 'device'>): boolean {
+  const dev = fs.device.trim().toLowerCase();
+  if (!dev || EXCLUDED_HOTSPOT_DEVICES.has(dev) || dev.startsWith('tmpfs') || dev.startsWith('devtmpfs') || dev.startsWith('overlay') || dev.startsWith('fuse.')) {
+    return true;
+  }
+  return EXCLUDED_HOTSPOT_MOUNT_PREFIXES.some(prefix => fs.mount === prefix || fs.mount.startsWith(`${prefix}/`));
+}
+
+export interface HotspotFilesystemCandidate {
+  mount: string;
+  device: string;
+  used_bytes: number;
+  available_bytes: number;
+  usage_percent: number;
+}
+
+export function selectDiskHotspotMounts<T extends HotspotFilesystemCandidate>(
+  filesystems: readonly T[],
+  thresholdPercent = DISK_HOTSPOT_THRESHOLD_PERCENT,
+  maxMounts = LIMITS.hotspotMounts,
+): { selected: T[]; skippedUnsafe: number; omittedCount: number } {
+  const byMount = new Map<string, T>();
+  let skippedUnsafe = 0;
+  for (const fs of filesystems) {
+    if (!Number.isFinite(fs.usage_percent) || fs.usage_percent < thresholdPercent) continue;
+    if (isExcludedHotspotFilesystem(fs)) continue;
+    if (!isSafeHotspotMountPath(fs.mount)) { skippedUnsafe++; continue; }
+    const existing = byMount.get(fs.mount);
+    if (!existing || fs.usage_percent > existing.usage_percent || (fs.usage_percent === existing.usage_percent && fs.used_bytes > existing.used_bytes)) {
+      byMount.set(fs.mount, fs);
+    }
+  }
+  const eligible = [...byMount.values()];
+  eligible.sort((a, b) => b.usage_percent - a.usage_percent || b.used_bytes - a.used_bytes || a.mount.localeCompare(b.mount));
+  return {
+    selected: eligible.slice(0, maxMounts),
+    skippedUnsafe,
+    omittedCount: Math.max(0, eligible.length - maxMounts),
+  };
+}
+
+export function buildDiskHotspotDuCommand(validatedMount: string): string {
+  if (!isSafeHotspotMountPath(validatedMount)) {
+    throw Object.assign(new Error('UNSAFE_MOUNT_PATH'), { code: 'UNSAFE_MOUNT_PATH' });
+  }
+  return `LC_ALL=C LANG=C sh -c 'if command -v timeout >/dev/null 2>&1; then out=$(timeout 2 du -x -B1 --max-depth=2 -- "$1" 2>/dev/null); rc=$?; else out=$(du -x -B1 --max-depth=2 -- "$1" 2>/dev/null); rc=$?; fi; [ "$rc" -eq 124 ] && exit 124; if [ -n "$out" ]; then printf "__DU_RC__=%d\\n" "$rc"; printf "%s\\n" "$out" | sort -rn | head -n 12 | cut -c1-512; else exit "${'${rc:-1}'}"; fi' _ '${validatedMount}'`;
+}
+
+export function parseLinuxDiskHotspotDu(mount: string, stdout: string): { items: LinuxDiskHotspotDirRow[]; partial: boolean; truncated: boolean } {
+  const normMount = mount === '/' ? '/' : mount.replace(/\/+$/, '');
+  const prefix = normMount === '/' ? '/' : `${normMount}/`;
+  let partial = false;
+  const seen = new Set<string>();
+  const rows: LinuxDiskHotspotDirRow[] = [];
+  for (const raw of stdout.split(/\r?\n/).slice(0, 64)) {
+    const line = raw.slice(0, 512).trim();
+    if (!line) continue;
+    const rcMatch = /^__DU_RC__=(\d+)$/.exec(line);
+    if (rcMatch) { if (rcMatch[1] !== '0') partial = true; continue; }
+    const m = /^(\d+)\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const bytes = toNonNegInt(m[1]);
+    const cleanPath = sanitizeDiagnosticText(m[2].trim(), 128);
+    if (bytes === null || !cleanPath) continue;
+    const normPath = cleanPath === '/' ? '/' : cleanPath.replace(/\/+$/, '');
+    if (normPath === normMount || !normPath.startsWith(prefix) || normPath.split('/').some(seg => seg === '.' || seg === '..') || seen.has(normPath)) continue;
+    seen.add(normPath);
+    rows.push({ path: normPath, size_bytes: bytes });
+  }
+  rows.sort((a, b) => b.size_bytes - a.size_bytes || a.path.localeCompare(b.path));
+  return { items: rows.slice(0, LIMITS.hotspotDirs), partial, truncated: rows.length > LIMITS.hotspotDirs };
+}
+
+export function parseLinuxDeletedOpenFiles(stdout: string): { items: LinuxDeletedOpenFileRow[]; scope: DeletedOpenFilesScope; truncated: boolean } {
+  const byPid = new Map<number, LinuxDeletedOpenFileRow>();
+  let curPid: number | null = null;
+  let curComm = 'unknown';
+  let scope: DeletedOpenFilesScope = 'unknown';
+  const nonEmptyLines = stdout.split(/\r?\n/).filter(l => l.length > 0);
+  let dataLineCount = 0;
+  for (const raw of nonEmptyLines.slice(0, LIMITS.lsofMaxLines + 1)) {
+    const uidMatch = /^__LSOF_UID__=(\d+)$/.exec(raw);
+    if (uidMatch) {
+      if (scope === 'unknown') scope = uidMatch[1] === '0' ? 'host' : 'self_only';
+      continue;
+    }
+    dataLineCount++;
+    const tag = raw[0], val = raw.slice(1, 256).trim();
+    if (tag === 'p') {
+      curPid = toNonNegInt(val);
+      curComm = 'unknown';
+    } else if (tag === 'c' && curPid !== null) {
+      curComm = sanitizeDiagnosticText(val, 64) ?? 'unknown';
+      const existing = byPid.get(curPid);
+      if (existing && existing.comm === 'unknown') existing.comm = curComm;
+    } else if (tag === 's' && curPid !== null) {
+      const size = toNonNegInt(val);
+      if (size === null) continue;
+      const existing = byPid.get(curPid) ?? { pid: curPid, comm: curComm, deleted_bytes: 0, deleted_count: 0 };
+      existing.deleted_bytes += size;
+      existing.deleted_count += 1;
+      byPid.set(curPid, existing);
+    }
+  }
+  const rows = [...byPid.values()].sort((a, b) => b.deleted_bytes - a.deleted_bytes || b.deleted_count - a.deleted_count || a.pid - b.pid);
+  const hitLimit = dataLineCount >= LIMITS.lsofMaxLines || Buffer.byteLength(stdout, 'utf8') >= LIMITS.lsofMaxBytes;
+  return { items: rows.slice(0, LIMITS.hotspotDeleted), scope, truncated: hitLimit || rows.length > LIMITS.hotspotDeleted };
+}
+
 function parseRequestedSections(raw: unknown): LinuxDiagnosticSection[] | null {
   if (raw === undefined) return [...DEFAULT_LINUX_DIAGNOSTIC_SECTIONS];
   if (!Array.isArray(raw) || !raw.length || raw.length > LINUX_DIAGNOSTIC_SECTIONS.length) return null;
@@ -214,17 +359,19 @@ const serverIdentityUnchanged = (a: ServerRow, b: ServerRow | null) => Boolean(
 export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDependencies = {}): AnyAgentTool {
   const sshPool = deps.sshPool ?? sshSessionPool, serverStore = deps.serverStore ?? serverDatabaseService;
   const authorizeTarget = deps.authorizeTarget ?? authorizeServerTarget, now = deps.now ?? Date.now;
-  const connectTimeoutMs = deps.connectTimeoutMs ?? LIMITS.connectMs, perCmdMs = deps.perCommandTimeoutMs ?? LIMITS.cmdMs, totalDeadlineMs = deps.totalDeadlineMs ?? LIMITS.totalMs;
+  const connectTimeoutMs = deps.connectTimeoutMs ?? LIMITS.connectMs, perCmdMs = deps.perCommandTimeoutMs ?? LIMITS.cmdMs;
+  const hasCustomPerCmd = deps.perCommandTimeoutMs !== undefined, hasCustomTotalDeadline = deps.totalDeadlineMs !== undefined;
+  const baseTotalDeadlineMs = deps.totalDeadlineMs ?? LIMITS.totalMs;
 
   return {
     name: 'read_linux_diagnostics',
-    description: '在正式运维调查中通过白名单无参数只读 SSH 读取 Linux 服务器现场诊断快照（overview/services/listening_ports/top_processes/filesystems/interface_errors/recent_warnings）。严禁自由命令、任意文件读取及进程 argv/cmdline 暴露；需具备 servers:manage 权限。',
+    description: '在正式运维调查中通过白名单无参数只读 SSH 读取 Linux 服务器现场诊断快照（overview/services/listening_ports/top_processes/filesystems/interface_errors/recent_warnings，以及按需勾选的 disk_hotspots 浅层高水位目录与已删未释放句柄汇总）。严禁自由命令、任意文件读取及进程 argv/cmdline 暴露；需具备 servers:manage 权限。',
     group: 'server_ops',
     parameters: {
       type: 'object',
       properties: {
         serverId: { type: 'integer', minimum: 1, description: 'Slide 已纳管 Linux 服务器 ID' },
-        sections: { type: 'array', items: { type: 'string', enum: [...LINUX_DIAGNOSTIC_SECTIONS] }, description: '需要采集的只读现场分组（默认 overview, top_processes, filesystems, interface_errors）' },
+        sections: { type: 'array', items: { type: 'string', enum: [...LINUX_DIAGNOSTIC_SECTIONS] }, description: '需要采集的只读现场分组（默认 overview, top_processes, filesystems, interface_errors；磁盘使用率高时可按需加入 disk_hotspots）' },
       },
       required: ['serverId'],
     },
@@ -271,7 +418,8 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
         if (!serverIdentityUnchanged(server, await serverStore.getServerById(serverId)) || !permitted(await actorContextService.revalidateActor(actor, actor.requestId))) return denied;
 
         context.signal?.throwIfAborted();
-        const deadlineAt = now() + totalDeadlineMs;
+        const effectiveTotalDeadlineMs = !hasCustomTotalDeadline && sections.includes('disk_hotspots') ? LIMITS.hotspotTotalMs : baseTotalDeadlineMs;
+        const deadlineAt = now() + effectiveTotalDeadlineMs;
         const connectPromise = sshPool.getConnection(server.host, server.port, credentials.username, server.credential_type, secretValue, server.host_key_fingerprint, server.ssh_trust_mode);
         let abandoned = false, resolved: Client | null = null, lateClosed = false;
         const closeLate = (c: Client) => { if (!lateClosed) { lateClosed = true; try { sshPool.closeConnection(c); } catch { /* ignore */ } } };
@@ -282,12 +430,12 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
         if (context.signal?.aborted) { fatalSshError = true; closeLate(connected); context.signal.throwIfAborted(); }
         client = connected;
 
-        const runCmd = async (cmd: string): Promise<ExecCommandResult> => {
+        const runCmd = async (cmd: string, cmdBudgetMs = perCmdMs): Promise<ExecCommandResult> => {
           context.signal?.throwIfAborted();
           if (fatalSshError || !client) throw Object.assign(new Error('SSH_COMMAND_TIMEOUT'), { code: 'SSH_COMMAND_TIMEOUT' });
           const remaining = deadlineAt - now();
           if (remaining <= 50) { fatalSshError = true; fatalSshReason = 'SSH_DEADLINE_EXCEEDED'; throw Object.assign(new Error('SSH_DEADLINE_EXCEEDED'), { code: 'SSH_DEADLINE_EXCEEDED' }); }
-          const timeoutMs = Math.min(perCmdMs, remaining);
+          const timeoutMs = Math.min(cmdBudgetMs, remaining);
           const execP = sshPool.execCommands(client, [cmd], { timeoutMs, maxOutputBytes: LIMITS.outBytes });
           execP.catch(() => undefined);
           try {
@@ -308,6 +456,11 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
 
         const degraded: Array<{ section: string; reason: string }> = [], dataSections: Record<string, unknown> = {};
         let truncated = false;
+        let cachedRawFilesystems: HotspotFilesystemCandidate[] | null = null;
+        const hotspotCmdBudgetMs = hasCustomPerCmd ? perCmdMs : LIMITS.hotspotCmdMs;
+        const toRawCandidates = (dfStdout: string): HotspotFilesystemCandidate[] => parseFilesystemEvidence(dfStdout, '').map(fs => ({
+          mount: fs.mount, device: fs.device, used_bytes: fs.usedBytes, available_bytes: fs.availableBytes, usage_percent: fs.usagePercent,
+        }));
         const failSection = (sec: string, reason: string) => { degraded.push({ section: sec, reason }); dataSections[sec] = null; };
         const singleCmd = async <T>(sec: string, cmd: string, errReason: string, parse: (s: string) => { items: T[]; truncated: boolean }, transform?: (p: { items: T[]; truncated: boolean }) => unknown, emptyReason?: string) => {
           const res = await runCmd(cmd);
@@ -350,6 +503,7 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
                   if (iRes.exitCode === 0) inodeOut = iRes.stdout;
                   else degraded.push({ section: 'filesystems_inodes', reason: 'DF_INODES_UNAVAILABLE' });
                 } catch (e) { context.signal?.throwIfAborted(); degraded.push({ section: 'filesystems_inodes', reason: stableSshErrorReason(e) }); }
+                cachedRawFilesystems = toRawCandidates(bRes.stdout);
                 const parsed = parseLinuxFilesystems(bRes.stdout, inodeOut);
                 dataSections.filesystems = parsed.items;
                 if (parsed.truncated || bRes.truncated) truncated = true;
@@ -364,6 +518,83 @@ export function createReadLinuxDiagnosticsTool(deps: LinuxDiagnosticsToolDepende
                 if (parsed.truncated || res.truncated) truncated = true;
                 if (parsed.malformedLines > 0) degraded.push({ section: 'recent_warnings_malformed', reason: 'MALFORMED_JOURNAL_LINES' });
               }
+            } else if (sec === 'disk_hotspots') {
+              let rawFsRows = cachedRawFilesystems;
+              if (!rawFsRows) {
+                const bRes = await runCmd(LINUX_DIAGNOSTIC_COMMANDS.dfBytes);
+                if (bRes.exitCode !== 0) { failSection(sec, 'DF_UNAVAILABLE'); continue; }
+                rawFsRows = toRawCandidates(bRes.stdout);
+                cachedRawFilesystems = rawFsRows;
+                if (bRes.truncated) truncated = true;
+              }
+              const selection = selectDiskHotspotMounts(rawFsRows);
+              if (selection.skippedUnsafe > 0) degraded.push({ section: 'disk_hotspots_mount_skipped', reason: 'UNSAFE_MOUNT_PATH' });
+              if (selection.omittedCount > 0) truncated = true;
+              const mounts: LinuxDiskHotspotMountReport[] = [];
+              for (const target of selection.selected) {
+                if (fatalSshError) {
+                  degraded.push({ section: 'disk_hotspots_du', reason: fatalSshReason });
+                  mounts.push({ mount: target.mount, usage_percent: target.usage_percent, available_bytes: target.available_bytes, top_directories: null, partial: true, truncated: false, reason: fatalSshReason });
+                  continue;
+                }
+                const duCmd = buildDiskHotspotDuCommand(target.mount);
+                try {
+                  const duRes = await runCmd(duCmd, hotspotCmdBudgetMs);
+                  if (duRes.exitCode === 124) {
+                    degraded.push({ section: 'disk_hotspots_du', reason: 'DU_TIMEOUT' });
+                    mounts.push({ mount: target.mount, usage_percent: target.usage_percent, available_bytes: target.available_bytes, top_directories: null, partial: true, truncated: false, reason: 'DU_TIMEOUT' });
+                  } else if (duRes.exitCode !== 0) {
+                    degraded.push({ section: 'disk_hotspots_du', reason: 'DU_UNAVAILABLE' });
+                    mounts.push({ mount: target.mount, usage_percent: target.usage_percent, available_bytes: target.available_bytes, top_directories: null, partial: true, truncated: false, reason: 'DU_UNAVAILABLE' });
+                  } else {
+                    const parsedDu = parseLinuxDiskHotspotDu(target.mount, duRes.stdout);
+                    if (parsedDu.partial) degraded.push({ section: 'disk_hotspots_du_partial', reason: 'DU_PERMISSION_PARTIAL' });
+                    if (parsedDu.truncated || duRes.truncated) truncated = true;
+                    mounts.push({
+                      mount: target.mount, usage_percent: target.usage_percent, available_bytes: target.available_bytes,
+                      top_directories: parsedDu.items, partial: parsedDu.partial, truncated: parsedDu.truncated || duRes.truncated,
+                    });
+                  }
+                } catch (err) {
+                  context.signal?.throwIfAborted();
+                  const reason = stableSshErrorReason(err);
+                  degraded.push({ section: 'disk_hotspots_du', reason });
+                  mounts.push({ mount: target.mount, usage_percent: target.usage_percent, available_bytes: target.available_bytes, top_directories: null, partial: true, truncated: false, reason });
+                }
+              }
+              let deletedOpenFiles: LinuxDeletedOpenFileRow[] | null = null;
+              let deletedOpenFilesScope: DeletedOpenFilesScope | undefined;
+              if (fatalSshError) {
+                degraded.push({ section: 'disk_hotspots_deleted_files', reason: fatalSshReason });
+              } else {
+                try {
+                  const lsofRes = await runCmd(LINUX_DIAGNOSTIC_COMMANDS.deletedOpenFiles, hotspotCmdBudgetMs);
+                  if (lsofRes.exitCode === 127) degraded.push({ section: 'disk_hotspots_deleted_files', reason: 'LSOF_UNAVAILABLE' });
+                  else if (lsofRes.exitCode === 124) degraded.push({ section: 'disk_hotspots_deleted_files', reason: 'LSOF_TIMEOUT' });
+                  else if (lsofRes.exitCode !== 0) degraded.push({ section: 'disk_hotspots_deleted_files', reason: 'LSOF_FAILED' });
+                  else {
+                    const parsedDeleted = parseLinuxDeletedOpenFiles(lsofRes.stdout);
+                    deletedOpenFiles = parsedDeleted.items;
+                    deletedOpenFilesScope = parsedDeleted.scope;
+                    if (parsedDeleted.scope !== 'host') {
+                      degraded.push({ section: 'disk_hotspots_deleted_files_partial', reason: 'LSOF_NON_ROOT_SCOPE' });
+                    }
+                    if (parsedDeleted.truncated || lsofRes.truncated) truncated = true;
+                  }
+                } catch (err) {
+                  context.signal?.throwIfAborted();
+                  degraded.push({ section: 'disk_hotspots_deleted_files', reason: stableSshErrorReason(err) });
+                }
+              }
+              const snapshot: LinuxDiskHotspotsSnapshot = {
+                threshold_percent: DISK_HOTSPOT_THRESHOLD_PERCENT,
+                max_mounts: LIMITS.hotspotMounts,
+                omitted_high_usage_mounts: selection.omittedCount,
+                mounts,
+                deleted_open_files: deletedOpenFiles,
+                ...(deletedOpenFilesScope ? { deleted_open_files_scope: deletedOpenFilesScope } : {}),
+              };
+              dataSections.disk_hotspots = snapshot;
             }
           } catch (err) { context.signal?.throwIfAborted(); failSection(sec, stableSshErrorReason(err)); }
         }

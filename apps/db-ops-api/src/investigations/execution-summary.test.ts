@@ -215,8 +215,13 @@ describe('durable investigation execution summary', () => {
         ],
         overview: { load_1m: 8.18 },
         top_processes: [{ pid: 5491, comm: 'observer', cpu_percent: 79.2, mem_percent: 17.9 }],
+        disk_hotspots: {
+          threshold_percent: 70,
+          mounts: [{ mount: '/', top_directories: [{ path: '/var/log', size_bytes: Math.round(41.2 * 1024 ** 3) }] }],
+          deleted_open_files: [{ pid: 5491, comm: 'observer', deleted_bytes: Math.round(12.4 * 1024 ** 3), deleted_count: 2 }],
+        },
       },
-    })).toBe('Linux 现场快照：/ 81%（剩余 14.9 GiB，inode 6%）、/tpdata 69%；负载 8.18；Top 进程 observer（CPU 79.2%）');
+    })).toBe('Linux 现场快照：/ 81%（剩余 14.9 GiB，inode 6%）、/tpdata 69%；负载 8.18；Top 进程 observer（CPU 79.2%）；热点目录 /var/log 41.2 GiB；已删未释放 observer 12.4 GiB');
     expect(toolReceiptSummary('list_active_alerts', {
       success: true,
       data: { total: 1, partial: false, truncated: false, alerts: [{ id: 849, title: 'Linux 根分区使用率-警告(>80%)' }] },
@@ -224,7 +229,7 @@ describe('durable investigation execution summary', () => {
     expect(toolReceiptSummary('query_metrics', 'Error: HERTZBEAT_NOT_BOUND')).toContain('失败或被阻止');
     const errSum = toolReceiptSummary('query_metrics', { success: false, status: 'error', error: 'hidden-detail' });
     expect([errSum.includes('失败；工具返回未提供可用观测'), errSum.includes('hidden-detail')]).toEqual([true, false]);
-    const san = formatQueryMetricsSummary({ status: 'partial', truncated: false, metrics: [{ id: 'mysql.qps', status: 'available', rows: [{ dimension: 'token=leaked', value: 10 }] }, { id: '192.168.10.25', status: 'empty', rows: [] }, { id: 'tok' + 'en=abcd1234', status: 'unsupported' }] });
-    expect([san.includes('mysql.qps'), san.includes('1 项有样本'), san.includes('2 项缺失/覆盖不完整'), /192\.168\.10\.25|abcd1234|leaked/.test(san)]).toEqual([true, true, true, false]);
+    const san = formatQueryMetricsSummary({ status: 'partial', truncated: false, metrics: [{ id: 'mysql.qps', status: 'available', rows: [{ dimension: 'token=leaked', value: 10 }, { dimension: 'x-api-key:k999', value: 20 }, { dimension: 'user:pass@db', value: 30 }] }, { id: '192.168.10.25', status: 'empty', rows: [] }, { id: 'tok' + 'en=abcd1234', status: 'unsupported' }] });
+    expect([san.includes('mysql.qps'), san.includes('1 项有样本'), san.includes('2 项缺失/覆盖不完整'), /192\.168\.10\.25|abcd1234|leaked|k999|pass@db/.test(san)]).toEqual([true, true, true, false]);
   });
 });
