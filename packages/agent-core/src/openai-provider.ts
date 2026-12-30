@@ -278,11 +278,7 @@ export class OpenAIProvider implements LLMProvider {
         callbacks.onActivity?.();
         if (chunk.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason;
         if (chunk.usage) {
-          const cached = chunk.usage.prompt_tokens_details?.cached_tokens;
-          usage = {
-            prompt_tokens: chunk.usage.prompt_tokens, completion_tokens: chunk.usage.completion_tokens,
-            ...(cached !== undefined ? { cached_tokens: cached, uncached_prompt_tokens: Math.max(0, chunk.usage.prompt_tokens - cached) } : {}),
-          };
+          usage = extractOpenAIUsage(chunk.usage, true);
         }
         const delta = chunk.choices?.[0]?.delta;
         const rc = (delta as any)?.reasoning_content || '';
@@ -311,7 +307,7 @@ export class OpenAIProvider implements LLMProvider {
         else { content += thinkTagBuffer; await callbacks.onContentDelta(thinkTagBuffer); }
       }
 
-      const parsedToolCalls = Object.values(toolCalls).map(tc => ({ id: tc.id, name: tc.name, arguments: safeParseJSON(tc.arguments) }));
+      const parsedToolCalls = Object.values(toolCalls).map(tc => ({ id: tc.id, name: tc.name, ...parseToolArguments(tc.arguments) }));
       const streamRequestId = (stream as { _request_id?: string | null; response?: Response })._request_id
         ?? (stream as { response?: Response }).response?.headers?.get('x-request-id') ?? undefined;
       return {
@@ -337,7 +333,7 @@ function toOpenAIMessage(msg: Message): OpenAI.ChatCompletionMessageParam {
       role: "assistant", content: typeof msg.content === "string" ? msg.content : null,
       tool_calls: (msg as any).tool_calls.map((tc: any) => ({
         id: tc.id, type: "function" as const,
-        function: { name: tc.function?.name || tc.name, arguments: typeof tc.function?.arguments === "string" ? tc.function.arguments : JSON.stringify(tc.function?.arguments || tc.arguments || {}) },
+        function: { name: tc.function?.name || tc.name, arguments: normalizeSerializedToolArguments(tc.function?.arguments ?? tc.arguments) },
       })),
       ...(reasoningContent ? { reasoning_content: reasoningContent } : {}), ...extra,
     };
@@ -355,7 +351,7 @@ const toOpenAITool = (tool: ToolSchema): OpenAI.ChatCompletionTool =>
 function parseOpenAIResponse(response: OpenAI.ChatCompletion): LLMResponse {
   const choice = response.choices?.[0], msg = choice?.message;
   const rawContent = typeof msg?.content === "string" ? msg.content : "";
-  const toolCalls = (msg?.tool_calls || []).map(tc => ({ id: tc.id, name: tc.function.name, arguments: safeParseJSON(tc.function.arguments) }));
+  const toolCalls = (msg?.tool_calls || []).map(tc => ({ id: tc.id, name: tc.function.name, ...parseToolArguments(tc.function.arguments) }));
   let reasoningContent = ((msg as any)?.reasoning_content as string | undefined) || "", content = rawContent;
   if (!reasoningContent && THINK_OPEN.test(rawContent)) {
     const blocks: string[] = [];
@@ -364,16 +360,54 @@ function parseOpenAIResponse(response: OpenAI.ChatCompletion): LLMResponse {
   }
   const result: LLMResponse = {
     content: content || null, ...(reasoningContent ? { reasoningContent } : {}), finishReason: choice?.finish_reason ?? "error", toolCalls,
-    usage: response.usage ? {
-      prompt_tokens: response.usage.prompt_tokens, completion_tokens: response.usage.completion_tokens,
-      ...(response.usage.prompt_tokens_details?.cached_tokens !== undefined ? { cached_tokens: response.usage.prompt_tokens_details.cached_tokens } : {}),
-    } : {},
+    usage: response.usage ? extractOpenAIUsage(response.usage, false) : {},
     shouldExecuteTools: choice?.finish_reason === 'tool_calls' && toolCalls.length > 0, hasToolCalls: toolCalls.length > 0,
   };
   if (reasoningContent) (result as any)._extra = { reasoning_content: reasoningContent };
   return result;
 }
 
-function safeParseJSON(str: string): Record<string, unknown> {
-  try { return JSON.parse(str); } catch { return {}; }
+function extractOpenAIUsage(raw: any, includeUncached: boolean): Record<string, number> {
+  const promptTokens = raw?.prompt_tokens;
+  const completionTokens = raw?.completion_tokens;
+  const cached = raw?.prompt_tokens_details?.cached_tokens
+    ?? (typeof raw?.prompt_cache_hit_tokens === 'number' ? raw.prompt_cache_hit_tokens : undefined);
+  const uncached = typeof raw?.prompt_cache_miss_tokens === 'number'
+    ? raw.prompt_cache_miss_tokens
+    : (cached !== undefined && typeof promptTokens === 'number' ? Math.max(0, promptTokens - cached) : undefined);
+  return {
+    ...(promptTokens !== undefined ? { prompt_tokens: promptTokens } : {}),
+    ...(completionTokens !== undefined ? { completion_tokens: completionTokens } : {}),
+    ...(cached !== undefined ? { cached_tokens: cached } : {}),
+    ...(includeUncached && cached !== undefined && uncached !== undefined ? { uncached_prompt_tokens: uncached } : {}),
+  };
+}
+
+function parseToolArguments(raw: string): { arguments: Record<string, unknown>; rawArguments?: string; parseError?: string } {
+  if (typeof raw !== 'string' || !raw.trim()) return { arguments: {} };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { arguments: parsed as Record<string, unknown> };
+    }
+    return { arguments: {}, rawArguments: raw, parseError: 'Tool arguments must be a JSON object' };
+  } catch (err) {
+    return { arguments: {}, rawArguments: raw, parseError: err instanceof Error ? err.message : 'Invalid JSON' };
+  }
+}
+
+function normalizeSerializedToolArguments(raw: unknown): string {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return '{}';
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return raw;
+      return JSON.stringify({ _malformed_arguments_excerpt: trimmed.slice(0, 200) });
+    } catch {
+      return JSON.stringify({ _malformed_arguments_excerpt: trimmed.slice(0, 200) });
+    }
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return JSON.stringify(raw);
+  return '{}';
 }

@@ -554,6 +554,11 @@ function renderContextNotice(
   const r = Math.round(wr + (dr - wr) * blend);
   const g = Math.round(wg + (dg - wg) * blend);
   const b = Math.round(wb + (db - wb) * blend);
+  const cachePct = typeof session?.cachedTokens === "number" && typeof session?.inputTokens === "number"
+    && Number.isFinite(session.cachedTokens) && Number.isFinite(session.inputTokens)
+    && session.cachedTokens > 0 && session.inputTokens > 0
+    ? Math.min(100, Math.round((session.cachedTokens / session.inputTokens) * 100))
+    : null;
   return html`
     <div class="context-notice" role="status" style="--ctx-color:rgb(${r}, ${g}, ${b});--ctx-bg:rgba(${r}, ${g}, ${b}, ${0.08 + 0.08 * blend})">
       <svg class="context-notice__icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -562,7 +567,7 @@ function renderContextNotice(
         <line x1="12" y1="17" x2="12.01" y2="17" />
       </svg>
       <span>当前上下文已使用 ${pct}%</span>
-      <span class="context-notice__detail">${formatTokensCompact(used)} / ${formatTokensCompact(limit)}</span>
+      <span class="context-notice__detail">${formatTokensCompact(used)} / ${formatTokensCompact(limit)}${cachePct !== null ? ` · 缓存命中 ${cachePct}%` : ""}</span>
       <span class="context-notice__actions">
         ${actions.onCompact
           ? html`<button class="btn btn-sm" type="button" ?disabled=${!actions.canCompact} @click=${actions.onCompact}>压缩上下文</button>`

@@ -38,7 +38,7 @@ export type {
 export { RuntimeError, RecoveryPolicy, runtimeError, cancellationError } from "./runtime/recovery-policy.js";
 export type { RecoverySnapshot, RecoveryLimits, RecoveryKind } from "./runtime/recovery-policy.js";
 export { reserveChildBudget } from './runtime/budget.js';
-export type { RuntimeEvent } from './runtime/events.js';
+export type { RuntimeEvent, CompactionTelemetry } from './runtime/events.js';
 export { projectContextBlocks, referenceMessages, runtimeBlock, currentTime } from './context-block.js';
 export type { ContextBlock } from './context-block.js';
 export { InMemoryMemoryStore, memoryHash, assertMemoryScope, scopeKey, subjectKey, recordKey, unsafeMemoryText, validateVersionedMemoryImport, MEMORY_KINDS } from './memory-record.js';

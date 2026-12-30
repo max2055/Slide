@@ -28,6 +28,13 @@ export class ToolExecutor {
   }
 
   private async executeTool(spec: AgentRunSpec, toolCall: ToolCallRequest, counts: Record<string, number>, iteration?: number): Promise<{ result: unknown; event: ToolEvent; error: Error | null }> {
+    if (toolCall.parseError) {
+      return {
+        result: `Error: INVALID_TOOL_ARGUMENTS_JSON: Tool '${toolCall.name}' received malformed or truncated JSON arguments (${toolCall.parseError}). This tool was NOT executed. Re-emit the tool call with valid, complete JSON object arguments (or split large payloads into smaller steps).`,
+        event: { toolCallId: toolCall.id, name: toolCall.name, status: 'error', outcome: 'error', detail: 'invalid JSON arguments' },
+        error: null,
+      };
+    }
     const toolDef = spec.tools.get(toolCall.name);
     const lookupCheck = repeatedExternalLookupError(toolCall.name, toolCall.arguments, counts, spec.loopGuardThreshold, toolDef?.pollingSafe === true);
     if (lookupCheck && !lookupCheck.soft) {

@@ -51,3 +51,30 @@ it('records reset anchor/request IDs and discarded bytes without prose', async (
     expect(JSON.stringify(store.query({ component: 'agent' }))).not.toContain('private');
   } finally { record.mockRestore(); }
 });
+
+it('records structured compaction telemetry, ttftMs, and cacheHitRate without prose leakage', async () => {
+  const { StructuredLogEvidenceAdapter } = await import('./structured-log-evidence-adapter.js');
+  const store = new StructuredLogEvidenceAdapter(() => 1000, 20);
+  const record = vi.spyOn(platformLogs, 'record').mockImplementation(input => store.record(input));
+  try {
+    recordRuntimeEvent({
+      schemaVersion: 1, type: 'compact.saved', runId: 'run-1', turnId: 'turn-1', sequence: 2, modelStep: 3,
+      providerAttempts: 3, toolCalls: 4, recoveryCount: 0, inputTokens: 8000, cachedInputTokens: 6400, outputTokens: 200,
+      unknownRequests: 0, reservedTokens: 0, cacheHitRate: 80,
+      compaction: { trigger: 'watermark', kind: 'llm', durationMs: 420, tokensBefore: 8000, tokensAfter: 1800, generation: 2 },
+      summary: 'private compaction prose',
+    } as unknown as RuntimeEvent);
+    recordRuntimeEvent({
+      schemaVersion: 1, type: 'response.ready', runId: 'run-1', turnId: 'turn-1', sequence: 3, modelStep: 4,
+      providerAttempts: 4, toolCalls: 4, recoveryCount: 0, inputTokens: 2000, cachedInputTokens: 1600, outputTokens: 120,
+      unknownRequests: 0, reservedTokens: 0, ttftMs: 185, cacheHitRate: 80,
+    });
+    const groups = store.query({ component: 'agent' }).groups;
+    const compactGroup = groups.find(g => g.eventType === 'runtime.compact.saved');
+    expect(compactGroup?.latestCompaction).toEqual({ trigger: 'watermark', kind: 'llm', durationMs: 420, tokensBefore: 8000, tokensAfter: 1800, generation: 2 });
+    const readyGroup = groups.find(g => g.eventType === 'runtime.response.ready');
+    expect(readyGroup?.latestTtftMs).toBe(185);
+    expect(readyGroup?.latestCacheHitRate).toBe(80);
+    expect(JSON.stringify(groups)).not.toContain('private compaction prose');
+  } finally { record.mockRestore(); }
+});

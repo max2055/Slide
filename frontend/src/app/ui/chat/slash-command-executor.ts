@@ -142,7 +142,10 @@ async function executeUsage(client: DirectGatewayClient, sessionKey: string): Pr
         : null;
     const fmt = (v: number | null) => v === null ? "不可用" : `**${fmtTokens(v)}** tokens`;
     const lines = ["**会话用量统计**", `Input: ${fmt(input)}`, `Output: ${fmt(output)}`];
-    if (cached !== null && cached > 0) lines.push(`Cached: ${fmt(cached)}`);
+    if (cached !== null && cached > 0) {
+      const hitPct = input !== null && input > 0 ? ` (${Math.min(100, Math.round((cached / input) * 100))}% 命中)` : "";
+      lines.push(`Cached: ${fmt(cached)}${hitPct}`);
+    }
     lines.push(`Total: ${fmt(total)}`, `Context: ${fmt(contextLimit)}`);
     if (currentContext !== null) {
       const pct = contextLimit !== null ? ` (${Math.min(100, Math.round((currentContext / contextLimit) * 100))}%)` : "";

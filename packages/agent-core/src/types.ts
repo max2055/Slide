@@ -24,7 +24,15 @@ export interface LLMResponse {
   shouldExecuteTools: boolean; hasToolCalls: boolean;
 }
 
-export interface ToolCallRequest { id: string; name: string; arguments: Record<string, unknown>; }
+export interface ToolCallRequest {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  /** Raw argument string preserved only when JSON parsing failed, for diagnostics without executing the tool. */
+  rawArguments?: string;
+  /** Non-empty when model emitted malformed or truncated JSON arguments. */
+  parseError?: string;
+}
 
 export interface LLMProvider {
   projectMessages?(messages: Message[], model?: string): Message[];

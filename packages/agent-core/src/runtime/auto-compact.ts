@@ -293,9 +293,10 @@ export async function autoCompact(
       if (sourceHash(raw.slice(0, end)) !== hash) throw new RuntimeError('SUMMARY_SOURCE_CHANGED', 'History changed while summarizing');
     };
     assertSource();
+    const resolvedPrune = usePruneOptions ?? (elastic && elastic.level > 0 ? elastic.pruneOptions : undefined);
     const candidate = new ContextManager(spec, provider);
     candidate.summary = record;
-    candidate.activePruneOptions = usePruneOptions ?? elastic?.pruneOptions ?? manager.activePruneOptions;
+    candidate.activePruneOptions = resolvedPrune;
     candidate.assertFits(requestView(candidate.project(raw, [], candidate.inputBudget, false)));
     const committedTracker = new RapidRefill(tracker.snapshot(), cacheFriendly ? 5 : 3);
     if (commitTracker) committedTracker.commit();

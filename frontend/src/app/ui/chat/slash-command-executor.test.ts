@@ -27,9 +27,9 @@ describe('MAX-626 /usage trustworthy statistics (#413)', () => {
   it.each([null, -1, NaN, Infinity, '10'])('rejects untrusted numeric value %s', async value => {
     expect((await run('usage', { inputTokens: value, outputTokens: 2 })).result.content).toContain('Total: 不可用');
   });
-  it('displays real contextTokens and cachedTokens when present', async () => {
+  it('displays real contextTokens and cachedTokens with hit rate when present', async () => {
     const { result } = await run('usage', { inputTokens: 1200, outputTokens: 300, cachedTokens: 800, contextTokens: 128000 });
-    expect(result.content).toContain('Cached: **800** tokens');
+    expect(result.content).toContain('Cached: **800** tokens (67% 命中)');
     expect(result.content).toContain('Context: **128k** tokens');
   });
 });

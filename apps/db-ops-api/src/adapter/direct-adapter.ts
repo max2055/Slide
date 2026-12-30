@@ -1648,6 +1648,9 @@ export class DirectAdapter implements IAgentEngine {
           Math.max(1024, modelCaps.contextWindowTokens - 1025),
         )
         : undefined;
+      const compactTools = this.toolsForActor
+        ? await this.toolsForActor(actor)
+        : new ToolRegistry();
       const systemPrompt = await this.contextBuilder.buildSystemPrompt(this.skillsLoader.listSkills().map(s => s.name));
       const raw: Message[] = [
         { role: 'system', content: systemPrompt, source: 'runtime', contextAuthority: 'policy' },
@@ -1655,7 +1658,7 @@ export class DirectAdapter implements IAgentEngine {
       ];
       const spec = {
         initialMessages: raw,
-        tools: new ToolRegistry(),
+        tools: compactTools,
         model: modelId,
         maxIterations: 2,
         maxToolResultChars: this.runtimeLimits.maxToolResultChars,
@@ -1676,6 +1679,7 @@ export class DirectAdapter implements IAgentEngine {
         signal: this.lifecycle.signal,
       };
       const manager = new ContextManager(spec, provider);
+      const compactStartedAt = Date.now();
       const tokensBefore = manager.tokens(manager.project(raw, [], manager.inputBudget, false));
       let savedCompaction: SessionCompactionV1 | undefined;
       await autoCompact(
@@ -1725,6 +1729,30 @@ export class DirectAdapter implements IAgentEngine {
       const tokensAfter = manager.tokens(manager.project(raw, [], manager.inputBudget, false));
       const finalCompaction: SessionCompactionV1 = { ...savedCompaction, tokensAfter };
       await chatDatabaseService.saveSessionCompaction(actor, key, finalCompaction);
+      recordRuntimeEvent({
+        schemaVersion: 1,
+        runId: randomUUID(),
+        turnId: randomUUID(),
+        sequence: 1,
+        type: 'compact.saved',
+        compaction: {
+          trigger: 'manual',
+          kind: finalCompaction.kind,
+          durationMs: Math.max(0, Date.now() - compactStartedAt),
+          tokensBefore,
+          tokensAfter,
+          generation: finalCompaction.generation,
+        },
+        modelStep: 1,
+        providerAttempts: 1,
+        toolCalls: 0,
+        recoveryCount: 0,
+        inputTokens: tokensBefore,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        unknownRequests: 0,
+        reservedTokens: 0,
+      });
       try {
         await chatDatabaseService.recordSessionUsage(actor, key, {
           lastPromptTokens: tokensAfter,

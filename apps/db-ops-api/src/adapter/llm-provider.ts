@@ -6,6 +6,77 @@ import type { ToolResultBlockParam, ToolUseBlock, Tool as AnthropicTool } from '
 const MIN_ANTHROPIC_THINKING_BUDGET = 1024;
 const THINKING_BUDGETS: Record<string, number> = { minimal: 1024, low: 2048, medium: 4096, high: 8192, max: 16384 };
 
+function parseAnthropicToolInput(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    return { _malformed_arguments_excerpt: raw.trim().slice(0, 200) };
+  } catch {
+    return { _malformed_arguments_excerpt: raw.trim().slice(0, 200) };
+  }
+}
+
+function isCacheControlRejectedError(err: unknown): boolean {
+  const status = Number((err as { status?: unknown })?.status);
+  if (status !== 400 && status !== 422) return false;
+  const msg = String((err as { message?: unknown; error?: { message?: unknown } })?.message ?? (err as { error?: { message?: unknown } })?.error?.message ?? err ?? '').toLowerCase();
+  return msg.includes('cache_control') && (msg.includes('unknown') || msg.includes('unrecognized') || msg.includes('unsupported') || msg.includes('not supported') || msg.includes('invalid') || msg.includes('extra') || msg.includes('not permitted') || msg.includes('not allowed'));
+}
+
+function stripAnthropicCacheControl<T extends Record<string, unknown>>(params: T): T {
+  const cloned = structuredClone(params) as Record<string, unknown>;
+  if (Array.isArray(cloned.system)) {
+    cloned.system = cloned.system.map((b: any) => {
+      if (b && typeof b === 'object' && 'cache_control' in b) { const { cache_control: _c, ...rest } = b; return rest; }
+      return b;
+    });
+  }
+  if (Array.isArray(cloned.tools)) {
+    cloned.tools = cloned.tools.map((t: any) => {
+      if (t && typeof t === 'object' && 'cache_control' in t) { const { cache_control: _c, ...rest } = t; return rest; }
+      return t;
+    });
+  }
+  if (Array.isArray(cloned.messages)) {
+    cloned.messages = cloned.messages.map((m: any) => {
+      if (m && Array.isArray(m.content)) {
+        return {
+          ...m,
+          content: m.content.map((b: any) => {
+            if (b && typeof b === 'object' && 'cache_control' in b) { const { cache_control: _c, ...rest } = b; return rest; }
+            return b;
+          }),
+        };
+      }
+      return m;
+    });
+  }
+  return cloned as T;
+}
+
+function attachMessageCacheControl(messages: Anthropic.MessageParam[], index: number): Anthropic.MessageParam[] {
+  if (index < 0 || index >= messages.length) return messages;
+  const next = messages.slice();
+  const target = next[index];
+  if (typeof target.content === 'string') {
+    if (!target.content) return messages;
+    next[index] = { ...target, content: [{ type: 'text', text: target.content, cache_control: { type: 'ephemeral' } } as any] };
+    return next;
+  }
+  if (Array.isArray(target.content) && target.content.length > 0) {
+    const blocks = target.content.slice();
+    const lastIdx = blocks.length - 1;
+    const lastBlock = blocks[lastIdx] as any;
+    if (lastBlock && typeof lastBlock === 'object' && lastBlock.type !== 'thinking' && lastBlock.type !== 'redacted_thinking') {
+      blocks[lastIdx] = { ...lastBlock, cache_control: { type: 'ephemeral' } };
+      next[index] = { ...target, content: blocks };
+    }
+  }
+  return next;
+}
+
 function toAnthropicMessages(messages: Message[]): Anthropic.MessageParam[] {
   const out: Anthropic.MessageParam[] = [];
   for (const msg of messages) {
@@ -33,7 +104,7 @@ function toAnthropicMessages(messages: Message[]): Anthropic.MessageParam[] {
     if (msg.role === 'assistant' && msg.tool_calls?.length) {
       const blocks: any[] = structuredClone(msg.thinking_blocks ?? []);
       if (content) blocks.push({ type: 'text', text: content });
-      for (const tc of msg.tool_calls) blocks.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input: JSON.parse(tc.function.arguments || '{}') });
+      for (const tc of msg.tool_calls) blocks.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input: parseAnthropicToolInput(tc.function.arguments) });
       out.push({ role: 'assistant', content: blocks });
       continue;
     }
@@ -137,13 +208,28 @@ export class AnthropicProvider implements LLMProvider {
     const modelCapabilities = this.getModelCapabilities(model);
     const effectiveEffort = modelCapabilities?.reasoning?.protocol === 'none' ? undefined : options?.reasoningEffort;
     const thinking = anthropicThinkingParams(effectiveEffort, options?.maxTokens || 4096, modelCapabilities?.maxOutputTokens);
+    const rawSystem = extractSystemPrompt(projected);
+    const rawTools = tools.length > 0 ? toAnthropicTools(tools) : undefined;
+    const rawMessages = toAnthropicMessages(projected);
+    const enableSystemCache = Boolean(rawSystem && (rawSystem.length >= 1024 || (rawTools && rawTools.length > 0)));
+    const systemParam = enableSystemCache
+      ? ([{ type: 'text', text: rawSystem!, cache_control: { type: 'ephemeral' } }] as any)
+      : rawSystem;
+    const toolsParam = rawTools?.length
+      ? rawTools.map((t, i) => (i === rawTools.length - 1 ? ({ ...t, cache_control: { type: 'ephemeral' } } as any) : t))
+      : undefined;
+    const messagesParam = rawMessages.length >= 4 && (enableSystemCache || Boolean(toolsParam?.length))
+      ? attachMessageCacheControl(rawMessages, rawMessages.length - 2)
+      : rawMessages;
+    const hasCacheControl = enableSystemCache || Boolean(toolsParam?.length) || messagesParam !== rawMessages;
     return {
       media,
+      hasCacheControl,
       params: {
         model,
-        system: extractSystemPrompt(projected),
-        messages: toAnthropicMessages(projected),
-        tools: tools.length > 0 ? toAnthropicTools(tools) : undefined,
+        system: systemParam,
+        messages: messagesParam,
+        tools: toolsParam,
         max_tokens: thinking.max_tokens,
         temperature: thinking.temperature ?? (options?.temperature ?? 0.0),
         ...(thinking.thinking ? { thinking: thinking.thinking as any } : {}),
@@ -152,17 +238,33 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   async chat(messages: Message[], tools: ToolSchema[], options?: LLMCallOptions): Promise<LLMResponse> {
-    const { media, params } = this.buildRequest(messages, tools, options);
+    const { media, params, hasCacheControl } = this.buildRequest(messages, tools, options);
     try {
-      const { data: response, response: httpResponse } = await this.client.messages.create(params, { signal: options?.signal }).withResponse();
-      return { ...this.parseResponse(response), requestId: httpResponse.headers.get('request-id') ?? undefined };
+      let res: { data: Anthropic.Message; response: Response };
+      try {
+        res = await this.client.messages.create(params, { signal: options?.signal }).withResponse();
+      } catch (err) {
+        if (hasCacheControl && isCacheControlRejectedError(err)) {
+          console.warn('[AnthropicProvider] chat() cache_control rejected by upstream; retrying without cache_control');
+          res = await this.client.messages.create(stripAnthropicCacheControl(params), { signal: options?.signal }).withResponse();
+        } else throw err;
+      }
+      return { ...this.parseResponse(res.data), requestId: res.response.headers.get('request-id') ?? undefined };
     } catch (err) { return errorResponse('chat', err, media); }
   }
 
   async chatStream(messages: Message[], tools: ToolSchema[], callbacks: StreamCallbacks, options?: LLMCallOptions): Promise<LLMResponse> {
-    const { media, params } = this.buildRequest(messages, tools, options);
+    const { media, params, hasCacheControl } = this.buildRequest(messages, tools, options);
     try {
-      const stream = await this.client.messages.stream(params, { signal: options?.signal });
+      let stream: Awaited<ReturnType<typeof this.client.messages.stream>>;
+      try {
+        stream = await this.client.messages.stream(params, { signal: options?.signal });
+      } catch (err) {
+        if (hasCacheControl && isCacheControlRejectedError(err)) {
+          console.warn('[AnthropicProvider] chatStream() cache_control rejected by upstream; retrying without cache_control');
+          stream = await this.client.messages.stream(stripAnthropicCacheControl(params), { signal: options?.signal });
+        } else throw err;
+      }
       const toolIds = new Map<number, string>();
       for await (const event of stream) {
         callbacks.onActivity?.();
