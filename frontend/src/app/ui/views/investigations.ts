@@ -278,6 +278,7 @@ investigations-page .investigation-list-table { overflow:auto; }
 investigations-page .investigation-list-table table { min-width:860px; table-layout:fixed; }
 investigations-page .investigation-list-table th { background:var(--panel-strong); border-bottom-width:1px; font-size:11.5px; font-weight:600; color:var(--muted); padding:9px 12px; }
 investigations-page .investigation-list-table th:first-child { padding-left:20px; }
+investigations-page .investigation-list-table th:last-child, investigations-page .investigation-list-table td:last-child { padding-right:16px; }
 investigations-page .investigation-list-table td { vertical-align:top; overflow-wrap:anywhere; padding:13px 12px; }
 investigations-page .investigation-list-table td:first-child { position:relative; padding-left:20px; }
 investigations-page .investigation-list-table tr:last-child td { border-bottom:0; }
@@ -1201,8 +1202,8 @@ export class InvestigationsPage extends LitElement {
           ${listFilters}
           ${firstUse ? nothing : html`<app-data-table class="investigation-list-table" tabindex="0" role="region" aria-label="调查记录表"
             .striped=${false} .loading=${c.loading} .emptyMessage=${c.listError ? '调查列表暂不可用' : c.listLoaded ? '暂无匹配调查' : '等待读取调查'} .columns=${[
-              { key: 'subject', label: '调查主题与关联对象', width: '28%' }, { key: 'state', label: '闭环阶段与状态', width: '17%' },
-              { key: 'gap', label: '结论与缺口摘要', width: '33%' }, { key: 'time', label: '时间线', width: '14%' }, { key: 'open', label: '操作', width: '8%', textAlign: 'right' },
+              { key: 'subject', label: '调查主题与关联对象', width: '27%' }, { key: 'state', label: '闭环阶段与状态', width: '17%' },
+              { key: 'gap', label: '结论与缺口摘要', width: '32%' }, { key: 'time', label: '时间线', width: '13%' }, { key: 'open', label: '操作', width: '11%', textAlign: 'right' },
             ]} .rows=${c.listError ? [] : this.listRows(visibleListItems)}></app-data-table>`}
           ${firstUse ? nothing : html`<div class="investigation-list-footer">
             <p class="workspace-list-count" aria-live="polite">${countSummaryText}</p>

@@ -144,7 +144,9 @@ it('renders /workbench On-Duty Home with live HertzBeat alerts, 12h pulse, stat-
     expect(page.querySelector('.wb-pulse-island')?.textContent).toContain('12h 峰值');
     expect(page.querySelector('.wb-pulse-island')?.textContent).toContain('3');
     expect(page.querySelector('.wb-pulse-island')?.textContent).toContain('稳态');
-    expect(page.querySelectorAll('.wb-pulse-bars rect').length).toBe(12);
+    const pulseRects = [...page.querySelectorAll('.wb-pulse-bars rect')];
+    expect(pulseRects.length).toBe(12);
+    expect(pulseRects.every(r => r.namespaceURI === 'http://www.w3.org/2000/svg')).toBe(true);
 
     // Top severity chip filters right card, clicking again clears
     const critChip = [...page.querySelectorAll<HTMLButtonElement>('.wb-kpi-chip')].find(b => b.textContent?.includes('严重告警'))!;
