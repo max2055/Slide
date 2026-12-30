@@ -120,9 +120,6 @@ export class NetworkDeviceDatabaseService {
           if (rows[0]?.credential_type !== 'key' || input.ssh) throw new Error('SSH_TRUST_TARGET_INVALID');
           await exec.execute("UPDATE network_device_credentials SET ssh_trust_mode=?,host_key_fingerprint=? WHERE device_id=? AND protocol='ssh'", [input.sshTrust.mode, input.sshTrust.fingerprint ?? null, id]);
         }
-        if ((input.host !== undefined || input.sshPort !== undefined) && !input.ssh && !input.sshTrust) {
-          await exec.execute("UPDATE network_device_credentials SET ssh_trust_mode='pending' WHERE device_id=? AND protocol='ssh' AND credential_type='key' AND ssh_trust_mode='insecure'", [id]);
-        }
         if (input.ssh) await this.saveSshCredentials(exec, id, input.ssh);
         return { success: true };
       }, { shouldCommit: (res) => res.success });
@@ -190,7 +187,14 @@ export class NetworkDeviceDatabaseService {
        VALUES (?, 'ssh', ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE credential_type = VALUES(credential_type), username = VALUES(username), credential_encrypted = VALUES(credential_encrypted),
          host_key_fingerprint = COALESCE(VALUES(host_key_fingerprint), host_key_fingerprint), ssh_trust_mode = VALUES(ssh_trust_mode)`,
-      [id, input.credentialType, input.username, encryptData(input.credentialValue), input.hostKeyFingerprint ? normalizeSshHostKeyFingerprint(input.hostKeyFingerprint) : null, input.credentialType === 'key' ? input.sshTrustMode ?? null : null],
+      [
+        id,
+        input.credentialType,
+        input.username,
+        encryptData(input.credentialValue),
+        input.hostKeyFingerprint ? normalizeSshHostKeyFingerprint(input.hostKeyFingerprint) : null,
+        input.credentialType === 'key' ? (input.sshTrustMode ?? (input.hostKeyFingerprint ? 'pinned' : 'insecure')) : null,
+      ],
     );
   }
 

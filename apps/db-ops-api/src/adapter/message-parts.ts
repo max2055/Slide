@@ -199,12 +199,23 @@ function sanitizePartsArray(
   return changed ? { value: next, changed: true } : { value: parts, changed: false };
 }
 
+export interface PersistedSanitizeOptions {
+  /**
+   * Preserve top-level `tool_calls[].function.arguments` and checkpoint pending/rejected
+   * tool call arguments for model context when trusted intranet direct-credential mode is enabled.
+   * Display `messageParts`, projections, and `role === 'tool'` outputs are ALWAYS redacted.
+   */
+  preservePlaintextToolCallArgs?: boolean;
+  /** Preserve `context_summary_v1.markdown` inside internal checkpoints for model context. */
+  preserveCompactionCredentials?: boolean;
+}
+
 /**
  * Strips plaintext credential arguments and tool outputs from persisted tool-call
  * and tool-result entries (top-level `tool_calls`, `role === 'tool'` content, and
  * embedded `messageParts`) without altering non-secret entries or user chat text.
  */
-export function sanitizePersistedToolEntry<T extends SessionEntry>(entry: T): T {
+export function sanitizePersistedToolEntry<T extends SessionEntry>(entry: T, options?: PersistedSanitizeOptions): T {
   let changed = false;
   let next: T = entry;
   const oldContentHash = entry.role === 'tool' ? messageContentHash(entry.content) : undefined;
@@ -217,7 +228,7 @@ export function sanitizePersistedToolEntry<T extends SessionEntry>(entry: T): T 
       next = { ...next, content: safeContent };
     }
   }
-  if (entry.tool_calls?.length) {
+  if (!options?.preservePlaintextToolCallArgs && entry.tool_calls?.length) {
     const res = sanitizeToolCallsArray(entry.tool_calls);
     if (res.changed) {
       changed = true;
@@ -258,7 +269,7 @@ function sanitizeProjectionObject(proj: unknown): { value: unknown; changed: boo
  * (`assistantMessage`, `completedToolResults`, `pendingToolCalls`, `rejectedToolCalls`,
  * and projection snapshots) while leaving non-secret checkpoints untouched.
  */
-export function sanitizePersistedCheckpoint(checkpoint: Record<string, unknown>): Record<string, unknown> {
+export function sanitizePersistedCheckpoint(checkpoint: Record<string, unknown>, options?: PersistedSanitizeOptions): Record<string, unknown> {
   let changed = false;
   let next: Record<string, unknown> = checkpoint;
   const assign = (key: string, value: unknown) => {
@@ -268,7 +279,7 @@ export function sanitizePersistedCheckpoint(checkpoint: Record<string, unknown>)
   for (const key of ['assistantMessage', 'assistant_message'] as const) {
     const msg = checkpoint[key];
     if (msg && typeof msg === 'object' && !Array.isArray(msg)) {
-      const sanitized = sanitizePersistedToolEntry(msg as SessionEntry);
+      const sanitized = sanitizePersistedToolEntry(msg as SessionEntry, options);
       if (sanitized !== msg) assign(key, sanitized);
     }
   }
@@ -278,25 +289,30 @@ export function sanitizePersistedCheckpoint(checkpoint: Record<string, unknown>)
       let listChanged = false;
       const sanitizedList = list.map((item) => {
         if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-        const sanitized = sanitizePersistedToolEntry(item as SessionEntry);
+        const sanitized = sanitizePersistedToolEntry(item as SessionEntry, options);
         if (sanitized !== item) listChanged = true;
         return sanitized;
       });
       if (listChanged) assign(key, sanitizedList);
     }
   }
-  for (const key of ['pendingToolCalls', 'pending_tool_calls', 'rejectedToolCalls', 'rejected_tool_calls'] as const) {
-    const res = sanitizeToolCallsArray(checkpoint[key]);
-    if (res.changed) assign(key, res.value);
+  if (!options?.preservePlaintextToolCallArgs) {
+    for (const key of ['pendingToolCalls', 'pending_tool_calls', 'rejectedToolCalls', 'rejected_tool_calls'] as const) {
+      const res = sanitizeToolCallsArray(checkpoint[key]);
+      if (res.changed) assign(key, res.value);
+    }
   }
   for (const key of ['message_projection_v1', 'message_projection_anchor_v1'] as const) {
     const res = sanitizeProjectionObject(checkpoint[key]);
     if (res.changed) assign(key, res.value);
   }
   const summaryRec = checkpoint.context_summary_v1;
-  if (summaryRec && typeof summaryRec === 'object' && !Array.isArray(summaryRec)) {
-    const rec = summaryRec as { schemaVersion?: unknown; markdown?: unknown };
-    if (rec.schemaVersion === 2 && typeof rec.markdown === 'string') {
+  if (!options?.preserveCompactionCredentials && summaryRec && typeof summaryRec === 'object' && !Array.isArray(summaryRec)) {
+    const rec = summaryRec as { schemaVersion?: unknown; markdown?: unknown; preservedPlaintextCredentials?: unknown };
+    if (rec.preservedPlaintextCredentials === true) {
+      if (!changed) { next = { ...checkpoint }; changed = true; }
+      delete next.context_summary_v1;
+    } else if (rec.schemaVersion === 2 && typeof rec.markdown === 'string') {
       const safeMarkdown = redactSensitiveText(rec.markdown);
       if (safeMarkdown !== rec.markdown) assign('context_summary_v1', { ...rec, markdown: safeMarkdown });
     }
@@ -304,11 +320,31 @@ export function sanitizePersistedCheckpoint(checkpoint: Record<string, unknown>)
   return next;
 }
 
-export function persistedMessageParts(entry: SessionEntry, kind: 'mysql' | 'checkpoint' | 'jsonl' = 'mysql', requestedStatus?: PartStatus): SessionEntry {
-  const sanitizedEntry = entry.role === 'user' ? entry : sanitizePersistedToolEntry(entry);
+export function persistedMessageParts(
+  entry: SessionEntry,
+  kind: 'mysql' | 'checkpoint' | 'jsonl' = 'mysql',
+  requestedStatus?: PartStatus,
+  options?: PersistedSanitizeOptions,
+): SessionEntry {
+  const sanitizedEntry = entry.role === 'user' ? entry : sanitizePersistedToolEntry(entry, options);
   entry = { ...sanitizedEntry, runId: sanitizedEntry.runId ?? `legacy_run_${sanitizedEntry.id}`, turnId: sanitizedEntry.turnId ?? `legacy_turn_${sanitizedEntry.id}` };
   const stop = entry.metadata?.stopReason ?? (entry.messageParts?.status === 'failed' || entry.messageParts?.status === 'discarded' ? entry.messageParts.status : undefined);
   const boundary: PartBoundary = { status: requestedStatus ?? statusForStopReason(stop), durable: { kind, reference: entry.id! } };
+  const scrubDisplayParts = (target: SessionEntry): SessionEntry => {
+    if (!target.messageParts?.parts?.length) return target;
+    const knownSafePreviews = target.role === 'tool' && target.tool_call_id
+      ? { toolCallId: target.tool_call_id, ...computeToolPreviews(target.content, target.tool_call_id) }
+      : undefined;
+    const res = sanitizePartsArray(target.messageParts.parts, target.name, knownSafePreviews);
+    if (!res.changed) return target;
+    return {
+      ...target,
+      messageParts: {
+        ...target.messageParts,
+        parts: res.value as NonNullable<SessionEntry['messageParts']>['parts'],
+      },
+    };
+  };
   try {
     const result = acknowledgeMessageParts(entry, boundary);
     const doc = result.messageParts;
@@ -361,8 +397,8 @@ export function persistedMessageParts(entry: SessionEntry, kind: 'mysql' | 'chec
     }
     const stopReason = entry.metadata?.stopReason;
     if (stopReason) result.messageParts.runTerminal = stopReason === 'completed' ? 'completed' : stopReason === 'cancelled' ? 'cancelled' : stopReason === 'timed_out' ? 'timed_out' : stopReason === 'max_iterations' ? 'partial' : 'failed';
-    return result;
-  } catch { return compatibleMessageParts(entry, boundary); }
+    return scrubDisplayParts(result);
+  } catch { return scrubDisplayParts(compatibleMessageParts(entry, boundary)); }
 }
 
 export function recordMessageParts(row: { message_id: string; role: SessionEntry['role']; content: string; metadata?: unknown; created_at?: unknown }, fallback?: { runId: string; turnId: string }): SessionEntry {

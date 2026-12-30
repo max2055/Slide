@@ -55,11 +55,15 @@ describe.skipIf(!host)('MAX-308 real SSH trust across production entry points', 
       'host evidence': (type, fp, mode) => new LinuxHostEvidenceService({ serverDatabaseService: serverStub(type, fp, mode), sshSessionPool: pool }).collectHostEvidence(1, { databaseType: 'mysql', services: [], paths: [] }),
     };
     const call = calls[name], before = authentications, wrongPin = fingerprintSshHostKey(Buffer.from('wrong'));
-    for (const fp of [undefined, '   ', '', wrongPin]) await expect(call('key', fp)).rejects.toThrow();
+    await expect(call('key', undefined, 'pending')).rejects.toThrow();
+    await expect(call('key', undefined, 'pinned')).rejects.toThrow();
+    await expect(call('key', '   ', 'pinned')).rejects.toThrow();
+    await expect(call('key', wrongPin)).rejects.toThrow();
+    await expect(call('key', wrongPin, 'insecure')).rejects.toThrow();
     expect(authentications).toBe(before);
-    await call('key', pin); await call('key', undefined, 'insecure');
+    await call('key', undefined); await call('key', pin); await call('key', undefined, 'insecure');
     for (const fp of [undefined, '   ', '', pin]) await call('password', fp);
     await expect(call('password', wrongPin)).rejects.toThrow();
-    expect(authentications).toBeGreaterThanOrEqual(4);
+    expect(authentications).toBeGreaterThanOrEqual(5);
   }, 30000);
 });

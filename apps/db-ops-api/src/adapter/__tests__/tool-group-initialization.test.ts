@@ -55,6 +55,11 @@ it('OCR-0284 / #388: real platform initialization preserves groups without grant
   expect(adminRegistry.get('slide_add_database')?.parameters.properties).not.toHaveProperty('password');
   const directCredRegistry = createActorBoundToolRegistry(admin, undefined, { allowPlaintextCredentials: true });
   expect(directCredRegistry.get('slide_add_database')?.parameters.properties).toHaveProperty('password');
+  expect(directCredRegistry.get('slide_add_database')?.description).not.toContain('严禁传递明文密码');
+  expect(directCredRegistry.get('slide_add_database')?.parameters.properties.credential_ref?.description).not.toContain('传明文');
+  expect(directCredRegistry.get('slide_batch_add_databases')?.description).not.toContain('严禁传递明文密码');
+  expect(directCredRegistry.get('slide_update_server')?.description).not.toContain('严禁明文');
+  expect(directCredRegistry.get('slide_add_server')?.parameters.properties.credential_ref?.description).not.toContain('严禁传明文');
   expect(directCredRegistry.get('slide_add_server')?.parameters.properties).toHaveProperty('private_key');
   expect(directCredRegistry.get('slide_bootstrap_server_readonly_user')?.parameters.required).not.toContain('credential_ref');
   expect(directCredRegistry.get('slide_delete_database')?.parameters.properties).not.toHaveProperty('password');

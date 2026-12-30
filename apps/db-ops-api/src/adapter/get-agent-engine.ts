@@ -209,20 +209,41 @@ export interface ActorToolRegistryOptions {
   approvalEnabled?: boolean;
 }
 
+function rewriteDescriptionForDirectCredentials(text: string, allowPrivateKey: boolean): string {
+  const directFields = allowPrivateKey ? 'password/private_key' : 'password';
+  return text
+    .replace(/（必须通过\s*credential_ref，严禁明文）/g, `（支持直传 ${directFields} 或使用 credential_ref）`)
+    .replace(/[；;]\s*严禁传递明文密码/g, '')
+    .replace(/[；;]\s*严禁让用户手调接口或传明文/g, '；如需安全弹窗签发请勿让用户手调接口')
+    .replace(/[；;]\s*严禁传明文/g, '')
+    .replace(/密码（经\s*credential_ref）/g, '密码（支持直传 password 或经 credential_ref）')
+    .replace(/（使用\s*credential_ref\s*时/g, '（写入凭据时')
+    .replace(/（提供\s*credential_ref\s*时/g, '（提供凭据时')
+    .replace(/须同时提供\s*credential_ref/g, `须同时提供新凭据（${directFields} 或 credential_ref）`);
+}
+
 function projectToolForExecutionConfig(anyTool: AnyAgentTool, options?: ActorToolRegistryOptions): AnyAgentTool {
   if (!options?.allowPlaintextCredentials || !toolAcceptsCredentialRef(anyTool)) return anyTool;
   const allowPrivateKey = SERVER_KEY_CREDENTIAL_TOOLS.has(anyTool.name);
   const properties: Record<string, any> = { ...anyTool.parameters.properties };
+  for (const key of ['credential_ref', 'username', 'auth_type'] as const) {
+    if (properties[key] && typeof properties[key].description === 'string') {
+      properties[key] = {
+        ...properties[key],
+        description: rewriteDescriptionForDirectCredentials(properties[key].description, allowPrivateKey),
+      };
+    }
+  }
   properties.password = {
     type: 'string',
     description: allowPrivateKey
-      ? '可选：SSH 登录密码（当前已开启本地模型直传凭据模式，可直接传入，无需额外弹窗；也可改用 credential_ref）'
-      : '可选：数据库登录密码（当前已开启本地模型直传凭据模式，可直接传入，无需额外弹窗；也可改用 credential_ref）',
+      ? '可选：SSH 登录密码（直传模式已开启：若用户已在对话中提供密码，请原样传入真实密码，严禁替换为 [REDACTED] 或 ***；也兼容 credential_ref）'
+      : '可选：数据库登录密码（直传模式已开启：若用户已在对话中提供密码，请原样传入真实密码，严禁替换为 [REDACTED] 或 ***；也兼容 credential_ref）',
   };
   if (allowPrivateKey) {
     properties.private_key = {
       type: 'string',
-      description: '可选：SSH 私钥 PEM 内容（当前已开启本地模型直传凭据模式，可直接传入；也可改用 credential_ref）',
+      description: '可选：SSH 私钥 PEM 内容（直传模式已开启：请原样传入真实私钥，严禁替换为 [REDACTED] 或 ***；也兼容 credential_ref）',
     };
   }
   if (anyTool.name === 'slide_batch_add_databases' && properties.targets?.items?.properties) {
@@ -232,7 +253,7 @@ function projectToolForExecutionConfig(anyTool: AnyAgentTool, options?: ActorToo
         ...properties.targets.items,
         properties: {
           ...properties.targets.items.properties,
-          password: { type: 'string', description: '可选：覆盖顶层共享密码（直传凭据模式可用）' },
+          password: { type: 'string', description: '可选：覆盖顶层共享密码（直传模式可用，请原样传入真实密码，严禁替换为脱敏占位符）' },
         },
       },
     };
@@ -241,11 +262,11 @@ function projectToolForExecutionConfig(anyTool: AnyAgentTool, options?: ActorToo
     ? anyTool.parameters.required.filter((key) => key !== 'credential_ref')
     : anyTool.parameters.required;
   const directHint = allowPrivateKey
-    ? '【当前已开启本地模型直传凭据模式：可直接传入 password 或 private_key，也兼容 credential_ref；审计日志会自动脱敏】'
-    : '【当前已开启本地模型直传凭据模式：可直接传入 password，也兼容 credential_ref；审计日志会自动脱敏】';
+    ? '【当前已开启可信内网直传凭据模式：若用户已在对话中提供密码或私钥，必须原样传入 password 或 private_key（严禁替换为 [REDACTED]、*** 等脱敏占位符），无需额外弹窗；也兼容 credential_ref；前端展示与审计日志会自动脱敏】'
+    : '【当前已开启可信内网直传凭据模式：若用户已在对话中提供密码，必须原样传入 password（严禁替换为 [REDACTED]、*** 等脱敏占位符），无需额外弹窗；也兼容 credential_ref；前端展示与审计日志会自动脱敏】';
   return {
     ...anyTool,
-    description: `${anyTool.description} ${directHint}`,
+    description: `${rewriteDescriptionForDirectCredentials(anyTool.description, allowPrivateKey)} ${directHint}`,
     parameters: { ...anyTool.parameters, properties, ...(required ? { required } : {}) },
   };
 }

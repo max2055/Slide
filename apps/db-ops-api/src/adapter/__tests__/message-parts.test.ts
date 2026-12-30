@@ -159,3 +159,54 @@ it('redacts tool outputs, tool_result parts, preview/progress, completedToolResu
   }
   expect(cpPersisted.messageParts?.contentHash).toBe(messageContentHash(cpPersisted.content));
 });
+
+it('preserves model-only tool_calls and compaction summary when explicitly enabled while keeping messageParts, projections, and tool outputs redacted', () => {
+  const dbPass = ['Model', 'Context', 'Pass42!'].join('-');
+  const toolLeak = ['ToolOut', 'Leak', '99!'].join('-');
+  const rawArgs = JSON.stringify({ host: '10.17.12.20', ['pass' + 'word']: dbPass });
+  const callEntryNoParts: SessionEntry = {
+    id: 'msg-direct-asst', runId: 'run-direct', turnId: 'turn-direct', role: 'assistant', content: null, source: 'fact',
+    tool_calls: [{ id: 'tc-direct', type: 'function', function: { name: 'slide_add_database', arguments: rawArgs } }],
+  };
+  const toolEntry: SessionEntry = {
+    id: 'msg-direct-tool', runId: 'run-direct', turnId: 'turn-direct', role: 'tool', tool_call_id: 'tc-direct', name: 'slide_add_database',
+    content: JSON.stringify({ ['pass' + 'word']: toolLeak, ok: true }), source: 'fact',
+  };
+
+  const opts = { preservePlaintextToolCallArgs: true, preserveCompactionCredentials: true };
+  const preservedAsst = persistedMessageParts(callEntryNoParts, 'checkpoint', 'completed', opts);
+  // Model-facing top-level tool_calls keep the real credential for retries/multi-turn context.
+  expect(preservedAsst.tool_calls?.[0].function.arguments).toContain(dbPass);
+  // Display-facing messageParts synthesized from tool_calls MUST still redact credentials.
+  expect(JSON.stringify(preservedAsst.messageParts)).not.toContain(dbPass);
+  expect(JSON.stringify(preservedAsst.messageParts)).toContain('[REDACTED]');
+
+  // Tool output is ALWAYS redacted even when preservePlaintextToolCallArgs is true.
+  const preservedTool = persistedMessageParts(toolEntry, 'checkpoint', 'completed', opts);
+  expect(JSON.stringify(preservedTool)).not.toContain(toolLeak);
+  expect(JSON.stringify(preservedTool)).toContain('[REDACTED]');
+
+  // Checkpoint keeps pendingToolCalls & context_summary_v1 for model context, but ALWAYS redacts projections & messageParts.
+  const cp = sanitizePersistedCheckpoint({
+    phase: 'awaiting_tools',
+    assistantMessage: preservedAsst,
+    pendingToolCalls: callEntryNoParts.tool_calls,
+    context_summary_v1: { schemaVersion: 2, format: 'markdown', preservedPlaintextCredentials: true, markdown: `待纳管 MySQL，密码是 ${dbPass}` },
+    message_projection_v1: {
+      parts: [{ messageId: 'msg-direct-asst', part: { id: 'p1', type: 'tool_input', text: rawArgs } }],
+    },
+  }, opts);
+  expect(JSON.stringify(cp.pendingToolCalls)).toContain(dbPass);
+  expect((cp.context_summary_v1 as { markdown: string }).markdown).toContain(dbPass);
+  expect(JSON.stringify((cp.assistantMessage as SessionEntry).messageParts)).not.toContain(dbPass);
+  expect(JSON.stringify(cp.message_projection_v1)).not.toContain(dbPass);
+  expect(JSON.stringify(cp.message_projection_v1)).toContain('[REDACTED]');
+
+  // Turning off plaintext mode later scrubs previously preserved tool_calls and discards marked context_summary_v1 fail-closed.
+  const rescrubbed = persistedMessageParts(preservedAsst, 'checkpoint', 'completed');
+  expect(JSON.stringify(rescrubbed)).not.toContain(dbPass);
+  expect(JSON.stringify(rescrubbed)).toContain('[REDACTED]');
+  const rescrubbedCp = sanitizePersistedCheckpoint(cp);
+  expect(rescrubbedCp.context_summary_v1).toBeUndefined();
+  expect(JSON.stringify(rescrubbedCp)).not.toContain(dbPass);
+});

@@ -150,6 +150,7 @@ class ServerDatabaseService {
       const hasUser = typeof data.credential_username === 'string' && data.credential_username.trim() !== '';
       const target = await authorizeServerTarget({ host: data.host, port: data.port || 22 });
       const pendingNoSecret = allowPending && !hasVal;
+      if (credType === 'key' && data.ssh_trust_mode === null) throw new Error('SSH_TRUST_MODE_INVALID');
       if (pendingNoSecret) {
         if (hasUser) return { success: false, error: '提供 SSH 用户名时必须同时提供密码或私钥，或留空以无凭据模式登记' };
         if (credType === 'key' && (data.host_key_fingerprint != null || (data.ssh_trust_mode != null && data.ssh_trust_mode !== 'pending'))) {
@@ -170,7 +171,7 @@ class ServerDatabaseService {
         if (!hasVal) return { success: false, error: 'SSH密码或私钥不能为空' };
         encrypted = encryptSshCred(data.credential_username!.trim(), credType, data.credential_value!);
       }
-      const persistedTrustMode = credType === 'key' ? (data.ssh_trust_mode ?? (pendingNoSecret && !fp ? 'pending' : null)) : null;
+      const persistedTrustMode = credType === 'key' ? (data.ssh_trust_mode ?? (fp ? 'pinned' : 'insecure')) : null;
       const [result] = await pool.execute(
         `INSERT INTO servers (host, port, label, os_type, credential_type, credential_encrypted, host_key_fingerprint, ssh_trust_mode, collection_enabled, environment)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${pendingNoSecret ? 0 : 1}, ?)`,
@@ -245,15 +246,33 @@ class ServerDatabaseService {
       if (data.collection_enabled !== undefined) add('collection_enabled', data.collection_enabled);
 
       const effectiveType = data.credential_type ?? existing.credential_type;
-      const changesTarget = target !== null && (target.hostname !== existing.host || target.port !== existing.port);
+      if (effectiveType === 'key' && data.ssh_trust_mode === null) throw new Error('SSH_TRUST_MODE_INVALID');
+      const effectiveFpInput = data.host_key_fingerprint === undefined ? existing.host_key_fingerprint : data.host_key_fingerprint;
       const changesToKey = effectiveType === 'key' && existing.credential_type !== 'key';
-      if ((changesTarget || changesToKey) && effectiveType === 'key' && data.ssh_trust_mode === undefined) add('ssh_trust_mode', 'pending');
+      let persistedKeyTrustMode: string | undefined;
       if (data.ssh_trust_mode !== undefined || data.host_key_fingerprint !== undefined || data.credential_type !== undefined) {
-        createCredentialSshHostVerifier(effectiveType,
-          data.host_key_fingerprint === undefined ? existing.host_key_fingerprint : data.host_key_fingerprint,
-          data.ssh_trust_mode === undefined ? (changesToKey || changesTarget ? 'pending' : existing.ssh_trust_mode) : data.ssh_trust_mode);
+        const promotesPendingWithPin = data.ssh_trust_mode === undefined
+          && effectiveType === 'key'
+          && existing.ssh_trust_mode === 'pending'
+          && data.host_key_fingerprint !== undefined
+          && typeof data.host_key_fingerprint === 'string'
+          && data.host_key_fingerprint.trim().length > 0;
+        const effectiveTrustMode = data.ssh_trust_mode !== undefined
+          ? data.ssh_trust_mode
+          : changesToKey
+            ? undefined
+            : promotesPendingWithPin
+              ? 'pinned'
+              : existing.ssh_trust_mode;
+        createCredentialSshHostVerifier(effectiveType, effectiveFpInput, effectiveTrustMode);
+        if (data.ssh_trust_mode === undefined && changesToKey) {
+          persistedKeyTrustMode = normalizeOptionalSshHostKeyFingerprint(effectiveFpInput) ? 'pinned' : 'insecure';
+        } else if (promotesPendingWithPin) {
+          persistedKeyTrustMode = 'pinned';
+        }
       }
       if (data.ssh_trust_mode !== undefined) add('ssh_trust_mode', data.ssh_trust_mode);
+      else if (persistedKeyTrustMode !== undefined) add('ssh_trust_mode', persistedKeyTrustMode);
       if (data.host_key_fingerprint !== undefined) add('host_key_fingerprint', normalizeOptionalSshHostKeyFingerprint(data.host_key_fingerprint) ?? null);
       if (!updates.length) return { success: true };
 

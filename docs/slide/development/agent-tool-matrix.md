@@ -89,15 +89,18 @@
 
 ## 2. 放权与护栏规则
 
-1. **凭据边界与可选可信内网直传模式**：
-   - 默认模式（`agent_plaintext_credentials_enabled = false`）下，所有平台工具静态注册的 `parameters`（含嵌套字段）禁止暴露明文凭据参数名（由 [credential-bound-tools.test.ts](../../../apps/db-ops-api/src/tools/credential-bound-tools.test.ts) 在 `pnpm security:agent` / `pnpm security:test` 中全目录静态守卫）；单密文写入统一通过 `POST /api/agent/credentials` 签发短期单次 `credential_ref`，并在 `credentialReferenceService.consumeInTransaction` 中与业务写库同事务原子提交。
-   - 仅当管理员在「Agent 安全策略」显式开启「允许明文凭据直传」（`agent_plaintext_credentials_enabled = true`，限可信内网/本地模型）时，运行时 `createActorBoundToolRegistry` 为对应凭据工具动态放开明文参数；此时前端明确提示**用户对话原文按输入原样保存且不做脱敏**，而所有工具参数、工具输出、运行检查点（`checkpoint`）、流投影（`messageParts`）、审计日志、审批记录与提取记忆均执行全链路脱敏，且临时引导凭据绝不落库。
-2. **审批四级分层（`ToolApproval`）**：
+1. **凭据边界与可信内网直传模式**：
+   - 所有平台工具静态注册的 `parameters`（含嵌套字段）继续禁止暴露明文凭据参数名（由 [credential-bound-tools.test.ts](../../../apps/db-ops-api/src/tools/credential-bound-tools.test.ts) 在 `pnpm security:agent` / `pnpm security:test` 中全目录静态守卫）；单密文写入继续兼容通过 `POST /api/agent/credentials` 签发短期单次 `credential_ref`，并在 `credentialReferenceService.consumeInTransaction` 中与业务写库同事务原子提交。
+   - 面向企业内网定位，`agent_plaintext_credentials_enabled` 在配置就绪时默认开启（`true`，可在「Agent 安全策略」随时关闭回退到仅 `credential_ref` 模式；数据库不可用或核心配置缺失时仍 fail-closed 为 `false`）：
+     - 运行时 `createActorBoundToolRegistry` 为对应凭据工具动态放开 `password` / `private_key` 并移除工具描述中的矛盾禁令；同时工具参数层硬拦截 `[REDACTED]`、`[REDACTED_PRIVATE_KEY]`、`[已脱敏]`、`***` 等脱敏占位符（返回 `REDACTED_CREDENTIAL_PLACEHOLDER`），避免误写无效凭据到 Slide/HertzBeat。
+     - 开启直传模式时，仅模型对话上下文（`agent_canonical_facts` 顶层 `tool_calls`、检查点未完成调用与内部 `session_compaction_v1` 摘要）保留明文以便多轮重试与上下文压缩连续执行；**前端展示流与历史卡片（`messageParts` / `message_projection_*`）、`/compact` 预览（`summaryPreview`）、工具输出（`role === 'tool'`）、服务端日志、审计表（`agent_tool_audit`）、审批表（`agent_tool_approvals`）、长期记忆（`agent_memories`）及所有调查链路仍全链路强制脱敏**，且关闭直传开关后历史 `tool_calls` 与压缩摘要在读取喂给模型时立即重新脱敏。
+2. **审批四级分层（`ToolApproval`）与内网流畅度默认项**：
    - `never`：只读查询、无破坏性探活与受强白名单/只读事务保护的只读诊断工具。
    - `on-risk`：沿用既有参数解耦审批语义（当前仅 `slide_check_status`）。
-   - `always`：资源增改、服务器只读用户引导、HertzBeat 写操作/模板热更新与代码/扫描执行，受全局开关 `agent_tool_approval_enabled` 控制。
+   - `always`：资源增改、服务器只读用户引导、HertzBeat 写操作/模板热更新与代码/扫描执行，受全局开关 `agent_tool_approval_enabled` 控制（迁移 `197` 默认置为 `false` 以提升内网流畅度；已手动修改过的管理员配置保持原值，且可在 UI 随时重新开启）。
    - `mandatory`：不可逆删除类操作（`slide_delete_database`、`slide_delete_server`、`slide_delete_network_device`、`slide_delete_unclaimed_monitor`），**不可被 `agent_tool_approval_enabled = false` 绕过**，且固定锁定为高风险单次审批（`riskLevel: 'high', scope: 'once', max_uses: 1`）。
    - 所有 `approval !== 'never'` 的 Actor 工具必须在 `parameters.properties` 中声明可选 `approvalId`，且 `always` / `mandatory` 工具必须声明 `requiresApproval: true`。
+   - 直连网段发现默认白名单 `agent_direct_scan_allowed_cidrs` 默认为 RFC1918 私网段（`10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`，可编辑或清空关闭），`0/8`、`127/8`、`169.254/16`、云元数据 IP 及组播/保留段始终硬拦截；SSH 私钥认证未填写主机指纹且未显式指定 `pinned`/`pending` 时默认跳过指纹校验，填写指纹或显式选择 `pinned` 时仍严格校验。
 3. **实例访问级别与跨资源解析**：
    - `ToolSecurityDefinition.requiredInstanceLevel` 支持 `'read-only' | 'read-write' | 'admin'`（缺省：`effect === 'write'` 为 `'read-write'`，其余为 `'read-only'`）。
    - 所有携带 `resourceType` / `resourceId` 的跨资源工具必须在 [resource-resolver.ts](../../../apps/db-ops-api/src/tools/resource-resolver.ts) 中解析出具体主体，确保 `policy.ts`、`agentSecurityPolicyService.resourceScope` 与 `agent_tool_audit` 均能精确生效。

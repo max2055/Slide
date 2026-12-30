@@ -230,8 +230,15 @@ describe('MAX-371 / MAX-372 server edit target and duplicate response', () => {
     const row = pool.insert({ host: '192.0.2.10', port: 22, credential_type: 'password' });
     expect(await servers.updateServer(row.id, { os_type: 'not-an-os' })).toEqual({ success: false, error: 'HOST_OS_UNSUPPORTED' });
     expect(await servers.updateServer(999, { label: 'missing' })).toEqual({ success: false, error: '服务器不存在' });
-    expect(await servers.updateServer(row.id, { credential_type: 'key', credential_value: 'new-key', credential_username: 'root' })).toEqual({ success: false, error: 'SSH_TRUST_CONFIRMATION_REQUIRED' });
+    expect(await servers.updateServer(row.id, { credential_type: 'key', credential_value: 'new-key', credential_username: 'root', ssh_trust_mode: 'pending' })).toEqual({ success: false, error: 'SSH_TRUST_CONFIRMATION_REQUIRED' });
+    expect(await servers.updateServer(row.id, { credential_type: 'key', credential_value: 'new-key', credential_username: 'root', ssh_trust_mode: 'pinned' })).toEqual({ success: false, error: 'SSH_HOST_KEY_FINGERPRINT_REQUIRED' });
     expect(pool.rows[0].credential_encrypted).toBe('stored-secret');
+    const switchedToKey = pool.insert({ host: '192.0.2.15', port: 22, credential_type: 'password' });
+    expect(await servers.updateServer(switchedToKey.id, { credential_type: 'key', credential_value: 'new-key', credential_username: 'root' })).toEqual({ success: true });
+    expect(pool.rows.find(r => r.id === switchedToKey.id)).toMatchObject({ credential_type: 'key', ssh_trust_mode: 'insecure' });
+    const pendingKey = pool.insert({ host: '192.0.2.16', port: 22, credential_type: 'key', ssh_trust_mode: 'pending' });
+    expect(await servers.updateServer(pendingKey.id, { ssh_trust_mode: null })).toEqual({ success: false, error: 'SSH_TRUST_MODE_INVALID' });
+    expect(pool.rows.find(r => r.id === pendingKey.id)?.ssh_trust_mode).toBe('pending');
 
     currentUser = undefined; expect((await put(row.id, { label: 'anon' })).status).toBe(401);
     currentUser = { permissions: ['servers:view'], username: 'reader' }; expect((await put(row.id, { label: 'denied' })).status).toBe(403);

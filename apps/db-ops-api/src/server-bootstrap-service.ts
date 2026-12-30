@@ -3,7 +3,7 @@ import type { Client } from 'ssh2';
 import { inventoryMutations } from './monitoring/hertzbeat/inventory-mutations.js';
 import { credentialReferenceService } from './security/credential-reference-service.js';
 import { authorizeServerTarget } from './security/server-target-policy.js';
-import { createCredentialSshHostVerifier } from './security/ssh-host-key.js';
+import { createCredentialSshHostVerifier, effectiveKeySshTrustMode } from './security/ssh-host-key.js';
 import { recordSshTrustRequest } from './security/ssh-trust-audit.js';
 import { serverDatabaseService } from './server-database-service.js';
 import { normalizeServerOs, type SupportedServerOs } from './server-os-profile.js';
@@ -293,7 +293,7 @@ export async function bootstrapServerReadonlyUser(
   const explicitOs = precheck.explicitOs;
   const canonicalHost = precheck.canonicalHost ?? host;
 
-  if (input.bootstrapAuthType === 'key' && input.sshTrustMode === 'insecure') {
+  if (input.bootstrapAuthType === 'key' && effectiveKeySshTrustMode(input.sshTrustMode, input.hostKeyFingerprint) === 'insecure') {
     const recordTrust = deps.recordSshTrust ?? recordSshTrustRequest;
     try {
       await recordTrust(input.actorUserId, 'server_bootstrap', canonicalHost, 'insecure');

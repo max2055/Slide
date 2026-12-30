@@ -67,6 +67,20 @@ describe('slide_batch_add_databases (Phase 2)', () => {
     );
     expect(directRes).toMatchObject({ success: true, data: { createdCount: 1 } });
     expect(JSON.stringify(directRes)).not.toContain(directSecret);
+
+    for (const bad of ['[REDACTED]', '***', '[已脱敏]']) {
+      const topBlocked = await batchAddDatabasesTool.handler(
+        { targets: [{ name: 'db-bad', db_type: 'mysql', host: '10.17.104.20', port: 3306 }], username: 'ro', ['pass' + 'word']: bad },
+        { actor: adminActor, allowPlaintextCredentials: true },
+      );
+      expect(topBlocked).toMatchObject({ success: false, errorCode: 'REDACTED_CREDENTIAL_PLACEHOLDER' });
+      const itemBlocked = await batchAddDatabasesTool.handler(
+        { targets: [{ name: 'db-bad2', db_type: 'mysql', host: '10.17.104.21', port: 3306, ['pass' + 'word']: bad }], username: 'ro' },
+        { actor: adminActor, allowPlaintextCredentials: true },
+      );
+      expect(itemBlocked).toMatchObject({ success: false, errorCode: 'REDACTED_CREDENTIAL_PLACEHOLDER' });
+    }
+    expect(mocks.createDatabaseInstance).toHaveBeenCalledTimes(1);
   });
 
   it('validates all targets before consuming credential_ref so invalid input does not waste the ref', async () => {

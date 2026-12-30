@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify';
 import { recordSshTrustRequest } from '../security/ssh-trust-audit.js';
+import { effectiveKeySshTrustMode } from '../security/ssh-host-key.js';
 import { canReadIdentity, revalidateIdentityRead } from '../resources/identity-read-access.js';
 import { ActorAuthenticationError, actorContextService, type ActorContext } from '../auth/actor-context.js';
 import { PolicyError } from '../resources/policy-primitives.js';
@@ -108,7 +109,9 @@ export async function registerNetworkDeviceRoutes(
     };
   const runSshProbe = async (req: FastifyRequest, host: string, port: number, rawSsh: unknown) => {
     const ssh = validateSshCredential(rawSsh);
-    if (ssh.credentialType === 'key') await recordSshTrustRequest(Number((req as any).user?.userId), 'network_probe', host, ssh.sshTrustMode);
+    if (ssh.credentialType === 'key') {
+      await recordSshTrustRequest(Number((req as any).user?.userId), 'network_probe', host, effectiveKeySshTrustMode(ssh.sshTrustMode, ssh.hostKeyFingerprint));
+    }
     return sshProbe({ host, port, username: ssh.username, credentialType: ssh.credentialType, credentialValue: ssh.credentialValue, sshTrustMode: ssh.sshTrustMode, hostKeyFingerprint: ssh.hostKeyFingerprint });
   };
 

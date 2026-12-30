@@ -209,7 +209,7 @@ export class NetworkDevicesPage extends LitElement {
       model: device.model ?? "", osVersion: device.os_version ?? "", serialNumber: device.serial_number ?? "",
       snmpVersion: device.snmpVersion ?? 2, snmpPort: String(device.snmp_port), sshPort: String(device.ssh_port),
       sshCredentialType: device.sshCredentialType === "key" ? "key" : "password",
-      sshTrustMode: device.sshTrustMode || (device.hostKeyFingerprint ? "pinned" : "pending"),
+      sshTrustMode: device.sshTrustMode ?? undefined,
       hostKeyFingerprint: device.hostKeyFingerprint || undefined,
       collectionEnabled: device.collection_enabled, vendor: device.vendor === "cisco" ? "cisco" : "huawei",
     };
@@ -229,7 +229,13 @@ export class NetworkDevicesPage extends LitElement {
     else this.renderRoot.querySelector<HTMLElement>('.resource-action--add')?.focus();
   }
 
-  private updateForm<K extends keyof DeviceForm>(key: K, value: DeviceForm[K]) { this.form = { ...this.form, [key]: value }; }
+  private updateForm<K extends keyof DeviceForm>(key: K, value: DeviceForm[K]) {
+    const next: DeviceForm = { ...this.form, [key]: value };
+    if (key === "hostKeyFingerprint" && typeof value === "string" && value.trim() && next.sshTrustMode === "pending") {
+      next.sshTrustMode = "pinned";
+    }
+    this.form = next;
+  }
 
   private credentialPayload(): NetworkDeviceSnmpCredential | NetworkDeviceSnmpV2Credential | undefined {
     if (this.form.snmpVersion === 2) return this.form.community ? { version: 2, community: this.form.community.trim() } : undefined;
@@ -284,6 +290,17 @@ export class NetworkDevicesPage extends LitElement {
   private requestPayload() {
     const credential = this.credentialPayload(), ssh = this.sshPayload();
     const bound = this.editingId !== null && isHertzBeatBound(this.editingDevice?.hertzbeat);
+    const sshTrustChanged = Boolean(
+      this.editingId
+      && this.editingDevice?.sshCredentialType === "key"
+      && this.form.sshCredentialType === "key"
+      && this.form.sshTrustMode !== "pending"
+      && (
+        this.form.sshTrustMode !== (this.editingDevice.sshTrustMode ?? undefined)
+        || (this.form.hostKeyFingerprint || "") !== (this.editingDevice.hostKeyFingerprint || "")
+      ),
+    );
+    const resolvedTrustMode = this.form.sshTrustMode || (this.form.hostKeyFingerprint?.trim() ? "pinned" : "insecure");
     return {
       name: this.form.name.trim(), label: this.form.label.trim() || null,
       ...(bound ? {} : { host: this.form.host.trim(), vendor: this.form.vendor, snmpPort: Number(this.form.snmpPort) }),
@@ -291,8 +308,8 @@ export class NetworkDevicesPage extends LitElement {
       osVersion: this.form.osVersion.trim() || null, serialNumber: this.form.serialNumber.trim() || null,
       sshPort: Number(this.form.sshPort), collectionEnabled: this.form.collectionEnabled,
       ...(credential ? (this.form.snmpVersion === 2 ? { snmpv2c: credential } : { snmpv3: credential }) : {}),
-      ...(ssh ? { ssh } : this.editingId && this.form.sshCredentialType === "key" && this.form.sshTrustMode !== "pending"
-        ? { sshTrust: { mode: this.form.sshTrustMode, fingerprint: this.form.hostKeyFingerprint } } : {}),
+      ...(ssh ? { ssh } : sshTrustChanged
+        ? { sshTrust: { mode: resolvedTrustMode, fingerprint: this.form.hostKeyFingerprint } } : {}),
     };
   }
 
@@ -431,7 +448,7 @@ export class NetworkDevicesPage extends LitElement {
       return {
         id: device.id, type: null, model: device.model, version: device.os_version,
         searchValues: [device.name, device.label, device.host, device.site],
-        device: html`<span class="resource-name-cell"><span class="resource-name"><button class="btn-ghost" type="button" title=${name} @click=${() => this.navigate(device.id)}>${name}</button><span class="full-value" aria-hidden="true">${name}</span></span>${credBadge ? html`<app-badge variant=${credBadge.variant} title=${credBadge.title}>${credBadge.label}</app-badge>` : nothing}${device.sshCredentialType === "key" ? html`<app-badge variant=${device.hostKeyFingerprint ? "ok" : "warn"}>${device.hostKeyFingerprint ? "SSH 指纹校验" : device.sshTrustMode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`,
+        device: html`<span class="resource-name-cell"><span class="resource-name"><button class="btn-ghost" type="button" title=${name} @click=${() => this.navigate(device.id)}>${name}</button><span class="full-value" aria-hidden="true">${name}</span></span>${credBadge ? html`<app-badge variant=${credBadge.variant} title=${credBadge.title}>${credBadge.label}</app-badge>` : nothing}${device.sshCredentialType === "key" ? html`<app-badge variant=${device.hostKeyFingerprint ? "ok" : device.sshTrustMode === "pending" ? "warn" : "muted"}>${device.hostKeyFingerprint ? "SSH 指纹校验" : device.sshTrustMode === "pending" ? "SSH 待确认（暂停）" : "SSH 未验证指纹"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`,
         address: device.host, site: device.site || "--",
         actions: html`<div class="actions">
           <button class="btn-sm" type="button" data-resource-detail-id=${device.id} @click=${() => this.navigate(device.id)}>详情</button>
@@ -488,9 +505,9 @@ export class NetworkDevicesPage extends LitElement {
         <section class="device-form-section device-form-section--ssh credential-section">
           <div class="section-heading"><h3 tabindex="-1">SSH 凭据</h3><span>${copy.sshHint}</span></div>
           ${this.form.sshCredentialType === "key" ? html`
-            <app-form-field label="SSH 主机身份策略"><select class="field" aria-label="SSH 主机身份策略" .value=${this.form.sshTrustMode || "pending"} @change=${(e: Event) => this.updateForm("sshTrustMode", (e.target as HTMLSelectElement).value)}><option value="pending" disabled>待确认（暂停 SSH）</option><option value="pinned">固定指纹</option><option value="insecure">不验证（风险兼容）</option></select></app-form-field>
+            <app-form-field label="SSH 主机身份策略"><select class="field" aria-label="SSH 主机身份策略" .value=${this.form.sshTrustMode || (this.form.hostKeyFingerprint ? "pinned" : "insecure")} @change=${(e: Event) => this.updateForm("sshTrustMode", (e.target as HTMLSelectElement).value)}>${this.form.sshTrustMode === "pending" ? html`<option value="pending" disabled>待确认（暂停 SSH）</option>` : nothing}<option value="insecure">不验证指纹（默认）</option><option value="pinned">固定指纹</option></select></app-form-field>
             <app-form-field label="SSH 主机密钥指纹"><input class="field" aria-label="SSH 主机密钥指纹" .value=${this.form.hostKeyFingerprint || ""} @input=${(e: Event) => this.updateForm("hostKeyFingerprint", (e.target as HTMLInputElement).value)} placeholder="SHA256:…"></app-form-field>
-            <p>通过受信任渠道核验指纹。选择不验证会记录审计；可能连接冒充者并取得伪造结果，已有指纹仍验证。</p>
+            <p>默认跳过 SSH 主机指纹校验以便内网快速接入；若填写 SHA256 指纹或选择固定指纹仍会严格校验。</p>
           ` : nothing}
           <div class="device-form-row"><app-form-field label="SSH 认证方式" .inline=${true}><app-ssh-auth-selector .value=${this.form.sshCredentialType} @ssh-auth-change=${(e: CustomEvent<{ value: DeviceForm["sshCredentialType"] }>) => { this.showSshPrivateKey = false; this.updateForm("sshCredentialType", e.detail.value); }}></app-ssh-auth-selector></app-form-field>
           <app-form-field label="SSH 用户名" .inline=${true}><input class="field" autocomplete="off" .value=${this.form.sshUsername} @input=${(e: Event) => this.updateForm("sshUsername", (e.target as HTMLInputElement).value)}></app-form-field></div>

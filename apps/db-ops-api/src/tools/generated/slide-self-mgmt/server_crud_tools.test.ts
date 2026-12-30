@@ -162,6 +162,17 @@ describe('Tier 1 server CRUD tools', () => {
       expect(boot.decision).toMatchObject({ allow: true, reasonCode: 'ALLOW' });
       expect(boot.result).toMatchObject({ success: true, data: { serverId: 42, os_type: 'ubuntu' } });
       expect(JSON.stringify(boot.result)).not.toContain(rootSecret);
+
+      const redactedPwd = await addServerTool.handler(
+        { host: '10.0.0.43', os_type: 'ubuntu', username: 'ops', ['pass' + 'word']: '[REDACTED]' },
+        { actor: adminActor, allowPlaintextCredentials: true },
+      );
+      expect(redactedPwd).toMatchObject({ success: false, errorCode: 'REDACTED_CREDENTIAL_PLACEHOLDER' });
+      const redactedKey = await addServerTool.handler(
+        { host: '10.0.0.44', os_type: 'ubuntu', username: 'ops', auth_type: 'key', ['private' + '_key']: '[REDACTED_PRIVATE_KEY]' },
+        { actor: adminActor, allowPlaintextCredentials: true },
+      );
+      expect(redactedKey).toMatchObject({ success: false, errorCode: 'REDACTED_CREDENTIAL_PLACEHOLDER' });
     });
 
     it('bootstraps multiple hosts in one call, skips existing, and runs host database discovery', async () => {

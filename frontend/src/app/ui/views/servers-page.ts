@@ -311,7 +311,7 @@ export class ServersPage extends LitElement {
       host: server.host, port: server.port, label: server.label || "", environment: server.environment ?? "unknown",
       os_type: recognized === "unknown" ? originalOsType : recognized,
       host_key_fingerprint: server.host_key_fingerprint || undefined,
-      ssh_trust_mode: server.ssh_trust_mode || (server.host_key_fingerprint ? "pinned" : "pending"),
+      ssh_trust_mode: server.ssh_trust_mode ?? undefined,
       credential_type: server.credential_type, credential_username: credentialUsername, credential_value: "",
     };
     this._editInitialForm = { ...this._form };
@@ -354,7 +354,11 @@ export class ServersPage extends LitElement {
   private _onOsChange = (event: Event) => { this._osTouched = true; this._updateForm("os_type", (event.target as HTMLSelectElement).value); };
   private _updateForm<K extends keyof ServerFormData>(field: K, value: ServerFormData[K]) {
     if (field === "credential_value") this._credentialDirty = true;
-    this._form = { ...this._form, [field]: value };
+    const next: ServerFormData = { ...this._form, [field]: value };
+    if (field === "host_key_fingerprint" && typeof value === "string" && value.trim() && next.ssh_trust_mode === "pending") {
+      next.ssh_trust_mode = "pinned";
+    }
+    this._form = next;
   }
 
   private _onAuthTypeChange(nextType: "password" | "key") {
@@ -470,6 +474,9 @@ export class ServersPage extends LitElement {
         if (!body.credential_username || (!body.credential_value && body.credential_username === this._editOriginalCredentialUsername)) {
           delete body.credential_username;
         }
+        if (this._form.credential_type === this._editInitialForm?.credential_type) delete body.credential_type;
+        if (this._form.ssh_trust_mode === this._editInitialForm?.ssh_trust_mode) delete body.ssh_trust_mode;
+        if (this._form.host_key_fingerprint === this._editInitialForm?.host_key_fingerprint) delete body.host_key_fingerprint;
         if (!this._shouldSendEditedOsType()) delete body.os_type;
       }
       appendMonitorOverrides(
@@ -635,7 +642,7 @@ export class ServersPage extends LitElement {
       const credBadge = missingCredentialBadge(srv.hasCredential, srv.credentialUsable, '监控同步与按需 SSH 诊断');
       return {
         id: srv.id, type: canonicalOsLabel(srv.os_type), searchValues: [srv.label, srv.host, srv.os_type],
-        host: html`<span class="resource-name-cell"><span class="resource-name"><button class="btn-ghost" title=${name} @click=${() => this._navigateToDetail(srv.id)}>${name}</button><span class="full-value" aria-hidden="true">${name}</span></span>${credBadge ? html`<app-badge variant=${credBadge.variant} title=${credBadge.title}>${credBadge.label}</app-badge>` : nothing}${srv.credential_type === "key" ? html`<app-badge variant=${srv.host_key_fingerprint ? "ok" : "warn"}>${srv.host_key_fingerprint ? "SSH 指纹校验" : srv.ssh_trust_mode === "insecure" ? "SSH 未验证身份（风险）" : "SSH 待确认（暂停）"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`,
+        host: html`<span class="resource-name-cell"><span class="resource-name"><button class="btn-ghost" title=${name} @click=${() => this._navigateToDetail(srv.id)}>${name}</button><span class="full-value" aria-hidden="true">${name}</span></span>${credBadge ? html`<app-badge variant=${credBadge.variant} title=${credBadge.title}>${credBadge.label}</app-badge>` : nothing}${srv.credential_type === "key" ? html`<app-badge variant=${srv.host_key_fingerprint ? "ok" : srv.ssh_trust_mode === "pending" ? "warn" : "muted"}>${srv.host_key_fingerprint ? "SSH 指纹校验" : srv.ssh_trust_mode === "pending" ? "SSH 待确认（暂停）" : "SSH 未验证指纹"}</app-badge>` : nothing}${badge ? html`<app-badge variant=${badge.variant} title=${badge.title}>${badge.label}</app-badge>` : nothing}</span>`,
         address: `${srv.host}:${srv.port ?? 22}`,
         label: srv.label || html`<span style="color:var(--muted);">—</span>`,
         os_type: html`<app-badge variant="muted">${canonicalOsLabel(srv.os_type)}</app-badge>`,
@@ -733,9 +740,9 @@ export class ServersPage extends LitElement {
           <app-form-field label="SSH 认证方式" .inline=${true}><app-ssh-auth-selector .value=${this._form.credential_type} @ssh-auth-change=${(e: CustomEvent<{ value: "password" | "key" }>) => this._onAuthTypeChange(e.detail.value)}></app-ssh-auth-selector></app-form-field>
         </div>
         ${!isPassword ? html`
-          <app-form-field label="SSH 主机身份策略" .inline=${true}><select class="form-select" aria-label="SSH 主机身份策略" .value=${this._form.ssh_trust_mode || "pending"} @change=${(e: any) => this._updateForm("ssh_trust_mode", e.target.value)}><option value="pending" disabled>待确认（暂停 SSH）</option><option value="pinned">固定指纹</option><option value="insecure">不验证（风险兼容）</option></select></app-form-field>
+          <app-form-field label="SSH 主机身份策略" .inline=${true}><select class="form-select" aria-label="SSH 主机身份策略" .value=${this._form.ssh_trust_mode || (this._form.host_key_fingerprint ? "pinned" : "insecure")} @change=${(e: any) => this._updateForm("ssh_trust_mode", e.target.value)}>${this._form.ssh_trust_mode === "pending" ? html`<option value="pending" disabled>待确认（暂停 SSH）</option>` : nothing}<option value="insecure">不验证指纹（默认）</option><option value="pinned">固定指纹</option></select></app-form-field>
           <app-form-field label="SSH 主机密钥指纹" .inline=${true}><input aria-label="SSH 主机密钥指纹" class="form-input" .value=${this._form.host_key_fingerprint || ""} @input=${(e: any) => this._updateForm("host_key_fingerprint", e.target.value)} placeholder="SHA256:…" /></app-form-field>
-          ${this._form.ssh_trust_mode === "insecure" ? html`<p role="status">未验证服务器身份，可能连接冒充者并取得伪造结果。选择将记录审计；已有指纹仍验证。</p>` : html`<p>请通过受信任渠道核验指纹后填写；未确认的私钥连接暂停。</p>`}
+          ${(this._form.ssh_trust_mode || (this._form.host_key_fingerprint ? "pinned" : "insecure")) === "insecure" ? html`<p role="status">默认跳过 SSH 主机指纹校验以便内网快速接入；若填写下方 SHA256 指纹仍会严格校验。</p>` : html`<p>已启用固定指纹校验，请通过受信任渠道核验并填写下方 SHA256 指纹。</p>`}
         ` : nothing}
         <app-form-field label="SSH 用户名" required .inline=${true}><input class="form-input" type="text" .value=${this._form.credential_username} @input=${(e: any) => this._updateForm("credential_username", e.target.value)} placeholder="root" /></app-form-field>
         <app-form-field label=${cred.label} hint=${cred.hint} .required=${!isEdit || switched} .inline=${true}>

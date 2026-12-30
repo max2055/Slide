@@ -24,7 +24,8 @@ import { SLIDE_CHAT_SYSTEM_PROMPT } from './chat-system-prompt.js';
 import { AdapterMessageProjection } from './message-projection.js';
 import { investigationWatchFailure, type InvestigationWatchFailure, InvestigationWatchService } from '../investigations/stream.js';
 import { InvestigationWatchSchema, InvestigationUnwatchSchema } from '../investigations/observation-contracts.js';
-import { persistedMessageParts, sanitizePersistedCheckpoint, sanitizePersistedToolEntry } from './message-parts.js';
+import { persistedMessageParts, sanitizePersistedCheckpoint, sanitizePersistedToolEntry, type PersistedSanitizeOptions } from './message-parts.js';
+import { agentExecutionConfigService } from '../security/agent-execution-config-service.js';
 import { redactSensitiveText } from '../security/log-redaction.js';
 import { redactSensitiveData } from '../security/sensitive-data.js';
 import { BoundedSocketWriter, type SocketWriteLimits } from './bounded-socket-writer.js';
@@ -119,12 +120,14 @@ function applySessionCompaction(
   history: SessionEntry[],
   pageHasMore: boolean,
   sessMeta: Record<string, unknown> | null,
+  preserveCompactionCredentials = false,
 ): { messages: SessionEntry[]; compaction: SessionCompactionV1 | null; uncompressedCount: number } {
   const compaction = validateSessionCompaction(sessMeta?.session_compaction_v1);
-  if (!compaction) {
+  if (!compaction || (compaction.preservedPlaintextCredentials === true && !preserveCompactionCredentials)) {
     const trimmed = trimHistoryTail(history, 400);
     return { messages: trimmed, compaction: null, uncompressedCount: history.length };
   }
+  const summaryText = preserveCompactionCredentials ? compaction.summary : redactSensitiveText(compaction.summary);
   const idx = history.findIndex(m => m.id === compaction.cursorMessageId);
   if (idx >= 0 && compactionEntryHash(history[idx] as Message) === compaction.cursorMessageHash) {
     const rawTail = history.slice(idx + 1);
@@ -134,7 +137,7 @@ function applySessionCompaction(
       generation: compaction.generation,
       cursorMessageId: compaction.cursorMessageId,
       format: 'markdown',
-      summary: compaction.summary,
+      summary: summaryText,
     }, compaction.cursorMessageHash, 'mixed_summary') as SessionEntry[];
     return { messages: [...ref, ...tail], compaction, uncompressedCount: rawTail.filter(m => m.role !== 'system').length };
   }
@@ -148,7 +151,7 @@ function applySessionCompaction(
       cursorMessageId: compaction.cursorMessageId,
       gapPossible: true,
       format: 'markdown',
-      summary: compaction.summary,
+      summary: summaryText,
     }, compaction.cursorMessageHash, 'mixed_summary') as SessionEntry[];
     return { messages: [...ref, ...tail], compaction, uncompressedCount: rawTail.filter(m => m.role !== 'system').length };
   }
@@ -299,6 +302,7 @@ export interface DirectAdapterOptions {
   memoryWorkspaceId?: string;
   memoryPipeline?: import('@slide/agent-core').MemoryPipeline;
   memoryRetrievalLimits?: Partial<import('@slide/agent-core').MemoryRetrievalLimits>;
+  executionConfigService?: { get(): Promise<{ allowPlaintextCredentials?: boolean }> };
 }
 
 export class DirectAdapter implements IAgentEngine {
@@ -330,6 +334,7 @@ export class DirectAdapter implements IAgentEngine {
   private contextBuilder: ContextBuilder;
   private skillsLoader: SkillsLoader;
   private actorContexts: Pick<ActorContextService, 'authenticateAccessToken' | 'revalidateActor'>;
+  private readonly executionConfigService: { get(): Promise<{ allowPlaintextCredentials?: boolean }> };
   private heartbeatIntervalMs: number;
   private readonly policies = { chat: resolveRuntimePolicy('chat'), invoke: resolveRuntimePolicy('invoke') };
   private readonly runtimeLimits = loadAgentRuntimeLimits();
@@ -363,6 +368,7 @@ export class DirectAdapter implements IAgentEngine {
     this.provider = opts.llmProvider;
     this.concurrentTools = opts.concurrentTools === true;
     this.actorContexts = opts.actorContextService || actorContextService;
+    this.executionConfigService = opts.executionConfigService || agentExecutionConfigService;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs || 30_000;
     const workspace = opts.workspace || process.cwd();
     this.workspace = workspace;
@@ -1220,20 +1226,33 @@ export class DirectAdapter implements IAgentEngine {
     finally { scope?.release(); }
   }
 
+  private async resolveAllowPlaintextCredentials(actor?: ActorContext): Promise<boolean> {
+    if (!actor) return false;
+    const cfg = await this.executionConfigService.get().catch(() => null);
+    return cfg?.allowPlaintextCredentials === true;
+  }
+
   private async runChat(sessionKey: string, message: string, onEvent: ChatEventConsumer, _actor?: ActorContext,
     signal?: AbortSignal, idempotencyKey?: string, runtimeRunId?: string, persistedUserId?: string,
     attachments?: import('@slide/agent-core').AttachmentSource[]): Promise<ChatResult> {
     const policy = await this.resolvePolicy('chat');
+    const allowPlaintextCredentials = await this.resolveAllowPlaintextCredentials(_actor);
+    const sanitizeOpts: PersistedSanitizeOptions | undefined = allowPlaintextCredentials
+      ? { preservePlaintextToolCallArgs: true, preserveCompactionCredentials: true }
+      : undefined;
     const cacheKey = _actor ? `db:${_actor.userId}:${sessionKey}` : sessionKey;
     const requestKey = idempotencyKey ? createHash('sha256').update(idempotencyKey).digest('hex') : randomUUID();
     const session = _actor ? new Session(cacheKey) : this.sessionManager.getOrCreate(cacheKey);
     const sessMeta = _actor ? await chatDatabaseService.getSessionMetadata(_actor, sessionKey, 'append') : null;
     let pageHasMore = false;
     if (_actor) {
-      const page = await canonicalStore.getPage(_actor, sessionKey, 1000);
+      const page = await canonicalStore.getPage(_actor, sessionKey, 1000, undefined, sanitizeOpts);
       pageHasMore = page.nextBefore !== null;
       session.messages = []; session.appendFacts(page.messages); session.last_consolidated = 0;
-      session.metadata.runtime_checkpoint = sessMeta?.canonicalRuntimeCheckpoint as Record<string, unknown> | undefined;
+      const rawCheckpoint = sessMeta?.canonicalRuntimeCheckpoint as Record<string, unknown> | undefined;
+      session.metadata.runtime_checkpoint = rawCheckpoint && !allowPlaintextCredentials
+        ? sanitizePersistedCheckpoint(rawCheckpoint)
+        : rawCheckpoint;
     }
     let resumeCheckpoint = session.metadata?.runtime_checkpoint as Record<string, unknown> | undefined;
     let pending = resumeCheckpoint?.pendingToolCalls ?? resumeCheckpoint?.pending_tool_calls;
@@ -1272,7 +1291,7 @@ export class DirectAdapter implements IAgentEngine {
     const currentIndex = session.messages.findIndex(m => m.id === userFactId);
     const resumingTurn = currentIndex >= 0 && usesCheckpointTurn;
     if (currentIndex >= 0 && !resumingTurn) session.messages = session.messages.slice(0, currentIndex);
-    const appliedCompaction = _actor ? applySessionCompaction(session.messages, pageHasMore, sessMeta) : null;
+    const appliedCompaction = _actor ? applySessionCompaction(session.messages, pageHasMore, sessMeta, allowPlaintextCredentials) : null;
     if (appliedCompaction?.compaction && resumeCheckpoint && 'context_summary_v1' in resumeCheckpoint) {
       // Prefer durable cursor-based session_compaction_v1 over run-scoped index-based summary to
       // avoid double-injection or SUMMARY_SOURCE_CHANGED across crash-resume after compaction.
@@ -1347,13 +1366,13 @@ export class DirectAdapter implements IAgentEngine {
         ...checkpointInput, canonical_run_id: runId, canonical_turn_id: userFactId, runtime_request_key: requestKey,
         ...(_actor ? { chat_authority_v1: { credentialRef: chatCredential(_actor)?.id, expiresAt: chatCredential(_actor)?.expiresAt, sessionVersion: _actor.sessionVersion, runId } } : {}),
         runtime_policy: { entry: policy.entry, source: policy.source, longChat: policy.longChat, maxIterations: policy.maxIterations, runTimeoutMs: policy.runTimeoutMs },
-      });
+      }, sanitizeOpts);
       const facts = checkpointFacts(checkpoint, runId).filter(m => m.role === 'tool' || m.tool_calls?.length).map(m => {
         const doc = projection.document(m.id!, { id: m.id, role: m.role, turnId: userFactId, source: m.source });
-        return sanitizePersistedToolEntry({ ...m, runId, turnId: userFactId, ...(doc.parts.length ? { messageParts: doc } : {}) });
+        return sanitizePersistedToolEntry({ ...m, runId, turnId: userFactId, ...(doc.parts.length ? { messageParts: doc } : {}) }, sanitizeOpts);
       });
       const documents = projectionDocuments(facts.map(m => persistedMessageParts(m, 'checkpoint',
-        m.tool_calls?.some(call => !facts.some(r => r.tool_call_id === call.id)) ? 'partial' : 'completed').messageParts!));
+        m.tool_calls?.some(call => !facts.some(r => r.tool_call_id === call.id)) ? 'partial' : 'completed', sanitizeOpts).messageParts!));
       const staged = documents.length ? reduceMessageProjection(projection.state, { version: 1, runId, attempt, sequence: sequence + 1, operations: [{ type: 'parts.persisted', documents }] }) : projection.state;
       checkpoint.message_projection_v1 = staged;
       const anchorChanged = streamState?.anchor && streamState.anchor.checkpointId !== projection.anchor.id;
@@ -1373,10 +1392,10 @@ export class DirectAdapter implements IAgentEngine {
           };
           delete compact.assistantMessage; delete compact.assistant_message; delete compact.completed_tool_results;
           return compact;
-        })() : checkpoint);
+        })() : checkpoint, sanitizeOpts);
       if (_actor) {
-        if (facts.length) await canonicalStore.appendToolFacts(_actor, sessionKey, userFactId, facts, Number(payload.iteration ?? 0), persistedCheckpoint);
-        else await canonicalStore.saveCheckpoint(_actor, sessionKey, persistedCheckpoint);
+        if (facts.length) await canonicalStore.appendToolFacts(_actor, sessionKey, userFactId, facts, Number(payload.iteration ?? 0), persistedCheckpoint, sanitizeOpts);
+        else await canonicalStore.saveCheckpoint(_actor, sessionKey, persistedCheckpoint, sanitizeOpts);
         session.appendFacts(facts); session.metadata.runtime_checkpoint = persistedCheckpoint;
         const summaryRec = checkpointInput.context_summary_v1 as SummaryRecord | undefined;
         if (summaryRec && summaryRec.schemaVersion === 2 && summaryRec.markdown) {
@@ -1386,13 +1405,14 @@ export class DirectAdapter implements IAgentEngine {
             const nextCompaction: SessionCompactionV1 = {
               schemaVersion: 1,
               format: 'markdown',
-              summary: redactSensitiveText(summaryRec.markdown),
+              summary: allowPlaintextCredentials ? summaryRec.markdown : redactSensitiveText(summaryRec.markdown),
               cursorMessageId: cursor.cursorMessageId,
               cursorMessageHash: cursor.cursorMessageHash,
               generation: Math.max((prior?.generation ?? 0) + 1, summaryRec.generation ?? 1),
               kind: summaryRec.kind === 'deterministic-fallback' ? 'deterministic-fallback' : 'llm',
               updatedAt: Date.now(),
               ...(activeModelId ? { model: activeModelId } : {}),
+              ...(allowPlaintextCredentials ? { preservedPlaintextCredentials: true } : {}),
             };
             try {
               await chatDatabaseService.saveSessionCompaction(_actor, sessionKey, nextCompaction);
@@ -1469,6 +1489,7 @@ export class DirectAdapter implements IAgentEngine {
           tokenMeter: 'anchored',
           dynamicOutputCap: true,
           budgetNoticeMode: 'threshold',
+          preservePlaintextCredentials: allowPlaintextCredentials,
         },
         ...(effectiveMaxTokens !== undefined ? { maxTokens: effectiveMaxTokens } : {}),
         streamingLimits: this.streamingLimits, runtimeRunId: runId,
@@ -1597,12 +1618,16 @@ export class DirectAdapter implements IAgentEngine {
     return this.observeOperation(this.withSessionLock(key, async () => {
       await chatDatabaseService.authorizeSession(actor, key, 'append');
       assertIdle();
+      const allowPlaintextCredentials = await this.resolveAllowPlaintextCredentials(actor);
+      const sanitizeOpts: PersistedSanitizeOptions | undefined = allowPlaintextCredentials
+        ? { preservePlaintextToolCallArgs: true, preserveCompactionCredentials: true }
+        : undefined;
       const sessMeta = await chatDatabaseService.getSessionMetadata(actor, key, 'append');
-      const page = await canonicalStore.getPage(actor, key, 1000);
+      const page = await canonicalStore.getPage(actor, key, 1000, undefined, sanitizeOpts);
       const session = new Session(`db:${actor.userId}:${key}`);
       session.messages = [];
       session.appendFacts(page.messages);
-      const applied = applySessionCompaction(session.messages, page.nextBefore !== null, sessMeta);
+      const applied = applySessionCompaction(session.messages, page.nextBefore !== null, sessMeta, allowPlaintextCredentials);
       const prior = applied.compaction;
       const nonSystemAfterCursor = applied.messages.filter(m => m.role !== 'system' && m.source !== 'derived');
       if (nonSystemAfterCursor.length < 2 || !nonSystemAfterCursor.some(m => m.role === 'assistant' || m.role === 'tool')) {
@@ -1640,6 +1665,7 @@ export class DirectAdapter implements IAgentEngine {
           compactionMode: 'cache-friendly' as const,
           tokenMeter: 'anchored' as const,
           dynamicOutputCap: true,
+          preservePlaintextCredentials: allowPlaintextCredentials,
         },
         hook: {
           wantsStreaming: () => true, beforeIteration: async () => {}, onStream: async () => {}, onStreamEnd: async () => {},
@@ -1668,11 +1694,11 @@ export class DirectAdapter implements IAgentEngine {
             : undefined;
           const cursor = resolveCompactionCursor(session.messages, hint, record.originalSourceIds);
           if (!cursor) throw new Error('COMPACTION_CURSOR_UNAVAILABLE');
-          const safeSummary = redactSensitiveText(record.markdown);
+          const persistedSummary = allowPlaintextCredentials ? record.markdown : redactSensitiveText(record.markdown);
           const candidate: SessionCompactionV1 = {
             schemaVersion: 1,
             format: 'markdown',
-            summary: safeSummary,
+            summary: persistedSummary,
             cursorMessageId: cursor.cursorMessageId,
             cursorMessageHash: cursor.cursorMessageHash,
             generation: Math.max((prior?.generation ?? 0) + 1, record.generation ?? 1),
@@ -1680,6 +1706,7 @@ export class DirectAdapter implements IAgentEngine {
             updatedAt: Date.now(),
             tokensBefore,
             model: modelId,
+            ...(allowPlaintextCredentials ? { preservedPlaintextCredentials: true } : {}),
           };
           savedCompaction = candidate;
         },
@@ -1689,6 +1716,7 @@ export class DirectAdapter implements IAgentEngine {
           customInstructions: instructions,
           allowDeterministicFallback: true,
           includeAll: true,
+          preservePlaintextCredentials: allowPlaintextCredentials,
         },
       );
       if (!savedCompaction) {
@@ -1710,7 +1738,7 @@ export class DirectAdapter implements IAgentEngine {
         generation: finalCompaction.generation,
         tokensBefore,
         tokensAfter,
-        summaryPreview: sliceHeadTailCodePoints(finalCompaction.summary, 240),
+        ...(allowPlaintextCredentials ? {} : { summaryPreview: sliceHeadTailCodePoints(redactSensitiveText(finalCompaction.summary), 240) }),
       };
     }));
   }
@@ -1765,7 +1793,7 @@ export class DirectAdapter implements IAgentEngine {
         onRuntimeEvent: recordRuntimeEvent, maxToolResultChars: 20000, temperature: 0.0, hook: invokeHook as any, runtimeRunId: invokeRunId,
         checkpointCallback: async payload => {
           const cp = sanitizePersistedCheckpoint({ ...payload, canonical_run_id: invokeRunId, canonical_turn_id: invokeRunId });
-          session.appendFacts(checkpointFacts(cp, invokeRunId).filter(m => m.role === 'tool' || m.tool_calls?.length).map(sanitizePersistedToolEntry));
+          session.appendFacts(checkpointFacts(cp, invokeRunId).filter(m => m.role === 'tool' || m.tool_calls?.length).map(entry => sanitizePersistedToolEntry(entry)));
           session.metadata.runtime_checkpoint = cp;
           await this.sessionManager.save(session);
         },

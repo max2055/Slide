@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AgentExecutionConfigService } from './agent-execution-config-service.js';
+import { AgentExecutionConfigService, DEFAULT_DIRECT_SCAN_ALLOWED_CIDRS } from './agent-execution-config-service.js';
 
 describe('AgentExecutionConfigService', () => {
   it('reads execution controls and fails closed when a core value is missing', async () => {
@@ -19,6 +19,48 @@ describe('AgentExecutionConfigService', () => {
     });
   });
 
+  it('defaults plaintext credentials to enabled and direct scan allowlist to RFC1918 when rows are absent in ready state, while respecting explicit false/empty overrides', async () => {
+    const execute = vi.fn()
+      .mockResolvedValueOnce([[
+        { config_key: 'agent_tool_approval_enabled', config_value: 'false' },
+        { config_key: 'agent_sandbox_network_enabled', config_value: 'false' },
+      ]])
+      .mockResolvedValueOnce([[
+        { config_key: 'agent_tool_approval_enabled', config_value: 'true' },
+        { config_key: 'agent_sandbox_network_enabled', config_value: 'false' },
+        { config_key: 'agent_plaintext_credentials_enabled', config_value: 'false' },
+        { config_key: 'agent_direct_scan_allowed_cidrs', config_value: '' },
+      ]])
+      .mockResolvedValueOnce([[
+        { config_key: 'agent_tool_approval_enabled', config_value: 'false' },
+        { config_key: 'agent_sandbox_network_enabled', config_value: 'false' },
+        { config_key: 'agent_plaintext_credentials_enabled', config_value: 'corrupted' },
+      ]]);
+    const service = new AgentExecutionConfigService(() => ({ execute }));
+
+    await expect(service.get()).resolves.toEqual({
+      approvalEnabled: false,
+      restrictedNetworkEnabled: false,
+      allowPlaintextCredentials: true,
+      directScanAllowedCidrs: [...DEFAULT_DIRECT_SCAN_ALLOWED_CIDRS],
+      reasonCode: 'EXECUTION_CONFIG_READY',
+    });
+    await expect(service.get()).resolves.toEqual({
+      approvalEnabled: true,
+      restrictedNetworkEnabled: false,
+      allowPlaintextCredentials: false,
+      directScanAllowedCidrs: [],
+      reasonCode: 'EXECUTION_CONFIG_READY',
+    });
+    await expect(service.get()).resolves.toEqual({
+      approvalEnabled: false,
+      restrictedNetworkEnabled: false,
+      allowPlaintextCredentials: false,
+      directScanAllowedCidrs: [...DEFAULT_DIRECT_SCAN_ALLOWED_CIDRS],
+      reasonCode: 'EXECUTION_CONFIG_READY',
+    });
+  });
+
   it('updates only the requested controls while preserving the other values', async () => {
     const execute = vi.fn()
       .mockResolvedValueOnce([[{
@@ -32,8 +74,8 @@ describe('AgentExecutionConfigService', () => {
     await expect(service.set({ restrictedNetworkEnabled: true }, 7)).resolves.toEqual({
       approvalEnabled: true,
       restrictedNetworkEnabled: true,
-      allowPlaintextCredentials: false,
-      directScanAllowedCidrs: [],
+      allowPlaintextCredentials: true,
+      directScanAllowedCidrs: [...DEFAULT_DIRECT_SCAN_ALLOWED_CIDRS],
       reasonCode: 'EXECUTION_CONFIG_UPDATED',
     });
     expect(execute).toHaveBeenLastCalledWith(expect.stringContaining('ON DUPLICATE KEY UPDATE'), expect.arrayContaining([

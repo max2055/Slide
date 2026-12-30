@@ -157,4 +157,40 @@ describe("servers-page edit credential state (#1256)", () => {
     expect((credCtrl(el) as HTMLInputElement).type).toBe("text");
     expect(authFetch).not.toHaveBeenCalled();
   });
+
+  it("omits unchanged pending/null ssh_trust_mode on metadata edits and test-connection, and auto-promotes pending when pinning a fingerprint", async () => {
+    const legacyPending = makeServer({ id: 301, credential_type: "key", host_key_fingerprint: "", ssh_trust_mode: "pending" });
+    const legacyNull = makeServer({ id: 302, credential_type: "key", host_key_fingerprint: "", ssh_trust_mode: null });
+    const el = await mountPage([legacyPending, legacyNull], {
+      301: { ...legacyPending, credential_username: "ops" },
+      302: { ...legacyNull, credential_username: "ops" },
+    }, (url, init) => {
+      if (url === "/api/servers/302/test-connection" && init?.method === "POST") {
+        return jsonResponse({ success: true, message: "连接成功" });
+      }
+      return undefined;
+    });
+
+    // Metadata-only edit on legacy pending key server omits ssh_trust_mode & credential_type
+    await el._openEditDialog(legacyPending); await el.updateComplete;
+    el._updateForm("label", "pending-renamed");
+    await el._handleSubmit();
+    expect(putBodies()[0]).toMatchObject({ label: "pending-renamed" });
+    expect(putBodies()[0]).not.toHaveProperty("ssh_trust_mode");
+    expect(putBodies()[0]).not.toHaveProperty("credential_type");
+
+    // Entering a fingerprint on a legacy pending key server auto-promotes ssh_trust_mode to pinned
+    const fp = `SHA256:${"B".repeat(43)}`;
+    await el._openEditDialog(legacyPending); await el.updateComplete;
+    el._updateForm("host_key_fingerprint", fp);
+    await el._handleSubmit();
+    expect(putBodies()[1]).toMatchObject({ host_key_fingerprint: fp, ssh_trust_mode: "pinned" });
+
+    // Testing connection on legacy null-mode key server omits ssh_trust_mode so saved-credential test does not trip downgrade check
+    await el._openEditDialog(legacyNull); await el.updateComplete;
+    await el._handleTestConnection();
+    const testCall = authFetch.mock.calls.find(c => c[0] === "/api/servers/302/test-connection");
+    expect(testCall).toBeDefined();
+    expect(JSON.parse(String(testCall![1].body))).not.toHaveProperty("ssh_trust_mode");
+  });
 });
