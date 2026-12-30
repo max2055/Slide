@@ -801,9 +801,11 @@ describe('investigation-detail audit fixes', () => {
     expect(text).not.toContain('待核实缺口');
     expect(text).not.toContain('去补充缺口线索');
 
-    const notesView = renderDetail(controller, { detailTab: 'notes' });
+    const notesView = renderDetail(controller, { detailTab: 'notes', draft: '补充排查线索' });
     expect(notesView.textContent).toContain('当前暂不可提交：部分完成结果的实时快照尚未与最新版本同步');
-    expect(notesView.querySelector('textarea[aria-label="继续调查"]')?.hasAttribute('disabled')).toBe(true);
+    expect(notesView.querySelector('textarea[aria-label="继续调查"]')?.hasAttribute('disabled')).toBe(false);
+    const submitBtn = [...notesView.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('提交新一轮分析'));
+    expect(submitBtn?.hasAttribute('disabled')).toBe(true);
     const refreshBtn = notesView.querySelector<HTMLButtonElement>('.inv-banner-link');
     expect(refreshBtn?.textContent).toContain('立即刷新');
     refreshBtn?.click();

@@ -209,12 +209,16 @@ export function executionSummary(run: any, subject: InvestigationResult['subject
   const nowMs = Date.now();
   const available = evidence.filter(e => isAvailableEvidence(e, nowMs)).slice(0, 100);
   const availablePrior = priorEvidence.filter(e => isAvailableEvidence(e, nowMs)).slice(0, 200);
-  const hasAnalysisEvidence = available.length > 0 || availablePrior.length > 0;
   const facts = available.map(e => ({ statement: String(decode(e.metadata_json).summary).slice(0, 4000), evidenceIds: [e.id] }));
   const outcome = run.state === 'completed' && typeof result.event?.finalContent === 'string'
     ? analyzeModelOutput(result.event.finalContent, available, availablePrior)
     : null;
   const parsed = outcome && outcome.ok === true ? outcome.analysis : null;
+  const citedEvidenceCount = parsed
+    ? parsed.claims.reduce((n, c) => n + c.supportingEvidenceIds.length + c.contradictingEvidenceIds.length, 0)
+      + parsed.hypotheses.reduce((n, h) => n + h.supportingEvidenceIds.length + h.contradictingEvidenceIds.length, 0)
+    : 0;
+  const hasAnalysisEvidence = available.length > 0 || citedEvidenceCount > 0;
   const clarificationOnly = !hasAnalysisEvidence && parsed !== null && isZeroEvidenceClarification(parsed);
   const analysis = hasAnalysisEvidence || clarificationOnly ? parsed : null;
   const rejected = run.state === 'completed' && !analysis;

@@ -72,6 +72,20 @@ describe('durable investigation execution summary', () => {
     expect(pureSummaryOfPrior.facts).toEqual([]);
     expect(pureSummaryOfPrior.claims[0].supportingEvidenceIds).toEqual(['e-prior-1']);
 
+    // Zero new evidence + zero cited prior evidence: clarification stays INVESTIGATION_CLARIFICATION_ONLY (#1122),
+    // and uncited non-clarification replies are still rejected even when prior evidence exists.
+    const clarificationWithPrior = executionSummary(completedReady(clarification), subject as any, [], priorEv);
+    expect(clarificationWithPrior).toMatchObject({
+      summary: clarification.summary, facts: [], claims: [], hypotheses: [], recommendations: [],
+      execution: { state: 'completed', reasonCode: 'INVESTIGATION_CLARIFICATION_ONLY' },
+    });
+    const uncitedNonClarificationWithPrior = executionSummary(
+      completedReady({ ...clarification, summary: '服务工作如常。', unresolvedQuestions: [] }),
+      subject as any, [], priorEv,
+    );
+    expect(uncitedNonClarificationWithPrior.execution?.reasonCode).toBe('INVESTIGATION_ANALYSIS_REJECTED');
+    expect(uncitedNonClarificationWithPrior.execution?.rejectionReason).toBe('ZERO_EVIDENCE_NOT_CLARIFICATION');
+
     const expiredPrior = executionSummary(
       completedReady({ ...crossRunAnalysis, claims: [crossRunAnalysis.claims[0]] }),
       subject as any, [], [{ ...priorEv[0], expired_at: new Date() }],

@@ -567,7 +567,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
                 .submit=${(message: string, supplement: NonNullable<InvestigationRequest['supplement']>) => controller.continue(message, supplement)}></investigation-supplement>`
               : html`<div class="inv-continue-box">
                 <app-form-field label="补充新现象或追问方向" hint=${active ? '当前分析结束后可提交补充问题。' : '系统将保留历史结果与证据，并基于新线索启动新一轮分析。'}>
-                  <textarea aria-label="继续调查" rows="3" maxlength="2000" placeholder="输入新的排查线索、变更单号或追问方向…" .value=${options.draft} ?disabled=${continueDisabled} @input=${(e: Event) => options.onDraft((e.target as HTMLTextAreaElement).value)}></textarea>
+                  <textarea aria-label="继续调查" rows="3" maxlength="2000" placeholder="输入新的排查线索、变更单号或追问方向…" .value=${options.draft} @input=${(e: Event) => options.onDraft((e.target as HTMLTextAreaElement).value)}></textarea>
                 </app-form-field>
                 <div class="inv-continue-actions">
                   <button class="btn-primary btn-sm" ?disabled=${continueDisabled || !options.draft.trim()} @click=${options.onContinue}>${execution === 'partial' ? '从部分结果继续' : '提交新一轮分析'}</button>
