@@ -5,7 +5,8 @@ import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedSkeletonStyles } from "../../styles/shared-skeleton-styles.ts";
 import { sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles } from "../../styles/shared-settings-page-styles.ts";
-import { sharedPageHostStyles, sharedResourceFormStyles } from "../../styles/shared-view-styles.ts";
+import { sharedPageHostStyles, sharedPageTabStyles, sharedResourceFormStyles } from "../../styles/shared-view-styles.ts";
+import { renderAppTabs } from "../components/app-tabs.js";
 import { permissionMatches } from "../settings-navigation.ts";
 import { ListBrowser, renderListBrowser, listBrowserStyles } from "../components/list-browser.js";
 import { showToast } from "../components/app-toast-container.ts";
@@ -74,12 +75,8 @@ class RolePermissionReadError extends Error {
   constructor(message: string, readonly retryable: boolean) { super(message); }
 }
 
-const rbacSharedStyles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles, sharedPageHostStyles, sharedResourceFormStyles, css`
+const rbacSharedStyles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles, sharedPageHostStyles, sharedPageTabStyles, sharedResourceFormStyles, css`
   .no-permission { display: flex; align-items: center; justify-content: center; min-height: 240px; color: var(--muted); font-size: var(--text-md); }
-  .sub-tabs { display: flex; border-bottom: 1px solid var(--border); margin-bottom: var(--space-lg); gap: var(--space-xs); }
-  .sub-tab { padding: var(--space-sm) var(--space-lg); border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font: inherit; font-size: var(--text-base); font-weight: 500; cursor: pointer; transition: color var(--duration-fast) ease, border-color var(--duration-fast) ease; }
-  .sub-tab:hover { color: var(--text-strong); }
-  .sub-tab--active { color: var(--accent-text); border-bottom-color: var(--accent); font-weight: 600; }
   .table-scroll { overflow-x: auto; }
   .table-scroll app-data-table { min-width: 720px; }
   .actions { display: inline-flex; gap: var(--space-xs); justify-content: center; flex-wrap: nowrap; align-items: center; white-space: nowrap; }
@@ -143,9 +140,13 @@ export class RbacAdminPage extends LitElement {
     if (this.loading) return html`<div class="settings-skeleton" role="status" aria-label="正在加载权限配置"><div class="skeleton settings-skeleton__title"></div><div class="skeleton settings-skeleton__block"></div></div>`;
     if (!this.hasAccess) return html`<app-card><app-empty-state icon="lock" title="无权访问" description=${this.error ?? "需要 admin 角色。"}></app-empty-state></app-card>`;
     return html`<div class="page">
-      ${this.embedded ? nothing : html`<div class="sub-tabs" role="tablist">${([["roles", "角色管理"], ["permissions", "权限管理"]] as const).map(([key, label]) => html`
-        <button type="button" role="tab" aria-selected=${key === this.activeSubTab} class="sub-tab ${key === this.activeSubTab ? "sub-tab--active" : ""}" @click=${() => { this.activeSubTab = key; }}>${label}</button>
-      `)}</div>`}
+      ${this.embedded ? nothing : renderAppTabs({
+        tabs: [{ id: "roles", label: "角色管理" }, { id: "permissions", label: "权限管理" }],
+        active: this.activeSubTab,
+        ariaLabel: "权限管理视图",
+        className: "tabs--compact",
+        onSelect: (id) => { this.activeSubTab = id as RbacSubTab; },
+      })}
       ${this.activeSubTab === "roles" ? html`<role-management-tab .embedded=${this.embedded}></role-management-tab>` : html`<permission-management-tab .embedded=${this.embedded}></permission-management-tab>`}
     </div>`;
   }

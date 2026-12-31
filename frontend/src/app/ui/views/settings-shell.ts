@@ -6,8 +6,10 @@ import {
   settingsItemById, visibleSettingsViews, type SettingsItem, type SettingsPageId,
 } from "../settings-navigation.ts";
 import "../components/app-empty-state.js";
+import { renderAppTabs } from "../components/app-tabs.js";
 import { apiClient, isSessionExpiryInProgress } from "../../../api/index.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
+import { sharedPageTabStyles } from "../../styles/shared-view-styles.ts";
 import "./source-settings.js";
 import "./investigation-profiles.ts";
 import "./investigation-governance.ts";
@@ -34,7 +36,7 @@ export class SettingsShell extends LitElement {
   @state() private permissionsLoading = false;
   private permissionRevision = 0;
 
-  static styles = [sharedBtnStyles, css`
+  static styles = [sharedBtnStyles, sharedPageTabStyles, css`
     :host {
       display: grid;
       grid-template-columns: minmax(12.5rem, 14.5rem) minmax(0, 1fr);
@@ -82,7 +84,7 @@ export class SettingsShell extends LitElement {
       transition: background var(--duration-fast) ease, color var(--duration-fast) ease, border-color var(--duration-fast) ease;
     }
     .settings-item:hover { background: var(--bg-hover); color: var(--text-strong); }
-    .settings-item:focus-visible, .content-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .settings-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .settings-item.active {
       background: var(--accent-subtle);
       border-color: color-mix(in srgb, var(--accent) 16%, transparent);
@@ -131,30 +133,6 @@ export class SettingsShell extends LitElement {
       font-size: var(--text-base);
       line-height: 1.55;
     }
-    .content-tabs {
-      display: flex;
-      gap: var(--space-xs);
-      margin-bottom: var(--space-lg);
-      overflow-x: auto;
-      border-bottom: 1px solid var(--border);
-    }
-    .content-tab {
-      flex: 0 0 auto;
-      padding: var(--space-sm) var(--space-lg);
-      border: 0;
-      border-bottom: 2px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      font: inherit;
-      font-size: var(--text-base);
-      font-weight: 500;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: color var(--duration-fast) ease, border-color var(--duration-fast) ease;
-    }
-    .content-tab:hover { color: var(--text-strong); }
-    .content-tab.active { border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600; }
-
     .access-retry { margin-top: var(--space-md); display: flex; justify-content: center; }
 
     @media (max-width: 720px) {
@@ -265,9 +243,13 @@ export class SettingsShell extends LitElement {
         <h1>${item.label}</h1>
         ${item.description ? html`<p>${item.description}</p>` : nothing}
       </div>
-      ${views.length >= 2 ? html`<div class="content-tabs" role="tablist" aria-label=${item.label}>
-        ${views.map(v => html`<button type="button" role="tab" class="content-tab ${this.activeView === v.id ? "active" : ""}" aria-selected=${this.activeView === v.id} @click=${() => this.navigateTo(item, false, v.id)}>${v.label}</button>`)}
-      </div>` : nothing}
+      ${views.length >= 2 ? renderAppTabs({
+        tabs: views.map((v) => ({ id: v.id, label: v.label })),
+        active: this.activeView,
+        ariaLabel: item.label,
+        className: "tabs--compact",
+        onSelect: (id) => this.navigateTo(item, false, id),
+      }) : nothing}
     `;
   }
 

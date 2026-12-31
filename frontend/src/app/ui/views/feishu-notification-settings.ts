@@ -7,6 +7,8 @@ import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 import { sharedFieldStyles } from '../../styles/shared-field-styles.ts';
 import { sharedSkeletonStyles } from '../../styles/shared-skeleton-styles.ts';
 import { sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsSkeletonStyles } from '../../styles/shared-settings-page-styles.ts';
+import { sharedPageTabStyles } from '../../styles/shared-view-styles.ts';
+import { renderAppTabs } from '../components/app-tabs.js';
 import '../components/app-card.js';
 import '../components/app-badge.js';
 import '../components/app-form-field.js';
@@ -60,11 +62,7 @@ export class FeishuNotificationSettings extends LitElement {
   @state() error = '';
   private inFlightLoad: Promise<void> | null = null;
 
-  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsSkeletonStyles, css`
-    .standalone-tabs { display: flex; gap: var(--space-xs); margin-bottom: var(--space-lg); border-bottom: 1px solid var(--border); }
-    .standalone-tab { padding: var(--space-sm) var(--space-lg); border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font: inherit; font-size: var(--text-base); font-weight: 500; cursor: pointer; }
-    .standalone-tab:hover { color: var(--text-strong); }
-    .standalone-tab.active { border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsSkeletonStyles, sharedPageTabStyles, css`
     .status { display: flex; flex-wrap: wrap; gap: var(--space-sm); align-items: center; margin-bottom: var(--space-lg); }
     .switch { display: flex; gap: var(--space-sm); align-items: center; min-height: 2.25rem; color: var(--text-strong); font-size: var(--text-base); cursor: pointer; }
     .switch input { width: 1rem; height: 1rem; accent-color: var(--accent); flex: 0 0 auto; }
@@ -249,9 +247,16 @@ export class FeishuNotificationSettings extends LitElement {
         </div>
         <div class="page-header__actions"><button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.loading || this.saving || this.testing} @click=${() => void this.load()}>刷新</button></div>
       </div>
-      <div class="standalone-tabs" role="tablist" aria-label="通知渠道">
-        ${(['feishu', 'email'] as const).map(type => html`<button type="button" class="standalone-tab ${this.selectedType === type ? 'active' : ''}" role="tab" aria-selected=${this.selectedType === type} ?disabled=${this.saving || this.testing} @click=${() => this.selectType(type)}>${type === 'feishu' ? '飞书' : '邮件'}</button>`)}
-      </div>`}
+      ${renderAppTabs({
+        tabs: [
+          { id: 'feishu', label: '飞书', disabled: this.saving || this.testing },
+          { id: 'email', label: '邮件', disabled: this.saving || this.testing },
+        ],
+        active: this.selectedType,
+        ariaLabel: '通知渠道',
+        className: 'tabs--compact',
+        onSelect: (id) => this.selectType(id as NotificationType),
+      })}`}
       ${this.loading ? html`<div class="settings-skeleton" role="status" aria-label="正在加载通知配置"><div class="skeleton settings-skeleton__title"></div><div class="skeleton settings-skeleton__block"></div></div>` : html`<app-card>
         <span slot="header">${channelTitle}</span>
         ${this.error ? html`<div class="notice-wrap" role="alert"><app-notice severity="error">${this.error}</app-notice></div>` : nothing}

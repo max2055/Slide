@@ -21,6 +21,7 @@
 | 表单字段包装 | `<app-form-field>` | Shadow DOM | [app-form-field.ts](src/app/ui/components/app-form-field.ts) |
 | 标准数据表格（桌面端操作列默认单行） | `<app-data-table>` | Light DOM | [app-data-table.ts](src/app/ui/components/app-data-table.ts) |
 | 空状态 | `<app-empty-state>` | Light DOM | [app-empty-state.ts](src/app/ui/components/app-empty-state.ts) |
+| 标准页签栏 | `<app-tabs>` / `renderAppTabs()` | Light DOM / 辅助函数 | [app-tabs.ts](src/app/ui/components/app-tabs.ts) |
 | 状态/类型徽章（支持 `size="sm"` / `no-dot`） | `<app-badge>` | Light DOM | [app-badge.ts](src/app/ui/components/app-badge.ts) |
 | 页内提示条 | `<app-notice>` | Light DOM | [app-notice.ts](src/app/ui/components/app-notice.ts) |
 | 全局 Toast 通知 | `showToast()` / `<app-toast-container>` | Shadow DOM | [app-toast-container.ts](src/app/ui/components/app-toast-container.ts) |

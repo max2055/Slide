@@ -4,11 +4,14 @@ import type { AppBadge } from './app-badge.js';
 import type { AppConfirmDialog } from './app-confirm-dialog.js';
 import { renderConfirmDialog } from './app-confirm-dialog.js';
 import type { AppSelect } from './app-select.js';
+import type { AppTabs } from './app-tabs.js';
+import { renderAppTabs } from './app-tabs.js';
 import type { AppToggle } from './app-toggle.js';
 import type { StatCard } from '../../../components/stat-card.js';
 import './app-badge.js';
 import './app-confirm-dialog.js';
 import './app-select.js';
+import './app-tabs.js';
 import './app-toggle.js';
 import '../../../components/stat-card.js';
 
@@ -169,4 +172,55 @@ it('app-select opens popover listbox, supports keyboard navigation, search filte
   expect(trigger.getAttribute('aria-expanded')).toBe('false');
   expect(change).toHaveBeenCalledTimes(1);
   expect(change.mock.calls[0][0].detail).toBe('pro');
+});
+
+it('renderAppTabs and app-tabs handle selection, Tab accessibility, badges, and keyboard navigation skipping disabled tabs', async () => {
+  const root = document.createElement('div');
+  document.body.append(root);
+  const onSelect = vi.fn();
+
+  render(renderAppTabs({
+    tabs: [
+      { id: 'one', label: '概览' },
+      { id: 'two', label: '禁用项', disabled: true },
+      { id: 'three', label: '记录', badge: 3 },
+    ],
+    active: 'one',
+    ariaLabel: '示例页签',
+    onSelect,
+  }), root);
+
+  const tabs = [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+  expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false']);
+  expect(tabs.every((t) => !t.hasAttribute('tabindex'))).toBe(true);
+  expect(tabs[2].querySelector('.tab-badge')?.textContent).toBe('3');
+
+  // ArrowRight skips disabled middle tab and activates third tab
+  tabs[0].focus();
+  tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+  expect(document.activeElement).toBe(tabs[2]);
+  expect(onSelect).toHaveBeenLastCalledWith('three');
+
+  // Clicking disabled tab or already-active tab does nothing
+  tabs[1].click();
+  tabs[0].click();
+  expect(onSelect).toHaveBeenCalledTimes(1);
+
+  // Home / End move across enabled tabs
+  tabs[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+  expect(document.activeElement).toBe(tabs[0]);
+  tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+  expect(document.activeElement).toBe(tabs[2]);
+
+  // Web Component wrapper emits app-tab-change
+  const el = document.createElement('app-tabs') as AppTabs;
+  el.tabs = [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }];
+  el.active = 'a';
+  const changed = vi.fn();
+  el.addEventListener('app-tab-change', changed);
+  document.body.append(el);
+  await el.updateComplete;
+  el.querySelectorAll<HTMLButtonElement>('[role="tab"]')[1].click();
+  expect(changed).toHaveBeenCalledTimes(1);
+  expect(changed.mock.calls[0][0].detail).toBe('b');
 });

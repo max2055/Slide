@@ -10,6 +10,7 @@ import '../components/hertzbeat-integration-incidents.js';
 import { readEventId, type EventListStatus } from '../controllers/monitoring-events-api.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 import { sharedPageTabStyles } from '../../styles/shared-view-styles.ts';
+import { renderAppTabs } from '../components/app-tabs.js';
 
 type EventCenterView = "active" | "history" | "aggregate" | "notifications";
 
@@ -139,17 +140,12 @@ export class EventCenterPage extends LitElement {
       && this.activeView !== 'notifications'
       && !this.hertzBeatId;
     return html`
-      <div class="tabs" role="tablist" aria-label="事件中心">
-        ${views.map((view) => html`
-          <button
-            type="button"
-            role="tab"
-            class="tab ${this.activeView === view.id ? "active" : ""}"
-            aria-selected=${this.activeView === view.id}
-            @click=${() => this.selectView(view.id)}
-          >${view.label}</button>
-        `)}
-      </div>
+      ${renderAppTabs({
+        tabs: views.map((view) => ({ id: view.id, label: view.label })),
+        active: this.activeView,
+        ariaLabel: "事件中心",
+        onSelect: (id) => this.selectView(id as EventCenterView),
+      })}
       ${showIncidentsBanner
         ? keyed(`incidents:${this.authorityEpoch}`, html`<hertzbeat-integration-incidents></hertzbeat-integration-incidents>`)
         : ''}
