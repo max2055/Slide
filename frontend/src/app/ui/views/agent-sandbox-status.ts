@@ -13,6 +13,7 @@ import '../components/app-card.js';
 import '../components/app-data-table.js';
 import '../components/app-empty-state.js';
 import '../components/app-dialog.js';
+import { renderConfirmDialog } from '../components/app-confirm-dialog.js';
 import '../components/app-notice.js';
 import '../components/app-toggle.js';
 
@@ -252,10 +253,17 @@ export class AgentSandboxStatusPage extends LitElement {
         ${this.configLoading ? html`<p class="config-feedback" role="status">正在读取全局设置…</p>` : !this.config ? html`<div role="alert"><app-notice severity="error">暂时无法读取全局设置，请刷新重试。</app-notice></div>` : nothing}
       </app-card>` : nothing}
       ${this.renderStatus()}
-      ${this.confirmEnable ? html`<app-dialog .open=${true} size="sm" .closable=${!this.saving} title="启用 Agent 沙箱代码执行" @app-dialog-close=${() => { if (!this.saving) this.confirmEnable = false; }}>
-        <p class="dialog-copy">启用后，Agent 可执行 Shell、Python 和 Node 代码，但所有执行必须经过隔离 Sandbox Controller，不会直接运行在宿主机。是否需要审批由 Agent 安全策略中的“执行审批”开关决定；Controller 不可用时将直接拒绝。</p>
-        <div slot="footer"><button type="button" class="btn" @click=${() => { this.confirmEnable = false; }} .disabled=${this.saving}>取消</button><button type="button" class="btn-primary" data-action="confirm-enable" @click=${() => void this.saveConfig(true)} .disabled=${this.saving}>确认启用</button></div>
-      </app-dialog>` : nothing}
+      ${renderConfirmDialog({
+        open: this.confirmEnable,
+        title: '启用 Agent 沙箱代码执行',
+        message: '启用后，Agent 可执行 Shell、Python 和 Node 代码，但所有执行必须经过隔离 Sandbox Controller，不会直接运行在宿主机。是否需要审批由 Agent 安全策略中的“执行审批”开关决定；Controller 不可用时将直接拒绝。',
+        variant: 'primary',
+        busy: this.saving,
+        confirmLabel: '确认启用',
+        confirmAction: 'confirm-enable',
+        onCancel: () => { this.confirmEnable = false; },
+        onConfirm: () => void this.saveConfig(true),
+      })}
     `;
   }
 }

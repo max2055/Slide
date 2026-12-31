@@ -1,6 +1,7 @@
 import { html, css, nothing } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { showToast } from '../components/app-toast-container.js';
+import { renderConfirmDialog } from '../components/app-confirm-dialog.js';
 import { AgentListPage, AgentListError, agentListRequest, listError } from './agent-tools.js';
 
 interface Session {
@@ -156,13 +157,18 @@ export class AgentSessionsPage extends AgentListPage<Session> {
         </div>` : nothing}
         <button class="btn" slot="footer" @click=${this.clearDetails}>关闭</button>
       </app-dialog>
-      ${this.deleteCandidate ? html`<app-dialog .open=${true} size="sm" .closable=${!this.deleting} title="删除会话" @app-dialog-close=${this.closeDeleteDialog}>
-        <p class="dialog-copy">确定删除会话「${title(this.deleteCandidate)}」及其全部消息历史吗？此操作无法撤销。</p>
-        <div slot="footer">
-          <button type="button" class="btn" ?disabled=${!!this.deleting} @click=${this.closeDeleteDialog}>取消</button>
-          <button type="button" class="btn-primary btn-danger" data-action="confirm-delete-session" ?disabled=${!!this.deleting} @click=${() => void this.confirmDeleteSession()}>${this.deleting ? '删除中…' : '确认删除'}</button>
-        </div>
-      </app-dialog>` : nothing}`;
+      ${renderConfirmDialog({
+        open: Boolean(this.deleteCandidate),
+        title: '删除会话',
+        message: this.deleteCandidate ? `确定删除会话「${title(this.deleteCandidate)}」及其全部消息历史吗？此操作无法撤销。` : '',
+        variant: 'danger',
+        busy: Boolean(this.deleting),
+        busyLabel: '删除中…',
+        confirmLabel: '确认删除',
+        confirmAction: 'confirm-delete-session',
+        onCancel: () => this.closeDeleteDialog(),
+        onConfirm: () => void this.confirmDeleteSession(),
+      })}`;
   }
 }
 

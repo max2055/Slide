@@ -3,6 +3,7 @@ import { LitElement, html, css, nothing } from "lit";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { customElement, property, state } from "lit/decorators.js";
 import "../components/app-dialog.js";
+import { renderConfirmDialog } from "../components/app-confirm-dialog.js";
 import "../components/app-notice.js";
 import { basicSetup } from "codemirror";
 import { EditorView } from "@codemirror/view";
@@ -2571,15 +2572,15 @@ export class SqlConsolePage extends LitElement {
 
     return html`
       <header class="resource-page-header"><h1>SQL 工作台</h1></header>
-      ${this._showTabConfirm ? html`
-        <app-dialog .open=${true} size="sm" title="确认关闭" @app-dialog-close=${() => { this._showTabConfirm = null; }}>
-          <p>关闭标签页后将丢失未保存的 SQL 内容，确认关闭？</p>
-          <div slot="footer">
-            <button class="btn" @click=${() => { this._showTabConfirm = null; }}>取消</button>
-            <button class="btn-primary" @click=${() => { const id = this._showTabConfirm; this._showTabConfirm = null; this._closeTab(id!, true); }}>确认关闭</button>
-          </div>
-        </app-dialog>
-      ` : ""}
+      ${renderConfirmDialog({
+        open: Boolean(this._showTabConfirm),
+        title: "确认关闭",
+        message: "关闭标签页后将丢失未保存的 SQL 内容，确认关闭？",
+        variant: "primary",
+        confirmLabel: "确认关闭",
+        onCancel: () => { this._showTabConfirm = null; },
+        onConfirm: () => { const id = this._showTabConfirm; this._showTabConfirm = null; this._closeTab(id!, true); },
+      })}
       ${this._renderWorkbenchReturnBanner()}
       ${this._renderActiveInvestigations(instance)}
       ${this.sessionNotice ? html`

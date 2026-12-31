@@ -11,6 +11,7 @@ import "../components/app-card.js";
 import "../components/app-form-field.js";
 import "../components/app-notice.js";
 import "../components/app-dialog.js";
+import { renderConfirmDialog } from "../components/app-confirm-dialog.js";
 import "../components/app-badge.js";
 import "../components/app-toggle.js";
 
@@ -744,20 +745,26 @@ export class LLMConfigPage extends LitElement {
         : this.error ? html`<app-notice severity="error"><div role="alert">${this.error}</div><button class="btn" @click=${() => this._load()}>重新读取</button></app-notice>`
         : html`<div class="shell ${scenes ? "scenes" : ""}">${scenes ? nothing : this._renderSidebar()}${this._renderDetail()}</div>
           ${this._renderModelDialog()}
-          <app-dialog .open=${this.discardOpen} title="放弃未保存修改？" size="sm" @app-dialog-close=${() => { this.discardOpen = false; this.pendingNavigation = null; }}>
-            <p class="dialog-copy">当前连接配置有未保存修改，离开后将丢弃。</p>
-            <div slot="footer" class="dialog-actions">
-              <button class="btn" @click=${() => { this.discardOpen = false; this.pendingNavigation = null; }}>继续编辑</button>
-              <button class="btn-primary" @click=${() => { const a = this.pendingNavigation; this.discardOpen = false; this.pendingNavigation = null; a?.(); }}>放弃并离开</button>
-            </div>
-          </app-dialog>
-          ${this.deleteTarget ? html`<app-dialog .open=${true} title="删除提供商" size="sm" @app-dialog-close=${() => { this.deleteTarget = null; }}>
-            <p class="dialog-copy">确定删除提供商「${this.deleteTarget.display_name || this.deleteTarget.name}」吗？删除后绑定该提供商的场景将失效。</p>
-            <div slot="footer" class="dialog-actions">
-              <button type="button" class="btn" @click=${() => { this.deleteTarget = null; }}>取消</button>
-              <button type="button" class="btn-primary btn-danger" data-action="confirm-delete-provider" @click=${() => { const target = this.deleteTarget; if (target) void this._delete(target); }}>确认删除</button>
-            </div>
-          </app-dialog>` : nothing}`}
+          ${renderConfirmDialog({
+            open: this.discardOpen,
+            title: "放弃未保存修改？",
+            message: "当前连接配置有未保存修改，离开后将丢弃。",
+            cancelLabel: "继续编辑",
+            confirmLabel: "放弃并离开",
+            variant: "primary",
+            onCancel: () => { this.discardOpen = false; this.pendingNavigation = null; },
+            onConfirm: () => { const a = this.pendingNavigation; this.discardOpen = false; this.pendingNavigation = null; a?.(); },
+          })}
+          ${renderConfirmDialog({
+            open: Boolean(this.deleteTarget),
+            title: "删除提供商",
+            message: this.deleteTarget ? `确定删除提供商「${this.deleteTarget.display_name || this.deleteTarget.name}」吗？删除后绑定该提供商的场景将失效。` : "",
+            variant: "danger",
+            confirmLabel: "确认删除",
+            confirmAction: "confirm-delete-provider",
+            onCancel: () => { this.deleteTarget = null; },
+            onConfirm: () => { const target = this.deleteTarget; if (target) void this._delete(target); },
+          })}`}
     `;
   }
 

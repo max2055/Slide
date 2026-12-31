@@ -11,6 +11,7 @@ import { ListBrowser, renderListBrowser, listBrowserStyles } from "../components
 import { showToast } from "../components/app-toast-container.ts";
 import { retryReadWithFocus } from "../controllers/retry-read-focus.js";
 import "../components/app-dialog.js";
+import { renderConfirmDialog } from "../components/app-confirm-dialog.js";
 import "../components/app-card.js";
 import "../components/app-badge.js";
 import "../components/app-data-table.js";
@@ -372,13 +373,18 @@ export class RoleManagementTab extends LitElement {
         <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${this._closeFormModal}>取消</button><button type="button" class="btn-primary" @click=${this._saveRole} ?disabled=${this.saving}>${this.saving ? "保存中…" : "保存"}</button></div>
       </app-dialog>` : nothing}
       ${this._renderPermModal()}
-      ${this.deleteTarget ? html`<app-dialog .open=${true} size="sm" .closable=${!this.deleting} title="删除角色" @app-dialog-close=${() => { if (!this.deleting) this.deleteTarget = null; }}>
-        <p class="dialog-copy">确定删除角色「${this.deleteTarget.name}」吗？删除后不可恢复，该角色的所有权限关联将被移除。</p>
-        <div slot="footer">
-          <button type="button" class="btn" ?disabled=${this.deleting} @click=${() => { this.deleteTarget = null; }}>取消</button>
-          <button type="button" class="btn-primary btn-danger" data-action="confirm-delete-role" ?disabled=${this.deleting} @click=${() => { const target = this.deleteTarget; if (target) void this._deleteRole(target); }}>${this.deleting ? "删除中…" : "确认删除"}</button>
-        </div>
-      </app-dialog>` : nothing}
+      ${renderConfirmDialog({
+        open: Boolean(this.deleteTarget),
+        title: "删除角色",
+        message: this.deleteTarget ? `确定删除角色「${this.deleteTarget.name}」吗？删除后不可恢复，该角色的所有权限关联将被移除。` : "",
+        variant: "danger",
+        busy: this.deleting,
+        busyLabel: "删除中…",
+        confirmLabel: "确认删除",
+        confirmAction: "confirm-delete-role",
+        onCancel: () => { this.deleteTarget = null; },
+        onConfirm: () => { const target = this.deleteTarget; if (target) void this._deleteRole(target); },
+      })}
     `;
   }
 }
@@ -498,13 +504,18 @@ export class PermissionManagementTab extends LitElement {
         </div>
         <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${this._closeModal}>取消</button><button type="button" class="btn-primary" @click=${this._savePermission} ?disabled=${this.saving}>${this.saving ? "保存中…" : "保存"}</button></div>
       </app-dialog>` : nothing}
-      ${this.deleteTarget ? html`<app-dialog .open=${true} size="sm" .closable=${!this.deleting} title="删除权限" @app-dialog-close=${() => { if (!this.deleting) this.deleteTarget = null; }}>
-        <p class="dialog-copy">确定删除权限「${this.deleteTarget.code}」吗？删除后不可恢复，已分配此权限的角色将失去该权限。</p>
-        <div slot="footer">
-          <button type="button" class="btn" ?disabled=${this.deleting} @click=${() => { this.deleteTarget = null; }}>取消</button>
-          <button type="button" class="btn-primary btn-danger" data-action="confirm-delete-permission" ?disabled=${this.deleting} @click=${() => { const target = this.deleteTarget; if (target) void this._deletePermission(target); }}>${this.deleting ? "删除中…" : "确认删除"}</button>
-        </div>
-      </app-dialog>` : nothing}
+      ${renderConfirmDialog({
+        open: Boolean(this.deleteTarget),
+        title: "删除权限",
+        message: this.deleteTarget ? `确定删除权限「${this.deleteTarget.code}」吗？删除后不可恢复，已分配此权限的角色将失去该权限。` : "",
+        variant: "danger",
+        busy: this.deleting,
+        busyLabel: "删除中…",
+        confirmLabel: "确认删除",
+        confirmAction: "confirm-delete-permission",
+        onCancel: () => { this.deleteTarget = null; },
+        onConfirm: () => { const target = this.deleteTarget; if (target) void this._deletePermission(target); },
+      })}
     `;
   }
 }

@@ -12,6 +12,7 @@ import { sharedResourceToolbarStyles } from "../../styles/shared-resource-toolba
 import { sharedPageHostStyles, sharedResourceFormStyles } from "../../styles/shared-view-styles.ts";
 import { customElement, state } from "lit/decorators.js";
 import "../components/app-dialog.js";
+import { renderConfirmDialog } from "../components/app-confirm-dialog.js";
 import "../components/app-form-field.js";
 import "../components/app-badge.js";
 import "../components/app-empty-state.js";
@@ -783,13 +784,17 @@ export class ServersPage extends LitElement {
         <button class="btn-primary" @click=${() => void this._handleSubmit()} .disabled=${this._isSubmitting}>${this._isSubmitting ? "保存中…" : "保存"}</button>
       </div></div></app-card>
     </resource-editor-shell>
-    ${this._pendingLeaveAction ? html`<app-dialog .open=${true} size="sm" title="放弃未保存的更改" @app-dialog-close=${this._cancelDiscardChanges}>
-      <p style="margin:0;color:var(--text);line-height:1.6;">基本连接信息有未保存的更改，确定放弃并离开吗？</p>
-      <div slot="footer">
-        <button type="button" class="btn" @click=${this._cancelDiscardChanges}>继续编辑</button>
-        <button type="button" class="btn-primary btn-danger" data-action="confirm-discard-server" @click=${this._confirmDiscardChanges}>放弃更改</button>
-      </div>
-    </app-dialog>` : nothing}`;
+    ${renderConfirmDialog({
+      open: Boolean(this._pendingLeaveAction),
+      title: "放弃未保存的更改",
+      message: "基本连接信息有未保存的更改，确定放弃并离开吗？",
+      variant: "danger",
+      cancelLabel: "继续编辑",
+      confirmLabel: "放弃更改",
+      confirmAction: "confirm-discard-server",
+      onCancel: () => this._cancelDiscardChanges(),
+      onConfirm: () => this._confirmDiscardChanges(),
+    })}`;
   }
 
   private _renderDeleteDialog() {

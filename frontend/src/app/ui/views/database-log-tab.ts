@@ -6,6 +6,7 @@ import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedDetailViewStyles } from "../../styles/shared-view-styles.ts";
 import { investigationEntryHref } from "../controllers/investigation-entry.js";
+import "../components/app-badge.js";
 
 const OBSERVATION_WINDOW_MS = 5 * 60_000;
 const POLL_INTERVAL_MS = 3000;
@@ -49,12 +50,6 @@ export class DatabaseLogTab extends LitElement {
     .table td { padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
     .table tbody tr { transition: background 0.15s; }
     .table tbody tr:hover, .table tbody tr.selected { background: var(--bg-secondary); }
-    .level-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500; white-space: nowrap; }
-    .level-info { background: var(--info-subtle); color: var(--info); }
-    .level-warning { background: var(--warn-subtle); color: var(--warn); }
-    .level-error, .level-critical { background: var(--danger-subtle); color: var(--danger); }
-    .level-critical { font-weight: 700; }
-    .pattern-tag { display: inline-block; padding: 1px 6px; border-radius: var(--radius-sm); font-size: 10px; background: var(--bg-tertiary); color: var(--muted); margin-right: 4px; white-space: nowrap; }
     .source-label { font-size: 11px; color: var(--muted); white-space: nowrap; }
     .message-cell { max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
     .message-cell:hover { color: var(--text-strong); }
@@ -345,10 +340,10 @@ export class DatabaseLogTab extends LitElement {
             <tr class=${this.selectedIds.has(log.id) ? "selected" : ""}>
               <td style="text-align:center"><input type="checkbox" aria-label=${`选择日志 ${log.id}`} .checked=${this.selectedIds.has(log.id)} @change=${() => { const next = new Set(this.selectedIds); if (next.has(log.id)) next.delete(log.id); else next.add(log.id); this.selectedIds = next; }}></td>
               <td style="white-space:nowrap;font-size:12px;color:var(--muted);text-align:center"><time datetime=${log.collected_at} title=${this._formatTime(log.collected_at)}>${this._formatTime(log.collected_at)}</time></td>
-              <td style="text-align:center"><span class="level-badge level-${log.log_level}">${LEVEL_LABELS[log.log_level] || log.log_level}</span></td>
+              <td style="text-align:center"><app-badge variant=${log.log_level === "error" || log.log_level === "critical" ? "danger" : log.log_level === "warning" ? "warn" : log.log_level === "info" ? "info" : "muted"} size="sm" no-dot>${LEVEL_LABELS[log.log_level] || log.log_level}</app-badge></td>
               <td style="text-align:center"><span class="source-label">${SOURCE_LABELS[log.source] || log.source}</span></td>
               <td><button class="message-cell" aria-expanded=${this.expandedId === log.id} aria-label=${`查看日志全文：${log.message}`} @click=${() => { this.expandedId = this.expandedId === log.id ? null : log.id; }} title=${log.message}>${log.message.length <= 100 ? log.message : `${log.message.slice(0, 100)}...`}</button></td>
-              <td style="text-align:center">${log.detected_patterns?.length ? log.detected_patterns.map((p) => html`<span class="pattern-tag">${p.pattern}</span>`) : html`<span style="color:var(--muted);font-size:11px;">-</span>`}</td>
+              <td style="text-align:center">${log.detected_patterns?.length ? log.detected_patterns.map((p) => html`<app-badge variant="accent" size="sm" no-dot style="margin-right:4px;">${p.pattern}</app-badge>`) : html`<span style="color:var(--muted);font-size:11px;">-</span>`}</td>
             </tr>
             ${this.expandedId === log.id ? html`<tr class="expanded-row"><td colspan="6"><div style="font-size:12px;color:var(--muted);margin-bottom:6px;">完整内容</div><div class="raw-content">${log.raw_content || log.message}</div></td></tr>` : nothing}`)}</tbody>
         </table></div>`}
