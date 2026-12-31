@@ -14,7 +14,7 @@ overrides:
   linkify-it: 5.0.2
   semver@>=7.0.0 <7.8.6: 7.8.6
   undici: 6.29.1
-  ws@>=8.0.0 <8.23.0: 8.23.0
+  ws@>=8.0.0 <8.23.4: 8.23.4
 
 importers:
 
@@ -95,7 +95,7 @@ importers:
         version: 10.2.1
       openai:
         specifier: ^4.28.0
-        version: 4.104.0(ws@8.23.0)
+        version: 4.104.0(ws@8.23.4)
       oracledb:
         specifier: ^6.10.0
         version: 6.10.0
@@ -121,8 +121,8 @@ importers:
         specifier: 6.29.1
         version: 6.29.1
       ws:
-        specifier: 8.23.0
-        version: 8.23.0
+        specifier: 8.23.4
+        version: 8.23.4
       yaml:
         specifier: ^2.9.0
         version: 2.9.0
@@ -251,7 +251,7 @@ importers:
         version: 1.0.21
       openai:
         specifier: ^4.28.0
-        version: 4.104.0(ws@8.23.0)
+        version: 4.104.0(ws@8.23.4)
     devDependencies:
       '@types/node':
         specifier: ^20.10.0
@@ -2447,7 +2447,7 @@ packages:
     resolution: {integrity: sha512-p99EFNsA/yX6UhVO93f5kJsDRLAg+CTA2RBqdHK4RtK8u5IJw32Hyb2dTGKbnnFmnuoBv5r7Z2CURI9sGZpSuA==}
     hasBin: true
     peerDependencies:
-      ws: 8.23.0
+      ws: 8.23.4
       zod: ^3.23.8
     peerDependenciesMeta:
       ws:
@@ -3201,8 +3201,8 @@ packages:
       utf-8-validate:
         optional: true
 
-  ws@8.23.0:
-    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -4957,7 +4957,7 @@ snapshots:
       whatwg-encoding: 3.1.1
       whatwg-mimetype: 4.0.0
       whatwg-url: 14.2.0
-      ws: 8.23.0
+      ws: 8.23.4
       xml-name-validator: 5.0.0
     transitivePeerDependencies:
       - bufferutil
@@ -5282,7 +5282,7 @@ snapshots:
       is-docker: 2.2.1
       is-wsl: 2.2.0
 
-  openai@4.104.0(ws@8.23.0):
+  openai@4.104.0(ws@8.23.4):
     dependencies:
       '@types/node': 18.19.130
       '@types/node-fetch': 2.6.13
@@ -5292,7 +5292,7 @@ snapshots:
       formdata-node: 4.4.1
       node-fetch: 2.7.0
     optionalDependencies:
-      ws: 8.23.0
+      ws: 8.23.4
     transitivePeerDependencies:
       - encoding
 
@@ -5971,7 +5971,7 @@ snapshots:
 
   ws@7.5.11: {}
 
-  ws@8.23.0: {}
+  ws@8.23.4: {}
 
   xml-name-validator@5.0.0: {}
 
