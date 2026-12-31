@@ -441,8 +441,12 @@ describe.skipIf(!port)('MAX-684 real SQL/JWT/HTTP/WS; controlled model endpoint'
     const stored = await runs.findByIdempotencyKey(68401, idempotencyKey);
     expect(stored?.state).toBe('completed'); expect(JSON.stringify(live.events)).not.toContain('credentialRef'); expect(stored?.chatAuthority?.credentialRef).toHaveLength(64);
     const bound = (await chatDatabaseService.createSession(await actor())).session_id;
-    await pool.query("INSERT INTO investigations(id,title,goal,profile_id,profile_version,session_id,owner_kind,owner_id,scope_version) VALUES(?,'fixture','fixture','ops',1,?,'user',68401,?)", [randomUUID(), bound, 'a'.repeat(64)]);
-    expect((await call('/api/chat/send', 'POST', { sessionKey: bound, message: 'cannot bypass investigation executor' }, await authJwt())).status).toBe(404);
+    const boundInvId = randomUUID();
+    await pool.query("INSERT INTO investigations(id,title,goal,profile_id,profile_version,session_id,owner_kind,owner_id,scope_version) VALUES(?,'fixture','fixture','ops',1,?,'user',68401,?)", [boundInvId, bound, 'a'.repeat(64)]);
+    // Authorized owner receives 409 CHAT_SESSION_INVESTIGATION_READONLY instead of false 404 while still blocked from bypassing investigation executor
+    const boundSend = await call('/api/chat/send', 'POST', { sessionKey: bound, message: 'cannot bypass investigation executor' }, await authJwt());
+    expect(boundSend.status).toBe(409);
+    expect(JSON.parse(boundSend.body)).toMatchObject({ code: 'CHAT_SESSION_INVESTIGATION_READONLY', investigationId: boundInvId });
     await revoke();
     expect((await call(`/api/chat/history?sessionKey=${bound}`, 'GET', undefined, jwt)).status).toBe(403);
     observed.push({ id: 'HTTP-WS-rejection-matrix', status: 'passed' });

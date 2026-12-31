@@ -228,6 +228,7 @@ export async function handleSendChat(rawHost: ChatHost, messageOverride?: string
     host.onSlashAction?.("switch-session:");
     return "sent";
   }
+  if ((host as Record<string, unknown>).chatLinkedInvestigationId) return "failed";
   if (!host.connected || (host as Record<string, unknown>).chatAccessDenied) {
     const recovered = await recoverHostForSend(rawHost, host, messageOverride);
     if (!recovered) return "failed";

@@ -5,6 +5,8 @@ import { customElement, state } from "lit/decorators.js";
 import { i18n, I18nController, isSupportedLocale } from "../i18n/index.ts";
 import { handleAbortChat as handleAbortChatInternal, handleSendChat as handleSendChatInternal, refreshChatModels as refreshChatModelsInternal, removeQueuedMessage as removeQueuedMessageInternal } from "./app-chat.ts";
 import type { EventLogEntry } from "./app-events.ts";
+import { activateChatSession } from "./chat-session-state.ts";
+import { loadSessions, type SessionsState } from "./controllers/sessions.ts";
 import { clearExpiredChatState, initChatClient, type DirectGatewayClient } from "./direct-gateway.ts";
 import { handleConnected, handleDisconnected, handleFirstUpdated, handleUpdated } from "./app-lifecycle.ts";
 import { readCachedPermissions } from "./permissions.ts";
@@ -92,6 +94,10 @@ export class SlideApp extends LitElement {
   @state() chatSideResult: ChatSideResult | null = null;
   @state() chatAvatarUrl: string | null = null;
   @state() chatThinkingLevel: string | null = null;
+  @state() chatSessionTitle: string | null = null;
+  @state() chatLinkedInvestigationId: string | null = null;
+  @state() chatLinkedInvestigationSource: "alert" | "manual" | null = null;
+  @state() chatSessionPaneCollapsed = false;
   @state() chatModelOverrides: Record<string, ChatModelOverride | null> = {};
   @state() chatModelsLoading = false;
   @state() chatModelCatalog: ModelCatalogEntry[] = [];
@@ -117,6 +123,7 @@ export class SlideApp extends LitElement {
   @state() sessionsIncludeUnknown = false;
   @state() sessionsHideCron = true;
   @state() sessionsShowArchived = false;
+  @state() sessionsShowInvestigations = false;
   @state() attentionItems: AttentionItem[] = [];
   @state() overviewLogLines: string[] = [];
   @state() overviewLogCursor = 0;
@@ -160,8 +167,21 @@ export class SlideApp extends LitElement {
   };
   private readonly navigateHandler = (e: Event) => {
     const connectionGeneration = this.connectGeneration;
-    const { tab, id, session, serverId, networkDeviceId, monitorId, returnTo, investigationId, editResourceId, alertId, reportId } = (e as CustomEvent).detail;
+    const { tab, id, session, serverId, networkDeviceId, monitorId, returnTo, investigationId, editResourceId, alertId, reportId, clearConvertedSessionId } = (e as CustomEvent).detail;
     if (!tab) return;
+    if (typeof clearConvertedSessionId === "string" && clearConvertedSessionId.trim()) {
+      const convertedKey = clearConvertedSessionId.trim();
+      const shouldClearActive = this.sessionKey.trim() === convertedKey;
+      if (shouldClearActive) activateChatSession(this, "");
+      if (this.settings.sessionKey === convertedKey || this.settings.lastActiveSessionKey === convertedKey || shouldClearActive) {
+        this.applySettings({
+          ...this.settings,
+          ...(this.settings.sessionKey === convertedKey || shouldClearActive ? { sessionKey: "" } : {}),
+          ...(this.settings.lastActiveSessionKey === convertedKey ? { lastActiveSessionKey: "" } : {}),
+        });
+      }
+      if (this.connected) void loadSessions(this as unknown as SessionsState, { activeMinutes: 0 });
+    }
     const effectiveServerId = serverId ?? (tab === "server-detail" ? id : undefined);
     const effectiveNetworkDeviceId = networkDeviceId ?? (tab === "network-device-detail" ? id : undefined);
     if (tab === "chat" && session) switchChatSession(this as unknown as AppViewState, session);

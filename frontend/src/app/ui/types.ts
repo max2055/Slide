@@ -108,6 +108,8 @@ export type GatewaySessionRow = {
   thinkingDefault?: string;
   hasActiveRun?: boolean;
   fastMode?: boolean;
+  linkedInvestigationId?: string | null;
+  linkedInvestigationSource?: "alert" | "manual" | null;
   verboseLevel?: string;
   reasoningLevel?: string;
   elevatedLevel?: string;

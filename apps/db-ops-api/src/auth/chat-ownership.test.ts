@@ -1,7 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from './actor-context.js';
 import { dbConnection } from '../db-connection.js';
-import { ChatDatabaseService, chatDatabaseService } from '../chat-database-service.js';
+import { ChatDatabaseService, ChatSessionInvestigationReadonlyError, ChatSessionNotFoundError, chatDatabaseService } from '../chat-database-service.js';
 import { InvestigationStoreError } from '../investigations/store.js';
 import { createTestActor } from '../../tests/helpers/index.js';
 
@@ -64,7 +64,8 @@ class ChatAclPool {
       return [msgs.length > 0 ? msgs : [{ id: null, message_id: null, authorized_session_id: item.id }]];
     }
     if (compact.startsWith('SELECT cs.session_id') && compact.includes('ORDER BY')) {
-      const sorted = [...this.sessions].filter(i => this.canRead(i, Number(values[0])))
+      const excludeInv = compact.includes('NOT EXISTS (SELECT 1 FROM investigations');
+      const sorted = [...this.sessions].filter(i => this.canRead(i, Number(values[0])) && (!excludeInv || !this.investigations.has(i.session_id)))
         .sort((a, b) => ((b.last_message_at?.getTime() ?? 0) - (a.last_message_at?.getTime() ?? 0)) || (b.created_at.getTime() - a.created_at.getTime()) || (b.id - a.id));
       const [offset, limit] = compact.includes('LIMIT ? OFFSET ?') ? [Number(values.at(-1)), Number(values.at(-2))] : [0, compact.includes('LIMIT') ? Number(values.at(-1)) : sorted.length];
       return [sorted.slice(offset, offset + limit).map(i => ({ session_id: i.session_id }))];
@@ -74,23 +75,28 @@ class ChatAclPool {
       return [this.sessions.filter(c => ids.has(c.session_id) && this.canRead(c, actorId)).map(c => ({ ...c, linked_investigation_id: this.investigations.get(c.session_id) ?? null }))];
     }
     if (compact.startsWith('SELECT cs.*') && compact.includes('WHERE cs.session_id')) {
-      const item = this.sessions.find(c => c.session_id === String(values[0]) && (compact.includes('chat_session_shares') ? this.canRead(c, Number(values[1])) : c.user_id === Number(values[1])));
+      const excludeInv = compact.includes('NOT EXISTS (SELECT 1 FROM investigations');
+      const item = this.sessions.find(c =>
+        c.session_id === String(values[0])
+        && (compact.includes('chat_session_shares') ? this.canRead(c, Number(values[1])) : c.user_id === Number(values[1]))
+        && (!excludeInv || !this.investigations.has(c.session_id)));
       return [[...(item ? [item] : [])]];
     }
     if (compact.startsWith('INSERT INTO chat_messages') && compact.includes('SELECT')) {
       const [messageId, parentId, role, content, relatedTool, relatedSkill, metadata, sessionId, ownerId] = values as [string, string | null, StoredMessage['role'], string, string | null, string | null, string | null, string, number];
-      if (!this.sessions.some(c => c.session_id === sessionId && c.user_id === ownerId)) return [{ affectedRows: 0 }];
+      if (!this.sessions.some(c => c.session_id === sessionId && c.user_id === ownerId && !this.investigations.has(c.session_id))) return [{ affectedRows: 0 }];
       this.messages.push({ id: this.messages.length + 1, session_id: sessionId, message_id: messageId, parent_id: parentId, role, content, related_tool: relatedTool, related_skill: relatedSkill, metadata: metadata ? JSON.parse(metadata) : null, created_at: new Date() });
       this.persistenceCount += 1; return [{ affectedRows: 1 }];
     }
     if (compact.startsWith('UPDATE chat_sessions cs')) {
-      if (!this.sessions.some(c => c.session_id === String(values.at(-2)) && c.user_id === Number(values.at(-1)))) return [{ affectedRows: 0 }];
+      const sid = String(values.at(-2)), uid = Number(values.at(-1));
+      if (!this.sessions.some(c => c.session_id === sid && c.user_id === uid && !this.investigations.has(c.session_id))) return [{ affectedRows: 0 }];
       this.persistenceCount += 1; return [{ affectedRows: 1 }];
     }
     if (compact.startsWith('UPDATE chat_sessions')) return [{ affectedRows: 1 }];
     if (compact.startsWith('DELETE cm FROM chat_messages')) return [{ affectedRows: 0 }];
     if (compact.startsWith('DELETE cs FROM chat_sessions cs')) {
-      const idx = this.sessions.findIndex(c => c.session_id === values[0] && c.user_id === values[1]);
+      const idx = this.sessions.findIndex(c => c.session_id === values[0] && c.user_id === values[1] && !this.investigations.has(c.session_id));
       if (idx < 0) return [{ affectedRows: 0 }];
       this.sessions.splice(idx, 1); this.persistenceCount += 1; return [{ affectedRows: 1 }];
     }
@@ -243,5 +249,46 @@ describe('chat ownership repository boundary', () => {
 
     pool.query.mockImplementationOnce(async () => { throw Object.assign(new Error('Connection lost'), { code: 'ECONNRESET' }); });
     await expect(service.getSessions(owner, 20)).rejects.toMatchObject({ code: 'PLATFORM_UNAVAILABLE', statusCode: 503 });
+  });
+
+  it('filters investigation sessions on demand, exposes linked metadata, and throws readonly error only to authorized readers', async () => {
+    const t1 = new Date('2026-07-17T00:05:00.000Z'), t2 = new Date('2026-07-17T00:06:00.000Z'), t3 = new Date('2026-07-17T00:07:00.000Z');
+    pool.sessions = [session(1, 'plain-chat', 7, t1), session(2, 'alert-inv-sess', 7, t2), session(3, 'manual-inv-sess', 7, t3)];
+    pool.investigations.set('alert-inv-sess', 'inv-alert');
+    pool.investigations.set('manual-inv-sess', 'inv-manual');
+    const invAuth = {
+      load: vi.fn(async (_c: any, id: string) => ({ id, ...(id === 'inv-alert' ? { externalSource: 'hertzbeat' } : {}) })),
+      authorize: vi.fn(async (_c: any, actor: ActorContext) => {
+        if (actor.userId !== 7) throw new InvestigationStoreError('INVESTIGATION_NOT_FOUND', 404);
+      }),
+    };
+    const svc = new ChatDatabaseService(() => pool as any, invAuth as any);
+
+    const onlyPlain = await svc.getSessions(owner, 20, { includeInvestigations: false });
+    expect(onlyPlain.map(r => r.session_id)).toEqual(['plain-chat']);
+
+    const withInv = await svc.getSessions(owner, 20);
+    expect(withInv.map(r => [r.session_id, r.linked_investigation_id ?? null, r.linked_investigation_source ?? null])).toEqual([
+      ['manual-inv-sess', 'inv-manual', 'manual'],
+      ['alert-inv-sess', 'inv-alert', 'alert'],
+      ['plain-chat', null, null],
+    ]);
+
+    const readAlert = await svc.getSession(owner, 'alert-inv-sess');
+    expect(readAlert).toMatchObject({ session_id: 'alert-inv-sess', linked_investigation_id: 'inv-alert', linked_investigation_source: 'alert' });
+
+    const baseline = pool.persistenceCount;
+    for (const op of [
+      () => svc.addMessage(owner, 'alert-inv-sess', { messageId: 'm-ro', role: 'user', content: 'blocked' }),
+      () => svc.updateSessionSettings(owner, 'alert-inv-sess', { model: 'x' }),
+      () => svc.deleteSession(owner, 'alert-inv-sess'),
+    ]) {
+      await expect(op()).rejects.toSatisfy((err: unknown) => err instanceof ChatSessionInvestigationReadonlyError && err.code === 'CHAT_SESSION_INVESTIGATION_READONLY' && err.investigationId === 'inv-alert');
+    }
+    expect(pool.persistenceCount).toBe(baseline);
+
+    // Unauthorized actor still fails closed with 404 not-found (no existence leak)
+    await expect(svc.addMessage(other, 'alert-inv-sess', { messageId: 'm-404', role: 'user', content: 'hidden' })).rejects.toBeInstanceOf(ChatSessionNotFoundError);
+    await expect(svc.deleteSession(other, 'alert-inv-sess')).rejects.toBeInstanceOf(ChatSessionNotFoundError);
   });
 });

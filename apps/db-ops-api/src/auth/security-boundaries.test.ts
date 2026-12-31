@@ -18,6 +18,7 @@ import { createDeferred, createMockReply, waitForWsClose, waitForWsMessage, wait
 
 vi.mock('../chat-database-service.js', () => ({
   ChatSessionNotFoundError: class extends Error {},
+  ChatSessionInvestigationReadonlyError: class extends Error { code = 'CHAT_SESSION_INVESTIGATION_READONLY'; investigationId = ''; },
   chatDatabaseService: {
     addMessage: vi.fn().mockResolvedValue(undefined),
     createSession: vi.fn().mockResolvedValue({ session_id: 'server-generated-session' }),

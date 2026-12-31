@@ -59,6 +59,10 @@ export type AppViewState = {
   chatSideResultTerminalRuns: Set<string>;
   chatAvatarUrl: string | null;
   chatThinkingLevel: string | null;
+  chatSessionTitle?: string | null;
+  chatLinkedInvestigationId?: string | null;
+  chatLinkedInvestigationSource?: "alert" | "manual" | null;
+  chatSessionPaneCollapsed?: boolean;
   chatModelOverrides: Record<string, ChatModelOverride | null>;
   chatModelsLoading: boolean;
   chatModelCatalog: ModelCatalogEntry[];
@@ -84,6 +88,7 @@ export type AppViewState = {
   sessionsIncludeUnknown: boolean;
   sessionsHideCron: boolean;
   sessionsShowArchived: boolean;
+  sessionsShowInvestigations: boolean;
   attentionItems: AttentionItem[];
   overviewLogLines: string[];
   overviewLogCursor: number;

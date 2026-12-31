@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
-import { ChatSessionNotFoundError } from '../chat-database-service.js';
+import { ChatSessionInvestigationReadonlyError, ChatSessionNotFoundError } from '../chat-database-service.js';
 import { registerChatRoutes } from '../chat-routes.js';
 import type { ActorContext } from './actor-context.js';
 import { createTestActor } from '../../tests/helpers/index.js';
@@ -84,5 +84,48 @@ describe('chat REST actor boundary and cursor pages', () => {
       getMessagePage.mockRejectedValueOnce(new ChatSessionNotFoundError());
       expect((await app3.inject({ method: 'GET', url: '/api/chat/history?sessionKey=foreign&paged=true' })).statusCode).toBe(404);
     } finally { await app3.close(); }
+
+    // Investigation-linked session filtering, metadata exposure, and 409 readonly error mapping
+    const app4 = Fastify(), d4 = routeDependencies();
+    const getSession = vi.fn().mockResolvedValue({
+      session_id: 'inv-sess', title: '告警调查 #849', last_message_at: new Date('2026-07-17T00:00:00.000Z'),
+      message_count: 2, metadata: { model: 'm1' }, instance_id: null,
+      linked_investigation_id: 'inv-849', linked_investigation_source: 'alert' as const,
+    });
+    d4.service.getSessions.mockResolvedValue([
+      { session_id: 'inv-sess', title: '告警调查 #849', last_message_at: new Date('2026-07-17T00:00:00.000Z'), message_count: 2, metadata: null, instance_id: null, linked_investigation_id: 'inv-849', linked_investigation_source: 'alert' } as any,
+    ]);
+    await registerChatRoutes(app4, { ...d4, service: { ...d4.service, getSession } });
+    try {
+      expect((await app4.inject({ method: 'GET', url: '/api/sessions?includeInvestigations=maybe' })).statusCode).toBe(400);
+      const listAll = await app4.inject({ method: 'GET', url: '/api/sessions?includeInvestigations=true' });
+      expect(listAll.statusCode).toBe(200);
+      expect(listAll.json().sessions[0]).toMatchObject({ key: 'inv-sess', linkedInvestigationId: 'inv-849', linkedInvestigationSource: 'alert' });
+
+      d4.service.getSessions.mockResolvedValueOnce([]);
+      const listPlain = await app4.inject({ method: 'GET', url: '/api/sessions?includeInvestigations=false' });
+      expect(listPlain.statusCode).toBe(200);
+      expect(d4.service.getSessions).toHaveBeenLastCalledWith(actor, undefined, { includeInvestigations: false });
+
+      const hist = await app4.inject({ method: 'GET', url: '/api/chat/history?sessionKey=inv-sess' });
+      expect(hist.statusCode).toBe(200);
+      expect(hist.json()).toMatchObject({ linkedInvestigationId: 'inv-849', linkedInvestigationSource: 'alert', model: 'm1' });
+
+      d4.handleChatSend.mockRejectedValueOnce(new ChatSessionInvestigationReadonlyError('inv-849'));
+      d4.service.updateSessionSettings.mockRejectedValueOnce(new ChatSessionInvestigationReadonlyError('inv-849'));
+      d4.service.deleteSession.mockRejectedValueOnce(new ChatSessionInvestigationReadonlyError('inv-849'));
+      for (const req of [
+        { method: 'POST', url: '/api/chat/send', payload: { message: '进度如何', sessionKey: 'inv-sess' } },
+        { method: 'PATCH', url: '/api/sessions/inv-sess', payload: { model: 'm2' } },
+        { method: 'DELETE', url: '/api/sessions/inv-sess' },
+      ] as const) {
+        const res = await app4.inject(req as any);
+        expect([res.statusCode, res.json()]).toEqual([409, {
+          error: '该会话已关联调查，当前为只读记录，请前往调查详情页继续排查',
+          code: 'CHAT_SESSION_INVESTIGATION_READONLY',
+          investigationId: 'inv-849',
+        }]);
+      }
+    } finally { await app4.close(); }
   });
 });

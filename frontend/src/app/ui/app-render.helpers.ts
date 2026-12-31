@@ -23,7 +23,7 @@ import {
   normalizeThinkLevel,
   resolveThinkingDefaultForModel,
 } from "./thinking.ts";
-import { resolveSessionOptionGroups } from "./session-presentation.ts";
+import { resolveSessionDisplayName, resolveSessionOptionGroups } from "./session-presentation.ts";
 export { parseSessionKey, resolveSessionDisplayName, isCronSessionKey, resolveSessionOptionGroups } from "./session-presentation.ts";
 export type { SessionKeyInfo } from "./session-presentation.ts";
 
@@ -105,9 +105,39 @@ function renderChatSettingToggles(state: AppViewState, includeOnboardingTitles: 
     aria-pressed=${item.active} title=${includeOnboardingTitles && disabled ? t("chat.onboardingDisabled") : item.title}>${item.icon}</button>`);
 }
 
-export function renderChatControls(state: AppViewState) {
+export function renderChatHeaderTitle(
+  state: AppViewState,
+  linkedInvestigationId?: string | null,
+  linkedInvestigationSource?: "alert" | "manual" | null,
+  sessionTitleFallback?: string | null,
+) {
+  const activeKey = state.sessionKey.trim();
+  const activeRow = activeKey ? state.sessionsResult?.sessions?.find((row) => row.key === activeKey) : undefined;
+  const fallbackRow = !activeRow && sessionTitleFallback ? { key: activeKey, kind: "direct" as const, label: sessionTitleFallback, updatedAt: null } : activeRow;
+  const title = activeKey ? resolveSessionDisplayName(activeKey, fallbackRow) : "新对话";
+  const readonlyLabel = linkedInvestigationSource === "alert" ? "只读 · 告警触发" : "只读 · 调查会话";
+  return html`<div class="chat-stage-header-title">
+    ${state.chatSessionPaneCollapsed
+      ? html`<button
+          type="button"
+          class="btn btn--sm btn--icon"
+          data-chat-session-expand-btn
+          title="展开会话列表"
+          aria-label="展开会话列表"
+          @click=${() => { state.chatSessionPaneCollapsed = false; }}
+        >${icons["panel-left-open"]}</button>`
+      : nothing}
+    <span class="chat-stage-header-title__text" title=${title}>${title}</span>
+    ${linkedInvestigationId
+      ? html`<span class="chat-readonly-badge" data-chat-readonly-badge>${icons["lock"]}<span>${readonlyLabel}</span></span>`
+      : nothing}
+    ${renderChatAgentSelect(state, (s, nextKey) => switchChatSession(s, nextKey))}
+  </div>`;
+}
+
+export function renderChatControls(state: AppViewState, opts?: { showNewButton?: boolean }) {
   return html`<div class="chat-controls">
-    ${renderNewChatButton(state)}
+    ${opts?.showNewButton !== false ? renderNewChatButton(state) : nothing}
     <button class="btn btn--sm btn--icon" .disabled=${state.chatLoading || !state.connected} @click=${async () => {
       const app = state as unknown as ChatRefreshHost;
       app.chatManualRefreshInFlight = true; app.chatNewMessagesBelow = false;

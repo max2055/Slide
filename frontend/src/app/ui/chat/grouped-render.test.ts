@@ -91,7 +91,7 @@ describe("assistant reply directives, footer, resource links, and tool disclosur
   });
 
   it("renders bottom action row without expand chrome and places verified resource links only when settled", () => {
-    const ts = new Date(2026, 11, 10, 9, 21).getTime();
+    const ts = new Date(2026, 11, 10, 9, 21, 5).getTime();
     const h1 = renderTpl(renderMessageGroup(
       group("assistant-footer", "assistant", [{ key: "m-footer", message: { role: "assistant", content: "升级建议正文", usage: { prompt_tokens: 280_000, completion_tokens: 11_000 } } }], { timestamp: ts }),
       { showReasoning: false, onOpenSidebar: () => {} },
@@ -100,7 +100,7 @@ describe("assistant reply directives, footer, resource links, and tool disclosur
     const footer = h1.querySelector(".chat-group-footer--assistant");
     expect(footer?.querySelector(".chat-copy-btn")).toBeTruthy();
     expect(footer?.querySelector(".dsh-turn-usage")?.textContent).toContain("用量 291K tok");
-    expect(footer?.querySelector(".chat-group-timestamp")?.textContent?.trim()).toBe("09:21");
+    expect(footer?.querySelector(".chat-group-timestamp")?.textContent?.trim()).toBe("2026-12-10 09:21:05");
     expect(footer?.querySelector(".chat-sender-name")).toBeNull();
 
     const opts = { showReasoning: false, backLinks: [{ kind: "instance" as const, id: 1, name: "mysql3306" }] };

@@ -52,6 +52,9 @@ export type ChatState = {
   lastError: string | null;
   chatRecoveryNotice?: string | null;
   chatAccessDenied?: boolean;
+  chatSessionTitle?: string | null;
+  chatLinkedInvestigationId?: string | null;
+  chatLinkedInvestigationSource?: "alert" | "manual" | null;
 };
 
 export type ChatEventPayload = {
@@ -85,6 +88,9 @@ export async function loadChatHistory(state: ChatState, opts?: { clearNotices?: 
   const shouldApply = (version: number) => isCurrentChatSession(state) && isLatest(version) && state.sessionKey.trim() === sessionKey;
 
   if (!sessionKey) {
+    state.chatSessionTitle = null;
+    state.chatLinkedInvestigationId = null;
+    state.chatLinkedInvestigationSource = null;
     if (!state.chatAccessDenied) {
       state.chatMessages = []; state.chatThinkingLevel = null; state.chatLoading = false;
       return;
@@ -113,7 +119,14 @@ export async function loadChatHistory(state: ChatState, opts?: { clearNotices?: 
   chatHistoryRequestVersions.set(state as object, version);
   state.chatLoading = true;
   try {
-    const res = await state.client.request<{ messages?: Array<unknown>; thinkingLevel?: string; nextBefore?: number | null }>(
+    const res = await state.client.request<{
+      messages?: Array<unknown>;
+      thinkingLevel?: string;
+      nextBefore?: number | null;
+      sessionTitle?: string | null;
+      linkedInvestigationId?: string | null;
+      linkedInvestigationSource?: "alert" | "manual" | null;
+    }>(
       "chat.history", { sessionKey, limit: 200, paged: true },
     );
     if (!shouldApply(version)) return;
@@ -140,6 +153,11 @@ export async function loadChatHistory(state: ChatState, opts?: { clearNotices?: 
     });
     hydrateChatProjections(state as unknown as Record<string, unknown>, state.chatMessages);
     state.chatThinkingLevel = res.thinkingLevel ?? null;
+    state.chatSessionTitle = typeof res.sessionTitle === "string" && res.sessionTitle.trim() ? res.sessionTitle.trim() : null;
+    state.chatLinkedInvestigationId = typeof res.linkedInvestigationId === "string" && res.linkedInvestigationId ? res.linkedInvestigationId : null;
+    state.chatLinkedInvestigationSource = res.linkedInvestigationSource === "alert" || res.linkedInvestigationSource === "manual"
+      ? res.linkedInvestigationSource
+      : null;
     const settingsHost = state as SettingsCarrier;
     if (isCurrentChatSession(state) && settingsHost.settings && typeof settingsHost.applySettings === "function" &&
       (settingsHost.settings.sessionKey !== sessionKey || settingsHost.settings.lastActiveSessionKey !== sessionKey)) {
@@ -441,7 +459,7 @@ export async function sendChatMessage(state: ChatState, message: string, attachm
   state = chatSessionHost(state);
   const msg = message.trim();
   const hasAttachments = Boolean(attachments?.length);
-  if (!isCurrentChatSession(state) || state.chatAccessDenied || !state.client || !state.connected || (!msg && !hasAttachments)) return null;
+  if (!isCurrentChatSession(state) || state.chatAccessDenied || state.chatLinkedInvestigationId || !state.client || !state.connected || (!msg && !hasAttachments)) return null;
 
   const now = Date.now();
   const contentBlocks: Array<{ type: string; text?: string; source?: unknown }> = [
@@ -453,7 +471,8 @@ export async function sendChatMessage(state: ChatState, message: string, attachm
     (m) => (m as { role?: string } | null)?.role === "user" && (extractText(m) ?? "") === msg &&
       (!hasAttachments || JSON.stringify((m as { content?: unknown }).content) === JSON.stringify(contentBlocks)),
   );
-  if (!retrying || !hasQuestion) state.chatMessages = [...state.chatMessages, { role: "user", content: contentBlocks, timestamp: now }];
+  const optimisticMsg = (!retrying || !hasQuestion) ? { role: "user", content: contentBlocks, timestamp: now } : null;
+  if (optimisticMsg) state.chatMessages = [...state.chatMessages, optimisticMsg];
 
   state.chatSending = true;
   state.lastError = null;
@@ -478,6 +497,13 @@ export async function sendChatMessage(state: ChatState, message: string, attachm
       return null;
     }
     state.chatRunId = null; state.chatStream = null; state.chatStreamStartedAt = null;
+    if (err && typeof err === "object" && (err as { code?: string }).code === "CHAT_SESSION_INVESTIGATION_READONLY") {
+      if (optimisticMsg) state.chatMessages = state.chatMessages.filter((m) => m !== optimisticMsg);
+      const invId = (err as { investigationId?: unknown }).investigationId;
+      if (typeof invId === "string" && invId) state.chatLinkedInvestigationId = invId;
+      state.lastError = null;
+      return null;
+    }
     if (err instanceof ChatAcceptanceTimeoutError) return { unconfirmedMessageId: err.messageId };
     state.lastError = formatConnectError(err);
     return null;

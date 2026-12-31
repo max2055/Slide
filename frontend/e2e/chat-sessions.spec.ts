@@ -50,7 +50,7 @@ for (const width of includeLegacyViewports ? [1440, 390] : [1440]) {
     await expect(draft).toBeEnabled();
     const newButton = page.getByRole('button', { name: '新建对话', exact: true }).filter({ visible: true });
     await expect(newButton).toBeEnabled();
-    if (width === 1440) expect(await newButton.evaluate((el) => (el.nextElementSibling as HTMLElement).title)).toMatch(/Refresh|刷新/);
+    if (width === 1440) await expect(page.locator('chat-session-sidebar [data-chat-new-session-btn]')).toBeVisible();
     await draft.fill('慢任务 A'); await draft.press('Enter');
     await expect(page.getByText('A 初始输出', { exact: false })).toBeVisible();
     await draft.fill('A 待发送消息'); await draft.press('Enter');
@@ -74,11 +74,13 @@ for (const width of includeLegacyViewports ? [1440, 390] : [1440]) {
     await page.screenshot({ path: info.outputPath(`MAX-134-B-independent-${width}.png`) });
 
     const selectSession = async (key: string) => {
-      if (width === 390) await page.getByRole('button', { name: 'Chat settings', exact: true }).click();
-      const selector = width === 390 ? '.chat-controls-dropdown .chat-controls__session select'
-        : '.content-header .chat-controls__session-row > .chat-controls__session:not(.chat-controls__agent) select';
-      await page.locator(selector).first().selectOption(key);
-      if (width === 390) await draft.click();
+      if (width === 390) {
+        await page.getByRole('button', { name: 'Chat settings', exact: true }).click();
+        await page.locator('.chat-controls-dropdown .chat-controls__session select').first().selectOption(key);
+        await draft.click();
+      } else {
+        await page.locator(`chat-session-sidebar [data-session-key="${key}"]`).click();
+      }
     };
     await selectSession('A');
     await expect(page.getByText('A 在后台持续输出', { exact: false })).toBeVisible();
@@ -231,7 +233,7 @@ for (const existingSession of [true, false]) {
     const { sockets, sends, session, input, uncertainty, authenticate, allocateSession, confirm } = await enterChatFromMenu(page, true, existingSession);
     await authenticate(1);
     if (existingSession) {
-      await page.locator('.content-header select').filter({ has: page.locator(`option[value="${session}"]`) }).selectOption(session);
+      await page.locator(`chat-session-sidebar [data-session-key="${session}"]`).click();
       await expect(page).toHaveURL(new RegExp(`session=${session}$`));
     }
     await input.fill('等待限流断线前的确认'); await input.press('Enter');

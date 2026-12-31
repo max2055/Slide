@@ -19,6 +19,6 @@ export class ChatInvestigationConvert extends LitElement {
       <button class="btn" ?disabled=${this.active || !this.sessionId} title=${this.active ? '等待当前执行结束后转换' : '保留原消息，关联调查'} @click=${() => this.open = true}>转为调查</button>
       <investigation-create .open=${this.open} .client=${this.client} .sessionId=${this.sessionId}
         @investigation-create-close=${() => this.open = false}
-        @investigation-created=${(e: CustomEvent<{ id: string }>) => window.dispatchEvent(new CustomEvent('slide-navigate', { detail: { tab: 'investigations', investigationId: e.detail.id } }))}></investigation-create>`;
+        @investigation-created=${(e: CustomEvent<{ id: string }>) => window.dispatchEvent(new CustomEvent('slide-navigate', { detail: { tab: 'investigations', investigationId: e.detail.id, clearConvertedSessionId: this.sessionId } }))}></investigation-create>`;
   }
 }
