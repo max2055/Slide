@@ -122,7 +122,7 @@ describe('investigation-detail audit fixes', () => {
     expect(text).toContain('prov-op-99');
     expect(text).toContain('输入 800');
     expect(container.querySelector<HTMLAnchorElement>('.inv-back-btn')?.getAttribute('href')).toBe('/events?view=aggregate&eventId=12');
-    expect(container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/usage?requestId="]')?.getAttribute('href')).toContain('11111111-1111-4111-8111-111111111111');
+    expect(container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/investigation?view=usage&requestId="]')?.getAttribute('href')).toContain('11111111-1111-4111-8111-111111111111');
   });
 
   it('offers clarification and leaves evidence and conclusion steps unfinished (#1122)', () => {
@@ -614,7 +614,7 @@ describe('investigation-detail audit fixes', () => {
     expect(container.textContent).toContain('99999999-9999-4999-8999-999999999999');
     expect(container.textContent).toContain('prov-op-interrupted');
     expect(container.textContent).toContain('存在未决模型请求回执');
-    expect(container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/usage?requestId="]')?.getAttribute('href')).toContain('99999999-9999-4999-8999-999999999999');
+    expect(container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/investigation?view=usage&requestId="]')?.getAttribute('href')).toContain('99999999-9999-4999-8999-999999999999');
     const submitBtn = () => [...container.querySelectorAll<HTMLButtonElement>('.inv-continue-actions button')].find(b => b.textContent?.includes('提交新一轮分析'))!;
     expect(submitBtn().disabled).toBe(true);
 
@@ -649,7 +649,7 @@ describe('investigation-detail audit fixes', () => {
     expect(container.textContent).toContain(reqId);
     expect(container.textContent).toContain('prov-orphan-1');
     expect(container.textContent).toContain('存在未决模型请求回执');
-    expect(container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/usage?requestId="]')?.getAttribute('href')).toContain(reqId);
+    expect(container.querySelector<HTMLAnchorElement>('a[href*="/settings/ai/investigation?view=usage&requestId="]')?.getAttribute('href')).toContain(reqId);
     expect([...container.querySelectorAll<HTMLButtonElement>('.inv-hero-actions button')].find(b => b.textContent?.trim() === '开始分析')!.disabled).toBe(true);
     expect([...container.querySelectorAll<HTMLButtonElement>('.inv-continue-actions button')].find(b => b.textContent?.includes('提交新一轮分析'))!.disabled).toBe(true);
   });

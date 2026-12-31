@@ -1,14 +1,18 @@
 import { LitElement, css, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { authFetch } from '../../../api/index.js';
+import { icons } from '../../../icons.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import { sharedFieldStyles } from '../../styles/shared-field-styles.ts';
-import { settingsManagementHeaderStyles, sharedSettingsPageStyles } from '../../styles/shared-settings-page-styles.ts';
+import { sharedSkeletonStyles } from '../../styles/shared-skeleton-styles.ts';
+import { sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsEditorActionsStyles, settingsSkeletonStyles } from '../../styles/shared-settings-page-styles.ts';
 import { sharedSettingsPanelStyles } from '../../styles/shared-view-styles.ts';
 import { permissionMatches } from '../settings-navigation.ts';
 import '../components/app-badge.ts';
 import '../components/app-card.js';
+import '../components/app-dialog.js';
 import '../components/app-form-field.js';
+import '../components/app-notice.js';
 import { showToast } from '../components/app-toast-container.js';
 
 export type RuntimeSettingSource = 'db' | 'env' | 'default';
@@ -87,31 +91,27 @@ export class RuntimeSettingsPage extends LitElement {
   @state() private saving = false;
   @state() private errorMessage = '';
   @state() private draft: RuntimeDraft = emptyDraft();
+  @state() private confirmResetOpen = false;
 
   private dirty = new Set<RuntimeSettingKey>();
   private badInputs = new Set<NumField>();
   private loadSeq = 0;
 
-  static styles = [sharedSettingsPageStyles, settingsManagementHeaderStyles, sharedFieldStyles, sharedBtnStyles, sharedSettingsPanelStyles, css`
-    :host { color: var(--text); max-width: 56rem; }
+  static styles = [sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsEditorActionsStyles, settingsSkeletonStyles, sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPanelStyles, css`
     .page-header { margin-bottom: 0; }
-    .banner--error { background: var(--card); }
-    .section-title { margin: 0 0 var(--space-xs); font-size: var(--text-base); font-weight: 600; color: var(--text-strong); }
-    .section-desc { margin: 0 0 var(--space-md); font-size: var(--text-sm); color: var(--muted); }
+    .section-desc { margin: 0 0 var(--space-md); font-size: var(--text-sm); color: var(--muted); line-height: 1.5; }
     .field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     @media (max-width: 720px) { .field-grid { grid-template-columns: 1fr; } }
     .field-grid .span-2 { grid-column: 1 / -1; }
     .field-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-xs); margin-bottom: var(--space-xs); font-size: var(--text-xs); color: var(--muted); }
     .field-head code { font-family: var(--font-mono, monospace); font-size: 0.72rem; }
     .field-head-right { display: inline-flex; align-items: center; gap: var(--space-xs); }
-    .btn-link { border: none; background: transparent; color: var(--accent); font: inherit; font-size: var(--text-xs); cursor: pointer; padding: 0; }
+    .btn-link { border: none; background: transparent; color: var(--accent-text); font: inherit; font-size: var(--text-xs); cursor: pointer; padding: 0; }
     .btn-link:hover { text-decoration: underline; }
     .btn-link:disabled { opacity: 0.5; cursor: not-allowed; text-decoration: none; }
-    input:not([type="checkbox"]) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 2.5rem; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); color: var(--text-strong); font: inherit; }
-    input:focus { border-color: var(--accent); outline: 2px solid var(--accent-subtle); }
-    input:disabled { opacity: 0.65; cursor: not-allowed; }
-    .actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-sm); flex-wrap: wrap; }
-    .skeleton { min-height: 10rem; border-radius: var(--radius-md); background: var(--border); opacity: 0.35; }
+    .toggle-row input { accent-color: var(--accent); }
+    .settings-editor-actions svg { width: 1rem; height: 1rem; }
+    .dialog-copy { margin: 0; color: var(--text); line-height: 1.6; }
   `];
 
   private get editable(): boolean { return Boolean(this.permissions && (this.permissions.has('admin:*') || permissionMatches(this.permissions, 'config:manage'))); }
@@ -184,6 +184,7 @@ export class RuntimeSettingsPage extends LitElement {
       }
       if (opts.clearKey) { this.dirty.delete(opts.clearKey); this.badInputs.delete(opts.clearKey as NumField); }
       this.syncFromSnapshot(body as unknown as RuntimeSettingsSnapshotDto, Boolean(opts.clearKey));
+      this.confirmResetOpen = false;
       showToast(opts.successToast, 'success');
     } catch {
       if (this.isConnected) this.errorMessage = opts.netFail;
@@ -222,9 +223,8 @@ export class RuntimeSettingsPage extends LitElement {
     await this.sendMutation('PUT', payload, { successToast: '运行参数已保存并生效', failLabel: '保存失败', netFail: '网络异常，保存失败。' });
   }
 
-  private async resetAll(): Promise<void> {
+  private async confirmResetAll(): Promise<void> {
     if (!this.editable || this.busy || !this.snapshot?.hasStoredOverrides) return;
-    if (!window.confirm('确定清除全部数据库覆盖项，恢复为环境变量或代码默认值吗？')) return;
     await this.sendMutation('DELETE', undefined, { successToast: '已清除全部数据库覆盖项', failLabel: '重置失败', netFail: '网络异常，重置失败。' });
   }
 
@@ -236,7 +236,7 @@ export class RuntimeSettingsPage extends LitElement {
   private renderNumField(spec: NumSpec, disabled: boolean) {
     return html`<app-form-field label=${spec.label} hint=${spec.hint}>
       ${this.renderFieldHead(spec.key, spec.env)}
-      <input type="number" inputmode="numeric" min=${spec.min} max=${spec.max} step="1" aria-label=${spec.label} placeholder=${spec.placeholder}
+      <input class="settings-input" type="number" inputmode="numeric" min=${spec.min} max=${spec.max} step="1" aria-label=${spec.label} placeholder=${spec.placeholder}
         .value=${this.draft[spec.key]} ?disabled=${disabled} @input=${(e: Event) => this.writeNumDraft(spec.key, e.target as HTMLInputElement)} />
     </app-form-field>`;
   }
@@ -253,36 +253,46 @@ export class RuntimeSettingsPage extends LitElement {
 
   override render() {
     const disabled = !this.editable || this.busy;
+    const dirtyCount = this.dirty.size;
     return html`<div class="stack">
       <div class="page-header">
-        <div>
+        <div class="page-header__copy">
           <div class="header-meta">
             <h1>运行参数</h1>
             ${this.snapshot ? html`<app-badge variant=${this.snapshot.hasStoredOverrides ? 'ok' : 'muted'}>${this.snapshot.hasStoredOverrides ? '已启用数据库覆盖' : '沿用环境 / 默认值'}</app-badge>` : nothing}
           </div>
           <p>优先级：数据库覆盖（<code>system_config.runtime.settings</code>） &gt; 环境变量 &gt; 代码默认值。留空可选数值项可清除覆盖。</p>
         </div>
-        <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.busy} @click=${() => void this.load()}>刷新</button>
+        <div class="page-header__actions">
+          <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.busy} @click=${() => void this.load()}>刷新</button>
+        </div>
       </div>
-      ${!this.editable && this.permissions !== null ? html`<div class="banner" role="note">当前账号仅具查看权限（需要 <code>config:manage</code> 或管理员权限才能修改）。</div>` : nothing}
-      ${this.loading ? html`<div class="skeleton" role="status" aria-label="正在加载运行参数"></div>`
-        : this.loadError ? html`<app-card><div class="banner banner--error">${this.loadError}</div></app-card>`
-        : html`<form class="stack" novalidate @submit=${(e: Event) => void this.save(e)}>
-          ${this.errorMessage ? html`<div class="banner banner--error" role="alert">${this.errorMessage}</div>` : nothing}
+      ${!this.editable && this.permissions !== null ? html`<div role="note"><app-notice severity="info">当前账号仅具查看权限（需要 <code>config:manage</code> 或管理员权限才能修改）。</app-notice></div>` : nothing}
+      ${this.loading ? html`<div class="settings-skeleton" role="status" aria-label="正在加载运行参数"><div class="skeleton settings-skeleton__title"></div><div class="skeleton settings-skeleton__block"></div><div class="skeleton skeleton-line skeleton-line--long"></div></div>`
+        : this.loadError ? html`<app-card><span slot="header">加载失败</span><div role="alert"><app-notice severity="error">${this.loadError}</app-notice></div><button slot="footer" type="button" class="btn btn-refresh" @click=${() => void this.load()}>重试</button></app-card>`
+        : html`<form class="stack settings-editor" novalidate @submit=${(e: Event) => void this.save(e)}>
+          ${this.editable ? html`<div class="settings-editor-actions">
+            <div class="settings-editor-status">
+              <span role="status">${this.saving ? '正在保存运行参数…' : dirtyCount > 0 ? `有 ${dirtyCount} 项未保存修改` : '无未保存的修改'}</span>
+              ${this.errorMessage ? html`<div role="alert">${this.errorMessage}</div>` : nothing}
+            </div>
+            <button type="button" class="btn" data-action="reset" ?disabled=${this.busy || !this.snapshot?.hasStoredOverrides} @click=${() => { this.confirmResetOpen = true; }}>恢复全部默认</button>
+            <button type="submit" class="btn-primary" data-action="save" ?disabled=${this.busy}>${icons.save} ${this.saving ? '保存中…' : '保存设置'}</button>
+          </div>` : this.errorMessage ? html`<div role="alert"><app-notice severity="error">${this.errorMessage}</app-notice></div>` : nothing}
           <app-card>
-            <h2 class="section-title">记忆管线（4 项）</h2>
+            <span slot="header">记忆管线（4 项）</span>
             <p class="section-desc">控制长期记忆提取与召回上限，保存后对新发起的对话与记忆请求生效。</p>
             <div class="field-grid">
               ${this.renderBoolField('memoryPipelineEnabled', '启用记忆管线', 'SLIDE_MEMORY_PIPELINE_ENABLED', '启用记忆管线', '开启自动记忆提取与检索召回', '启用前需指定工作区 ID。', disabled)}
               <app-form-field class="span-2" label="工作区 ID" hint="用于隔离不同环境的记忆记录（1–128 字符，不含控制字符）。" ?required=${this.draft.memoryPipelineEnabled}>
                 ${this.renderFieldHead('memoryWorkspaceId', 'SLIDE_MEMORY_WORKSPACE_ID')}
-                <input type="text" maxlength="128" aria-label="工作区 ID" placeholder="例如 prod-ops" .value=${this.draft.memoryWorkspaceId} ?disabled=${disabled} @input=${(e: Event) => this.updateDraft('memoryWorkspaceId', (e.target as HTMLInputElement).value)} />
+                <input class="settings-input" type="text" maxlength="128" aria-label="工作区 ID" placeholder="例如 prod-ops" .value=${this.draft.memoryWorkspaceId} ?disabled=${disabled} @input=${(e: Event) => this.updateDraft('memoryWorkspaceId', (e.target as HTMLInputElement).value)} />
               </app-form-field>
               ${MEMORY_NUM_FIELDS.map(f => this.renderNumField(f, disabled))}
             </div>
           </app-card>
           <app-card>
-            <h2 class="section-title">Agent 运行与超时（7 项）</h2>
+            <span slot="header">Agent 运行与超时（7 项）</span>
             <p class="section-desc">保存后对新发起的对话、后台分析与定时任务生效；不影响正在运行的任务。</p>
             <div class="field-grid">
               ${this.renderBoolField('agentLongChat', '长对话模式', 'AGENT_RUNTIME_LONG_CHAT', '启用长对话模式', '启用长对话运行策略', '启用后对话默认迭代熔断提升至 1000 步并开启资源预算。', disabled)}
@@ -290,15 +300,18 @@ export class RuntimeSettingsPage extends LitElement {
             </div>
           </app-card>
           <app-card>
-            <h2 class="section-title">会话清理（2 项）</h2>
+            <span slot="header">会话清理（2 项）</span>
             <p class="section-desc">定时清理任务在每次执行前动态读取当前配置，无需重启。</p>
             <div class="field-grid">${SESSION_NUM_FIELDS.map(f => this.renderNumField(f, disabled))}</div>
           </app-card>
-          ${this.editable ? html`<div class="actions">
-            <button type="button" class="btn" data-action="reset" ?disabled=${this.busy || !this.snapshot?.hasStoredOverrides} @click=${() => void this.resetAll()}>恢复全部默认</button>
-            <button type="submit" class="btn btn-primary" data-action="save" ?disabled=${this.busy}>${this.saving ? '保存中…' : '保存设置'}</button>
-          </div>` : nothing}
         </form>`}
+      ${this.confirmResetOpen ? html`<app-dialog .open=${true} size="sm" .closable=${!this.saving} title="恢复全部默认参数" @app-dialog-close=${() => { if (!this.saving) this.confirmResetOpen = false; }}>
+        <p class="dialog-copy">确定清除全部数据库覆盖项，恢复为环境变量或代码默认值吗？</p>
+        <div slot="footer">
+          <button type="button" class="btn" ?disabled=${this.saving} @click=${() => { this.confirmResetOpen = false; }}>取消</button>
+          <button type="button" class="btn-primary btn-danger" data-action="confirm-reset" ?disabled=${this.saving} @click=${() => void this.confirmResetAll()}>${this.saving ? '重置中…' : '确认重置'}</button>
+        </div>
+      </app-dialog>` : nothing}
     </div>`;
   }
 }

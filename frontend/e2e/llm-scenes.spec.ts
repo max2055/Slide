@@ -146,13 +146,13 @@ for (const width of [390, 1280]) test(`scene assignments persist and report inva
   });
   await openModels(page);
   const sceneTab = page.getByRole('tab', { name: '场景分配', exact: true });
-  await expect(page.getByRole('tab', { name: '模型配置', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: '模型提供商', exact: true })).toHaveAttribute('aria-selected', 'true');
   const displayInput = page.getByLabel('显示名称', { exact: true });
   await expect(displayInput).toHaveValue('Primary');
   await displayInput.fill('Primary Draft');
   await sceneTab.click();
   await expect(page.locator('.sidebar')).toHaveCount(0);
-  await page.getByRole('tab', { name: '模型配置', exact: true }).click();
+  await page.getByRole('tab', { name: '模型提供商', exact: true }).click();
   await expect(displayInput).toHaveValue('Primary Draft');
   await page.screenshot({ path: testInfo.outputPath('models.png'), fullPage: true });
   await sceneTab.click();

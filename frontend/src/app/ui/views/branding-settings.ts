@@ -1,12 +1,15 @@
-import { sharedSettingsPageStyles } from "../../styles/shared-settings-page-styles.ts";
-import { LitElement, html, css } from "lit";
+import { LitElement, html, css, nothing } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
+import { sharedSkeletonStyles } from "../../styles/shared-skeleton-styles.ts";
+import { sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsSkeletonStyles } from "../../styles/shared-settings-page-styles.ts";
 import { refreshBrandingCache, type BrandingConfig } from "../../src/branding.js";
 import { authFetch } from "../../../api/index.js";
+import { showToast } from "../components/app-toast-container.js";
 import "../components/app-card.js";
 import "../components/app-form-field.js";
+import "../components/app-notice.js";
 
 const CLI_NAME_REGEX = /^[a-z][a-z0-9-]*$/;
 const ENV_PREFIX_REGEX = /^[A-Z][A-Z0-9_]*$/;
@@ -27,37 +30,24 @@ export class BrandingSettings extends LitElement {
   @state() private messageType: "success" | "error" = "success";
   private saved: BrandingConfig | null = null;
 
-  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSettingsPageStyles, css`
-    * { box-sizing: border-box; }
-    .page-header { display: flex; justify-content: space-between; align-items: start; gap: var(--space-lg); }
-    h2 { font-size: var(--text-lg); font-weight: 600; margin: 0; color: var(--text-strong); }
-    p { margin: var(--space-xs) 0 0; line-height: 1.6; }
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsSkeletonStyles, css`
+    h2 { font-size: var(--text-md); font-weight: 600; margin: 0; color: var(--text-strong); }
     .form-group { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: var(--space-xl); padding: var(--space-xl) 0; }
     .form-group:first-child { padding-top: 0; }
     .form-group + .form-group { border-top: 1px solid var(--border); }
     .form-group:last-child { padding-bottom: 0; }
-    .group-description, .save-scope, .draft-status { color: var(--muted); font-size: 12px; }
-    app-card::part(header) { display: none; }
-    .form-body { max-width: 690px; min-width: 0; }
+    .group-description, .save-scope, .draft-status { margin: var(--space-xs) 0 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.5; }
+    .draft-status { margin: 0; color: var(--text-strong); font-weight: 500; }
+    .form-body { max-width: 640px; min-width: 0; }
     app-form-field { margin-bottom: var(--space-lg); }
     app-form-field:last-child { margin-bottom: 0; }
-    app-form-field::part(label) { font-size: 14px; }
-    app-form-field::part(hint), app-form-field::part(error) { font-size: 12px; overflow-wrap: anywhere; }
-    .text-input { width: 100%; min-width: 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit; font-size: 14px; }
-    .text-input[aria-invalid="true"] { border-color: var(--danger); }
-    .text-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .preview { padding: var(--space-md); background: var(--bg-accent); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
-    .preview strong { display: block; font-size: 16px; color: var(--text-strong); }
-    .preview p { font-size: 12px; color: var(--muted); }
+    .preview { padding: var(--space-md); background: var(--panel-strong); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+    .preview strong { display: block; font-size: var(--text-lg); color: var(--text-strong); }
+    .preview p { margin: var(--space-xs) 0 0; font-size: var(--text-sm); color: var(--muted); }
     .save-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-md); width: 100%; }
     .actions { display: flex; flex-wrap: wrap; gap: var(--space-sm); }
-    .reload-action { flex: 0 1 270px; text-align: right; }
-    .feedback { margin: 0 0 var(--space-lg); padding: var(--space-md); font-size: 14px; line-height: 1.6; border-radius: var(--radius-sm); overflow-wrap: anywhere; }
-    .feedback.error { color: var(--danger); background: var(--danger-subtle); }
-    .feedback.success { color: var(--ok); background: var(--ok-subtle); }
-    .loading { color: var(--muted); padding: var(--space-lg) 0; }
+    .notice-stack { margin-bottom: var(--space-md); }
     @media (max-width: 850px) { .form-group { grid-template-columns: minmax(0, 1fr); gap: var(--space-md); } }
-    @media (max-width: 600px) { .page-header { flex-wrap: wrap; } .reload-action { text-align: left; } }
   `];
 
   override connectedCallback() { super.connectedCallback(); void this._loadFromApi(); }
@@ -105,34 +95,43 @@ export class BrandingSettings extends LitElement {
       if (resp.ok) {
         this.saved = payload; this.apply(payload); await refreshBrandingCache();
         this.message = "品牌配置已保存"; this.messageType = "success";
+        showToast("品牌配置已保存", "success");
       } else {
         const err = await resp.json().catch(() => null);
         this.message = resp.status === 403 ? "无权限保存品牌配置，修改尚未保存" : (typeof err?.error === "string" ? err.error : "保存失败，修改尚未保存");
         this.messageType = "error";
       }
-    } catch { this.uncertain = true; this.message = "保存结果未确认。请重新读取配置核对后再编辑。"; this.messageType = "error"; }
+    } catch { this.uncertain = true; this.message = "保存结果未确认。请刷新核对服务器当前配置后再编辑。"; this.messageType = "error"; }
     finally { this.saving = false; }
   }
 
   render() {
     const disabled = this.saving || this.loading || this.uncertain || !!this.loadError;
+    const reloadTitle = this.uncertain
+      ? "用服务器当前配置替换表单内容，核对上次保存是否生效"
+      : this.dirty
+        ? "请先保存或撤销修改，再从服务器刷新品牌配置"
+        : "从服务器刷新当前平台品牌配置";
     return html`
       <div class="page-header">
-        <div><h1>品牌设置</h1><p>统一产品标识与命令环境，全部修改一起保存。</p></div>
-        <div class="reload-action">
-          <button type="button" class="btn btn-refresh" aria-describedby="branding-reload-scope" ?disabled=${this.loading || this.saving || (this.dirty && !this.uncertain)} @click=${this._loadFromApi}>${this.loading ? "读取中…" : "重新读取"}</button>
-          <p id="branding-reload-scope" class="group-description">${this.uncertain ? "用服务器当前配置替换表单内容，核对上次保存是否生效。" : this.dirty ? "请先保存或撤销修改，再从服务器读取品牌配置。" : "从服务器读取当前平台品牌配置。此操作只更新本页表单。"}</p>
+        <div class="page-header__copy">
+          <h1>品牌设置</h1>
+          <p>统一产品标识与命令环境，全部修改一起保存。</p>
+        </div>
+        <div class="page-header__actions">
+          <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} title=${reloadTitle} ?disabled=${this.loading || this.saving || (this.dirty && !this.uncertain)} @click=${this._loadFromApi}>${this.loading ? "刷新中…" : "刷新"}</button>
         </div>
       </div>
-      ${this.loadError ? html`<p class="feedback error" role="alert">${this.loadError}</p>` : ""}
-      ${this.message ? html`<p class="feedback ${this.messageType}" role=${this.messageType === "error" ? "alert" : "status"}>${this.message}</p>` : ""}
-      ${this.loading ? html`<p class="loading" role="status">正在读取品牌配置…</p>` : ""}
+      ${this.loadError ? html`<div class="notice-stack" role="alert"><app-notice severity="error">${this.loadError}</app-notice></div>` : nothing}
+      ${this.message ? html`<div class="notice-stack" role=${this.messageType === "error" ? "alert" : "status"}><app-notice severity=${this.messageType}>${this.message}</app-notice></div>` : nothing}
+      ${this.loading ? html`<div class="settings-skeleton" role="status" aria-label="正在读取品牌配置"><div class="skeleton settings-skeleton__title"></div><div class="skeleton settings-skeleton__block"></div><div class="skeleton skeleton-line skeleton-line--long"></div></div>` : nothing}
       ${this.loaded ? html`<app-card aria-busy=${this.loading || this.saving}>
+        <span slot="header">产品标识与运行环境</span>
         <section class="form-group" aria-labelledby="identity-heading">
           <div><h2 id="identity-heading">产品标识</h2><p class="group-description">设置产品显示名称，核对保存前的文字预览。</p></div>
           <div class="form-body">
             <app-form-field label="产品名称" hint="产品显示名称，如 Slide" .error=${this.fieldError("product_name")} required>
-              <input required class="text-input" .value=${this.productName} ?disabled=${disabled} @input=${(e: Event) => this.edit("productName", e)} placeholder="Slide" />
+              <input required class="settings-input" .value=${this.productName} ?disabled=${disabled} @input=${(e: Event) => this.edit("productName", e)} placeholder="Slide" />
             </app-form-field>
             <div class="preview" aria-label="产品名称预览"><strong>${this.productName.trim() || "未填写产品名称"}</strong><p>文字预览 · ${this.dirty ? "含未保存修改" : "当前已读取配置"}</p></div>
           </div>
@@ -142,7 +141,7 @@ export class BrandingSettings extends LitElement {
           <div class="form-body">
             ${([["cliName", "cli_name", "CLI 命令名称", "终端命令名称，如 slide", "slide"], ["envPrefix", "env_prefix", "环境变量前缀", "环境变量前缀，如 SLIDE", "SLIDE"], ["stateDir", "state_dir", "数据目录名称", "数据目录名称，如 .slide", ".slide"]] as const).map(([prop, key, label, hint, placeholder]) => html`
               <app-form-field label=${label} hint=${hint} .error=${this.fieldError(key)} required>
-                <input required class="text-input" .value=${this[prop]} ?disabled=${disabled} @input=${(e: Event) => this.edit(prop, e)} placeholder=${placeholder} spellcheck="false" />
+                <input required class="settings-input" .value=${this[prop]} ?disabled=${disabled} @input=${(e: Event) => this.edit(prop, e)} placeholder=${placeholder} spellcheck="false" />
               </app-form-field>
             `)}
           </div>
@@ -150,11 +149,11 @@ export class BrandingSettings extends LitElement {
         <div slot="footer" class="save-footer">
           <div><div class="draft-status" role="status">${this.uncertain ? "保存结果待核对" : this.dirty ? "有未保存的修改" : "没有未保存的修改"}</div><p id="branding-save-scope" class="save-scope">保存将更新全平台的产品名称、CLI 名称、环境变量前缀和数据目录配置。</p></div>
           <div class="actions">
-            <button class="btn" ?disabled=${disabled || !this.dirty} @click=${() => { if (this.saved) this.apply(this.saved); this.message = ""; this.submitted = false; }}>撤销修改</button>
+            <button type="button" class="btn" ?disabled=${disabled || !this.dirty} @click=${() => { if (this.saved) this.apply(this.saved); this.message = ""; this.submitted = false; }}>撤销修改</button>
             <button type="button" class="btn-primary" aria-describedby="branding-save-scope" ?disabled=${disabled || !this.dirty} @click=${this._save}>${this.saving ? "保存中…" : "保存品牌"}</button>
           </div>
         </div>
-      </app-card>` : ""}
+      </app-card>` : nothing}
     `;
   }
 }

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import './settings-shell.js';
 import { SettingsShell } from './settings-shell.js';
 import { apiClient } from '../../../api/index.ts';
-import { canAccessSettingsItem, permissionMatches, settingsItemById, visibleSettingsViews } from '../settings-navigation.ts';
+import { canAccessSettingsItem, canAccessSettingsView, permissionMatches, settingsItemById, visibleSettingsViews } from '../settings-navigation.ts';
 import { deferred, jsonResponse } from '../../../testing/test-harness.ts';
 
 const flush = async (el: { updateComplete: Promise<unknown> }) => { await new Promise(r => setTimeout(r, 0)); await el.updateComplete; };
@@ -26,7 +26,7 @@ describe('settings navigation and routing', () => {
       [['admin:*'], true, false, true], [['*'], true, true, true],
     ] as const) {
       const perms = grants === null ? null : new Set<string>(grants);
-      expect([canAccessSettingsItem(settingsItemById('users')!, perms), visibleSettingsViews(settingsItemById('security')!, perms).some(v => v.id === 'policy'), canAccessSettingsItem(settingsItemById('budget')!, perms), permissionMatches(perms, 'admin:*')]).toEqual([users, policy, budget, users]);
+      expect([canAccessSettingsItem(settingsItemById('users')!, perms), visibleSettingsViews(settingsItemById('security')!, perms).some(v => v.id === 'policy'), canAccessSettingsView('investigation', 'budget', perms), permissionMatches(perms, 'admin:*')]).toEqual([users, policy, budget, users]);
     }
   });
 
@@ -83,7 +83,7 @@ describe('settings navigation and routing', () => {
 
   it('renders 3 non-clickable groups, redirects root & legacy routes, filters tabs/groups, gates profiles, and syncs popstate', async () => {
     const e1 = await renderAt('/settings?source=menu', ['*']);
-    expect([...e1.shadowRoot!.querySelectorAll('.settings-group__label')].map(n => n.textContent)).toEqual(['平台设置', 'AI 与 Agent', '用户与权限']);
+    expect([...e1.shadowRoot!.querySelectorAll('.settings-group__label')].map(n => n.textContent)).toEqual(['平台设置', 'AI 与 Agent', '访问与安全']);
     expect([e1.shadowRoot!.querySelectorAll('.settings-group__label button').length, location.pathname, new URL(location.href).searchParams.get('source')]).toEqual([0, '/settings/platform/branding', 'menu']);
     expect(e1.shadowRoot!.querySelector('nav')!.textContent).toContain('HertzBeat 集成');
     expect(e1.shadowRoot!.querySelector('nav')!.textContent).not.toContain('评分权重');
@@ -114,6 +114,14 @@ describe('settings navigation and routing', () => {
     const e6 = await renderAt('/settings/ai/profiles', ['chat:view']);
     expect([e6.shadowRoot!.querySelector('investigation-profiles-page'), e6.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')]).toEqual([null, '无权访问']);
     e6.remove();
+
+    const e6b = await renderAt('/settings/ai/budget', ['ai:view']);
+    expect([e6b.shadowRoot!.querySelector('investigation-governance-page'), e6b.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')]).toEqual([null, '无权访问']);
+    e6b.remove();
+
+    const e6c = await renderAt('/settings/ai/budget', ['ai:view', 'config:manage']);
+    expect([location.pathname, new URL(location.href).searchParams.get('view'), e6c.shadowRoot!.querySelector('investigation-governance-page')?.getAttribute('kind') ?? (e6c.shadowRoot!.querySelector('investigation-governance-page') as any)?.kind]).toEqual(['/settings/ai/investigation', 'budget', 'budget']);
+    e6c.remove();
 
     const e7 = await renderAt('/settings/ai/capabilities?view=skills', ['ai:view']);
     [...e7.shadowRoot!.querySelectorAll<HTMLButtonElement>('.content-tab')].find(b => b.textContent?.trim() === '工具')!.click(); await e7.updateComplete;

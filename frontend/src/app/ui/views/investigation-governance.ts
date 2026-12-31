@@ -4,11 +4,13 @@ import { customElement, property, state } from 'lit/decorators.js';
 import { authFetch } from '../../../api/index.ts';
 import type { InvestigationBudgetResponse, InvestigationPoliciesResponse, InvestigationUsageResponse, InvestigationEffectiveBudgetView } from '../../../api/generated/public-api.ts';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
-import { settingsEditorActionsStyles } from '../../styles/shared-settings-page-styles.ts';
-import { canAccessSettingsItem, settingsBasePath, settingsItemById } from '../settings-navigation.ts';
+import { sharedSkeletonStyles } from '../../styles/shared-skeleton-styles.ts';
+import { sharedSettingsPageStyles, settingsWidePageStyles, settingsEditorActionsStyles, settingsSkeletonStyles } from '../../styles/shared-settings-page-styles.ts';
+import { canAccessSettingsView, settingsBasePath } from '../settings-navigation.ts';
 import { workspaceStyles, fmt, badge, stat, table, pairs } from './workspace-ui.js';
 import '../components/app-empty-state.ts';
 import '../components/app-form-field.js';
+import '../components/app-notice.js';
 import { showToast } from '../components/app-toast-container.js';
 
 type Kind = 'policies' | 'budget' | 'usage';
@@ -103,12 +105,13 @@ const blockerLabels: Record<PolicyBlocker['code'], string> = {
   ENTRY_NOT_OBSERVED: '尚未观察到持久自动入口证据，不能确认已接线',
 };
 const remediationLabels: Record<PolicyBlocker['remediation'], string> = {
-  analysis_settings: '前往自动分析设置', budget_settings: '前往有效预算', user_permissions: '前往用户与权限',
+  analysis_settings: '需核对平台配置 system_config.auto_analysis_config', budget_settings: '前往有效预算', user_permissions: '前往用户与权限',
   deployment_environment: '需由运维调整部署环境', alert_engine: '前往 HertzBeat 事件中心检查告警', none: '',
 };
 const remediationPaths: Partial<Record<PolicyBlocker['remediation'], string>> = {
-  analysis_settings: '/settings/ai/policies', budget_settings: '/settings/ai/budget',
-  user_permissions: '/settings/access/users?view=accounts', alert_engine: '/events',
+  budget_settings: '/settings/ai/investigation?view=budget',
+  user_permissions: '/settings/access/users?view=accounts',
+  alert_engine: '/events',
 };
 const masterStatusLabels = { persisted: '已保存配置', defaulted: '未保存，使用默认值', invalid: '配置无效' } as const;
 
@@ -126,6 +129,7 @@ function pickKeys<T extends Record<string, number>, K extends keyof T>(source: T
 @customElement('investigation-governance-page')
 export class InvestigationGovernancePage extends LitElement {
   @property() kind: Kind = 'policies';
+  @property({ type: Boolean }) embedded = false;
   @property({ attribute: false }) permissions: Set<string> | null = null;
   @state() private facts: Facts | null = null;
   @state() private loading = false;
@@ -146,13 +150,21 @@ export class InvestigationGovernancePage extends LitElement {
   @state() private requestLookupError = '';
   private generation = 0;
 
-  static styles = [sharedFieldStyles, sharedBtnStyles, workspaceStyles, settingsEditorActionsStyles, css`
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, workspaceStyles, sharedSettingsPageStyles, settingsWidePageStyles, settingsEditorActionsStyles, settingsSkeletonStyles, css`
     .policy-location { white-space: normal; text-align: start; }
     .policy-section-title { scroll-margin-block-start: var(--space-lg); }
     .policy-section-title:focus { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .budget-toggle-summary { display: inline-flex; margin-block: var(--space-md); list-style: none; }
+    .budget-toggle-summary::-webkit-details-marker { display: none; }
+    .reconcile-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-sm); }
+    .reconcile-input { flex: 1 1 18rem; max-width: 28rem; }
+    .reconcile-result { margin-top: var(--space-md); }
+    .reconcile-error { color: var(--danger); font-size: var(--text-sm); margin: var(--space-sm) 0 0; }
+    .reconcile-empty { margin: var(--space-sm) 0 0; }
+    .loading-caption { margin: 0; font-size: var(--text-sm); color: var(--muted); }
   `];
 
-  private get allowed() { return canAccessSettingsItem(settingsItemById(this.kind)!, this.permissions); }
+  private get allowed() { return canAccessSettingsView('investigation', this.kind, this.permissions); }
 
   private invalidate() {
     this.generation++; this.dialog = ''; this.group = null; this.facts = null; this.loading = false; this.error = ''; this.offset = 0;
@@ -406,7 +418,7 @@ export class InvestigationGovernancePage extends LitElement {
       <app-card><div class="definitions-grid">
         <div><h3>AI 总开关</h3>${badge(master.status === 'invalid' ? '配置无效' : master.enabled ? '已开启' : '已关闭', master.status === 'invalid' ? 'danger' : master.enabled ? 'ok' : 'muted')}
           ${pairs([['来源', master.source === 'system_config' ? 'system_config.auto_analysis_config' : '内置默认值（未保存配置）'], ['保存状态', masterStatusLabels[master.status]], ['分析级别', master.severityLevels.length ? master.severityLevels.join('、') : '无'], ['时间窗口', `${master.timeWindowStart}–${master.timeWindowEnd}`], ['实例白名单', master.instanceWhitelistCount ? `${fmt(master.instanceWhitelistCount)} 个（仅数据库）` : '未限制']])}
-          <button class="link" data-remediation="analysis_settings" @click=${() => this.openRemediation('analysis_settings')}>查看自动分析设置 →</button></div>
+          <p class="caption">总开关保存在平台配置 <code>system_config.auto_analysis_config</code>，本页仅只读展示核验结果。</p></div>
         <div><h3>调查自动开关</h3>${badge(investigation.enabled ? '已开启' : '未开启', investigation.enabled ? 'ok' : 'muted')}
           ${pairs([['来源', '部署环境'], ['自动触发', investigation.enabled ? '已开启' : '未开启'], ['手动入口', investigation.manualEnabled ? '已开启' : '未开启'], ['遗留桥接', investigation.legacyEnabled ? '已开启' : '未开启']])}
           <p class="caption">由运维环境变量控制，修改后需重启服务；本页不提供写入。</p></div>
@@ -471,13 +483,13 @@ export class InvestigationGovernancePage extends LitElement {
       <div class="section-head"><h2>持久冻结配置对照</h2>${badge(facts.admissionStatus === 'conflict' ? `差异 ${diffFields.length} 项` : frozen ? '全部一致' : '未初始化', facts.admissionStatus === 'conflict' ? 'danger' : frozen ? 'ok' : 'muted')}</div>
       <app-card data-budget="frozen" .compact=${!!frozen}>${frozen ? table([{ key: 'field', label: '关键字段', width: '40%' }, { key: 'loader', label: '当前配置', width: '30%' }, { key: 'persisted', label: '冻结配置', width: '30%' }], fields.map(([key, label]) => ({ field: label, loader: fmt(policy[key]), persisted: html`<span class=${policy[key] !== frozen[key] ? 'conflict' : ''}>${fmt(frozen[key])}${policy[key] !== frozen[key] ? ' · 不一致' : ''}</span>` }))) : html`<app-empty-state icon="clipboard" title="尚无冻结预算" description="预算域尚未初始化。只读刷新不会保留额度或触发调查。"></app-empty-state>`}</app-card>
       <details data-budget="editor-panel" ?open=${editorOpen} @toggle=${(event: Event) => { this.editingBudget = (event.currentTarget as HTMLDetailsElement).open; }}>
-        <summary class="btn" style="display:inline-flex;margin-block:var(--space-md);">编辑预算</summary>
+        <summary class="btn budget-toggle-summary">编辑预算</summary>
         ${this.renderBudgetEditor()}
       </details>
       <details><summary>完整预算规则与精确配置值</summary>
         <app-card data-budget="loader"><div class="definitions-grid"><div><h3>并发与频次</h3>${pairs([['全部每日 Token 上限', fmt(policy.maxTotalTokensPerDay)], ['自动每日 Token 上限', fmt(policy.maxAutomaticTokensPerDay)], ['全局并发', `${fmt(policy.maxConcurrent)} 个`], ['其中手动保留', `${fmt(policy.manualReserved)} 个`], ['每资源并发', `${fmt(policy.maxPerResourceConcurrent)} 个`], ['自动每小时请求', `${fmt(policy.maxAutomaticRequestsPerHour)} 次`]])}</div><div><h3>配置来源与域</h3>${pairs([['配置来源', facts.policySource === 'settings' ? '有效预算设置' : '部署加载器'], ['账本域', `${facts.domain} · 修订 ${facts.admissionRevision}`], ['窗口时区', 'UTC']])}</div></div></app-card>
       </details>
-      <p class="detail-note">额度不等于余额或供应商收费；Profile 上限见调查 Profiles。${facts.automaticTriggerStatus === 'connected' ? '已确认当前配置范围内的持久自动入口证据；每次实时校验权限与预算。' : '尚未观察到持久自动入口证据，不能确认已接入。'}</p>`;
+      <p class="detail-note">额度不等于余额或供应商收费；预置上限见「调查预置」标签页。${facts.automaticTriggerStatus === 'connected' ? '已确认当前配置范围内的持久自动入口证据；每次实时校验权限与预算。' : '尚未观察到持久自动入口证据，不能确认已接入。'}</p>`;
   }
 
   private renderUsage(facts: InvestigationUsageResponse) {
@@ -486,16 +498,16 @@ export class InvestigationGovernancePage extends LitElement {
       ${facts.unknownUsageCount || facts.pendingUsageCount ? html`<div class="notice"><div><strong>${fmt(facts.unknownUsageCount)} 条用量未知，${fmt(facts.pendingUsageCount)} 条待返回</strong>未知用量或待返回用量仍保留 Token 额度，不能当作零用量。</div></div>` : nothing}
       <div class="section-head"><div><h2>按请求 ID 核对单笔账本（对账）</h2><p class="caption">用于未知回执或待结算请求的逐笔核对（只读，不触发重放或自动结算）</p></div></div>
       <app-card>
-        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;">
-          <input type="text" aria-label="对账请求 ID" placeholder="输入 requestId (UUID)..." style="min-width:290px;padding:6px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);"
+        <div class="reconcile-bar">
+          <input type="text" class="reconcile-input" aria-label="对账请求 ID" placeholder="输入 requestId (UUID)…"
             .value=${this.requestLookup} @input=${(e: Event) => { this.requestLookup = (e.target as HTMLInputElement).value; this.requestLookupError = ''; }}
             @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') void this.load(this.offset); }}>
           <button type="button" class="btn-primary btn-sm" @click=${() => void this.load(this.offset)}>查询对账</button>
           ${this.requestLookup ? html`<button type="button" class="btn-ghost btn-sm" @click=${() => { this.requestLookup = ''; this.requestLookupError = ''; void this.load(this.offset); }}>清除</button>` : nothing}
         </div>
-        ${this.requestLookupError ? html`<p role="alert" style="color:var(--danger);margin:8px 0 0;">${this.requestLookupError}</p>` : nothing}
-        ${rec === null ? html`<p class="caption" role="status" style="margin:8px 0 0;">未找到对应 requestId 的账本预留记录。</p>`
-          : rec ? html`<div style="margin-top:12px;">${pairs([
+        ${this.requestLookupError ? html`<p role="alert" class="reconcile-error">${this.requestLookupError}</p>` : nothing}
+        ${rec === null ? html`<p class="caption reconcile-empty" role="status">未找到对应 requestId 的账本预留记录。</p>`
+          : rec ? html`<div class="reconcile-result">${pairs([
             ['requestId', rec.requestId], ['operationId', rec.operationId], ['账本状态', stateLabels[rec.state] ?? rec.state],
             ['用量状态', rec.usageStatus === 'available' ? '完整可用' : rec.usageStatus === 'partial' ? '部分已知小计（待对账）' : '未获得用量'],
             ['Provider 待决状态', rec.providerPending ? `存在待决调用${rec.pendingOperationId ? ` (${rec.pendingOperationId})` : ''}` : '无待决调用'],
@@ -532,9 +544,12 @@ export class InvestigationGovernancePage extends LitElement {
   }
 
   render() {
-    const subtitles = { policies: '确认配置、接入与自动触发状态。', budget: '核对当前限额与持久冻结配置，不推算剩余额度。', usage: '查看已知结算、保留额度及未知用量。' };
-    return html`<div class="page-header"><div><h1>${titles[this.kind]}</h1><p class="muted small">${subtitles[this.kind]}</p></div><button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading || this.budgetSaving || !this.allowed} @click=${() => this.load()}>刷新${titles[this.kind]}</button></div>
-      ${this.loading ? html`<app-card><div class="state-box" role="status">正在加载调查设置…</div></app-card>`
+    const subtitles = { policies: '确认自动调查配置、接入状态与阻塞项。', budget: '配置并核对调查有效预算与持久冻结配置，不推算剩余额度。', usage: '查看调查账本的已知结算、保留额度及未知用量。' };
+    return html`<div class="page-header ${this.embedded ? 'page-header--embedded' : ''}">
+        <div class="page-header__copy">${this.embedded ? html`<h2>${titles[this.kind]}</h2>` : html`<h1>${titles[this.kind]}</h1>`}<p>${subtitles[this.kind]}</p></div>
+        <div class="page-header__actions"><button type="button" aria-busy=${String(this.loading)} aria-label=${`刷新${titles[this.kind]}`} class="btn btn-refresh" ?disabled=${this.loading || this.budgetSaving || !this.allowed} @click=${() => this.load()}>刷新</button></div>
+      </div>
+      ${this.loading ? html`<div class="settings-skeleton" role="status" aria-label="正在加载调查设置"><p class="loading-caption">正在加载调查设置…</p><div class="skeleton settings-skeleton__title"></div><div class="skeleton settings-skeleton__block"></div><div class="skeleton skeleton-line skeleton-line--long"></div></div>`
         : this.error || this.forbidden ? html`<app-card><div role="alert"><app-empty-state icon="lock" title=${this.forbidden ? '无权访问' : '暂不可用'} description=${this.error || '当前账号无权访问此调查设置。'}></app-empty-state></div></app-card>`
         : this.facts ? this.kind === 'policies' ? this.renderPolicies(this.facts as PolicyFacts) : this.kind === 'budget' ? this.renderBudget(this.facts as InvestigationBudgetResponse) : this.renderUsage(this.facts as InvestigationUsageResponse) : nothing}
       <p class="detail-note">只读展示当前服务事实；刷新不会注册策略、初始化预算、保留额度或启动调查。</p>${this.renderDialog()}`;

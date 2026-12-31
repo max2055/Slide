@@ -238,7 +238,7 @@ for (const boundary of ['revocation', 'http-rejection', 'refresh', 'selection', 
         await page.evaluate(() => (window as any).governanceOriginal.load()); await rejected;
         await expect(view(page).getByRole('alert')).toContainText('无权访问');
       } else if (boundary === 'selection') {
-        await page.locator('settings-shell').getByRole('button', { name: '调查策略', exact: true }).click();
+        await page.locator('settings-shell').getByRole('tab', { name: '调查策略', exact: true }).click();
         await expect(view(page)).toContainText('尚未配置');
       } else if (boundary === 'disconnect') await page.evaluate(() => (window as any).governanceOriginal.remove());
       else if (boundary === 'pagination') { await page.evaluate(() => (window as any).governanceOriginal.load(5)); await expect(view(page)).toContainText('当前分组 6–6 / 6'); }

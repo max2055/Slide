@@ -8,7 +8,7 @@ import './feishu-notification-settings.js';
 
 type Page = HTMLElement & Record<string, any>;
 const mount = async (channels: unknown[]) => {
-  authFetch.mockResolvedValue(jsonResponse(channels));
+  authFetch.mockImplementation(async () => jsonResponse(channels));
   const s = document.createElement('feishu-notification-settings') as Page;
   document.body.append(s); await s.load(); await s.updateComplete;
   return s;

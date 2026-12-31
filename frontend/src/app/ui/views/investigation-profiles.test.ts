@@ -18,7 +18,7 @@ it.each([401, 403, 503])('HTTP %s clears old facts and exposes a recoverable sta
 it('empty service facts show the unconfigured state', async () => {
   vi.mocked(authFetch).mockResolvedValue(new Response(JSON.stringify({ items: [] })));
   const element = await view();
-  expect(element.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')).toBe('尚未配置 Profiles');
+  expect(element.shadowRoot!.querySelector('app-empty-state')?.getAttribute('title')).toBe('尚未配置调查预置');
 });
 it.each(['slide-session-expired', 'slide-permissions-loaded', 'disconnect'])('%s invalidates a late successful read', async boundary => {
   let deliver!: (response: Response) => void;

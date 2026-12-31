@@ -29,7 +29,7 @@ for (const width of [1440, 390]) {
       await button.scrollIntoViewIfNeeded(); await page.clock.install(); await button.click();
       const region = page.getByRole('status', { name: '连接测试结果' });
       await expect(region).toContainText('正在测试连接');
-      await expect(page.getByRole('button', { name: '测试中...' })).toBeDisabled();
+      await expect(page.getByRole('button', { name: '测试中…' })).toBeDisabled();
       await expect(region).toBeInViewport({ ratio: 0.99 });
       gate.resolve();
       await expect(region).toContainText(result.success ? result.message : result.error);

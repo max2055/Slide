@@ -52,7 +52,7 @@ for (const action of ['toggle', 'default'] as const) {
       await expect(page.getByRole('button', { name: '设为默认', exact: true })).toBeVisible();
       await page.evaluate(() => { (window as any).oldRefresh = (document.querySelector('llm-config-page') as any)._load(true); });
       await expect.poll(() => listReads).toBe(2);
-      await page.getByRole('button', { name: action === 'toggle' ? '已启用' : '设为默认', exact: true }).click();
+      await page.getByRole('button', { name: action === 'toggle' ? '启用或禁用提供商' : '设为默认', exact: true }).click();
       await expect.poll(() => listReads).toBe(3); await expect(page.getByRole('status', { name: '操作结果' })).toBeVisible();
       await page.evaluate(() => { (document.querySelector('llm-config-page') as any).sceneDrafts = { chat: { provider_id: 1, model: 'unsaved' } }; });
       gate.resolve(); await page.evaluate(() => (window as any).oldRefresh);

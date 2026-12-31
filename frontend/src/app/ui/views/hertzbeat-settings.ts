@@ -4,12 +4,14 @@ import { authFetch } from '../../../api/index.js';
 import { icons } from '../../../icons.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import { sharedFieldStyles } from '../../styles/shared-field-styles.ts';
-import { settingsManagementHeaderStyles, sharedSettingsPageStyles } from '../../styles/shared-settings-page-styles.ts';
+import { sharedSkeletonStyles } from '../../styles/shared-skeleton-styles.ts';
+import { sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsSkeletonStyles } from '../../styles/shared-settings-page-styles.ts';
 import { sharedSettingsPanelStyles } from '../../styles/shared-view-styles.ts';
 import { permissionMatches } from '../settings-navigation.ts';
 import '../components/app-badge.ts';
 import '../components/app-card.js';
 import '../components/app-form-field.js';
+import '../components/app-notice.js';
 import { showToast } from '../components/app-toast-container.js';
 import './hertzbeat-unclaimed-import.ts';
 import type { HertzbeatUnclaimedImport } from './hertzbeat-unclaimed-import.ts';
@@ -64,23 +66,15 @@ export class HertzbeatSettingsPage extends LitElement {
   @state() private errorMessage = '';
   @state() private testResult: HertzBeatTestResultDto | null = null;
 
-  static styles = [sharedSettingsPageStyles, settingsManagementHeaderStyles, sharedFieldStyles, sharedBtnStyles, sharedSettingsPanelStyles, css`
-    :host { color: var(--text); max-width: 64rem; }
+  static styles = [sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsSkeletonStyles, sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPanelStyles, css`
     .page-header { margin-bottom: 0; }
-    .banner--error { background: var(--card); }
-    input:not([type="checkbox"]), select, textarea { box-sizing: border-box; width: 100%; min-width: 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); color: var(--text-strong); font: inherit; }
-    input:not([type="checkbox"]), select { min-height: 2.5rem; }
-    textarea { min-height: 5.5rem; resize: vertical; }
-    input:focus, select:focus, textarea:focus { border-color: var(--accent); outline: 2px solid var(--accent-subtle); }
-    input:disabled, select:disabled, textarea:disabled { opacity: 0.65; cursor: not-allowed; }
+    .toggle-row input { accent-color: var(--accent); }
     .inline-note--warn { color: var(--danger); }
     details.advanced { border-top: 1px solid var(--border); padding-top: var(--space-md); }
     details.advanced summary { cursor: pointer; color: var(--text-strong); font-size: var(--text-sm); font-weight: 600; }
     details.advanced[open] summary { margin-bottom: var(--space-md); }
     .actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-sm); flex-wrap: wrap; }
-    .actions .btn, .actions .btn-primary { display: inline-flex; align-items: center; gap: var(--space-xs); }
     .actions svg, .header-meta svg { width: 1rem; height: 1rem; }
-    .skeleton { min-height: 10rem; border-radius: var(--radius-md); background: var(--border); opacity: 0.35; }
   `];
 
   private get editable(): boolean { return Boolean(this.permissions && (this.permissions.has('admin:*') || permissionMatches(this.permissions, 'config:manage'))); }
@@ -171,23 +165,25 @@ export class HertzbeatSettingsPage extends LitElement {
 
     return html`<div class="stack">
       <div class="page-header">
-        <div>
+        <div class="page-header__copy">
           <div class="header-meta">
             <h1>HertzBeat 集成</h1>
             ${this.saved ? html`<app-badge variant=${this.saved.enabled && this.saved.apiOrigin ? 'ok' : 'muted'}>${this.saved.enabled && this.saved.apiOrigin ? '已启用（数据库配置）' : '未启用'}</app-badge>` : nothing}
           </div>
           <p>配置 Slide 直连 HertzBeat 的地址与认证凭据，敏感信息使用平台 ENCRYPTION_KEY 加密存储。</p>
         </div>
-        <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.busy} @click=${() => {
-          void this.load();
-          void this.renderRoot.querySelector<HertzbeatUnclaimedImport>('hertzbeat-unclaimed-import')?.reload();
-        }}>刷新</button>
+        <div class="page-header__actions">
+          <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.busy} @click=${() => {
+            void this.load();
+            void this.renderRoot.querySelector<HertzbeatUnclaimedImport>('hertzbeat-unclaimed-import')?.reload();
+          }}>刷新</button>
+        </div>
       </div>
 
-      ${!this.editable && this.permissions !== null ? html`<div class="banner" role="note">当前账号仅具查看权限（需要 <code>config:manage</code> 或管理员权限才能修改配置或测试连接）。</div>` : nothing}
+      ${!this.editable && this.permissions !== null ? html`<div role="note"><app-notice severity="info">当前账号仅具查看权限（需要 <code>config:manage</code> 或管理员权限才能修改配置或测试连接）。</app-notice></div>` : nothing}
 
-      ${this.loading ? html`<div class="skeleton" role="status" aria-label="正在加载 HertzBeat 配置"></div>`
-        : this.loadError ? html`<app-card><span slot="header">加载失败</span><p role="alert">${this.loadError}</p><button slot="footer" type="button" class="btn btn-refresh" @click=${() => void this.load()}>重试</button></app-card>`
+      ${this.loading ? html`<div class="settings-skeleton" role="status" aria-label="正在加载 HertzBeat 配置"><div class="skeleton settings-skeleton__title"></div><div class="skeleton settings-skeleton__block"></div><div class="skeleton skeleton-line skeleton-line--long"></div></div>`
+        : this.loadError ? html`<app-card><span slot="header">加载失败</span><div role="alert"><app-notice severity="error">${this.loadError}</app-notice></div><button slot="footer" type="button" class="btn btn-refresh" @click=${() => void this.load()}>重试</button></app-card>`
         : html`<form @submit=${(e: Event) => void this.handleSave(e)}><app-card>
           <span slot="header">连接与认证</span>
           <div class="field-grid">
@@ -198,23 +194,23 @@ export class HertzbeatSettingsPage extends LitElement {
               </label>
             </app-form-field>
             <app-form-field label="API 地址" hint="Slide 后端直连 HertzBeat 的裸源地址（不含路径、查询参数或凭据），例如 http://127.0.0.1:1157。" ?required=${this.enabled}>
-              <input type="url" aria-label="API 地址" placeholder="http://127.0.0.1:1157" .value=${this.apiOrigin} ?disabled=${disabled} @input=${(e: Event) => { this.apiOrigin = (e.target as HTMLInputElement).value; this.testResult = null; }} />
+              <input class="settings-input" type="url" aria-label="API 地址" placeholder="http://127.0.0.1:1157" .value=${this.apiOrigin} ?disabled=${disabled} @input=${(e: Event) => { this.apiOrigin = (e.target as HTMLInputElement).value; this.testResult = null; }} />
               ${this.apiOrigin.trim().toLowerCase().startsWith('http://') ? html`<p class="inline-note" role="note">当前使用 HTTP，凭据与指标在内网明文传输，请确保仅部署于受控内网。</p>` : nothing}
             </app-form-field>
             <app-form-field label="浏览器跳转地址（可选）" hint="用于详情页「在 HertzBeat 中查看完整图表」的新标签页跳转；留空则默认与 API 地址一致。">
-              <input type="url" aria-label="浏览器跳转地址" placeholder="http://localhost:1157" .value=${this.uiOrigin} ?disabled=${disabled} @input=${(e: Event) => { this.uiOrigin = (e.target as HTMLInputElement).value; }} />
+              <input class="settings-input" type="url" aria-label="浏览器跳转地址" placeholder="http://localhost:1157" .value=${this.uiOrigin} ?disabled=${disabled} @input=${(e: Event) => { this.uiOrigin = (e.target as HTMLInputElement).value; }} />
             </app-form-field>
             <app-form-field label="认证方式" hint="推荐使用账号密码，由 Slide 自动登录并在 401 时刷新令牌。">
-              <select aria-label="认证方式" .value=${this.authMode} ?disabled=${disabled} @change=${(e: Event) => { this.authMode = (e.target as HTMLSelectElement).value as HertzBeatAuthMode; this.password = ''; this.token = ''; this.testResult = null; }}>
+              <select class="settings-select" aria-label="认证方式" .value=${this.authMode} ?disabled=${disabled} @change=${(e: Event) => { this.authMode = (e.target as HTMLSelectElement).value as HertzBeatAuthMode; this.password = ''; this.token = ''; this.testResult = null; }}>
                 <option value="password">账号密码（自动登录）</option>
                 <option value="token">API Token（固定 Bearer）</option>
               </select>
             </app-form-field>
             ${isPwd ? html`<app-form-field label="用户名" ?required=${this.enabled}>
-              <input type="text" aria-label="用户名" autocomplete="off" placeholder="admin" .value=${this.username} ?disabled=${disabled} @input=${(e: Event) => { this.username = (e.target as HTMLInputElement).value; }} />
+              <input class="settings-input" type="text" aria-label="用户名" autocomplete="off" placeholder="admin" .value=${this.username} ?disabled=${disabled} @input=${(e: Event) => { this.username = (e.target as HTMLInputElement).value; }} />
             </app-form-field>` : nothing}
             <app-form-field label=${isPwd ? '密码' : 'API Token'} hint=${isPwd ? '服务端加密保存且永不回显；修改 API 地址时须重新输入以防凭据外泄。' : '服务端加密保存且永不回显；修改 API 地址时须重新输入。'}>
-              <input type="password" aria-label=${isPwd ? '密码' : 'API Token'} autocomplete="off" placeholder=${this.secretPlaceholder(this.authMode)}
+              <input class="settings-input" type="password" aria-label=${isPwd ? '密码' : 'API Token'} autocomplete="off" placeholder=${this.secretPlaceholder(this.authMode)}
                 .value=${isPwd ? this.password : this.token} ?disabled=${disabled}
                 @input=${(e: Event) => { const v = (e.target as HTMLInputElement).value; if (isPwd) this.password = v; else this.token = v; }} />
               ${showReentryHint ? html`<p class="inline-note inline-note--warn">已修改 API 地址，保存或测试前请重新输入${secretNoun}。</p>` : nothing}
@@ -222,18 +218,18 @@ export class HertzbeatSettingsPage extends LitElement {
             </app-form-field>
             <details class="advanced"><summary>高级选项</summary><div class="field-grid">
               <app-form-field label="实例标识（sourceId）" hint="用于区分不同 HertzBeat 实例的历史告警与回执；首次迁移已自动预填旧值，仅在彻底重装或更换新 HertzBeat 时修改。">
-                <input type="text" aria-label="实例标识" .value=${this.sourceId} ?disabled=${disabled || sourceIdLocked} @input=${(e: Event) => { this.sourceId = (e.target as HTMLInputElement).value; }} />
+                <input class="settings-input" type="text" aria-label="实例标识" .value=${this.sourceId} ?disabled=${disabled || sourceIdLocked} @input=${(e: Event) => { this.sourceId = (e.target as HTMLInputElement).value; }} />
                 ${this.saved?.hasHistoricalEvents ? html`<label class="toggle-row">
                   <input type="checkbox" aria-label="解锁修改实例标识" .checked=${this.unlockSourceId} ?disabled=${disabled} @change=${(e: Event) => { this.unlockSourceId = (e.target as HTMLInputElement).checked; }} />
                   <span class="inline-note inline-note--warn">解锁修改（当前库中已有历史告警/回执，改名后旧记录将不再显示在当前列表）</span>
                 </label>` : nothing}
               </app-form-field>
               <app-form-field label="放行采集主机名（可选）" hint="跨 Docker / 宿主机采集时每行填写一个精确主机名（例如 host.docker.internal）；禁止填写 IP 字面量、localhost 或云元数据主机名。">
-                <textarea aria-label="放行采集主机名" placeholder="host.docker.internal" .value=${this.allowedHostsText} ?disabled=${disabled} @input=${(e: Event) => { this.allowedHostsText = (e.target as HTMLTextAreaElement).value; }}></textarea>
+                <textarea class="settings-textarea" aria-label="放行采集主机名" placeholder="host.docker.internal" .value=${this.allowedHostsText} ?disabled=${disabled} @input=${(e: Event) => { this.allowedHostsText = (e.target as HTMLTextAreaElement).value; }}></textarea>
               </app-form-field>
             </div></details>
-            ${this.errorMessage ? html`<div class="banner banner--error" role="alert">${this.errorMessage}</div>` : nothing}
-            ${this.testResult?.ok ? html`<div class="banner banner--ok" role="status">连接成功（耗时 ${this.testResult.latencyMs} ms）：共 ${this.testResult.totalMonitors ?? 0} 个监控任务（${this.testResult.appsCount ?? 0} 类应用）${this.testResult.warehouseAvailable === true ? '，时序存储正常' : this.testResult.warehouseAvailable === false ? '，时序存储不可用' : ''}。</div>` : nothing}
+            ${this.errorMessage ? html`<div role="alert"><app-notice severity="error">${this.errorMessage}</app-notice></div>` : nothing}
+            ${this.testResult?.ok ? html`<div role="status"><app-notice severity="success">连接成功（耗时 ${this.testResult.latencyMs} ms）：共 ${this.testResult.totalMonitors ?? 0} 个监控任务（${this.testResult.appsCount ?? 0} 类应用）${this.testResult.warehouseAvailable === true ? '，时序存储正常' : this.testResult.warehouseAvailable === false ? '，时序存储不可用' : ''}。</app-notice></div>` : nothing}
           </div>
           ${this.editable ? html`<div slot="footer" class="actions">
             <button type="button" class="btn" data-action="test" ?disabled=${this.busy || !this.apiOrigin.trim()} @click=${() => void this.handleTest()}>${this.testing ? '测试中…' : '测试连接'}</button>

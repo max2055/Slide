@@ -386,7 +386,7 @@ test('Profiles settings consumes readonly facts, responds to live SQL rejection 
   try {
     await page.goto(`${env.url}/settings/ai/profiles`);
     const profiles = page.locator('investigation-profiles-page');
-    await expect(profiles.getByRole('heading', { name: '调查 Profiles', exact: true })).toBeVisible();
+    await expect(profiles.getByRole('heading', { name: '调查预置', exact: true })).toBeVisible();
     const response = await page.request.get(`${env.url}/api/investigation-profiles`, { headers: authHeaders(actor) });
     expect(response.status()).toBe(200); expect(response.headers()['cache-control']).toContain('no-store');
     const facts = await response.json();
@@ -411,7 +411,7 @@ test('Profiles settings consumes readonly facts, responds to live SQL rejection 
     }
     await revokeAiView();
     const denied = page.waitForResponse((r) => r.url().endsWith('/api/investigation-profiles'));
-    await profiles.getByRole('button', { name: '刷新 Profiles', exact: true }).click();
+    await profiles.getByRole('button', { name: '刷新调查预置', exact: true }).click();
     expect((await denied).status()).toBe(403);
     await expect(profiles).toContainText('无权访问'); await expect(profiles.locator('[data-profile]')).toHaveCount(0);
     expect(await profiles.evaluate((el: any) => el.facts)).toBeNull();
@@ -465,8 +465,8 @@ test('Profiles loading, unavailable and unconfigured states do not retain facts'
     await expect(profiles).toContainText('加载失败'); await expect(profiles.locator('[data-profile]')).toHaveCount(0);
     await page.unroute('**/api/investigation-profiles');
     await page.route('**/api/investigation-profiles', (r) => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ schemaVersion: 1, source: 'repository', allowlistSemantics: 'authority_ceiling', items: [] }) }));
-    await profiles.getByRole('button', { name: '刷新 Profiles', exact: true }).click();
-    await expect(profiles).toContainText('尚未配置 Profiles');
+    await profiles.getByRole('button', { name: '刷新调查预置', exact: true }).click();
+    await expect(profiles).toContainText('尚未配置调查预置');
     expect(await profiles.evaluate((el: any) => el.facts.items)).toEqual([]);
   } finally { await revokeAiView(); }
 });

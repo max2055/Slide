@@ -1,15 +1,18 @@
-import { LitElement, html, css } from "lit";
+import { LitElement, html, css, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { apiClient } from "../../../api/index.js";
 import { icons } from "../../../icons.js";
-import { sharedSettingsPageStyles } from "../../styles/shared-settings-page-styles.ts";
+import { sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles } from "../../styles/shared-settings-page-styles.ts";
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
+import { sharedSkeletonStyles } from "../../styles/shared-skeleton-styles.ts";
+import { showToast } from "../components/app-toast-container.js";
 import "../components/app-card.js";
 import "../components/app-form-field.js";
 import "../components/app-notice.js";
 import "../components/app-dialog.js";
 import "../components/app-badge.js";
+import "../components/app-toggle.js";
 
 interface LLMProvider {
   id: number; name: string; display_name: string; deployment_type: string; api_format?: string;
@@ -109,6 +112,7 @@ const blankForm = (): FormData => ({ name: "", display_name: "", api_base_url: "
 @customElement("llm-config-page")
 export class LLMConfigPage extends LitElement {
   @property({ type: String }) activeTab = "providers";
+  @property({ type: Boolean }) embedded = false;
   @state() private scenes: SceneConfig[] = [];
   @state() private sceneDrafts: Record<string, { provider_id: number | null; model: string }> = {};
   @state() private sceneMessage = "";
@@ -123,6 +127,7 @@ export class LLMConfigPage extends LitElement {
   @state() private saving = false;
   @state() private testing = false;
   @state() private testResult: string | null = null;
+  @state() private testResultOk: boolean | null = null;
   @state() private formMsg: string | null = null;
   @state() private savedOk = false;
   @state() private applyWarning: ApplyWarning | null = null;
@@ -141,6 +146,7 @@ export class LLMConfigPage extends LitElement {
   @state() private modelFilter = "";
   @state() private modelOverrideUnlocked = false;
   @state() private discardOpen = false;
+  @state() private deleteTarget: LLMProvider | null = null;
   @state() private advancedOpen = false;
 
   private pendingNavigation: (() => void) | null = null;
@@ -154,10 +160,9 @@ export class LLMConfigPage extends LitElement {
   private _testRequestVersion = 0;
   private _savedOkTimer: ReturnType<typeof setTimeout> | null = null;
 
-  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSettingsPageStyles, css`
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles, css`
     :host { container-type: inline-size; }
     .shell, .detail, .detail-inner, .section-body, .model-summary { min-width: 0; }
-    .page-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: var(--space-md); }
     .provider-selector { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-sm) var(--space-md); margin-bottom: var(--space-lg); }
     .provider-selector label { font-size: var(--text-md); font-weight: 500; color: var(--text); }
     .provider-selector select { flex: 1; min-width: 0; max-width: 32rem; }
@@ -174,7 +179,7 @@ export class LLMConfigPage extends LitElement {
     .connection-identity > .form-group { min-width: 0; margin-bottom: 0; }
     .connection-hint { margin: var(--space-xs) 0 var(--space-md); }
     @container (max-width: 620px) { .connection-identity { grid-template-columns: minmax(0, 1fr); } .provider-selector select { flex-basis: calc(100% - 5rem); } .provider-count { margin-right: auto; } }
-    .section-body .form-label, .section-body .form-input, .section-body .form-select { font-size: var(--text-md); }
+    .section-body .form-label, .section-body .form-input, .section-body .form-select { font-size: var(--text-base); }
     .model-toolbar, .model-row, .dialog-actions { display: flex; align-items: center; gap: var(--space-sm); }
     .model-toolbar { flex-wrap: wrap; margin-bottom: var(--space-xs); }
     .model-toolbar .scope-hint { flex: 1 1 16rem; min-width: min(100%, 16rem); overflow-wrap: anywhere; }
@@ -188,11 +193,12 @@ export class LLMConfigPage extends LitElement {
     .model-summary p { margin: var(--space-xs) 0 0; font-size: var(--text-sm); line-height: 1.6; color: var(--muted); overflow-wrap: anywhere; }
     .model-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); flex-shrink: 0; }
     .local-no-key-toggle { display: inline-flex; align-items: center; gap: var(--space-xs); margin-top: var(--space-xs); font-size: var(--text-sm); color: var(--text); cursor: pointer; }
+    .local-no-key-toggle input { accent-color: var(--accent); }
     .model-filter-row { margin: var(--space-sm) 0; }
     .model-filter-row .form-input { max-width: 24rem; }
-    .nonchat-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-sm); margin: var(--space-sm) 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); font-size: var(--text-sm); color: var(--text); }
-    .spec-lock-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-sm); margin: var(--space-md) 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); font-size: var(--text-sm); color: var(--text); }
-    .spec-lock-bar--warn { background: var(--warn-subtle, rgba(180,83,9,0.08)); border-color: color-mix(in srgb, var(--warn, #b45309) 28%, transparent); }
+    .nonchat-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-sm); margin: var(--space-sm) 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-strong); font-size: var(--text-sm); color: var(--text); }
+    .spec-lock-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-sm); margin: var(--space-md) 0; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-strong); font-size: var(--text-sm); color: var(--text); }
+    .spec-lock-bar--warn { background: var(--warn-subtle); border-color: color-mix(in srgb, var(--warn) 28%, transparent); }
     .model-list { max-height: 26rem; overflow-y: auto; scrollbar-gutter: stable; }
     .advanced summary, .model-advanced summary { cursor: pointer; font-size: var(--text-md); color: var(--text); padding: var(--space-xs) 0; }
     .advanced-body { padding-top: var(--space-lg); }
@@ -200,21 +206,21 @@ export class LLMConfigPage extends LitElement {
     .model-fields app-form-field { min-width: 0; margin: 0; }
     .raw-parameters { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--text-sm); }
     @media (max-width: 600px) { .model-fields { grid-template-columns: minmax(0, 1fr); } .actions-bar { flex-wrap: wrap; } .dialog-actions { flex-wrap: wrap; justify-content: end; } }
-    .picker-section-label { font-size: 10px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.07em; margin: 4px 0 8px; }
+    .picker-section-label { font-size: var(--text-xs); font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; margin: 4px 0 8px; }
     .template-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
-    .template-card { display: flex; flex-direction: column; align-items: center; gap: var(--space-sm); padding: 16px 12px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); font: inherit; cursor: pointer; text-align: center; transition: border-color 0.12s, background 0.12s; }
+    .template-card { display: flex; flex-direction: column; align-items: center; gap: var(--space-sm); padding: 16px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card); font: inherit; cursor: pointer; text-align: center; transition: border-color var(--duration-fast) ease, background var(--duration-fast) ease; }
     .template-card:hover { border-color: var(--accent); background: var(--bg-accent); }
     .template-card:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-    .template-card .t-circle { width: 36px; height: 36px; border-radius: var(--radius-lg); display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; }
-    .template-card .t-name { font-size: 12px; font-weight: 600; color: var(--text); }
-    .template-card .t-desc { font-size: 10px; color: var(--muted); line-height: 1.3; }
+    .template-card .t-circle { width: 36px; height: 36px; border-radius: var(--radius-md); display: flex; align-items: center; justify-content: center; font-size: var(--text-md); font-weight: 700; }
+    .template-card .t-name { font-size: var(--text-sm); font-weight: 600; color: var(--text-strong); }
+    .template-card .t-desc { font-size: var(--text-xs); color: var(--muted); line-height: 1.35; }
     .template-card.custom .t-circle { border: 1.5px dashed var(--border); background: transparent; color: var(--muted); }
-    .form-section-title { font-size: var(--text-xs); font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 12px; }
-    .form-group { display: flex; flex-direction: column; gap: 4px; margin-bottom: 14px; }
-    .form-label { font-size: var(--text-sm); font-weight: 500; color: var(--text); }
-    .form-input, .form-select { width: 100%; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-base); background: var(--card); color: var(--text); box-sizing: border-box; transition: border-color 0.15s; }
-    .form-input:focus, .form-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle); }
-    .form-input:disabled { opacity: 0.5; background: var(--bg-elevated); cursor: not-allowed; }
+    .form-section-title { font-size: var(--text-xs); font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: var(--space-md); }
+    .form-group { display: flex; flex-direction: column; gap: var(--space-xs); margin-bottom: var(--space-md); }
+    .form-label { font-size: var(--text-sm); font-weight: 500; color: var(--text-strong); }
+    .form-input, .form-select { width: 100%; min-height: var(--control-height, 40px); padding: var(--space-sm) var(--space-md); border: 1px solid var(--input, var(--border)); border-radius: var(--radius-sm); font-size: var(--text-base); background: var(--card); color: var(--text-strong); box-sizing: border-box; transition: border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease; }
+    .form-input:focus-visible, .form-select:focus-visible { outline: none; border-color: var(--ring, var(--accent)); box-shadow: var(--focus-ring); }
+    .form-input:disabled { opacity: 0.65; background: var(--bg-muted); cursor: not-allowed; }
     .form-hint { font-size: var(--text-xs); color: var(--muted); margin-top: 2px; }
     .model-controls { display: flex; flex-wrap: wrap; align-items: start; gap: var(--space-md); margin-bottom: var(--space-md); }
     .model-controls app-form-field { flex: 1; min-width: 180px; margin: 0; }
@@ -225,16 +231,13 @@ export class LLMConfigPage extends LitElement {
     .actions-bar .spacer { flex: 1; }
     .test-result-region { margin-top: var(--space-sm); scroll-margin-bottom: var(--space-xl); }
     .toggle-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-md); margin: var(--space-md) 0; }
-    .toggle-switch { width: 36px; height: 20px; border-radius: 999px; background: var(--border); position: relative; transition: background 0.2s; flex-shrink: 0; }
-    .toggle-switch.on { background: #22c55e; }
-    .toggle-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.2s; }
-    .toggle-switch.on::after { transform: translateX(16px); }
-    .msg { font-size: 12px; padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 12px; }
-    .msg-ok { background: var(--ok-subtle); color: var(--ok); }
-    .msg-err { background: var(--danger-subtle); color: var(--danger); }
-    .placeholder { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); text-align: center; padding: 40px; gap: 12px; }
+    .msg-err { margin-bottom: var(--space-md); }
+    .placeholder { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); text-align: center; padding: 40px; gap: var(--space-md); }
     .placeholder svg { opacity: 0.25; }
-    .placeholder p { font-size: 13px; margin: 0; }
+    .placeholder p { font-size: var(--text-base); margin: 0; }
+    .scene-stack { display: grid; gap: var(--space-md); }
+    .scene-card-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); flex-wrap: wrap; width: 100%; }
+    .dialog-copy { margin: 0; color: var(--text); line-height: 1.6; }
   `];
 
   override connectedCallback() { super.connectedCallback(); this._load(); }
@@ -437,8 +440,9 @@ export class LLMConfigPage extends LitElement {
 
   private _toggle(p: LLMProvider) { return this._mutateProvider(p, `/llm/configs/${p.id}/toggle`, "启用状态已保存", "启用状态已保存，并已应用到运行时。"); }
   private _setDefault(p: LLMProvider) { return this._mutateProvider(p, `/llm/configs/${p.id}/default`, "默认提供商已保存", "默认提供商已更新，并已应用到运行时。"); }
+  private _requestDelete(p: LLMProvider) { this.deleteTarget = p; }
   private async _delete(p: LLMProvider) {
-    if (!confirm(`确定删除提供商 "${p.display_name || p.name}"？`)) return;
+    this.deleteTarget = null;
     await this._mutateProvider(p, `/llm/configs/${p.id}`, "提供商已删除", "提供商已删除，并已应用到运行时。", true);
   }
 
@@ -616,7 +620,7 @@ export class LLMConfigPage extends LitElement {
   }
 
   private _resetDiscovery() { this._modelRequestVersion++; this.modelsLoading = false; this.modelsMessage = ""; this.modelSuggestions = []; }
-  private _resetTest() { this._testRequestVersion++; this.testing = false; this.testResult = null; }
+  private _resetTest() { this._testRequestVersion++; this.testing = false; this.testResult = null; this.testResultOk = null; }
 
   _selectModel(id: string) {
     this._resetTest();
@@ -677,11 +681,14 @@ export class LLMConfigPage extends LitElement {
   private async _test(p: LLMProvider) {
     const version = ++this._testRequestVersion, draft = this._testDraft(p);
     const isCurrent = () => version === this._testRequestVersion && this.editing?.id === p.id && JSON.stringify(draft) === JSON.stringify(this._testDraft(this.editing));
-    this.testing = true; this.testResult = null;
+    this.testing = true; this.testResult = null; this.testResultOk = null;
     try {
       const r = await apiClient.post<any>("/llm/test", draft);
-      if (isCurrent()) this.testResult = r.success ? `✅ ${r.message || "连接成功"}` : `❌ ${r.error || r.message || "连接失败"}`;
-    } catch (e: any) { if (isCurrent()) this.testResult = `❌ ${e.message || "连接失败"}`; }
+      if (isCurrent()) {
+        this.testResultOk = Boolean(r.success);
+        this.testResult = r.success ? (r.message || "连接成功") : (r.error || r.message || "连接失败");
+      }
+    } catch (e: any) { if (isCurrent()) { this.testResultOk = false; this.testResult = e.message || "连接失败"; } }
     finally { if (version === this._testRequestVersion) this.testing = false; }
   }
 
@@ -715,6 +722,7 @@ export class LLMConfigPage extends LitElement {
     try {
       await apiClient.put(`/llm/scenes/${scene}`, draft.provider_id === null ? { provider_id: null } : draft);
       await this._loadScenes(undefined, scene);
+      showToast(`${SCENE_LABELS[scene] ?? scene}场景分配已保存`, "success");
     } catch (e: any) { this.sceneMessage = e.message || "场景配置保存失败"; }
     finally { this.sceneSaving = ""; }
   }
@@ -722,37 +730,47 @@ export class LLMConfigPage extends LitElement {
   override render() {
     const scenes = this.activeTab === "scenes";
     return html`
-      <div class="page-header">
-        <div>
+      ${this.embedded ? nothing : html`<div class="page-header">
+        <div class="page-header__copy">
           <h1>${scenes ? "场景分配" : "模型配置"}</h1>
-          <p>${scenes ? "为不同场景分配提供商和模型，未单独分配时跟随全局默认" : "配置提供商连接并统一在模型清单中管理模型规格与默认模型"}</p>
+          <p>${scenes ? "为不同场景分配提供商和模型，未单独分配时跟随全局默认。" : "配置提供商连接并统一在模型清单中管理模型规格与默认模型。"}</p>
         </div>
-        <slot name="page-tabs"></slot>
-      </div>
-      ${!scenes && this.viewMode !== "form" ? this._renderMutationOutcome() : ""}
-      ${this.loading ? html`<div class="loading" role="status" aria-label="正在读取模型配置" style="flex-direction:column;gap:16px;padding:var(--space-xl);"><div class="skeleton-block" style="width:200px;height:24px;"></div><div class="skeleton-block" style="width:100%;height:200px;"></div><div class="skeleton-line skeleton-line--long"></div></div>`
+        <div class="page-header__actions">
+          <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.loading || this.saving} @click=${() => void this._load()}>刷新</button>
+        </div>
+      </div>`}
+      ${!scenes && this.viewMode !== "form" ? this._renderMutationOutcome() : nothing}
+      ${this.loading ? html`<div class="settings-skeleton" role="status" aria-label="正在读取模型配置"><div class="skeleton settings-skeleton__title"></div><div class="skeleton settings-skeleton__block"></div><div class="skeleton skeleton-line skeleton-line--long"></div></div>`
         : this.error ? html`<app-notice severity="error"><div role="alert">${this.error}</div><button class="btn" @click=${() => this._load()}>重新读取</button></app-notice>`
-        : html`<div class="shell ${scenes ? "scenes" : ""}">${scenes ? "" : this._renderSidebar()}${this._renderDetail()}</div>
+        : html`<div class="shell ${scenes ? "scenes" : ""}">${scenes ? nothing : this._renderSidebar()}${this._renderDetail()}</div>
           ${this._renderModelDialog()}
           <app-dialog .open=${this.discardOpen} title="放弃未保存修改？" size="sm" @app-dialog-close=${() => { this.discardOpen = false; this.pendingNavigation = null; }}>
-            <p>当前连接配置有未保存修改，离开后将丢弃。</p>
+            <p class="dialog-copy">当前连接配置有未保存修改，离开后将丢弃。</p>
             <div slot="footer" class="dialog-actions">
               <button class="btn" @click=${() => { this.discardOpen = false; this.pendingNavigation = null; }}>继续编辑</button>
               <button class="btn-primary" @click=${() => { const a = this.pendingNavigation; this.discardOpen = false; this.pendingNavigation = null; a?.(); }}>放弃并离开</button>
             </div>
-          </app-dialog>`}
+          </app-dialog>
+          ${this.deleteTarget ? html`<app-dialog .open=${true} title="删除提供商" size="sm" @app-dialog-close=${() => { this.deleteTarget = null; }}>
+            <p class="dialog-copy">确定删除提供商「${this.deleteTarget.display_name || this.deleteTarget.name}」吗？删除后绑定该提供商的场景将失效。</p>
+            <div slot="footer" class="dialog-actions">
+              <button type="button" class="btn" @click=${() => { this.deleteTarget = null; }}>取消</button>
+              <button type="button" class="btn-primary btn-danger" data-action="confirm-delete-provider" @click=${() => { const target = this.deleteTarget; if (target) void this._delete(target); }}>确认删除</button>
+            </div>
+          </app-dialog>` : nothing}`}
     `;
   }
 
   private _renderScenes() {
     return html`
-      <p class="form-hint">未单独分配的场景跟随全局默认。全局默认在提供商详情中设置。健康检查的规则评分不调用模型。</p>
-      ${this.sceneMessage ? html`<p role="alert" class="msg msg-err">${this.sceneMessage}</p><button class="btn" @click=${() => this._loadScenes()}>重新加载</button>` : ""}
+      <p class="scope-hint" style="margin-bottom:var(--space-md);">未单独分配的场景跟随全局默认。全局默认在「模型提供商」中设置。健康检查的规则评分不调用模型。</p>
+      ${this.sceneMessage ? html`<div class="msg-err" role="alert"><app-notice severity="error">${this.sceneMessage} <button type="button" class="btn btn-sm" @click=${() => this._loadScenes()}>重新加载</button></app-notice></div>` : nothing}
+      <div class="scene-stack">
       ${this.scenes.map((row) => {
         const draft = this.sceneDrafts[row.scene];
         const provider = this.providers.find((p) => p.id === draft?.provider_id);
         const models = [...new Set([provider?.default_model, ...(provider?.models_supported || []).map((m) => m.id)].filter(Boolean))] as string[];
-        return html`<app-card style="margin-bottom:var(--space-md)">
+        return html`<app-card>
           <span slot="header">${SCENE_LABELS[row.scene]}</span>
           ${row.scene !== "default" ? html`
             <app-form-field label="提供商"><select class="form-select" aria-label=${`${SCENE_LABELS[row.scene]}提供商`} .value=${String(draft.provider_id ?? "")} .disabled=${Boolean(this.sceneSaving)}
@@ -765,12 +783,15 @@ export class LLMConfigPage extends LitElement {
               @change=${(e: Event) => { this.sceneDrafts = { ...this.sceneDrafts, [row.scene]: { ...draft, model: (e.target as HTMLSelectElement).value } }; }}>
               ${!models.includes(draft.model) ? html`<option value=${draft.model} .selected=${true}>${draft.model || "请选择模型"}（不可用）</option>` : ""}
               ${models.map((m) => html`<option value=${m} .selected=${m === draft.model}>${m}</option>`)}
-            </select></app-form-field>` : ""}
-            <button class="btn-primary" .disabled=${Boolean(this.sceneSaving) || (draft.provider_id !== null && !draft.model)} @click=${() => this._saveScene(row.scene)}>${this.sceneSaving === row.scene ? "保存中…" : "保存分配"}</button>
-          ` : ""}
-          <p class="form-hint" aria-live="polite">${row.error || `当前生效：${row.effective?.provider_name} / ${row.effective?.model}${row.effective?.source === "default" ? "（全局默认）" : ""}`}</p>
+            </select></app-form-field>` : nothing}
+          ` : nothing}
+          <div slot=${row.scene !== "default" ? "footer" : nothing} class="scene-card-footer">
+            <p class="form-hint" aria-live="polite" style="margin:0;">${row.error || `当前生效：${row.effective?.provider_name} / ${row.effective?.model}${row.effective?.source === "default" ? "（全局默认）" : ""}`}</p>
+            ${row.scene !== "default" ? html`<button class="btn-primary" .disabled=${Boolean(this.sceneSaving) || (draft.provider_id !== null && !draft.model)} @click=${() => this._saveScene(row.scene)}>${this.sceneSaving === row.scene ? "保存中…" : "保存分配"}</button>` : nothing}
+          </div>
         </app-card>`;
       })}
+      </div>
     `;
   }
 
@@ -868,10 +889,10 @@ export class LLMConfigPage extends LitElement {
       <section class="config-section">
         <div class="section-intro connection-intro">
           <h2>基础连接</h2><p>先配置供应商连接，再在模型清单管理默认模型与规格。</p>
-          <button class="btn-primary ${this.savedOk ? "btn-success" : ""}" @click=${this._save} ?disabled=${this.saving || this.modelSaving || !this.form.name}>${this.savedOk ? "✓ 已保存配置" : this.saving ? "保存中..." : "保存配置"}</button>
+          <button class="btn-primary ${this.savedOk ? "btn-success" : ""}" @click=${this._save} ?disabled=${this.saving || this.modelSaving || !this.form.name}>${this.savedOk ? "✓ 已保存配置" : this.saving ? "保存中…" : "保存配置"}</button>
         </div>
         ${this._renderMutationOutcome()}
-        ${this.formMsg ? html`<div class="msg msg-err" role="alert">${this.formMsg}</div>` : ""}
+        ${this.formMsg ? html`<div class="msg-err" role="alert"><app-notice severity="error">${this.formMsg}</app-notice></div>` : nothing}
         <div class="section-body">
           <div class="connection-identity">
             <div class="form-group"><label class="form-label" for="provider-name">标识名 ${!isEdit ? html`<span style="color:var(--danger)">*</span>` : ""}</label><input id="provider-name" class="form-input" .value=${this.form.name} @input=${(e: any) => { this.form.name = e.target.value; }} placeholder="anthropic" ?disabled=${isEdit} style="font-family:var(--font-mono,monospace)" /></div>
@@ -953,15 +974,15 @@ export class LLMConfigPage extends LitElement {
       </section>` : ""}
       <p class="scope-hint">保存配置会提交此连接的基础项、默认模型与待保存模型清单。启停、设为默认提供商和删除即时生效。</p>
       ${isEdit ? html`<div class="toggle-row">
-        <button class="btn" @click=${() => this._toggle(this.editing!)}><div class="toggle-switch ${this.editing!.enabled ? "on" : ""}"></div><span>${this.editing!.enabled ? "已启用" : "已禁用"}</span></button>
-        ${this.editing!.is_default ? html`<span style="font-size:var(--text-xs);color:var(--accent-text);font-weight:500">★ 默认提供商</span>` : html`<button class="btn" style="font-size:var(--text-xs);padding:var(--space-xs) var(--space-md)" ?disabled=${!this.editing!.enabled} @click=${() => this._setDefault(this.editing!)}>设为默认</button>`}
-      </div>` : ""}
+        <app-toggle .checked=${this.editing!.enabled} .controlled=${true} aria-label="启用或禁用提供商" @change=${() => void this._toggle(this.editing!)}>${this.editing!.enabled ? "已启用" : "已禁用"}</app-toggle>
+        ${this.editing!.is_default ? html`<app-badge variant="info">默认提供商</app-badge>` : html`<button type="button" class="btn btn-sm" ?disabled=${!this.editing!.enabled} @click=${() => this._setDefault(this.editing!)}>设为默认</button>`}
+      </div>` : nothing}
       <div class="actions-bar">
-        ${isEdit ? html`<button class="btn" @click=${() => this._test(this.editing!)} .disabled=${this.testing}>${this.testing ? "测试中..." : "测试连接"}</button>` : ""}
+        ${isEdit ? html`<button class="btn" @click=${() => this._test(this.editing!)} .disabled=${this.testing}>${this.testing ? "测试中…" : "测试连接"}</button>` : nothing}
         <span class="spacer"></span>
-        ${isEdit ? html`<button class="btn-danger-outline" @click=${() => this._delete(this.editing!)}>删除</button>` : html`<button class="btn" @click=${() => this._navigate(() => void this._returnToPicker())}>返回模板</button>`}
+        ${isEdit ? html`<button class="btn-danger-outline" @click=${() => this._requestDelete(this.editing!)}>删除</button>` : html`<button class="btn" @click=${() => this._navigate(() => void this._returnToPicker())}>返回模板</button>`}
       </div>
-      ${isEdit ? html`<div class="test-result-region" role="status" aria-live="polite" aria-atomic="true" aria-label="连接测试结果">${this.testing || this.testResult ? html`<app-notice severity=${this.testResult?.startsWith("❌") ? "error" : "info"}>${this.testing ? "正在测试连接…" : this.testResult}</app-notice>` : ""}</div>` : ""}
+      ${isEdit ? html`<div class="test-result-region" role="status" aria-live="polite" aria-atomic="true" aria-label="连接测试结果">${this.testing || this.testResult ? html`<app-notice severity=${this.testing ? "info" : this.testResultOk === false ? "error" : "success"}>${this.testing ? "正在测试连接…" : this.testResult}</app-notice>` : nothing}</div>` : nothing}
     </app-card>`;
   }
 
@@ -1027,7 +1048,7 @@ export class LLMConfigPage extends LitElement {
             <details><summary>原始参数（包含保留的扩展字段）</summary><pre class="raw-parameters">${JSON.stringify(m, null, 2)}</pre></details>
           </details>
         </fieldset>
-        ${this.modelError ? html`<div class="msg msg-err" role="alert">${this.modelError}</div>` : ""}
+        ${this.modelError ? html`<div class="msg-err" role="alert"><app-notice severity="error">${this.modelError}</app-notice></div>` : nothing}
       ` : ""}
       <div slot="footer" class="dialog-actions">
         ${this.modelIndex >= 0 ? html`<button class="btn" ?disabled=${this.modelSaving} @click=${() => { this._removeModel(this.modelIndex); this.modelDraft = null; }}>从配置中移除（待保存）</button>` : ""}

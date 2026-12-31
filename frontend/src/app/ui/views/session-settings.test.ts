@@ -48,7 +48,7 @@ describe('session settings', () => {
   it('preserves loaded limits and edits after a failed save', async () => {
     mocks.put.mockRejectedValue(new Error('unavailable'));
     const page = await renderPage(), input = setMinutes(page, '120');
-    const save = page.shadowRoot!.querySelector<HTMLButtonElement>('button')!;
+    const save = page.shadowRoot!.querySelector<HTMLButtonElement>('button[slot="footer"]')!;
     save.click(); save.click();
     await new Promise((r) => setTimeout(r, 0)); await settle(page as any);
     expect(mocks.put).toHaveBeenCalledTimes(1);

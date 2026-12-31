@@ -10,9 +10,18 @@ export class AppCard extends LitElement {
 
   createRenderRoot() { return this.attachShadow({ mode: "open" }); }
 
+  private _syncSlot(slot: HTMLSlotElement | null) {
+    if (!slot) return;
+    slot.parentElement?.classList.toggle("empty", slot.assignedNodes({ flatten: true }).length === 0);
+  }
+
   private _onSlotChange(e: Event) {
-    const slot = e.target as HTMLSlotElement;
-    slot.parentElement?.classList.toggle("empty", slot.assignedNodes().length === 0);
+    this._syncSlot(e.target as HTMLSlotElement);
+  }
+
+  override firstUpdated() {
+    this._syncSlot(this.renderRoot.querySelector('slot[name="header"]'));
+    this._syncSlot(this.renderRoot.querySelector('slot[name="footer"]'));
   }
 
   render() {
@@ -24,16 +33,16 @@ export class AppCard extends LitElement {
         .card--bordered { background: transparent; box-shadow: none; }
         .card--compact .card-header { display: none; }
         .card--compact .card-body { padding: 0; }
-        .card-header { display: flex; justify-content: space-between; align-items: center; gap: var(--space-sm); font-size: var(--text-md); font-weight: 600; color: var(--text-strong); background: #fafbfd; border-bottom: 1px solid var(--border); padding: var(--space-md) var(--space-lg); }
+        .card-header { display: flex; justify-content: space-between; align-items: center; gap: var(--space-sm); font-size: var(--text-md); font-weight: 600; color: var(--text-strong); background: var(--panel-strong); border-bottom: 1px solid var(--border); padding: var(--space-md) var(--space-lg); }
         .card-header.empty, .card-footer.empty { display: none; }
         .card-header ::slotted(svg) { width: 16px; height: 16px; opacity: 1; vertical-align: -2px; }
         .card-body { padding: var(--space-lg); }
         .card-footer { border-top: 1px solid var(--border); padding: var(--space-md) var(--space-lg); display: flex; justify-content: flex-end; gap: var(--space-sm); background: var(--bg-elevated); }
       </style>
       <div class="card card--${this.variant}${this.compact ? " card--compact" : ""}" part="root">
-        <div class="card-header" part="header"><slot name="header" @slotchange=${this._onSlotChange}></slot></div>
+        <div class="card-header empty" part="header"><slot name="header" @slotchange=${this._onSlotChange}></slot></div>
         <div class="card-body" part="body"><slot></slot></div>
-        <div class="card-footer" part="footer"><slot name="footer" @slotchange=${this._onSlotChange}></slot></div>
+        <div class="card-footer empty" part="footer"><slot name="footer" @slotchange=${this._onSlotChange}></slot></div>
       </div>
     `;
   }
