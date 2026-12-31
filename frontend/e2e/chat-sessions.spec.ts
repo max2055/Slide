@@ -159,7 +159,7 @@ for (const [width, height, greetingFails] of [[1440, 900, true], [1366, 768, tru
     const model = page.getByRole('combobox', { name: '模型', exact: true });
     const ready = greetingFails ? '可以开始对话' : '欢迎使用 Slide';
     await expect(input).toBeDisabled();
-    await expect(model.locator('option[value=""]')).toHaveText('默认模型');
+    await expect(model).toHaveText('默认模型');
     await expect(input).toHaveAttribute('placeholder', '正在连接');
     await expect(welcome.getByRole('heading', { name: '运维助手' })).toBeVisible();
     await expect(welcome).toContainText('正在连接');
@@ -168,7 +168,7 @@ for (const [width, height, greetingFails] of [[1440, 900, true], [1366, 768, tru
 
     await authenticate(1);
     await expect(welcome).toContainText(ready);
-    await expect(model.locator('option[value=""]')).toHaveText(/默认模型（.*Fixture Model.*）/);
+    await expect(model).toHaveText(/默认模型（.*Fixture Model.*）/);
     await expect(attach).toBeEnabled();
     await expect(input).toHaveAttribute('placeholder', '输入消息，按 Enter 发送');
     await input.focus(); await expect(input).toBeFocused(); await input.fill('保留这段未发送草稿');

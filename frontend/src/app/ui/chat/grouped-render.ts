@@ -298,22 +298,54 @@ function renderDeleteButton(onDelete: () => void, side: "left" | "right") {
           if (existing) { existing.remove(); return; }
           const popover = document.createElement("div");
           popover.className = `chat-delete-confirm chat-delete-confirm--${side}`;
-          popover.innerHTML = `<p class="chat-delete-confirm__text">Delete this message?</p><label class="chat-delete-confirm__remember"><input type="checkbox" class="chat-delete-confirm__check" /><span>Don't ask again</span></label><div class="chat-delete-confirm__actions"><button class="chat-delete-confirm__cancel" type="button">Cancel</button><button class="chat-delete-confirm__yes" type="button">Delete</button></div>`;
+          popover.setAttribute("role", "dialog");
+          popover.setAttribute("aria-label", "确认删除消息");
+          const text = document.createElement("p");
+          text.className = "chat-delete-confirm__text";
+          text.textContent = "确定删除这条消息吗？";
+          const remember = document.createElement("label");
+          remember.className = "chat-delete-confirm__remember";
+          const check = document.createElement("input");
+          check.type = "checkbox";
+          check.className = "chat-delete-confirm__check";
+          const rememberLabel = document.createElement("span");
+          rememberLabel.textContent = "不再提示";
+          remember.append(check, rememberLabel);
+          const actions = document.createElement("div");
+          actions.className = "chat-delete-confirm__actions";
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "chat-delete-confirm__cancel";
+          cancelBtn.textContent = "取消";
+          const yesBtn = document.createElement("button");
+          yesBtn.type = "button";
+          yesBtn.className = "chat-delete-confirm__yes";
+          yesBtn.setAttribute("aria-label", "Delete");
+          yesBtn.textContent = "删除";
+          actions.append(cancelBtn, yesBtn);
+          popover.append(text, remember, actions);
           wrap.appendChild(popover);
-          const check = popover.querySelector(".chat-delete-confirm__check") as HTMLInputElement;
-          popover.querySelector(".chat-delete-confirm__cancel")!.addEventListener("click", () => popover.remove());
-          popover.querySelector(".chat-delete-confirm__yes")!.addEventListener("click", () => {
-            if (check.checked) { try { getSafeLocalStorage()?.setItem(SKIP_DELETE_CONFIRM_KEY, "1"); } catch {} }
+          const cleanup = () => {
             popover.remove();
+            document.removeEventListener("click", closeOnOutside, true);
+            document.removeEventListener("keydown", closeOnEsc, true);
+          };
+          const closeOnOutside = (evt: MouseEvent) => {
+            if (!popover.contains(evt.target as Node) && evt.target !== btn) cleanup();
+          };
+          const closeOnEsc = (evt: KeyboardEvent) => {
+            if (evt.key === "Escape") { evt.preventDefault(); cleanup(); btn.focus(); }
+          };
+          cancelBtn.addEventListener("click", () => { cleanup(); btn.focus(); });
+          yesBtn.addEventListener("click", () => {
+            if (check.checked) { try { getSafeLocalStorage()?.setItem(SKIP_DELETE_CONFIRM_KEY, "1"); } catch {} }
+            cleanup();
             onDelete();
           });
-          const closeOnOutside = (evt: MouseEvent) => {
-            if (!popover.contains(evt.target as Node) && evt.target !== btn) {
-              popover.remove();
-              document.removeEventListener("click", closeOnOutside, true);
-            }
-          };
-          requestAnimationFrame(() => document.addEventListener("click", closeOnOutside, true));
+          requestAnimationFrame(() => {
+            document.addEventListener("click", closeOnOutside, true);
+            document.addEventListener("keydown", closeOnEsc, true);
+          });
         }}
       >${icons["trash"] ?? icons["x"]}</button>
     </span>

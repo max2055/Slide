@@ -15,7 +15,7 @@ import { dismissUnconfirmedChat, loadChatHistory, retryUnconfirmedChat, updateCh
 import { loadSessions, type SessionsState } from "./controllers/sessions.ts";
 import "./components/dashboard-header.ts";
 import "./components/app-toggle.ts";
-import "./components/app-select-field.ts";
+import "./components/app-select.ts";
 import "./components/app-badge.ts";
 import "./components/app-empty-state.ts";
 import "./components/app-notice.ts";

@@ -6,7 +6,12 @@ export type ToastType = "success" | "error" | "warning" | "info";
 interface Toast { id: number; message: string; type: ToastType; exiting: boolean; }
 
 const TOAST_DURATIONS: Record<ToastType, number> = { error: 6000, warning: 5000, success: 3000, info: 3000 };
-const TOAST_ICONS: Record<ToastType, string> = { success: "✓", error: "✕", warning: "⚠", info: "ⓘ" };
+function renderToastIcon(type: ToastType) {
+  if (type === "success") return html`<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.2 6.5 11.2 12.5 4.8"/></svg>`;
+  if (type === "error") return html`<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>`;
+  if (type === "warning") return html`<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.4 14 13H2L8 2.4Z"/><path d="M8 6.4v3"/><circle cx="8" cy="11.2" r="0.6" fill="currentColor" stroke="none"/></svg>`;
+  return html`<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.6"/><circle cx="8" cy="5.1" r="0.7" fill="currentColor" stroke="none"/></svg>`;
+}
 let _nextId = 0;
 const _containers = new Set<ToastContainer>();
 
@@ -60,7 +65,8 @@ export class ToastContainer extends LitElement {
         .toast--error { border-left: 3px solid var(--danger); }
         .toast--warning { border-left: 3px solid var(--warn); }
         .toast--info { border-left: 3px solid var(--info); }
-        .toast__icon { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; font-size: 12px; font-weight: 700; flex-shrink: 0; }
+        .toast__icon { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0; }
+        .toast__icon svg { width: 13px; height: 13px; display: block; }
         .toast--success .toast__icon { background: var(--ok-subtle); color: var(--ok); }
         .toast--error .toast__icon { background: var(--danger-subtle); color: var(--danger); }
         .toast--warning .toast__icon { background: var(--warn-subtle); color: var(--warn); }
@@ -77,7 +83,7 @@ export class ToastContainer extends LitElement {
           <div class="toast toast--${t.type}${t.exiting ? " toast--exit" : ""}"
             @mouseenter=${() => this._pause(t.id)} @mouseleave=${() => this._resume(t)}
             @focusin=${() => this._pause(t.id)} @focusout=${() => this._resume(t)}>
-            <span class="toast__icon">${TOAST_ICONS[t.type]}</span>
+            <span class="toast__icon">${renderToastIcon(t.type)}</span>
             <span class="toast__msg">${t.message}</span>
             <button class="toast__close" @click=${() => this._dismiss(t.id)} aria-label="关闭提示"></button>
           </div>

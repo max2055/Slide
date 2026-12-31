@@ -13,6 +13,8 @@ import { restoreChatQueue } from "./chat/queue-storage.ts";
 import { ChatState, loadChatHistory } from "./controllers/chat.ts";
 import { loadSessions } from "./controllers/sessions.ts";
 import { icons } from "../../icons.js";
+import "./components/app-select.ts";
+import type { AppSelect, AppSelectOption } from "./components/app-select.ts";
 import { iconForTab, pathForTab, titleForTab, type Tab } from "./navigation.ts";
 import { isLegacyMainSessionKey } from "./session-key.ts";
 import { normalizeLowercaseStringOrEmpty, normalizeOptionalString } from "./string-coerce.ts";
@@ -200,18 +202,27 @@ function renderComposerSelect(params: {
   ariaLabel: string; disabled: boolean; currentOverride: string; defaultLabel: string;
   options: Array<{ value: string; label: string }>; onChange: (next: string) => Promise<void>;
 }) {
-  const selectedLabel = !params.currentOverride ? params.defaultLabel : (params.options.find(e => e.value === params.currentOverride)?.label ?? params.currentOverride);
-  return html`<label class="chat-composer-select chat-composer-select--${params.modifier}">
-    <span class="chat-composer-select__value" aria-hidden="true">${selectedLabel}</span>
-    <span class="chat-composer-select__chevron" aria-hidden="true">${icons["dsh-chevron"]}</span>
-    <select data-chat-model-select=${params.dataAttr === "data-chat-model-select" ? "true" : nothing}
-      data-chat-thinking-select=${params.dataAttr === "data-chat-thinking-select" ? "true" : nothing}
-      aria-label=${params.ariaLabel} title=${selectedLabel} ?disabled=${params.disabled}
-      @change=${async (e: Event) => { await params.onChange((e.target as HTMLSelectElement).value.trim()); }}>
-      <option value="" ?selected=${!params.currentOverride}>${params.defaultLabel}</option>
-      ${repeat(params.options, e => e.value, e => html`<option value=${e.value} ?selected=${e.value === params.currentOverride}>${e.label}</option>`)}
-    </select>
-  </label>`;
+  const selectOptions: AppSelectOption[] = [
+    { value: "", label: params.defaultLabel },
+    ...params.options.map((opt) => ({ value: opt.value, label: opt.label })),
+  ];
+  return html`<app-select
+    class="chat-composer-select chat-composer-select--${params.modifier}"
+    variant="ghost"
+    placement="top"
+    data-chat-model-select=${params.dataAttr === "data-chat-model-select" ? "true" : nothing}
+    data-chat-thinking-select=${params.dataAttr === "data-chat-thinking-select" ? "true" : nothing}
+    aria-label=${params.ariaLabel}
+    .value=${params.currentOverride}
+    .options=${selectOptions}
+    .searchable=${params.modifier === "model" && params.options.length > 8}
+    searchPlaceholder="搜索模型…"
+    ?disabled=${params.disabled}
+    @change=${async (e: Event) => {
+      const target = e.target as AppSelect;
+      await params.onChange(String(target.value ?? "").trim());
+    }}
+  ></app-select>`;
 }
 
 export function resolveActiveChatModelSupportsVision(state: AppViewState): boolean | undefined {

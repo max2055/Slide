@@ -8,10 +8,10 @@ test.beforeEach(async ({ page }) => {
   await page.evaluate(async () => {
     await import('/src/app/styles.css');
     const { sharedBtnStyles } = await import('/src/app/styles/shared-btn-styles.ts');
-    await import('/src/app/ui/components/app-select-field.ts');
+    await import('/src/app/ui/components/app-select.ts');
     await import('/src/app/ui/components/app-badge.ts');
     await import('/src/components/stat-card.ts');
-    document.body.innerHTML = `<style>body{padding:16px;overflow:auto}main{max-width:960px;margin:auto}section{padding:16px;margin-block:16px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md)}.samples{display:flex;align-items:center;gap:8px;flex-wrap:wrap}h1{font-size:24px}h2{font-size:16px}#shadow{display:block}</style><main><h1>主要控件规范 · 样例数据</h1><p>相同场景同样式；行内操作使用紧凑尺寸。</p><section><h2>普通 DOM</h2><div class="samples" id="light"></div></section><section><h2>Shadow DOM</h2><div id="shadow"></div></section><app-select-field label="分页" id="select"></app-select-field><stat-card label="样例资源" value="12" hint="仅为样例，不代表健康"></stat-card><app-badge variant="warn">待确认</app-badge></main>`;
+    document.body.innerHTML = `<style>body{padding:16px;overflow:auto}main{max-width:960px;margin:auto}section{padding:16px;margin-block:16px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md)}.samples{display:flex;align-items:center;gap:8px;flex-wrap:wrap}h1{font-size:24px}h2{font-size:16px}#shadow{display:block}</style><main><h1>主要控件规范 · 样例数据</h1><p>相同场景同样式；行内操作使用紧凑尺寸。</p><section><h2>普通 DOM</h2><div class="samples" id="light"></div></section><section><h2>Shadow DOM</h2><div id="shadow"></div></section><app-select label="分页" id="select"></app-select><stat-card label="样例资源" value="12" hint="仅为样例，不代表健康"></stat-card><app-badge variant="warn">待确认</app-badge></main>`;
     const markup = `<button class="btn-primary">创建</button><button class="btn btn-refresh">刷新</button><button class="btn">取消</button><button class="btn-sm">编辑</button><button class="btn-ghost">查看证据</button><button class="btn-sm danger">删除</button><button class="btn btn-refresh" aria-busy="true" disabled>刷新中</button>`;
     document.querySelector('#light')!.innerHTML = markup;
     document.querySelector('#shadow')!.attachShadow({ mode: 'open' }).innerHTML = `<style>${sharedBtnStyles.cssText}.samples{display:flex;align-items:center;gap:8px;flex-wrap:wrap}</style><div class="samples">${markup}</div>`;

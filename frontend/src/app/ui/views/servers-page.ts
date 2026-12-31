@@ -153,6 +153,7 @@ export class ServersPage extends LitElement {
   @state() private _editingId: number | null = null;
   @state() private _showDeleteDialog = false;
   @state() private _deletingServer: ServerRow | null = null;
+  @state() private _pendingLeaveAction: (() => void) | null = null;
   @state() private _isDeleting = false;
   @state() private _deleteError = "";
   @state() private _testingServerId: number | null = null;
@@ -330,10 +331,19 @@ export class ServersPage extends LitElement {
 
   private _closeDialog() { if (!this._isSubmitting) this._confirmEditorLeave(() => this._finishCloseDialog()); }
   private _confirmEditorLeave(action: () => void) {
-    if (this._hasBasicFormChanges() && typeof window.confirm === 'function' && !/jsdom/i.test(window.navigator?.userAgent ?? '')) {
-      try { if (window.confirm('基本连接信息有未保存的更改，确定放弃并离开吗？') === false) return; } catch { /* headless */ }
+    if (this._hasBasicFormChanges() && !/jsdom/i.test(window.navigator?.userAgent ?? '')) {
+      this._pendingLeaveAction = action;
+      return;
     }
     action();
+  }
+  private _confirmDiscardChanges() {
+    const action = this._pendingLeaveAction;
+    this._pendingLeaveAction = null;
+    action?.();
+  }
+  private _cancelDiscardChanges() {
+    this._pendingLeaveAction = null;
   }
   private async _finishCloseDialog() {
     const id = this._editingId;
@@ -766,11 +776,18 @@ export class ServersPage extends LitElement {
         ${this._testConnectionMessage ? html`<div class="test-result ${this._testConnectionSuccess ? "success" : "error"}">${this._testConnectionMessage}</div>` : nothing}
       </div>
       <div slot="footer" class="dialog-footer"><div></div><div class="dialog-footer-right">
-        <button class="btn" @click=${this._handleTestConnection} .disabled=${this._testingConnection}>${this._testingConnection ? "测试中..." : "测试连接"}</button>
+        <button class="btn" @click=${this._handleTestConnection} .disabled=${this._testingConnection}>${this._testingConnection ? "测试中…" : "测试连接"}</button>
         <button class="btn" @click=${this._closeDialog}>取消</button>
-        <button class="btn-primary" @click=${() => void this._handleSubmit()} .disabled=${this._isSubmitting}>${this._isSubmitting ? "保存中..." : "保存"}</button>
+        <button class="btn-primary" @click=${() => void this._handleSubmit()} .disabled=${this._isSubmitting}>${this._isSubmitting ? "保存中…" : "保存"}</button>
       </div></div></app-card>
-    </resource-editor-shell>`;
+    </resource-editor-shell>
+    ${this._pendingLeaveAction ? html`<app-dialog .open=${true} size="sm" title="放弃未保存的更改" @app-dialog-close=${this._cancelDiscardChanges}>
+      <p style="margin:0;color:var(--text);line-height:1.6;">基本连接信息有未保存的更改，确定放弃并离开吗？</p>
+      <div slot="footer">
+        <button type="button" class="btn" @click=${this._cancelDiscardChanges}>继续编辑</button>
+        <button type="button" class="btn-primary btn-danger" data-action="confirm-discard-server" @click=${this._confirmDiscardChanges}>放弃更改</button>
+      </div>
+    </app-dialog>` : nothing}`;
   }
 
   private _renderDeleteDialog() {

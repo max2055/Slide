@@ -13,7 +13,188 @@ select:not([multiple]):not([size]):focus-visible { outline: none; border-color: 
 :where(select:not([multiple]):not([size]):disabled) { opacity: var(--disabled-opacity, 0.45); cursor: not-allowed; box-shadow: none; }
 select:not([multiple]):not([size]):disabled { background-color: var(--bg-muted, var(--secondary)); }
 
+/* Modern Chromium/Edge customizable select picker popover (graceful progressive enhancement). */
+@supports (appearance: base-select) {
+  select:not([multiple]):not([size]),
+  select:not([multiple]):not([size])::picker(select) {
+    appearance: base-select;
+  }
+  select:not([multiple]):not([size])::picker(select) {
+    margin-block: 4px;
+    padding: 4px;
+    min-width: max(anchor-size(width), 160px);
+    max-width: min(380px, 90vw);
+    max-height: min(320px, 50vh);
+    overflow-y: auto;
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: var(--radius-md, 10px);
+    background: var(--popover, var(--card, #ffffff));
+    color: var(--popover-foreground, var(--text, #334155));
+    box-shadow: var(--shadow-lg, 0 12px 28px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06));
+    font-family: var(--font-body, inherit);
+    font-size: var(--text-base, 13px);
+    line-height: 1.45;
+    scrollbar-width: thin;
+  }
+  select:not([multiple]):not([size]) optgroup {
+    padding: 2px 0;
+  }
+  select:not([multiple]):not([size]) optgroup::before,
+  select:not([multiple]):not([size]) optgroup legend {
+    font-size: var(--text-xs, 11px);
+    font-weight: 600;
+    color: var(--muted, #566478);
+    padding: 4px 10px 2px;
+  }
+  select:not([multiple]):not([size]) option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm, 6px);
+    color: var(--text, #334155);
+    background: transparent;
+    cursor: pointer;
+    transition: background-color var(--duration-fast, 100ms) ease, color var(--duration-fast, 100ms) ease;
+  }
+  select:not([multiple]):not([size]) option:hover:not(:disabled) {
+    background: var(--bg-hover, #e8eef5);
+    color: var(--text-strong, #0f172a);
+  }
+  select:not([multiple]):not([size]) option:focus-visible {
+    outline: none;
+    background: var(--accent-subtle, rgba(38, 95, 153, 0.1));
+    color: var(--accent-text, #265f99);
+  }
+  select:not([multiple]):not([size]) option:checked {
+    background: var(--accent-subtle, rgba(38, 95, 153, 0.1));
+    color: var(--accent-text, #265f99);
+    font-weight: 600;
+  }
+  select:not([multiple]):not([size]) option:disabled {
+    opacity: var(--disabled-opacity, 0.45);
+    cursor: not-allowed;
+  }
+  select:not([multiple]):not([size]) option::checkmark {
+    order: 1;
+    margin-inline-start: auto;
+    color: var(--accent-text, #265f99);
+    font-size: 12px;
+    font-weight: 700;
+  }
+}
+
+/* Unified Checkbox & Radio controls (zero specificity for safe caller overrides). */
+:where(input[type="checkbox"]),
+:where(input[type="radio"]) {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid var(--input, var(--border-strong, #cbd5e1));
+  background-color: var(--card, #ffffff);
+  background-position: center;
+  background-repeat: no-repeat;
+  cursor: pointer;
+  vertical-align: middle;
+  transition: border-color var(--duration-fast, 100ms) ease, background-color var(--duration-fast, 100ms) ease, box-shadow var(--duration-fast, 100ms) ease;
+}
+:where(input[type="checkbox"]) { border-radius: 4px; }
+:where(input[type="radio"]) { border-radius: var(--radius-full, 9999px); }
+:where(input[type="checkbox"], input[type="radio"]):hover:not(:disabled) { border-color: var(--accent, #265f99); }
+:where(input[type="checkbox"], input[type="radio"]):focus-visible { outline: none; border-color: var(--ring, var(--accent)); box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-subtle)); }
+:where(input[type="checkbox"]):checked {
+  border-color: var(--accent, #265f99);
+  background-color: var(--accent, #265f99);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.2 6.5 11.2 12.5 4.8'/%3E%3C/svg%3E");
+  background-size: 12px 12px;
+}
+:where(input[type="checkbox"]):indeterminate {
+  border-color: var(--accent, #265f99);
+  background-color: var(--accent, #265f99);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M4 8h8'/%3E%3C/svg%3E");
+  background-size: 12px 12px;
+}
+:where(input[type="radio"]):checked {
+  border-color: var(--accent, #265f99);
+  background-color: var(--accent, #265f99);
+  background-image: radial-gradient(circle, #ffffff 3px, transparent 3.6px);
+}
+:where(input[type="checkbox"], input[type="radio"]):disabled {
+  opacity: var(--disabled-opacity, 0.45);
+  cursor: not-allowed;
+}
+
+/* Unified Date / DateTime-Local / Time & Search inputs (zero specificity). */
+:where(input[type="date"], input[type="datetime-local"], input[type="time"]) {
+  box-sizing: border-box;
+  min-height: var(--control-height, 40px);
+  padding: var(--space-sm, 8px) var(--space-md, 12px);
+  border: 1px solid var(--input, var(--border));
+  border-radius: var(--radius-sm, 6px);
+  background-color: var(--input-bg, var(--card));
+  color: var(--text-strong, var(--text));
+  font-family: inherit;
+  font-size: var(--text-base, 13px);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  transition: border-color var(--duration-fast, 100ms) ease, box-shadow var(--duration-fast, 100ms) ease;
+}
+:where(input[type="date"], input[type="datetime-local"], input[type="time"]):hover:not(:disabled) { border-color: var(--border-hover, var(--border-strong)); }
+:where(input[type="date"], input[type="datetime-local"], input[type="time"]):focus-visible { outline: none; border-color: var(--ring, var(--accent)); box-shadow: var(--focus-ring, 0 0 0 3px var(--accent-subtle)); }
+:where(input[type="date"], input[type="datetime-local"], input[type="time"])::-webkit-calendar-picker-indicator {
+  opacity: 0.65;
+  padding: 2px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: opacity var(--duration-fast, 100ms) ease, background-color var(--duration-fast, 100ms) ease;
+}
+:where(input[type="date"], input[type="datetime-local"], input[type="time"])::-webkit-calendar-picker-indicator:hover {
+  opacity: 1;
+  background-color: var(--bg-hover, #e8eef5);
+}
+:where(input[type="search"])::-webkit-search-cancel-button { cursor: pointer; }
+
+/* Unified disclosure chevron for native <details>/<summary> (excluding bespoke triggers). */
+:where(details:not(.configuration)) > :where(summary:not(.btn):not(.inv-more-trigger)) {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  border-radius: var(--radius-sm, 6px);
+  transition: color var(--duration-fast, 100ms) ease;
+}
+:where(details:not(.configuration)) > :where(summary:not(.btn):not(.inv-more-trigger))::-webkit-details-marker { display: none; }
+:where(details:not(.configuration)) > :where(summary:not(.btn):not(.inv-more-trigger))::before {
+  content: "";
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  background: currentColor;
+  opacity: 0.72;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: transform 150ms var(--ease-out, ease-out), opacity var(--duration-fast, 100ms) ease;
+}
+:where(details[open]:not(.configuration)) > :where(summary:not(.btn):not(.inv-more-trigger))::before {
+  transform: rotate(90deg);
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where(details:not(.configuration)) > :where(summary:not(.btn):not(.inv-more-trigger))::before { transition: none; }
+}
+
 @media (forced-colors: active) {
   select:not([multiple]):not([size]) { -webkit-appearance: auto; -moz-appearance: auto; appearance: auto; background-image: none; }
+  select:not([multiple]):not([size])::picker(select) { appearance: auto; }
   select:not([multiple]):not([size])::picker-icon { display: inline-block; }
+  :where(input[type="checkbox"]), :where(input[type="radio"]) { -webkit-appearance: auto; appearance: auto; background-image: none; }
+  :where(details:not(.configuration)) > :where(summary:not(.btn):not(.inv-more-trigger))::before { background: ButtonText; }
 }
