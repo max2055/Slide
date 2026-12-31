@@ -89,12 +89,12 @@ export class AppDialog extends LitElement {
         .dialog { background: var(--card, #fff); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-xl); width: 100%; max-width: 520px; max-height: 85vh; display: flex; flex-direction: column; overflow: hidden; animation: scale-in 180ms var(--ease-out) both; }
         .dialog-overlay.end { justify-content: flex-end; padding: 0; }
         .end .dialog { height: 100%; max-height: 100%; border-radius: var(--radius-lg) 0 0 var(--radius-lg); }
-        .dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 15px 20px; background: #fafbfd; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+        .dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 15px 20px; background: var(--panel-strong); border-bottom: 1px solid var(--border); flex-shrink: 0; }
         .dialog-title { font-size: 15.5px; font-weight: 600; color: var(--text-strong); line-height: 1.3; }
         .dialog-close { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; flex-shrink: 0; background: none; border: 1px solid transparent; cursor: pointer; color: var(--muted); font-size: 20px; line-height: 1; border-radius: var(--radius-sm); transition: all var(--duration-fast, 100ms) var(--ease-out); }
         .dialog-close:hover { color: var(--text-strong); background: var(--bg-hover); border-color: var(--border); }
         .dialog-body { padding: 20px; overflow-y: auto; flex: 1; }
-        .dialog-footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-sm); padding: 13px 20px; background: #f8fafc; border-top: 1px solid var(--border); flex-shrink: 0; }
+        .dialog-footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-sm); padding: 13px 20px; background: var(--bg-elevated); border-top: 1px solid var(--border); flex-shrink: 0; }
         .dialog-footer.empty { display: none; }
       </style>
       <dialog class="dialog-overlay ${this.placement === "end" ? "end" : ""}"

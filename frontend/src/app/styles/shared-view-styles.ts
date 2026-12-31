@@ -22,7 +22,7 @@ export const sharedTableStyles = css`
   .table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: var(--text-base); }
   .table th {
     position: sticky; top: 0; z-index: 3; padding: var(--space-md); text-align: left; font-weight: 600; font-size: var(--text-xs);
-    color: var(--muted); background: var(--bg-elevated); border-bottom: 1px solid var(--border); white-space: nowrap; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--muted-strong); background: var(--panel-strong); border-bottom: 1px solid var(--border); white-space: nowrap; text-transform: uppercase; letter-spacing: 0.04em;
   }
   .table td { padding: var(--space-md); border-bottom: 1px solid var(--border); color: var(--text); vertical-align: middle; }
   .table tbody tr { transition: background var(--duration-fast) ease; }

@@ -663,18 +663,18 @@ chat-session-sidebar {
 
 /* Delete confirmation popover */
 .chat-delete-wrap { position: relative; display: inline-flex; }
-.chat-delete-confirm { position: absolute; bottom: calc(100% + 6px); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-md); min-width: 200px; max-width: calc(100vw - 48px); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4); z-index: 100; animation: scale-in 0.15s ease-out; }
+.chat-delete-confirm { position: absolute; bottom: calc(100% + 6px); background: var(--popover, var(--card)); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-md); min-width: 210px; max-width: calc(100vw - 48px); box-shadow: var(--shadow-lg); z-index: var(--z-dropdown, 100); animation: scale-in 0.15s var(--ease-out); }
 .chat-delete-confirm--left { right: 0; }
 .chat-delete-confirm--right { left: 0; }
 .chat-delete-confirm__text { margin: 0 0 8px; font-size: var(--text-base); font-weight: 500; color: var(--text-strong); }
-.chat-delete-confirm__remember { display: flex; align-items: center; gap: var(--space-xs); font-size: var(--text-xs); color: var(--muted); margin-bottom: var(--space-sm); cursor: pointer; user-select: none; }
-.chat-delete-confirm__check { width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
+.chat-delete-confirm__remember { display: flex; align-items: center; gap: var(--space-sm); font-size: var(--text-xs); color: var(--muted); margin-bottom: var(--space-sm); cursor: pointer; user-select: none; }
+.chat-delete-confirm__check { width: 15px; height: 15px; cursor: pointer; }
 .chat-delete-confirm__actions { display: flex; gap: var(--space-xs); justify-content: flex-end; }
-.chat-delete-confirm__cancel, .chat-delete-confirm__yes { border: none; border-radius: var(--radius-sm); padding: var(--space-xs) var(--space-md); font-size: var(--text-sm); font-weight: 500; cursor: pointer; transition: background 120ms ease-out; }
-.chat-delete-confirm__cancel { background: var(--bg-hover); color: var(--muted); }
-.chat-delete-confirm__cancel:hover { background: var(--border); }
-.chat-delete-confirm__yes { background: var(--danger); color: #fff; }
-.chat-delete-confirm__yes:hover { background: #dc2626; }
+.chat-delete-confirm__cancel, .chat-delete-confirm__yes { border: 1px solid transparent; border-radius: var(--radius-sm); padding: 5px var(--space-md); font-size: var(--text-sm); font-weight: 500; cursor: pointer; transition: background 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out; }
+.chat-delete-confirm__cancel { background: var(--secondary, var(--bg-hover)); border-color: var(--border); color: var(--text); }
+.chat-delete-confirm__cancel:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.chat-delete-confirm__yes { background: var(--danger); color: var(--danger-foreground); }
+.chat-delete-confirm__yes:hover { background: color-mix(in srgb, var(--danger) 90%, black); }
 
 /* Resource & alert navigation chips */
 .chat-group.assistant .chat-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs, 6px); margin-top: var(--space-md, 14px); padding: 0; }
@@ -819,18 +819,9 @@ chat-session-sidebar {
 
 .chat-composer-selectors { display: inline-flex; align-items: center; gap: 2px; min-width: 0; margin-right: 4px; }
 .chat-composer-selectors::after { content: ""; display: inline-block; width: 1px; height: 14px; margin-left: 6px; background: var(--dsh-hairline, color-mix(in srgb, var(--border) 82%, transparent)); flex-shrink: 0; }
-.chat-composer-select { position: relative; display: inline-flex; align-items: center; gap: 4px; height: 28px; min-width: 0; margin: 0; padding: 0 7px 0 8px; border-radius: var(--radius-md); background: transparent; font-size: 13px; line-height: 20px; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
-.chat-composer-select--model { color: var(--dsh-ink-secondary, var(--muted-strong)); font-weight: 500; max-width: clamp(110px, 24vw, 240px); }
-.chat-composer-select--thinking { color: var(--dsh-ink-tertiary, color-mix(in srgb, var(--muted) 90%, var(--card))); font-weight: 400; max-width: 118px; }
-.chat-composer-select__value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
-.chat-composer-select__chevron { width: 12px; height: 12px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--dsh-ink-tertiary, color-mix(in srgb, var(--muted) 90%, var(--card))); pointer-events: none; transition: color 140ms ease; }
-.chat-composer-select__chevron svg { width: 100%; height: 100%; display: block; }
-.chat-composer-select select { position: absolute; inset: 0; width: 100%; height: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 0; opacity: 0; cursor: pointer; font-size: 13px; }
-.chat-composer-select:hover:not(:has(select:disabled)) { background: color-mix(in srgb, var(--bg-hover) 72%, transparent); color: var(--dsh-ink-primary, var(--text-strong)); }
-.chat-composer-select:hover:not(:has(select:disabled)) .chat-composer-select__chevron { color: var(--dsh-ink-secondary, var(--muted-strong)); }
-.chat-composer-select:has(select:focus-visible) { background: color-mix(in srgb, var(--bg-hover) 72%, transparent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent); color: var(--dsh-ink-primary, var(--text-strong)); }
-.chat-composer-select:has(select:disabled) { opacity: 0.45; cursor: not-allowed; }
-.chat-composer-select select:disabled { opacity: 0; cursor: not-allowed; }
+.chat-composer-select { display: inline-block; min-width: 0; font-size: 13px; line-height: 20px; }
+.chat-composer-select--model { color: var(--dsh-ink-secondary, var(--muted-strong)); font-weight: 500; max-width: clamp(110px, 24vw, 260px); }
+.chat-composer-select--thinking { color: var(--dsh-ink-tertiary, color-mix(in srgb, var(--muted) 90%, var(--card))); font-weight: 400; max-width: 132px; }
 
 .chat-send-btn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: var(--radius-md); border: none; background: transparent; color: var(--muted); cursor: pointer; flex-shrink: 0; padding: 0; transition: background var(--duration-fast) ease, color var(--duration-fast) ease; }
 .chat-send-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.5px; stroke-linecap: round; stroke-linejoin: round; }
