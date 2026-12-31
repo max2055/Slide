@@ -63,14 +63,17 @@ const isHotDisplayDelta = (event: { type?: string; projection?: { operations?: A
     || (op.type === 'tool.state' && (op.event?.phase === 'queued' || op.event?.phase === 'running')));
 };
 
+const isInvestigationReadonlyError = (err: unknown): err is ChatSessionInvestigationReadonlyError =>
+  typeof ChatSessionInvestigationReadonlyError === 'function' && err instanceof ChatSessionInvestigationReadonlyError;
+
 const chatAuthErrorCode = (err: unknown): Record<string, string> =>
   err instanceof ChatForbiddenError ? { code: 'CHAT_FORBIDDEN' }
-    : err instanceof ChatSessionInvestigationReadonlyError ? { code: 'CHAT_SESSION_INVESTIGATION_READONLY', investigationId: err.investigationId }
+    : isInvestigationReadonlyError(err) ? { code: 'CHAT_SESSION_INVESTIGATION_READONLY', investigationId: err.investigationId }
       : err instanceof ChatSessionNotFoundError ? { code: 'CHAT_SESSION_NOT_FOUND' } : {};
 
 const chatAuthErrorText = (err: unknown, fallback: string): string =>
   err instanceof ChatForbiddenError ? '权限不足'
-    : err instanceof ChatSessionInvestigationReadonlyError ? '该会话已关联调查，当前为只读记录，请前往调查详情页继续排查'
+    : isInvestigationReadonlyError(err) ? '该会话已关联调查，当前为只读记录，请前往调查详情页继续排查'
       : err instanceof ChatSessionNotFoundError ? 'Session not found' : fallback;
 
 export function deriveSessionTitle(message: string, hasAttachments = false): string {

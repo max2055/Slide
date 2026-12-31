@@ -49,7 +49,7 @@ function mapChatAuthError(error: unknown): { code: number; body: unknown } | nul
   if (error instanceof ChatForbiddenError) return { code: 403, body: { error: '权限不足', code: 'CHAT_FORBIDDEN' } };
   if (error instanceof ActorAuthenticationError) return { code: 401, body: { error: '无效的认证令牌' } };
   if (error instanceof PlatformUnavailableError) return { code: 503, body: platformUnavailableResponse };
-  if (error instanceof ChatSessionInvestigationReadonlyError) {
+  if (typeof ChatSessionInvestigationReadonlyError === 'function' && error instanceof ChatSessionInvestigationReadonlyError) {
     return {
       code: 409,
       body: { error: '该会话已关联调查，当前为只读记录，请前往调查详情页继续排查', code: 'CHAT_SESSION_INVESTIGATION_READONLY', investigationId: error.investigationId },
