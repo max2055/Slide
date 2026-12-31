@@ -10,6 +10,7 @@ import { readCachedPermissions } from "../permissions.js";
 import { hasSlidePermission } from "../app-settings.js";
 import { showToast } from "../components/app-toast-container.js";
 import "../components/app-dialog.js";
+import { renderConfirmDialog } from "../components/app-confirm-dialog.js";
 import "../components/app-card.js";
 import "../components/app-badge.js";
 import "../components/app-toggle.js";
@@ -216,7 +217,6 @@ export class CronJobsSettings extends LitElement {
     .tool-trace__index { font-size: 10px; color: var(--muted); font-family: var(--mono, monospace); min-width: 18px; text-align: right; }
     .tool-trace__name { font-weight: 500; color: var(--text); font-family: var(--mono, monospace); }
     .tool-trace__args { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; font-family: var(--mono, monospace); font-size: 11px; }
-    .tool-trace__error-tag { font-size: 10px; color: var(--danger); background: var(--danger-subtle, rgba(220,38,38,0.12)); padding: 1px 6px; border-radius: var(--radius-sm); font-weight: 600; }
     .form-group { display: flex; flex-direction: column; gap: 4px; }
     .form-label { font-size: var(--text-sm); font-weight: 600; color: var(--text); }
     .form-input { width: 100%; padding: var(--space-sm) var(--space-md); font-size: var(--text-base); font-family: inherit; color: var(--text); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-sm); outline: none; box-sizing: border-box; transition: border-color 0.15s; }
@@ -542,7 +542,7 @@ export class CronJobsSettings extends LitElement {
         return html`<div class="tool-trace__item ${ev.status === "error" ? "tool-trace__item--error" : ""}">
           <span class="tool-trace__index">${i + 1}</span><span class="tool-trace__name">${ev.name || "?"}</span>
           ${detail ? html`<span class="tool-trace__args" title=${detail}>${detail.slice(0, 120)}</span>` : nothing}
-          ${ev.status === "error" ? html`<span class="tool-trace__error-tag">错误</span>` : nothing}
+          ${ev.status === "error" ? html`<app-badge variant="danger" size="sm" no-dot>错误</app-badge>` : nothing}
         </div>`;
       })}</div>
     </div>`;
@@ -676,16 +676,30 @@ export class CronJobsSettings extends LitElement {
         </div>
       </app-dialog>` : nothing}
 
-      ${this.deleteConfirmOpen ? html`<app-dialog .open=${true} size="sm" title="删除任务" @app-dialog-close=${this.closeDeleteConfirm}>
-        ${this.deleteDeleting ? html`<p style="color:var(--muted);text-align:center;">正在删除...</p>` : html`<p style="margin:0;">确定删除「<strong>${this.deleteConfirmJob?.name || ""}</strong>」吗？此操作不可撤销。</p>`}
-        <div slot="footer"><button class="btn" @click=${this.closeDeleteConfirm} ?disabled=${this.deleteDeleting}>取消</button><button class="btn-primary" @click=${this.executeDelete} ?disabled=${this.deleteDeleting}>${this.deleteDeleting ? "删除中..." : "确认删除"}</button></div>
-      </app-dialog>` : nothing}
+      ${renderConfirmDialog({
+        open: this.deleteConfirmOpen,
+        title: "删除任务",
+        message: html`确定删除「<strong>${this.deleteConfirmJob?.name || ""}</strong>」吗？此操作不可撤销。`,
+        variant: "danger",
+        busy: this.deleteDeleting,
+        busyLabel: "删除中…",
+        confirmLabel: "确认删除",
+        onCancel: () => this.closeDeleteConfirm(),
+        onConfirm: () => this.executeDelete(),
+      })}
 
-      ${this.triggerDialogOpen ? html`<app-dialog .open=${true} size="sm" title="手动触发" @app-dialog-close=${this.closeTriggerDialog}>
-        ${this.triggerError ? html`<div class="log-entry__error">${this.triggerError}</div>` : nothing}
-        <p style="margin:0;">确认立即执行「<strong>${this.triggerJobName || ""}</strong>」？</p>
-        <div slot="footer"><button class="btn" @click=${this.closeTriggerDialog} ?disabled=${this.triggerRunning}>取消</button><button class="btn-primary" @click=${this.confirmTrigger} ?disabled=${this.triggerRunning}>${this.triggerRunning ? "执行中..." : "确认执行"}</button></div>
-      </app-dialog>` : nothing}
+      ${renderConfirmDialog({
+        open: this.triggerDialogOpen,
+        title: "手动触发",
+        error: this.triggerError,
+        message: html`确认立即执行「<strong>${this.triggerJobName || ""}</strong>」？`,
+        variant: "primary",
+        busy: this.triggerRunning,
+        busyLabel: "执行中…",
+        confirmLabel: "确认执行",
+        onCancel: () => this.closeTriggerDialog(),
+        onConfirm: () => this.confirmTrigger(),
+      })}
     `;
   }
 }

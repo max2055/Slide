@@ -195,7 +195,6 @@ export class ApprovalDashboard extends LitElement {
     .exec-result.success { color: var(--ok); background: var(--ok-subtle); }
     .exec-result.fail { color: var(--danger); background: var(--danger-subtle); }
     .skeleton-block { min-height: 8rem; }
-    .ai-badge { font-size: var(--text-xs); padding: var(--space-xs) var(--space-sm); background: var(--bg-elevated); border-radius: var(--radius-sm); color: var(--muted); }
     .loading { padding: var(--space-xl); text-align: center; color: var(--muted); }
     .detail-header { display: flex; align-items: center; gap: var(--space-md); margin-bottom: 20px; }
     .back-link { color: var(--accent-text); cursor: pointer; font-size: var(--text-md); text-decoration: none; }
@@ -836,7 +835,7 @@ export class ApprovalDashboard extends LitElement {
           : this.listError || this.agentApprovalsError ? nothing : html`
             ${this.agentApprovals.map((a) => html`
               <app-card class="approval-card">
-                <div class="card-header"><div><app-badge variant="info">Agent</app-badge> <strong>${a.tool_name}</strong></div><span class="ai-badge">#${a.id}</span></div>
+                <div class="card-header"><div><app-badge variant="info">Agent</app-badge> <strong>${a.tool_name}</strong></div><app-badge variant="muted" size="sm" no-dot>#${a.id}</app-badge></div>
                 <p class="caption">申请人 ${a.requester_id ?? "未提供"} · 目标 ${this.historyTarget({ kind: "agent", record: a })}</p>
                 <button type="button" class="btn-ghost pending-detail" aria-label=${`查看完整证据：Agent #${a.id} ${a.tool_name}`} @click=${(e: Event) => { this.detailTrigger = e.currentTarget as HTMLElement; this.selectedAgent = a; }}>查看完整证据</button>
                 ${approvalValue(a.args_redacted) == null || a.args_redacted === ""
@@ -844,7 +843,7 @@ export class ApprovalDashboard extends LitElement {
                   : html`<div class="sql-preview pending-preview">${evidenceText(approvalValue(a.args_redacted))}</div>`}
                 <div style="margin-top:var(--space-sm);font-size:var(--text-sm);color:var(--muted)">状态：${this._statusLabel(a.status)}</div>
                 ${a.status === "pending" ? html`<div class="actions">
-                  <span class="ai-badge">风险：${a.risk_level ? (RISK_LABELS[a.risk_level.toLowerCase()] || a.risk_level) : "未提供"} / ${a.scope || "未提供范围"}</span>
+                  <app-badge variant="muted" size="sm" no-dot>风险：${a.risk_level ? (RISK_LABELS[a.risk_level.toLowerCase()] || a.risk_level) : "未提供"} / ${a.scope || "未提供范围"}</app-badge>
                   <button class="btn-primary btn-success" @click=${() => this.reviewAgentApproval(a.id, "approve", a.risk_level === "high" ? "once" : a.scope || "window")}>通过</button>
                   ${a.risk_level !== "high" ? html`<button class="btn" @click=${() => this.reviewAgentApproval(a.id, "approve", "window")}>允许 5 分钟</button>` : nothing}
                   ${(pendingToolCounts.get(a.tool_name) ?? 0) > 1 && firstPendingAgent.get(a.tool_name) === String(a.id) ? html`
@@ -876,7 +875,7 @@ export class ApprovalDashboard extends LitElement {
                           <span style="margin-left:var(--space-sm);font-size:var(--text-sm);color:var(--muted)">#${r.id} · ${this.renderTime(r.created_at)}</span>
                           <span class="caption">目标：${this.historyTarget({ kind: "sql", record: r })}</span>
                         </div>
-                        ${r.ai_recommendation ? html`<span class="ai-badge">AI: ${aiRecLabel(r.ai_recommendation)}</span>` : nothing}
+                        ${r.ai_recommendation ? html`<app-badge variant="muted" size="sm" no-dot>AI: ${aiRecLabel(r.ai_recommendation)}</app-badge>` : nothing}
                       </div>
                       <button data-request-id=${r.id} class="btn-ghost pending-detail" @click=${(e: Event) => { e.stopPropagation(); this.openDetail(r, e.currentTarget as HTMLElement); }}>查看完整证据</button>
                       <div class="sql-preview pending-preview" @click=${(e: Event) => e.stopPropagation()}>${r.sql_text}</div>
@@ -1118,7 +1117,7 @@ export class ApprovalDashboard extends LitElement {
               ${r.operation_id && ["queued", "waiting_approval", "claimed"].includes(this.operationState ?? "") ? html`<div class="actions"><button class="btn-danger-outline" @click=${this._cancelOperation}>取消 Operation</button></div>` : nothing}
               ${this.renderOperationRetry(r)}
               ${r.ai_recommendation ? html`
-                <div class="meta-row"><span class="meta-label">AI 分析</span><span class="meta-value"><span class="ai-badge">AI: ${aiRecLabel(r.ai_recommendation)}</span></span></div>
+                <div class="meta-row"><span class="meta-label">AI 分析</span><span class="meta-value"><app-badge variant="muted" size="sm" no-dot>AI: ${aiRecLabel(r.ai_recommendation)}</app-badge></span></div>
                 ${approvalValue(r.ai_recommendation)?.reasoning ? html`<div class="meta-row"><span class="meta-label">AI 理由</span><span class="meta-value" style="font-size:var(--text-sm);color:var(--muted);">${approvalValue(r.ai_recommendation)?.reasoning}</span></div>` : nothing}
               ` : nothing}
             </app-card>

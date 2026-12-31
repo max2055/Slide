@@ -8,6 +8,7 @@ import { showToast } from './app-toast-container.js';
 import './app-badge.js';
 import './app-card.js';
 import './app-dialog.js';
+import { renderConfirmDialog } from './app-confirm-dialog.js';
 import './app-form-field.js';
 import { readCachedPermissions } from '../permissions.js';
 
@@ -153,10 +154,18 @@ export class AgentExtensionManager extends LitElement {
         </div>
         <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${this.close}>取消</button><button type="button" class="btn-primary" ?disabled=${this.saving} @click=${this.save}>${this.saving ? '保存中…' : '保存草稿'}</button></div>
       </app-dialog>` : nothing}
-      ${this.archiveCandidate ? html`<app-dialog .open=${true} size="sm" .closable=${!this.saving} title="归档扩展" @app-dialog-close=${() => { if (!this.saving) this.archiveCandidate = null; }}>
-        <p class="dialog-copy">确认归档${label}「${this.archiveCandidate.name}」吗？归档后不再供 Agent 加载。</p>
-        <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${() => { this.archiveCandidate = null; }}>取消</button><button type="button" class="btn-primary btn-danger" data-action="confirm-archive" ?disabled=${this.saving} @click=${() => void this.confirmArchive()}>${this.saving ? '归档中…' : '确认归档'}</button></div>
-      </app-dialog>` : nothing}
+      ${renderConfirmDialog({
+        open: Boolean(this.archiveCandidate),
+        title: '归档扩展',
+        message: this.archiveCandidate ? `确认归档${label}「${this.archiveCandidate.name}」吗？归档后不再供 Agent 加载。` : '',
+        variant: 'danger',
+        busy: this.saving,
+        busyLabel: '归档中…',
+        confirmLabel: '确认归档',
+        confirmAction: 'confirm-archive',
+        onCancel: () => { this.archiveCandidate = null; },
+        onConfirm: () => void this.confirmArchive(),
+      })}
     `;
   }
 }

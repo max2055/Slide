@@ -9,6 +9,7 @@ import { sharedPageHostStyles, sharedResourceFormStyles } from "../../styles/sha
 import { permissionMatches } from "../settings-navigation.ts";
 import { showToast } from "../components/app-toast-container.js";
 import "../components/app-dialog.js";
+import { renderConfirmDialog } from "../components/app-confirm-dialog.js";
 import "../components/app-card.js";
 import "../components/app-badge.js";
 import "../components/app-data-table.js";
@@ -359,13 +360,18 @@ export class UsersManagement extends LitElement {
         <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${this._closePasswordModal}>取消</button><button type="button" class="btn-primary" @click=${this._resetPassword} ?disabled=${this.saving}>${this.saving ? "重置中…" : "确认重置"}</button></div>
       </app-dialog>` : nothing}
 
-      ${this.deleteTarget ? html`<app-dialog .open=${true} size="sm" .closable=${!this.deleting} title="删除用户" @app-dialog-close=${() => { if (!this.deleting) this.deleteTarget = null; }}>
-        <p class="dialog-copy">确定删除用户「${this.deleteTarget.username}」吗？删除后该账号无法再登录平台。</p>
-        <div slot="footer">
-          <button type="button" class="btn" ?disabled=${this.deleting} @click=${() => { this.deleteTarget = null; }}>取消</button>
-          <button type="button" class="btn-primary btn-danger" data-action="confirm-delete-user" ?disabled=${this.deleting} @click=${() => void this._confirmDeleteUser()}>${this.deleting ? "删除中…" : "确认删除"}</button>
-        </div>
-      </app-dialog>` : nothing}
+      ${renderConfirmDialog({
+        open: Boolean(this.deleteTarget),
+        title: "删除用户",
+        message: this.deleteTarget ? `确定删除用户「${this.deleteTarget.username}」吗？删除后该账号无法再登录平台。` : "",
+        variant: "danger",
+        busy: this.deleting,
+        busyLabel: "删除中…",
+        confirmLabel: "确认删除",
+        confirmAction: "confirm-delete-user",
+        onCancel: () => { this.deleteTarget = null; },
+        onConfirm: () => void this._confirmDeleteUser(),
+      })}
     </div>`;
   }
 }

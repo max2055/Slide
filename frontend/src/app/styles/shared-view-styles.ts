@@ -1,5 +1,16 @@
 import { css } from "lit";
 
+/** Shared page-header layout (title, subtitle, embedded sub-page mode, and action buttons). */
+export const sharedPageHeaderStyles = css`
+  .page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-md); flex-wrap: wrap; margin-bottom: var(--space-lg); }
+  .page-header--embedded { align-items: center; margin-bottom: var(--space-md); }
+  .page-header__copy { min-width: 0; flex: 1 1 16rem; }
+  .page-header h1 { margin: 0 0 var(--space-xs); color: var(--text-strong); font-size: var(--text-2xl); font-weight: 700; line-height: 1.35; letter-spacing: -0.02em; }
+  .page-header h2 { margin: 0 0 var(--space-xs); color: var(--text-strong); font-size: var(--text-lg); font-weight: 600; line-height: 1.4; }
+  .page-header p { margin: 0; color: var(--muted); font-size: var(--text-base); line-height: 1.55; }
+  .page-header__actions { display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; flex-shrink: 0; }
+`;
+
 /** Shared page host animation, loading/empty placeholders, and status messages for Shadow DOM views. */
 export const sharedPageHostStyles = css`
   :host { display: block; animation: fade-in 0.25s var(--ease-out); }

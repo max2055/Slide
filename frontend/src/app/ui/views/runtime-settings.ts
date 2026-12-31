@@ -11,6 +11,7 @@ import { permissionMatches } from '../settings-navigation.ts';
 import '../components/app-badge.ts';
 import '../components/app-card.js';
 import '../components/app-dialog.js';
+import { renderConfirmDialog } from '../components/app-confirm-dialog.js';
 import '../components/app-form-field.js';
 import '../components/app-notice.js';
 import { showToast } from '../components/app-toast-container.js';
@@ -305,13 +306,18 @@ export class RuntimeSettingsPage extends LitElement {
             <div class="field-grid">${SESSION_NUM_FIELDS.map(f => this.renderNumField(f, disabled))}</div>
           </app-card>
         </form>`}
-      ${this.confirmResetOpen ? html`<app-dialog .open=${true} size="sm" .closable=${!this.saving} title="恢复全部默认参数" @app-dialog-close=${() => { if (!this.saving) this.confirmResetOpen = false; }}>
-        <p class="dialog-copy">确定清除全部数据库覆盖项，恢复为环境变量或代码默认值吗？</p>
-        <div slot="footer">
-          <button type="button" class="btn" ?disabled=${this.saving} @click=${() => { this.confirmResetOpen = false; }}>取消</button>
-          <button type="button" class="btn-primary btn-danger" data-action="confirm-reset" ?disabled=${this.saving} @click=${() => void this.confirmResetAll()}>${this.saving ? '重置中…' : '确认重置'}</button>
-        </div>
-      </app-dialog>` : nothing}
+      ${renderConfirmDialog({
+        open: this.confirmResetOpen,
+        title: '恢复全部默认参数',
+        message: '确定清除全部数据库覆盖项，恢复为环境变量或代码默认值吗？',
+        variant: 'danger',
+        busy: this.saving,
+        busyLabel: '重置中…',
+        confirmLabel: '确认重置',
+        confirmAction: 'confirm-reset',
+        onCancel: () => { this.confirmResetOpen = false; },
+        onConfirm: () => void this.confirmResetAll(),
+      })}
     </div>`;
   }
 }

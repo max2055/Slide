@@ -1,10 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { html, render } from 'lit';
 import type { AppBadge } from './app-badge.js';
+import type { AppConfirmDialog } from './app-confirm-dialog.js';
+import { renderConfirmDialog } from './app-confirm-dialog.js';
 import type { AppSelect } from './app-select.js';
 import type { AppToggle } from './app-toggle.js';
 import type { StatCard } from '../../../components/stat-card.js';
 import './app-badge.js';
+import './app-confirm-dialog.js';
 import './app-select.js';
 import './app-toggle.js';
 import '../../../components/stat-card.js';
@@ -26,10 +29,87 @@ it('#646 exposes the default and property-bound variant to existing CSS', async 
   const badge = document.createElement('app-badge') as AppBadge;
   document.body.append(badge); await badge.updateComplete;
   expect(badge.getAttribute('variant')).toBe('muted');
-  for (const variant of ['ok', 'danger', 'warn', 'info', 'muted'] as const) {
+  expect(badge.getAttribute('size')).toBe('md');
+  expect(badge.hasAttribute('no-dot')).toBe(false);
+  for (const variant of ['ok', 'danger', 'warn', 'info', 'muted', 'neutral', 'accent'] as const) {
     badge.variant = variant; await badge.updateComplete;
     expect(badge.getAttribute('variant')).toBe(variant);
   }
+  badge.size = 'sm';
+  badge.noDot = true;
+  await badge.updateComplete;
+  expect(badge.getAttribute('size')).toBe('sm');
+  expect(badge.hasAttribute('no-dot')).toBe(true);
+});
+
+it('renderConfirmDialog and app-confirm-dialog handle open, danger, error, busy guard, and events', async () => {
+  const root = document.createElement('div');
+  document.body.append(root);
+  const onConfirm = vi.fn();
+  const onCancel = vi.fn();
+
+  // Closed state renders no app-dialog
+  render(renderConfirmDialog({ open: false, title: '删除对象', message: '不可撤销', onConfirm, onCancel }), root);
+  expect(root.querySelector('app-dialog')).toBeNull();
+
+  // Open danger state renders synchronously with data-action and error banner
+  render(renderConfirmDialog({
+    open: true,
+    title: '删除对象',
+    message: '确认删除吗？',
+    error: '存在关联引用',
+    variant: 'danger',
+    confirmLabel: '确认删除',
+    confirmAction: 'confirm-delete-item',
+    onConfirm,
+    onCancel,
+  }), root);
+  const dialog = root.querySelector<HTMLElement & { open: boolean; closable: boolean }>('app-dialog')!;
+  expect(dialog.open).toBe(true);
+  expect(dialog.closable).toBe(true);
+  expect(root.querySelector('[role="alert"]')?.textContent).toContain('存在关联引用');
+  const confirmBtn = root.querySelector<HTMLButtonElement>('[data-action="confirm-delete-item"]')!;
+  expect(confirmBtn.className).toContain('btn-danger');
+  confirmBtn.click();
+  expect(onConfirm).toHaveBeenCalledTimes(1);
+  [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '取消')!.click();
+  expect(onCancel).toHaveBeenCalledTimes(1);
+
+  // Busy state locks buttons and shows busyLabel
+  render(renderConfirmDialog({
+    open: true,
+    title: '删除对象',
+    busy: true,
+    busyLabel: '删除中…',
+    confirmAction: 'confirm-delete-item',
+    onConfirm,
+    onCancel,
+  }), root);
+  expect(dialog.closable).toBe(false);
+  const busyBtn = root.querySelector<HTMLButtonElement>('[data-action="confirm-delete-item"]')!;
+  expect(busyBtn.disabled).toBe(true);
+  expect(busyBtn.textContent?.trim()).toBe('删除中…');
+  busyBtn.click();
+  dialog.dispatchEvent(new CustomEvent('app-dialog-close', { bubbles: true, composed: true }));
+  expect(onConfirm).toHaveBeenCalledTimes(1);
+  expect(onCancel).toHaveBeenCalledTimes(1);
+
+  // Web Component wrapper dispatches app-confirm / app-cancel
+  const el = document.createElement('app-confirm-dialog') as AppConfirmDialog;
+  el.open = true;
+  el.title = '确认操作';
+  el.confirmLabel = '继续';
+  const confirmed = vi.fn();
+  const cancelled = vi.fn();
+  el.addEventListener('app-confirm', confirmed);
+  el.addEventListener('app-cancel', cancelled);
+  document.body.append(el);
+  await el.updateComplete;
+  [...el.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '继续')!.click();
+  expect(confirmed).toHaveBeenCalledTimes(1);
+  [...el.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '取消')!.click();
+  expect(cancelled).toHaveBeenCalledTimes(1);
+  expect(el.open).toBe(false);
 });
 
 it('#715 label and slider each emit once; disabled property blocks synthetic activation too', async () => {

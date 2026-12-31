@@ -5,6 +5,7 @@ import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedPageHostStyles, sharedTableStyles } from "../../styles/shared-view-styles.ts";
 import { ListBrowser, renderListBrowser, listBrowserStyles } from "../components/list-browser.js";
 import { evidenceTime, evidenceTimeState } from "./health-score-state.js";
+import "../components/app-badge.js";
 
 interface DatabaseInstance { id: number; name: string; db_type: string; host: string; port: number; database_name: string; status: string; health_status: string; }
 interface IndexRow { id: number; table_name: string; index_name: string; column_name: string; seq_in_index: number; non_unique: number; cardinality: number; sub_part: number | null; nullable: string; index_type: string; comment: string | null; collected_at: string; is_unused: boolean; }
@@ -26,10 +27,6 @@ export class IndexManagementPage extends LitElement {
     .toolbar { display: flex; align-items: center; gap: var(--space-sm); padding: var(--space-md) var(--space-lg); border-bottom: 1px solid var(--border); background: var(--bg-elevated); flex-wrap: wrap; }
     .select { padding: var(--space-sm) 34px var(--space-sm) var(--space-md); border-radius: var(--radius-sm); font-size: var(--text-sm); border: 1px solid var(--border); background-color: var(--input-bg, var(--card)); color: var(--text); min-width: 200px; }
     .table td { vertical-align: top; }
-    .tag { display: inline-flex; align-items: center; padding: var(--space-xs) var(--space-sm); border-radius: var(--radius-sm); font-size: var(--text-xs); font-weight: 600; }
-    .tag.green { background: rgba(34, 197, 94, 0.12); color: var(--ok); }
-    .tag.blue { background: rgba(59, 130, 246, 0.12); color: var(--info); }
-    .tag.gray { background: rgba(107, 114, 128, 0.12); color: var(--muted); }
     .redundant-card { border: 1px solid var(--danger); border-left: 4px solid var(--danger); border-radius: var(--radius-sm); padding: var(--space-md) var(--space-lg); margin-bottom: var(--space-sm); background: var(--danger-subtle); }
     .redundant-card__title { font-size: var(--text-base); font-weight: 600; color: var(--danger); margin-bottom: var(--space-xs); }
     .redundant-card__desc { font-size: var(--text-sm); color: var(--text); }
@@ -45,7 +42,6 @@ export class IndexManagementPage extends LitElement {
     .msg { padding: var(--space-md) var(--space-lg); font-size: var(--text-base); border-bottom: 1px solid var(--border); }
     .msg.success { color: var(--ok); background: rgba(34, 197, 94, 0.08); }
     .msg.error { color: var(--danger); background: var(--danger-subtle); }
-    .unused-badge { display: inline-flex; align-items: center; padding: var(--space-xs) var(--space-sm); border-radius: var(--radius-sm); font-size: 10px; font-weight: 600; background: rgba(107, 114, 128, 0.12); color: var(--muted); margin-left: var(--space-xs); }
   `];
 
   @property({ type: Number }) instanceId: number | null = null;
@@ -270,7 +266,7 @@ export class IndexManagementPage extends LitElement {
         <div class="card-header"><span class="card-title">未使用索引 (${unusedRows.length})</span></div>
         ${renderListBrowser(this.unusedBrowser, unusedPage.total, unusedRows.length, "未使用索引", () => this.requestUpdate())}
         <div class="table-container"><table class="table"><thead><tr><th>表名</th><th>索引名</th><th>类型</th><th>状态</th></tr></thead>
-          <tbody>${unusedPage.rows.map((u) => html`<tr><td>${u.table_name}</td><td>${u.index_name}</td><td>${u.index_type}</td><td><span class="tag gray">未使用</span></td></tr>`)}</tbody>
+          <tbody>${unusedPage.rows.map((u) => html`<tr><td>${u.table_name}</td><td>${u.index_name}</td><td>${u.index_type}</td><td><app-badge variant="muted" size="sm" no-dot>未使用</app-badge></td></tr>`)}</tbody>
         </table></div>
       </div>` : ""}
 
@@ -294,9 +290,9 @@ export class IndexManagementPage extends LitElement {
               return html`<tr>
                 <td style="text-align:center;"><button aria-label=${`展开索引 ${first.table_name}.${first.index_name}`} aria-expanded=${expanded} class="btn-icon" @click=${() => { this.expandedIndex = expanded ? null : key; }}><span class="expand-icon" aria-hidden="true">&#9654;</span></button></td>
                 <td>${first.table_name}</td>
-                <td>${first.index_name}${unusedSet.has(indexIdentity(first)) ? html`<span class="unused-badge">未使用</span>` : ""}</td>
+                <td>${first.index_name}${unusedSet.has(indexIdentity(first)) ? html`<app-badge variant="muted" size="sm" no-dot style="margin-left:var(--space-xs);">未使用</app-badge>` : ""}</td>
                 <td>${rows.map((r) => r.column_name).join(", ")}</td><td>${first.index_type}</td><td>${fmtCardinality(first.cardinality)}</td>
-                <td>${first.non_unique === 0 ? html`<span class="tag green">UNIQUE</span>` : first.index_name === "PRIMARY" ? html`<span class="tag blue">PRIMARY</span>` : html`<span class="tag gray">NON-UNIQUE</span>`}</td>
+                <td>${first.non_unique === 0 ? html`<app-badge variant="ok" size="sm" no-dot>UNIQUE</app-badge>` : first.index_name === "PRIMARY" ? html`<app-badge variant="info" size="sm" no-dot>PRIMARY</app-badge>` : html`<app-badge variant="muted" size="sm" no-dot>NON-UNIQUE</app-badge>`}</td>
               </tr>${expanded ? html`<tr class="expanded-content"><td colspan="7"><table class="table">
                 <thead><tr><th>顺序</th><th>列名</th><th>可空</th><th>基数</th><th>前缀长度</th><th>注释</th></tr></thead>
                 <tbody>${rows.map((r) => html`<tr><td>${r.seq_in_index}</td><td>${r.column_name}</td><td>${r.nullable}</td><td>${fmtCardinality(r.cardinality)}</td><td>${r.sub_part ?? "-"}</td><td>${r.comment || "-"}</td></tr>`)}</tbody>

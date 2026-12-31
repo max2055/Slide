@@ -2,24 +2,43 @@
 
 本文件适用于 `frontend/`，以及其他目录中复用这些组件的产品原型。根目录 [AGENTS.md](../AGENTS.md) 的范围、授权和验证规则继续适用。
 
-## 共享组件优先
+## 共享组件与样式分层规范
 
-新增 UI 前先检查已有组件。没有适用组件时，第一次可局部实现；第二次出现同类模式时复用或提取共享组件，避免复制样式。不要为遵循本规则重写未触达的旧界面。
+新增 UI 前先检查下方已有组件与共享样式层，遵循**「CSS 优先、三次复用触发抽离、不为假设扩展提前造壳」**的分层原则：
+- **样式层能统一的优先走共享 CSS**：页头、按钮、原生表单控件、通用表格样式与骨架屏直接复用共享样式模块，避免为纯排版包裹多余的 Shadow DOM。
+- **高频交互控件必用共享组件**：下列已存在的 `<app-*>` 组件覆盖弹窗、确认框、下拉、开关、通知、徽标与标准数据表；消费时不另造同类 `.card`、`.modal-overlay`、`.badge`、自绘开关、自绘下拉黑框、toast 或 `window.confirm()` / `alert()`。
+- **三次复用触发新组件抽离（Rule of Three）**：没有适用组件时，第 1–2 个独立场景可局部实现；当同模式交互在第 3 个独立业务场景出现并看清共性与差异边界时，再提炼为共享 `<app-*>` 组件。抽离时须指出直接受益调用方，不要为低频或强定制场景（如仅 1–2 处的抽屉、操作菜单、复制按钮、自定义 Tooltip，或 `sql-console` / `cron-jobs-settings` / `instance-detail` 等强定制 `<table>`）强行套用或提前建设通用框架。不要为遵循本规则重写未触达的旧界面。
 
-| 元素 | 优先使用 | 实现位置 |
+### 共享 UI 组件清单
+
+| 元素 | 优先使用 | 封装 | 实现位置 |
+|---|---|---|---|
+| 卡片容器 | `<app-card>` | Shadow DOM | [app-card.ts](src/app/ui/components/app-card.ts) |
+| 模态弹窗 | `<app-dialog>` | Shadow DOM | [app-dialog.ts](src/app/ui/components/app-dialog.ts) |
+| 二次确认弹窗 | `<app-confirm-dialog>` / `renderConfirmDialog()` | Light DOM / 辅助函数 | [app-confirm-dialog.ts](src/app/ui/components/app-confirm-dialog.ts) |
+| 定制下拉（需搜索/富内容/向上弹出） | `<app-select>` | Shadow DOM | [app-select.ts](src/app/ui/components/app-select.ts) |
+| 开关（Switch） | `<app-toggle>` | Shadow DOM | [app-toggle.ts](src/app/ui/components/app-toggle.ts) |
+| 表单字段包装 | `<app-form-field>` | Shadow DOM | [app-form-field.ts](src/app/ui/components/app-form-field.ts) |
+| 标准数据表格（桌面端操作列默认单行） | `<app-data-table>` | Light DOM | [app-data-table.ts](src/app/ui/components/app-data-table.ts) |
+| 空状态 | `<app-empty-state>` | Light DOM | [app-empty-state.ts](src/app/ui/components/app-empty-state.ts) |
+| 状态/类型徽章（支持 `size="sm"` / `no-dot`） | `<app-badge>` | Light DOM | [app-badge.ts](src/app/ui/components/app-badge.ts) |
+| 页内提示条 | `<app-notice>` | Light DOM | [app-notice.ts](src/app/ui/components/app-notice.ts) |
+| 全局 Toast 通知 | `showToast()` / `<app-toast-container>` | Shadow DOM | [app-toast-container.ts](src/app/ui/components/app-toast-container.ts) |
+| 统计卡片 | `<stat-card>` | Shadow DOM | [stat-card.ts](src/components/stat-card.ts) |
+| 列表检索与分页辅助 | `ListBrowser` / `renderListBrowser()` | 辅助函数 | [list-browser.ts](src/app/ui/components/list-browser.ts) |
+
+### 共享样式模块清单
+
+| 场景 | 优先复用 | 实现位置 |
 |---|---|---|
-| Primary / 次要 / Ghost 按钮 | `btn-primary` / `btn` / `btn-ghost` | [shared-btn-styles.ts](src/app/styles/shared-btn-styles.ts) |
-| 卡片 | `<app-card>` | [app-card.ts](src/app/ui/components/app-card.ts) |
-| 弹窗 | `<app-dialog>` | [app-dialog.ts](src/app/ui/components/app-dialog.ts) |
-| 表单字段 | `<app-form-field>` | [app-form-field.ts](src/app/ui/components/app-form-field.ts) |
-| 数据表格 | `<app-data-table>` | [app-data-table.ts](src/app/ui/components/app-data-table.ts) |
-| 空状态 | `<app-empty-state>` | [app-empty-state.ts](src/app/ui/components/app-empty-state.ts) |
-| 徽章 / 标签 | `<app-badge>` | [app-badge.ts](src/app/ui/components/app-badge.ts) |
-| 通知 | `showToast()` | [app-toast-container.ts](src/app/ui/components/app-toast-container.ts) |
-| 统计卡片 | `<stat-card>` | [stat-card.ts](src/components/stat-card.ts) |
-| 表格加载态 | `.skeleton` | 复用现有骨架样式 |
+| Primary / 次要 / Ghost / 刷新 / 危险按钮 | `sharedBtnStyles`（`btn-primary` / `btn` / `btn-ghost` / `btn-refresh` / `btn-sm` / `danger`） | [shared-btn-styles.ts](src/app/styles/shared-btn-styles.ts) |
+| 原生 `<select>`（`base-select`）、`checkbox`、`radio`、日期/搜索输入、`<details>/<summary>` | `sharedFieldStyles` | [shared-field-styles.ts](src/app/styles/shared-field-styles.ts) |
+| 全站页头、页面容器、定制表格（`.table`）、资源表单、页面标签页与中心列表 | `sharedPageHeaderStyles` / `sharedPageHostStyles` / `sharedTableStyles` / `sharedResourceFormStyles` / `sharedPageTabStyles` / `sharedCenterListStyles` | [shared-view-styles.ts](src/app/styles/shared-view-styles.ts) |
+| 设置页统一宽度档位、表单控件与吸顶保存栏 | `sharedSettingsPageStyles` / `settingsFormPageStyles` / `settingsWidePageStyles` / `settingsControlStyles` | [shared-settings-page-styles.ts](src/app/styles/shared-settings-page-styles.ts) |
+| 资源列表工具栏与搜索筛选条 | `sharedResourceToolbarStyles` | [shared-resource-toolbar-styles.ts](src/app/styles/shared-resource-toolbar-styles.ts) |
+| 骨架屏加载态 | `sharedSkeletonStyles`（`.skeleton`） | [shared-skeleton-styles.ts](src/app/styles/shared-skeleton-styles.ts) |
 
-消费组件时不另造同类 `.card`、`.modal-overlay`、`.badge`、toast 或按钮样式；不用 `alert()` 作为产品通知。共享组件确实缺少所需能力时，先评估最小扩展；专用实现须说明原因，不为一次性需求创建通用框架。
+共享组件确实缺少所需能力时，先评估最小扩展（例如为 `<app-badge>` 补 `size`/`no-dot` 而非重造 `.tag`）；专用实现须说明原因，不为一次性需求创建通用框架。
 
 按钮按场景统一：页面/列表刷新使用 `btn btn-refresh`（标准次要按钮底色与边框＋共享 16px 单向环形箭头与文字）；创建/保存使用 `btn-primary`；行内操作使用 `btn-sm` / `btn-ghost`，删除保留 danger 语义；局部图标操作提供可访问名称。普通 DOM 与 Shadow DOM 共用 `shared-btn-styles.css`，页面不得重复定义通用 `.btn` 配色/尺寸。尺寸、字号、圆角与颜色消费现有外观 token；同场景一致，不要求聊天图标与页面工具栏相同。各类按钮的选择依据见 [MAX-186 按场景执行的规范](../docs/slide/development/MAX-186/visual-controls-2026-10-16.md#按场景执行的规范)。其中的明暗、密度和窄屏组合记录当次回归，现行验收按下文执行。
 

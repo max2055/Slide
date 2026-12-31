@@ -13,6 +13,7 @@ import "../components/app-badge.js";
 import "../components/app-card.js";
 import "../components/app-data-table.js";
 import "../components/app-dialog.js";
+import { renderConfirmDialog } from "../components/app-confirm-dialog.js";
 import "../components/app-form-field.js";
 import "../components/app-notice.js";
 
@@ -305,11 +306,17 @@ export class FeedbackPage extends LitElement {
         <button slot="footer" class="btn" type="button" @click=${this.closeEditor} .disabled=${this.saving}>取消</button>
         <button slot="footer" class="btn-primary" type="button" @click=${this.save} .disabled=${this.saving}>${icons.save} ${this.saving ? "保存中" : "保存"}</button>
       </app-dialog>
-      <app-dialog .open=${Boolean(this.deleteTarget)} size="sm" title="删除问题反馈" @app-dialog-close=${() => { if (!this.saving) this.deleteTarget = null; }}>
-        <p class="delete-copy">确定删除“<strong>${this.deleteTarget?.title ?? ""}</strong>”吗？此操作无法撤销。</p>
-        <button slot="footer" class="btn" type="button" @click=${() => { this.deleteTarget = null; }} .disabled=${this.saving}>取消</button>
-        <button slot="footer" class="btn-primary btn-danger" type="button" @click=${this.deleteFeedback} .disabled=${this.saving}>${icons.trash} ${this.saving ? "删除中" : "删除"}</button>
-      </app-dialog>
+      ${renderConfirmDialog({
+        open: Boolean(this.deleteTarget),
+        title: "删除问题反馈",
+        message: html`确定删除“<strong>${this.deleteTarget?.title ?? ""}</strong>”吗？此操作无法撤销。`,
+        variant: "danger",
+        busy: this.saving,
+        busyLabel: "删除中",
+        confirmLabel: "删除",
+        onCancel: () => { this.deleteTarget = null; },
+        onConfirm: () => this.deleteFeedback(),
+      })}
     `;
   }
 }

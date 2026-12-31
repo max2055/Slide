@@ -15,6 +15,7 @@ import "../components/app-card.js";
 import "../components/app-badge.js";
 import "../components/app-empty-state.js";
 import "../components/app-dialog.js";
+import { renderConfirmDialog } from "../components/app-confirm-dialog.js";
 import "../components/app-form-field.js";
 
 type ReportTarget = "instance" | "server";
@@ -72,7 +73,6 @@ export class ReportsPage extends LitElement {
     .report-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
     .report-view-message { margin: var(--space-xs) 0 0; max-width: 14rem; text-align: left; color: var(--muted); }
     .report-title { font-weight: 600; color: var(--text-strong); font-size: var(--text-md); }
-    .type-badge { display: inline-flex; align-items: center; padding: var(--space-xs) var(--space-md); background: rgba(59, 130, 246, 0.12); color: var(--info); border-radius: var(--radius-sm); font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
     .time-ago { font-size: var(--text-sm); color: var(--muted); }
     .field-input { padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--input-bg); color: var(--text); font-size: var(--text-base); }
   `];
@@ -424,8 +424,8 @@ export class ReportsPage extends LitElement {
                 const targetName = isServer ? r.server_name : r.instance_name;
                 return html`<tr style=${this.highlightedReportId === r.id ? "background:var(--accent-subtle);" : ""}>
                   <td class="report-title">${r.name || r.title} <span style="font-size:11px;color:var(--muted);">#${r.id}</span></td>
-                  <td style="text-align:center;"><span class="type-badge">${TYPE_LABELS[r.type] || r.type || "—"}</span></td>
-                  <td style="text-align:center;"><span class="type-badge" style="font-size:10px;background:${isServer ? "rgba(34,197,94,0.12);color:var(--ok)" : "rgba(59,130,246,0.12);color:var(--info)"}">${isServer ? "服务器" : "实例"}</span></td>
+                  <td style="text-align:center;"><app-badge variant="info" size="sm" no-dot>${TYPE_LABELS[r.type] || r.type || "—"}</app-badge></td>
+                  <td style="text-align:center;"><app-badge variant=${isServer ? "ok" : "info"} size="sm" no-dot>${isServer ? "服务器" : "实例"}</app-badge></td>
                   <td style="text-align:center;">${targetName ? html`<span class="instance-badge">${targetName}</span>` : html`<span style="color:var(--muted);">—</span>`}</td>
                   <td style="text-align:center;"><app-badge variant=${r.status === "completed" ? "ok" : r.status === "failed" ? "danger" : "info"}>${STATUS_LABELS[r.status] || r.status}</app-badge></td>
                   <td style="text-align:center;"><span class="time-ago">${this._formatTime(r.created_at)}</span></td>
@@ -453,7 +453,16 @@ export class ReportsPage extends LitElement {
         <div slot="footer"><button class="btn" @click=${() => { this.showConfigDialog = false; }}>取消</button><button class="btn-primary" ?disabled=${this.saving} @click=${this._saveConfig}>保存</button></div>
       </app-dialog>` : ""}
 
-      ${this.showDeleteConfirm ? html`<app-dialog .open=${true} size="sm" title="删除定时报表" @app-dialog-close=${() => { this.showDeleteConfirm = false; }}><p>删除 “${this.deletingConfig?.name}” 后无法恢复。</p><div slot="footer"><button class="btn" @click=${() => { this.showDeleteConfirm = false; }}>取消</button><button class="btn-primary" ?disabled=${this.deleting} @click=${this._deleteConfig}>删除</button></div></app-dialog>` : ""}
+      ${renderConfirmDialog({
+        open: this.showDeleteConfirm,
+        title: "删除定时报表",
+        message: `删除 “${this.deletingConfig?.name ?? ""}” 后无法恢复。`,
+        variant: "danger",
+        busy: this.deleting,
+        confirmLabel: "删除",
+        onCancel: () => { this.showDeleteConfirm = false; },
+        onConfirm: () => this._deleteConfig(),
+      })}
 
       ${this.preview?.state === "ready" ? (() => {
         const { report, content } = this.preview;
