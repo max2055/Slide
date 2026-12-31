@@ -93,7 +93,7 @@ test('MAX-729 queries result and category together, preserves them on close, and
   await h.reply('/audit/logs', 1, { items: [failed], total: 1 });
   const trigger = h.system.getByRole('button', { name: '查看详情' });
   await trigger.press('Enter'); await expect(h.system.locator('app-dialog .dialog-grid')).toContainText(failed.action);
-  await h.system.getByRole('button', { name: '返回列表' }).press('Enter'); await expect(trigger).toBeFocused();
+  await h.system.getByRole('button', { name: '关闭' }).press('Enter'); await expect(trigger).toBeFocused();
   await expect(h.system.getByRole('combobox', { name: '操作结果' })).toHaveValue('failure');
   await expect(h.system.getByRole('combobox', { name: '请求类别' })).toHaveValue('business');
   await h.system.getByRole('button', { name: '重置' }).press('Enter');
@@ -110,18 +110,18 @@ test('MAX-729 pages and refreshes applied filters while edits wait for query', a
 
   await result.selectOption('failure'); await next.click();
   await expectParams(1, { limit: '50', offset: '50' });
-  await h.reply('/audit/logs', 1, { items: [systemRecord(51)], total: 60 }); await expect(pagination).toHaveText('51-60 / 60');
+  await h.reply('/audit/logs', 1, { items: [systemRecord(51)], total: 60 }); await expect(pagination).toHaveText('第 51–60 条，共 60 条 · 每页 50 条');
   await query.click(); await expectParams(2, { limit: '50', offset: '0', result: 'failure' });
   await h.reply('/audit/logs', 2, { items: [{ ...systemRecord(1), result: 'failure' }], total: 51 });
   await category.selectOption('background'); await next.click();
   await expectParams(3, { limit: '50', offset: '50', result: 'failure' });
-  await h.reply('/audit/logs', 3, { items: [{ ...systemRecord(51), result: 'failure' }], total: 51 }); await expect(pagination).toHaveText('51-51 / 51');
+  await h.reply('/audit/logs', 3, { items: [{ ...systemRecord(51), result: 'failure' }], total: 51 }); await expect(pagination).toHaveText('第 51–51 条，共 51 条 · 每页 50 条');
   await refresh.click(); await expectParams(4, { limit: '50', offset: '50', result: 'failure' });
   await h.reply('/audit/logs', 4, { items: [], total: 50 }); await expectParams(5, { limit: '50', offset: '0', result: 'failure' });
-  await h.reply('/audit/logs', 5, { items: [{ ...systemRecord(1), result: 'failure' }], total: 50 }); await expect(pagination).toHaveText('1-50 / 50');
+  await h.reply('/audit/logs', 5, { items: [{ ...systemRecord(1), result: 'failure' }], total: 50 }); await expect(pagination).toHaveText('第 1–50 条，共 50 条 · 每页 50 条');
   await query.click(); await expectParams(6, { limit: '50', offset: '0', result: 'failure', requestCategory: 'background' });
   await h.reply('/audit/logs', 6, { items: [{ ...systemRecord(2), result: 'failure' }], total: 1 });
-  await expect(h.system.locator('tbody')).toContainText('action-2'); await expect(pagination).toHaveText('1-1 / 1');
+  await expect(h.system.locator('tbody')).toContainText('action-2'); await expect(pagination).toHaveText('第 1–1 条，共 1 条 · 每页 50 条');
 });
 
 for (const agent of [true, false]) test(`${agent ? 'MAX-429' : 'MAX-433'} pagination, filter, stale failure and recovery in one session`, async ({ page }) => {
@@ -134,7 +134,7 @@ for (const agent of [true, false]) test(`${agent ? 'MAX-429' : 'MAX-433'} pagina
   expect((await h.take(path, 2)).url.searchParams.get(agent ? 'toolName' : 'keyword')).toBe('new');
   await h.reply(path, 2, result(3)); await expect(view).toContainText(agent ? 'tool-3' : 'action-3');
   await h.reply(path, 1, result(2)); await expect(view).not.toContainText(agent ? 'tool-2' : 'action-2');
-  if (!agent) await expect(view.locator('.pagination-info')).toHaveText('1-50 / 75');
+  if (!agent) await expect(view.locator('.pagination-info')).toHaveText('第 1–50 条，共 75 条 · 每页 50 条');
   await view.getByRole('button', { name: '刷新', exact: true }).click(); await h.take(path, 3);
   await view.getByRole('button', { name: '查询', exact: true }).click(); await h.take(path, 4);
   await h.reply(path, 3, { error: 'old failure' }, 403); await expect(view.getByRole('button', { name: '刷新', exact: true })).toBeDisabled();

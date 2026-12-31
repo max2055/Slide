@@ -30,10 +30,21 @@ describe('system audit page', () => {
     return el;
   }
 
-  it('loads and renders system audit records', async () => {
+  it('loads and renders system audit records with semantic event badges and unified detail trigger', async () => {
+    mocks.get.mockResolvedValueOnce({
+      items: [
+        { id: 'audit-1', eventType: 'system_operation', level: 'info', userId: '7', username: 'alice', action: 'PATCH /api/users/:id', resourceType: 'users', resourceId: '42', details: { method: 'PATCH', statusCode: 204 }, clientIp: '127.0.0.1', result: 'success', timestamp: 1_788_000_000_000 },
+        { id: 'audit-2', eventType: 'permission_denied', level: 'warning', userId: '8', username: 'bob', action: 'DELETE /api/instances/4', resourceType: 'instance', resourceId: '4', clientIp: '10.0.0.2', result: 'failure', timestamp: 1_788_000_001_000 },
+      ],
+      total: 2,
+    });
     const page = await renderPage();
     expect(mocks.get).toHaveBeenCalledWith('/audit/logs', { params: expect.objectContaining({ limit: 50, offset: 0 }) });
-    for (const text of ['PATCH /api/users/:id', 'alice', '127.0.0.1']) expect(page.shadowRoot?.textContent).toContain(text);
+    for (const text of ['PATCH /api/users/:id', 'alice', '127.0.0.1', '查看详情']) expect(page.shadowRoot?.textContent).toContain(text);
+    const rows = page.shadowRoot!.querySelectorAll('tbody tr');
+    expect(rows[0].querySelector('app-badge')?.getAttribute('variant')).toBe('muted');
+    expect(rows[1].querySelector('app-badge')?.getAttribute('variant')).toBe('danger');
+    expect(page.shadowRoot!.querySelector('thead th:last-child')?.textContent?.trim()).toBe('详情');
   });
 
   it('S03 uses display preferences while preserving the recorded audit instant', async () => {

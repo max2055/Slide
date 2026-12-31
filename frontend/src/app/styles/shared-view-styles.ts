@@ -122,12 +122,88 @@ export const sharedDetailViewStyles = css`
   .tab.active { color: var(--accent-text); border-bottom-color: var(--accent); }
 `;
 
-/** Shared top-level page tab strip used by audit-center, event-center, and platform-status. */
+/** Shared top-level page tab strip used by approval-dashboard, audit-center, event-center, and platform-status. */
 export const sharedPageTabStyles = css`
   :host { display: block; min-width: 0; }
   .tabs { display: flex; gap: var(--space-xs); margin-bottom: var(--space-xl); overflow-x: auto; border-bottom: 1px solid var(--border); }
-  .tab { flex: 0 0 auto; padding: var(--space-sm) var(--space-lg); border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+  .tab { flex: 0 0 auto; padding: var(--space-sm) var(--space-lg); border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font: inherit; cursor: pointer; white-space: nowrap; }
   .tab:hover { color: var(--text); }
   .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .tab.active { border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+`;
+
+/** Shared 3-section center list layout (tab header + compact caption + filters/table/pagination card) for approval and audit centers. */
+export const sharedCenterListStyles = css`
+  :host { display: block; min-width: 0; color: var(--text); }
+  .center-tabs-row {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--space-md);
+    border-bottom: 1px solid var(--border); margin-bottom: var(--space-md);
+  }
+  .center-tabs-row .tabs { margin-bottom: -1px; border-bottom: 0; min-width: 0; }
+  .center-tabs-row .btn-refresh {
+    min-height: 34px; padding: 4px var(--space-md); font-size: var(--text-base); margin-bottom: 6px;
+  }
+  .center-caption-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--space-md);
+    flex-wrap: wrap; margin-bottom: var(--space-md);
+  }
+  .center-caption { margin: 0; font-size: var(--text-sm); color: var(--muted); line-height: 1.5; }
+  .center-scope-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); flex-wrap: wrap;
+    padding: var(--space-sm) var(--space-lg); margin-bottom: var(--space-md);
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-md);
+    font-size: var(--text-sm); color: var(--text);
+  }
+  .center-scope-bar p { margin: 0; }
+  .center-card::part(header), .center-card::part(footer) { display: none; }
+  .center-filters {
+    padding: var(--space-lg); border-bottom: 1px solid var(--border); background: var(--card);
+  }
+  .center-filter-grid { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-md); }
+  .center-filter-grid app-form-field { margin-bottom: 0; min-width: 0; }
+  .center-filter-grid .filter-field--search { flex: 1 1 240px; max-width: 360px; }
+  .center-filter-grid .filter-field--select { flex: 1 1 136px; min-width: 128px; max-width: 200px; }
+  .center-filter-grid .filter-date-pair { display: flex; gap: var(--space-md); flex: 0 1 auto; min-width: 0; }
+  .center-filter-grid .filter-field--date { flex: 0 1 196px; min-width: 184px; }
+  .center-filter-actions { display: flex; align-items: center; gap: var(--space-sm); margin-left: auto; flex-shrink: 0; }
+  .center-filters input, .center-filters select {
+    box-sizing: border-box; width: 100%; min-height: var(--control-height, 40px); height: var(--control-height, 40px);
+    padding: var(--space-sm) var(--space-md); border: 1px solid var(--input, var(--border)); border-radius: var(--radius-sm);
+    background-color: var(--input-bg, var(--card)); color: var(--text-strong, var(--text));
+    font: inherit; font-size: var(--text-base); line-height: 1.4;
+  }
+  .center-filters select { padding-inline-end: 34px; }
+  .center-filters input:focus, .center-filters select:focus {
+    outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle);
+  }
+  .center-notice-strip {
+    margin: 0; padding: 10px var(--space-lg); border-bottom: 1px solid var(--border);
+    background: color-mix(in srgb, var(--accent) 5%, var(--card));
+    color: var(--muted-strong); font-size: var(--text-sm); line-height: 1.5;
+  }
+  .center-error-wrap { padding: var(--space-md) var(--space-lg); }
+  .center-error-wrap app-notice { margin-block: 0; }
+  .center-error-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); flex-wrap: wrap; }
+  .center-table-scroll { overflow-x: auto; width: 100%; }
+  .center-table-scroll .data-table th, .center-table-scroll .data-table td { padding: 10px var(--space-lg); }
+  .center-table-scroll .data-table tbody tr:last-child td { border-bottom: 0; }
+  .center-time { white-space: nowrap; font-variant-numeric: tabular-nums; font-size: var(--text-sm); color: var(--text); }
+  .center-detail-btn { color: var(--accent-text); }
+  .center-pagination {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-md);
+    padding: var(--space-md) var(--space-lg); border-top: 1px solid var(--border);
+    background: var(--card); font-size: var(--text-sm); color: var(--muted);
+  }
+  .center-pagination-info { font-variant-numeric: tabular-nums; color: var(--muted); font-size: var(--text-sm); }
+  .center-pagination-controls { display: flex; align-items: center; gap: var(--space-sm); }
+  .center-pagination-page { font-variant-numeric: tabular-nums; color: var(--muted-strong); }
+  @media (max-width: 760px) {
+    .center-filter-grid { align-items: stretch; }
+    .center-filter-grid .filter-field--search,
+    .center-filter-grid .filter-field--select,
+    .center-filter-grid .filter-date-pair,
+    .center-filter-grid .filter-field--date { flex: 1 1 100%; max-width: none; }
+    .center-filter-grid .filter-date-pair { flex-wrap: wrap; }
+    .center-filter-actions { width: 100%; justify-content: flex-end; margin-left: 0; }
+  }
 `;

@@ -1,7 +1,8 @@
 import { readResourceContext } from '../components/resource-scope-context.js';
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
+import { sharedCenterListStyles } from '../../styles/shared-view-styles.ts';
 import { LitElement, css, html, nothing } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import { customElement, property, state } from 'lit/decorators.js';
 import { apiClient } from '../../../api/index.js';
 import { icons } from '../../../icons.js';
 import { formatDate } from '../format-config.js';
@@ -14,6 +15,7 @@ import '../components/app-data-table.js';
 import '../components/app-dialog.js';
 import '../components/app-empty-state.js';
 import '../components/app-form-field.js';
+import '../components/app-notice.js';
 
 interface SystemAuditRecord {
   id: string; eventType: string; level: 'info' | 'warning' | 'error' | 'critical'; userId?: string; username?: string;
@@ -27,6 +29,8 @@ const EVENT_TYPES = [
   ['approval_request', '审批申请'], ['approval_approved', '审批通过'], ['approval_rejected', '审批拒绝'], ['approval_expired', '审批过期'],
 ] as const;
 const EVENT_LABELS = new Map<string, string>([...EVENT_TYPES.filter(([v]) => v), ['sql_execution', 'SQL 执行']]);
+const eventTypeVariant = (eventType: string) =>
+  eventType === 'permission_denied' ? 'danger' : (eventType === 'approval_rejected' || eventType === 'approval_expired') ? 'warn' : 'muted';
 
 function readApprovalAuditScope() {
   const q = new URLSearchParams(location.search);
@@ -46,6 +50,7 @@ const preferencePageSize = () => {
 
 @customElement('system-audit-page')
 export class SystemAuditPage extends LitElement {
+  @property({ type: Boolean }) embedded = false;
   @state() private records: SystemAuditRecord[] = [];
   @state() private loadError = '';
   @state() private loading = true;
@@ -64,8 +69,13 @@ export class SystemAuditPage extends LitElement {
   private limit = preferencePageSize();
   private scopeTimeOverridden = false;
 
+  private notifyLoading(loading: boolean): void {
+    this.loading = loading;
+    this.dispatchEvent(new CustomEvent('audit-loading-change', { detail: { loading }, bubbles: true, composed: true }));
+  }
+
   private accessChanged = () => {
-    this.generation++; this.records = []; this.selected = null; this.total = 0; this.offset = 0; this.loading = false;
+    this.generation++; this.records = []; this.selected = null; this.total = 0; this.offset = 0; this.notifyLoading(false);
     this.loadError = '权限已变更，请刷新系统审计。';
   };
   private readonly settingsApplied = () => {
@@ -74,27 +84,18 @@ export class SystemAuditPage extends LitElement {
     this.limit = limit; this.offset = 0; void this.load();
   };
 
-  static styles = [sharedFieldStyles, sharedBtnStyles, css`
-    :host { display: block; min-width: 0; color: var(--text); }
-    .page-header, .filters, .pagination, .dialog-grid { display: flex; }
-    .page-header { align-items: center; justify-content: space-between; gap: var(--space-lg); margin-bottom: var(--space-xl); }
-    .page-header h1 { margin: 0; font-size: var(--text-xl); color: var(--text-strong); }
-    .filters { align-items: end; flex-wrap: wrap; gap: var(--space-md); }
-    .filters app-form-field { flex: 1 1 11rem; margin-bottom: 0; }
-    input, select { box-sizing: border-box; width: 100%; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); color: var(--text); padding: var(--space-sm) var(--space-md); font: inherit; }
-    input:focus, select:focus { outline: 2px solid var(--accent-subtle); border-color: var(--accent); }
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedCenterListStyles, css`
     button svg { width: 1rem; height: 1rem; }
-    .table-wrap { overflow-x: auto; margin-top: var(--space-lg); }
-    .table-wrap app-data-table { min-width: 68rem; }
+    .center-table-scroll app-data-table { min-width: 68rem; }
     .mono { font-family: var(--font-mono); font-size: var(--text-xs); overflow-wrap: anywhere; }
-    .resource { color: var(--muted); }
-    .pagination { align-items: center; justify-content: flex-end; gap: var(--space-sm); margin-top: var(--space-md); }
-    .pagination-info { margin-right: auto; color: var(--muted); font-size: var(--text-sm); }
-    .dialog-grid { flex-direction: column; gap: var(--space-lg); }
+    .action-text { display: block; min-width: 17rem; max-width: 28rem; color: var(--text-strong); overflow-wrap: anywhere; }
+    .resource { color: var(--muted); white-space: nowrap; }
+    .actor-text { white-space: nowrap; }
+    .dialog-grid { display: flex; flex-direction: column; gap: var(--space-lg); }
     .detail-row { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: var(--space-md); font-size: var(--text-sm); }
     .detail-row > span:first-child { color: var(--muted); }
     pre { box-sizing: border-box; max-height: 20rem; overflow: auto; margin: var(--space-xs) 0 0; padding: var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); color: var(--text); font-family: var(--font-mono); font-size: var(--text-xs); white-space: pre-wrap; overflow-wrap: anywhere; }
-    @media (max-width: 760px) { .filters { align-items: stretch; flex-direction: column; } .filters app-form-field { flex: 0 0 auto; width: 100%; } .detail-row { grid-template-columns: 1fr; gap: var(--space-xs); } }
+    @media (max-width: 760px) { .detail-row { grid-template-columns: 1fr; gap: var(--space-xs); } }
   `];
 
   private toLocalDateTimeInput(iso?: string): string {
@@ -123,6 +124,10 @@ export class SystemAuditPage extends LitElement {
     super.disconnectedCallback();
   }
 
+  public refresh(): Promise<void> {
+    return this.load();
+  }
+
   private async load(reset = false): Promise<void> {
     const generation = ++this.generation;
     this.records = []; this.selected = null; this.total = 0; this.loadError = '';
@@ -130,7 +135,7 @@ export class SystemAuditPage extends LitElement {
       this.offset = 0;
       this.appliedFilters = { keyword: this.keyword.trim() || undefined, eventType: this.eventType || undefined, result: this.result || undefined, requestCategory: this.requestCategory || undefined, startTime: this.startTime || undefined, endTime: this.endTime || undefined };
     }
-    this.loading = true;
+    this.notifyLoading(true);
     try {
       const approvalScope = readApprovalAuditScope(), scope = approvalScope ? null : readResourceContext();
       if (approvalScope === null || (new URLSearchParams(location.search).has('resource') && !scope && !approvalScope)) throw new Error('无效资源观察范围');
@@ -154,7 +159,7 @@ export class SystemAuditPage extends LitElement {
       if (generation !== this.generation) return;
       this.loadError = error instanceof Error && /^HTTP (401|403):/.test(error.message) ? '当前会话无权查看此范围的系统审计。' : '系统审计读取失败，请刷新重试。';
       showToast(this.loadError, 'error');
-    } finally { if (generation === this.generation) this.loading = false; }
+    } finally { if (generation === this.generation) this.notifyLoading(false); }
   }
 
   private resetFilters(): void {
@@ -168,7 +173,7 @@ export class SystemAuditPage extends LitElement {
 
   private renderTime(ts: number) {
     const d = new Date(ts);
-    return Number.isNaN(d.getTime()) ? '-' : html`<time datetime=${d.toISOString()} title=${d.toISOString()}>${formatDate(d)}</time>`;
+    return Number.isNaN(d.getTime()) ? '-' : html`<time class="center-time" datetime=${d.toISOString()} title=${d.toISOString()}>${formatDate(d)}</time>`;
   }
 
   private resultBadge(record: SystemAuditRecord) {
@@ -178,37 +183,51 @@ export class SystemAuditPage extends LitElement {
   override render() {
     const approvalScope = readApprovalAuditScope(), scope = approvalScope ? null : readResourceContext();
     const pageStart = this.total === 0 ? 0 : this.offset + 1, pageEnd = Math.min(this.offset + this.limit, this.total);
+    const totalPages = Math.max(1, Math.ceil(this.total / this.limit));
+    const currentPage = Math.min(totalPages, Math.floor(this.offset / this.limit) + 1);
     const rows = this.records.map((r) => ({
-      timestamp: this.renderTime(r.timestamp), eventType: html`<app-badge variant="info">${EVENT_LABELS.get(r.eventType) ?? r.eventType}</app-badge>`,
-      action: html`<span class="mono">${r.action}</span>`, actor: r.username || (r.userId ? `用户 #${r.userId}` : '-'),
+      timestamp: this.renderTime(r.timestamp),
+      eventType: html`<app-badge variant=${eventTypeVariant(r.eventType)}>${EVENT_LABELS.get(r.eventType) ?? r.eventType}</app-badge>`,
+      action: html`<span class="mono action-text" title=${r.action}>${r.action}</span>`,
+      actor: html`<span class="actor-text">${r.username || (r.userId ? `用户 #${r.userId}` : '-')}</span>`,
       resource: html`<span class="resource">${r.resourceType ?? '-'}${r.resourceId ? ` · ${r.resourceId}` : ''}</span>`,
-      result: this.resultBadge(r), clientIp: html`<span class="mono">${r.clientIp ?? '-'}</span>`,
-      actions: html`<button class="btn-icon" title="查看详情" aria-label="查看详情" @click=${() => { this.selected = r; }}>${icons.eye}</button>`,
+      result: this.resultBadge(r),
+      clientIp: html`<span class="mono" style="white-space:nowrap;">${r.clientIp ?? '-'}</span>`,
+      actions: html`<button type="button" class="btn-ghost center-detail-btn" title="查看详情" aria-label="查看详情" @click=${() => { this.selected = r; }}>查看详情</button>`,
     }));
     return html`
-      ${scope ? html`<p>资源 ${scope.resource.type}:${scope.resource.id} · ${this.appliedRange.startTime ?? scope.from ?? '不限'} → ${this.appliedRange.endTime ?? scope.to ?? '不限'}。仅匹配结构化资源审计；旧的未标资源记录不推断为空。</p><a class="btn" href=${scope.returnTo}>返回资源详情</a>` : ''}
-      ${approvalScope ? html`<p>审批 #${approvalScope.approvalRequestId} · Operation <span class="mono">${approvalScope.operationId}</span></p><a class="btn" href=${`/approval?auditApproval=${approvalScope.approvalRequestId}`}>返回审批详情</a>` : nothing}
-      <div class="page-header"><h1>系统审计</h1><button aria-busy=${String(this.loading)} class="btn btn-refresh" title="刷新" aria-label="刷新" @click=${() => this.load()} .disabled=${this.loading}>刷新</button></div>
-      <app-card>
-        <span slot="header">${approvalScope ? '关联 SQL 审计' : '筛选'}</span>
-        ${approvalScope ? nothing : html`<div class="filters">
-          <app-form-field label="关键字"><input type="search" placeholder="操作者、操作、资源或 IP" .value=${this.keyword} @input=${(e: Event) => { this.keyword = (e.target as HTMLInputElement).value; }} @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') void this.load(true); }}></app-form-field>
-          <app-form-field label="操作类型"><select .value=${this.eventType} @change=${(e: Event) => { this.eventType = (e.target as HTMLSelectElement).value; }}>${EVENT_TYPES.map(([v, l]) => html`<option value=${v}>${l}</option>`)}</select></app-form-field>
-          <app-form-field label="操作结果"><select .value=${this.result} @change=${(e: Event) => { this.result = (e.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="success">成功</option><option value="failure">失败</option><option value="pending">处理中</option></select></app-form-field>
-          <app-form-field label="请求类别"><select .value=${this.requestCategory} @change=${(e: Event) => { this.requestCategory = (e.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="business">业务操作</option><option value="background">后台请求</option></select></app-form-field>
-          <app-form-field label="开始时间"><input type="datetime-local" .value=${this.startTime} @input=${(e: Event) => { this.startTime = (e.target as HTMLInputElement).value; this.scopeTimeOverridden = true; }}></app-form-field>
-          <app-form-field label="结束时间"><input type="datetime-local" .value=${this.endTime} @input=${(e: Event) => { this.endTime = (e.target as HTMLInputElement).value; this.scopeTimeOverridden = true; }}></app-form-field>
-          <button class="btn" type="button" @click=${this.resetFilters}>重置</button>
-          <button class="btn-primary" type="button" @click=${() => this.load(true)}>${icons.search} 查询</button>
-        </div>`}
-        ${this.loadError ? html`<p role="alert">${this.loadError}</p>` : html`<div class="table-wrap" aria-busy=${this.loading}><app-data-table .columns=${[
+      ${scope ? html`<div class="center-scope-bar"><p>资源 ${scope.resource.type}:${scope.resource.id} · ${this.appliedRange.startTime ?? scope.from ?? '不限'} → ${this.appliedRange.endTime ?? scope.to ?? '不限'}。仅匹配结构化资源审计；旧的未标资源记录不推断为空。</p><a class="btn btn-sm" href=${scope.returnTo}>返回资源详情</a></div>` : nothing}
+      ${approvalScope ? html`<div class="center-scope-bar"><p>审批 #${approvalScope.approvalRequestId} · Operation <span class="mono">${approvalScope.operationId}</span></p><a class="btn btn-sm" href=${`/approval?auditApproval=${approvalScope.approvalRequestId}`}>返回审批详情</a></div>` : nothing}
+      <div class="center-caption-bar">
+        <p class="center-caption">${approvalScope ? '查看与当前审批单及 Operation 精确关联的持久 SQL 审计记录。' : '查询平台接口操作、登录认证、配置与权限变更记录。'}</p>
+        ${this.embedded ? nothing : html`<button aria-busy=${String(this.loading)} class="btn btn-refresh" title="刷新" aria-label="刷新" @click=${() => this.load()} .disabled=${this.loading}>刷新</button>`}
+      </div>
+      <app-card class="center-card" .compact=${true}>
+        ${approvalScope ? html`<p class="center-notice-strip">关联 SQL 审计</p>` : html`<div class="center-filters"><div class="center-filter-grid">
+          <app-form-field class="filter-field--search" label="关键字"><input type="search" placeholder="操作者、操作、资源或 IP" .value=${this.keyword} @input=${(e: Event) => { this.keyword = (e.target as HTMLInputElement).value; }} @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') void this.load(true); }}></app-form-field>
+          <app-form-field class="filter-field--select" label="操作类型"><select .value=${this.eventType} @change=${(e: Event) => { this.eventType = (e.target as HTMLSelectElement).value; }}>${EVENT_TYPES.map(([v, l]) => html`<option value=${v}>${l}</option>`)}</select></app-form-field>
+          <app-form-field class="filter-field--select" label="操作结果"><select .value=${this.result} @change=${(e: Event) => { this.result = (e.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="success">成功</option><option value="failure">失败</option><option value="pending">处理中</option></select></app-form-field>
+          <app-form-field class="filter-field--select" label="请求类别"><select .value=${this.requestCategory} @change=${(e: Event) => { this.requestCategory = (e.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="business">业务操作</option><option value="background">后台请求</option></select></app-form-field>
+          <div class="filter-date-pair">
+            <app-form-field class="filter-field--date" label="开始时间"><input type="datetime-local" .value=${this.startTime} @input=${(e: Event) => { this.startTime = (e.target as HTMLInputElement).value; this.scopeTimeOverridden = true; }}></app-form-field>
+            <app-form-field class="filter-field--date" label="结束时间"><input type="datetime-local" .value=${this.endTime} @input=${(e: Event) => { this.endTime = (e.target as HTMLInputElement).value; this.scopeTimeOverridden = true; }}></app-form-field>
+          </div>
+          <div class="center-filter-actions">
+            <button class="btn" type="button" @click=${this.resetFilters}>重置</button>
+            <button class="btn-primary" type="button" @click=${() => this.load(true)}>${icons.search} 查询</button>
+          </div>
+        </div></div>`}
+        ${this.loadError ? html`<div class="center-error-wrap"><app-notice severity="error"><div class="center-error-row"><div role="alert">${this.loadError}</div><button type="button" class="btn btn-sm btn-refresh" @click=${() => this.load()}>重试</button></div></app-notice></div>` : html`<div class="center-table-scroll" aria-busy=${this.loading}><app-data-table .columns=${[
           { key: 'timestamp', label: '时间' }, { key: 'eventType', label: '操作类型' }, { key: 'action', label: '操作' }, { key: 'actor', label: '操作者' },
-          { key: 'resource', label: '资源' }, { key: 'result', label: '结果' }, { key: 'clientIp', label: '客户端 IP' }, { key: 'actions', label: '' },
-        ]} .rows=${rows} .loading=${this.loading} .dense=${true} emptyMessage=${approvalScope ? '未找到可与此审批和 Operation 精确关联的持久 SQL 审计' : '当前条件下暂无系统审计记录'}></app-data-table></div>
-        <div class="pagination">
-          <span class="pagination-info" role="status">${this.loading ? '正在读取系统审计…' : `${pageStart}-${pageEnd} / ${this.total}`}</span>
-          <button class="btn" type="button" @click=${() => { this.offset = Math.max(0, this.offset - this.limit); void this.load(); }} .disabled=${this.offset === 0 || this.loading}>上一页</button>
-          <button class="btn" type="button" @click=${() => { this.offset += this.limit; void this.load(); }} .disabled=${this.offset + this.limit >= this.total || this.loading}>下一页</button>
+          { key: 'resource', label: '资源' }, { key: 'result', label: '结果' }, { key: 'clientIp', label: '客户端 IP' }, { key: 'actions', label: '详情', width: '92px', textAlign: 'right' },
+        ]} .rows=${rows} .loading=${this.loading} .dense=${true} .striped=${true} emptyMessage=${approvalScope ? '未找到可与此审批和 Operation 精确关联的持久 SQL 审计' : '当前条件下暂无系统审计记录'}></app-data-table></div>
+        <div class="center-pagination pagination">
+          <span class="center-pagination-info pagination-info" role="status">${this.loading ? '正在读取系统审计…' : this.total === 0 ? `共 0 条 · 每页 ${this.limit} 条` : `第 ${pageStart}–${pageEnd} 条，共 ${this.total} 条 · 每页 ${this.limit} 条`}</span>
+          <div class="center-pagination-controls">
+            <button class="btn btn-sm" type="button" @click=${() => { this.offset = Math.max(0, this.offset - this.limit); void this.load(); }} .disabled=${this.offset === 0 || this.loading}>上一页</button>
+            <span class="center-pagination-page">第 ${currentPage} / ${totalPages} 页</span>
+            <button class="btn btn-sm" type="button" @click=${() => { this.offset += this.limit; void this.load(); }} .disabled=${this.offset + this.limit >= this.total || this.loading}>下一页</button>
+          </div>
         </div>`}
       </app-card>
       <app-dialog size="lg" title="系统审计详情" .open=${this.selected !== null} @app-dialog-close=${() => { this.selected = null; }}>
@@ -222,7 +241,7 @@ export class SystemAuditPage extends LitElement {
           <div class="detail-row"><span>客户端</span><span class="mono">${this.selected.clientIp ?? '-'} · ${this.selected.userAgent ?? '-'}</span></div>
           <div><strong>操作详情</strong><pre>${JSON.stringify(this.selected.details ?? {}, null, 2)}</pre></div>
         </div>` : nothing}
-        <button slot="footer" type="button" class="btn" @click=${() => { this.selected = null; }}>返回列表</button>
+        <button slot="footer" type="button" class="btn" @click=${() => { this.selected = null; }}>关闭</button>
       </app-dialog>
     `;
   }
