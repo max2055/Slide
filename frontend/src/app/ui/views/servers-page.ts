@@ -130,7 +130,9 @@ function serverCredentialCopy(isEdit: boolean, isPassword: boolean, rawState: Ed
 export class ServersPage extends LitElement {
   static styles = [sharedFieldStyles, sharedBtnStyles, sharedResourceToolbarStyles, sharedPageHostStyles, sharedResourceFormStyles, css`
     .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; }
-    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); justify-content: center; }
+    .actions { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: var(--space-xs); justify-content: center; white-space: nowrap; }
+    .actions > button { white-space: nowrap; flex-shrink: 0; }
+    @media (max-width: 768px) { .actions { flex-wrap: wrap; } }
     .loading { min-height: 300px; }
     .form-grid { display: grid; gap: var(--space-md); --app-form-field-label-width: 160px; }
     .form-grid app-form-field { margin-bottom: 0; }

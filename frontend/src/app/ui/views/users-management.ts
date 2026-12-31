@@ -31,7 +31,10 @@ export class UsersManagement extends LitElement {
 
   static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles, sharedPageHostStyles, sharedResourceFormStyles, css`
     .table-scroll { overflow-x: auto; }
-    .actions { display: flex; gap: var(--space-xs); justify-content: center; flex-wrap: wrap; align-items: center; }
+    .table-scroll app-data-table { min-width: 760px; }
+    .actions { display: inline-flex; gap: var(--space-xs); justify-content: center; flex-wrap: nowrap; align-items: center; white-space: nowrap; }
+    .actions > button { white-space: nowrap; flex-shrink: 0; }
+    @media (max-width: 768px) { .actions { flex-wrap: wrap; } }
     .role-badges { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: var(--space-xs); }
     .permission-actions { text-align: center; padding: 0 var(--space-xl) var(--space-xl); }
     .form-stack { display: grid; gap: var(--space-md); }
@@ -290,7 +293,7 @@ export class UsersManagement extends LitElement {
       { key: "roles", label: "角色", textAlign: "center" },
       { key: "status", label: "状态", textAlign: "center" },
       { key: "createdAt", label: "创建时间", textAlign: "center" },
-      { key: "actions", label: "操作", textAlign: "center" },
+      { key: "actions", label: "操作", textAlign: "center", width: "220px" },
     ];
     const rows = this.users.map((u) => {
       const roles = this.userRoles.get(u.id) || [];

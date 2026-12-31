@@ -137,7 +137,7 @@ export class AgentSessionsPage extends AgentListPage<Session> {
         </div>
       </header>
       ${this.list({ entries, recent: true, placeholder: '查找会话名称、资源标识或状态', empty: '暂无会话', filters: [...Object.entries(statuses), ['unknown', '未知状态']],
-        columns: [{ key: 'name', label: '会话与摘要', width: '38%' }, { key: 'status', label: '状态', width: '13%' }, { key: 'updated', label: '最近活跃', width: '21%' }, { key: 'actions', label: '操作', width: '28%' }],
+        columns: [{ key: 'name', label: '会话与摘要', width: '36%' }, { key: 'status', label: '状态', width: '12%' }, { key: 'updated', label: '最近活跃', width: '20%' }, { key: 'actions', label: '操作', width: '32%' }],
         row: s => ({
           name: html`<div class="name-row"><span class="entity" title=${title(s)}>${title(s)}</span>${s.linkedInvestigationId ? html`<app-badge variant="info">${s.linkedInvestigationSource === 'alert' ? '调查关联 · 告警触发' : '调查关联'}</app-badge>` : nothing}</div><div class="sub summary">${s.message_count ?? 0} 条消息 · ${s.instance_id == null ? '未关联资源' : `资源 #${s.instance_id}`}</div>`,
           status: html`<app-badge variant=${s.status === 'active' ? 'ok' : s.status === 'failed' ? 'warn' : 'muted'}>${status(s)}</app-badge>`, updated: time(s.updatedAt),

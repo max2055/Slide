@@ -80,7 +80,10 @@ const rbacSharedStyles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyl
   .sub-tab:hover { color: var(--text-strong); }
   .sub-tab--active { color: var(--accent-text); border-bottom-color: var(--accent); font-weight: 600; }
   .table-scroll { overflow-x: auto; }
-  .actions { display: flex; gap: var(--space-xs); justify-content: center; flex-wrap: wrap; align-items: center; }
+  .table-scroll app-data-table { min-width: 720px; }
+  .actions { display: inline-flex; gap: var(--space-xs); justify-content: center; flex-wrap: nowrap; align-items: center; white-space: nowrap; }
+  .actions > button { white-space: nowrap; flex-shrink: 0; }
+  @media (max-width: 768px) { .actions { flex-wrap: wrap; } }
   .form-stack { display: grid; gap: var(--space-md); }
   .form-group label { text-transform: none; letter-spacing: normal; font-size: var(--text-sm); color: var(--text-strong); font-weight: 500; }
   .perm-group { border: 1px solid var(--border); border-radius: var(--radius-sm); margin-bottom: var(--space-sm); overflow: hidden; }
@@ -331,7 +334,7 @@ export class RoleManagementTab extends LitElement {
       { key: "description", label: "描述" },
       { key: "permissionCount", label: "权限数" },
       { key: "userCount", label: "用户数" },
-      { key: "actions", label: "操作", textAlign: "center" },
+      { key: "actions", label: "操作", textAlign: "center", width: "220px" },
     ];
     const rows = this.roles.map((r) => ({
       name: html`<strong>${r.name}</strong>`,
@@ -455,7 +458,7 @@ export class PermissionManagementTab extends LitElement {
       { key: "resource", label: "资源类型" },
       { key: "action", label: "动作" },
       { key: "description", label: "描述" },
-      { key: "actions", label: "操作", textAlign: "center" },
+      { key: "actions", label: "操作", textAlign: "center", width: "96px" },
     ];
     const rows = page.rows.map((p) => ({
       code: html`<code class="code-pill">${p.code}</code>`,
@@ -609,7 +612,7 @@ export class InstancePermissionsTab extends LitElement {
     const columns = [
       { key: "username", label: "用户名" },
       { key: "email", label: "邮箱" },
-      { key: "actions", label: "操作" },
+      { key: "actions", label: "操作", textAlign: "center", width: "120px" },
     ];
     const rows = this.users.map((u) => ({
       username: html`<strong>${u.username}</strong>`,

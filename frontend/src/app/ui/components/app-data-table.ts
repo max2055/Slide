@@ -51,6 +51,14 @@ export class AppDataTable extends LitElement {
         .data-table.dense th, .data-table.dense td { padding: var(--space-sm); }
         .data-table .skeleton { margin: 3px 0; }
         .data-table-empty { text-align: center; padding: var(--space-xl); }
+        @media (min-width: 769px) {
+          .data-table td .actions,
+          .data-table td .row-actions { flex-wrap: nowrap; white-space: nowrap; }
+          .data-table td .actions > button,
+          .data-table td .actions > a,
+          .data-table td .row-actions > button,
+          .data-table td .row-actions > a { white-space: nowrap; flex-shrink: 0; }
+        }
       </style>
       <table class="data-table${this.striped ? " striped" : ""}${this.dense ? " dense" : ""}">
         <thead>
