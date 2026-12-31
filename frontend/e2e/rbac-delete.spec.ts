@@ -25,12 +25,17 @@ for (const kind of ['roles', 'permissions'] as const) {
       const row = page.getByRole('row').filter({ hasText: '可重试对象' });
       const remove = row.getByRole('button', { name: '删除', exact: true });
       await expect(remove).toBeVisible();
+      const dialog = page.getByRole('dialog');
+      const confirmModal = page.locator('app-dialog').filter({ has: dialog });
       // Cancel retains both the list and the server state.
-      page.once('dialog', dialog => dialog.dismiss());
       await remove.click();
+      await expect(dialog).toBeVisible();
+      await confirmModal.getByRole('button', { name: '取消', exact: true }).click();
+      await expect(dialog).toHaveCount(0);
       expect(deletes).toBe(0);
-      page.once('dialog', dialog => dialog.accept());
       await remove.click();
+      await expect(dialog).toBeVisible();
+      await confirmModal.getByRole('button', { name: '确认删除', exact: true }).click();
       await expect(page.locator('.toast--error')).toContainText('删除失败');
       await expect(page.locator('.toast--error')).toContainText('对象仍被引用');
       await expect(row).toBeVisible();
@@ -42,11 +47,12 @@ for (const kind of ['roles', 'permissions'] as const) {
       await page.clock.runFor(6500);
       await expect(page.locator('.toast--error')).toHaveCount(0);
       await expect(row).toBeVisible();
-      // Retry via the keyboard, including the existing destructive confirmation.
+      // Retry via the keyboard, including the destructive confirmation dialog.
       await remove.focus();
       await expect(remove).toBeFocused();
-      page.once('dialog', dialog => dialog.accept());
       await page.keyboard.press('Enter');
+      await expect(dialog).toBeVisible();
+      await confirmModal.getByRole('button', { name: '确认删除', exact: true }).click();
       await expect(row).toHaveCount(0);
       await expect(page.locator('app-empty-state')).toBeVisible();
       expect(deletes).toBe(2);

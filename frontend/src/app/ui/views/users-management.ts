@@ -1,14 +1,19 @@
-import { LitElement, html, css, nothing } from "lit";
-import { customElement, state } from "lit/decorators.js";
+import { LitElement, html, css, nothing, type PropertyValues } from "lit";
+import { customElement, property, state } from "lit/decorators.js";
 import { apiClient } from "../../../api/index.js";
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
-import { settingsManagementHeaderStyles } from "../../styles/shared-settings-page-styles.ts";
-import { sharedPageHostStyles, sharedResourceFormStyles, sharedTableStyles } from "../../styles/shared-view-styles.ts";
+import { sharedSkeletonStyles } from "../../styles/shared-skeleton-styles.ts";
+import { sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles } from "../../styles/shared-settings-page-styles.ts";
+import { sharedPageHostStyles, sharedResourceFormStyles } from "../../styles/shared-view-styles.ts";
+import { permissionMatches } from "../settings-navigation.ts";
+import { showToast } from "../components/app-toast-container.js";
 import "../components/app-dialog.js";
 import "../components/app-card.js";
 import "../components/app-badge.js";
+import "../components/app-data-table.js";
 import "../components/app-empty-state.js";
+import "../components/app-notice.js";
 
 interface UserInfo { id: number; username: string; email: string | null; status: string; last_login_at: string | null; created_at: string; }
 interface RoleInfo { id: number; name: string; description: string | null; permission_count?: number; user_count?: number; }
@@ -21,12 +26,22 @@ const userPasswordPath = (userId: number) => ["/users", userId, "password"].join
 
 @customElement("users-management")
 export class UsersManagement extends LitElement {
-  static styles = [sharedFieldStyles, sharedBtnStyles, settingsManagementHeaderStyles, sharedPageHostStyles, sharedTableStyles, sharedResourceFormStyles, css`
-    .table th { padding: 10px 14px; }
-    .table td { padding: 14px; }
-    .actions { gap: 6px; justify-content: center; }
-    .loading, .empty { min-height: 300px; }
+  @property({ type: Boolean }) embedded = false;
+  @property({ attribute: false }) permissions: Set<string> | null = null;
+
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles, sharedPageHostStyles, sharedResourceFormStyles, css`
+    .table-scroll { overflow-x: auto; }
+    .actions { display: flex; gap: var(--space-xs); justify-content: center; flex-wrap: wrap; align-items: center; }
+    .role-badges { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: var(--space-xs); }
     .permission-actions { text-align: center; padding: 0 var(--space-xl) var(--space-xl); }
+    .form-stack { display: grid; gap: var(--space-md); }
+    .form-group label { text-transform: none; letter-spacing: normal; font-size: var(--text-sm); color: var(--text-strong); font-weight: 500; }
+    .role-fieldset { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-md); margin: 0; display: grid; gap: var(--space-xs); }
+    .role-fieldset legend { padding: 0 var(--space-xs); font-size: var(--text-sm); font-weight: 600; color: var(--text-strong); }
+    .role-option { display: inline-flex; align-items: center; gap: var(--space-sm); font-size: var(--text-base); color: var(--text); cursor: pointer; }
+    .role-option input { accent-color: var(--accent); }
+    .dialog-copy { margin: 0; color: var(--text); line-height: 1.6; }
+    .notice-wrap { margin-bottom: var(--space-md); }
   `];
 
   @state() private users: UserInfo[] = [];
@@ -41,6 +56,8 @@ export class UsersManagement extends LitElement {
   @state() private createdUserId: number | null = null;
   @state() private showPasswordModal = false;
   @state() private passwordTarget: UserInfo | null = null;
+  @state() private deleteTarget: UserInfo | null = null;
+  @state() private deleting = false;
   @state() private saving = false;
   @state() private saveError: string | null = null;
   @state() private formUsername = "";
@@ -55,17 +72,43 @@ export class UsersManagement extends LitElement {
   @state() private passwordErrors: string[] = [];
 
   private permissionRevision = 0;
-  private readonly sessionExpiredHandler = () => { this.permissionRevision++; this.isAdmin = false; this.checkingAdmin = false; this.error = "未登录"; };
+  private appliedPermissions: Set<string> | null = null;
+  private readonly sessionExpiredHandler = () => { this.permissionRevision++; this.appliedPermissions = null; this.isAdmin = false; this.checkingAdmin = false; this.error = "未登录"; };
 
   override connectedCallback() {
     super.connectedCallback();
     window.addEventListener("slide-session-expired", this.sessionExpiredHandler);
-    void this._checkAdmin();
+    if (this.permissions !== null) this._applyShellPermissions(this.permissions);
+    else void this._checkAdmin();
   }
   override disconnectedCallback() {
-    this.permissionRevision++; this.isAdmin = false;
+    this.permissionRevision++; this.appliedPermissions = null; this.isAdmin = false;
     window.removeEventListener("slide-session-expired", this.sessionExpiredHandler);
     super.disconnectedCallback();
+  }
+
+  protected override willUpdate(changed: PropertyValues<this>) {
+    if (changed.has("permissions") && this.permissions !== null && this.isConnected) {
+      this._applyShellPermissions(this.permissions);
+    }
+  }
+
+  private _applyShellPermissions(perms: Set<string>) {
+    if (this.appliedPermissions === perms) return;
+    this.appliedPermissions = perms;
+    const nextAdmin = permissionMatches(perms, "admin:*");
+    if (nextAdmin === this.isAdmin && !this.checkingAdmin) return;
+    this.permissionRevision++;
+    this.checkingAdmin = false;
+    if (nextAdmin) {
+      this.isAdmin = true;
+      this.error = null;
+      void Promise.all([this._loadUsers(), this._loadAllRoles()]);
+    } else {
+      this.isAdmin = false;
+      this.users = [];
+      this.error = null;
+    }
   }
 
   private accessGuard() {
@@ -174,13 +217,16 @@ export class UsersManagement extends LitElement {
           }
         }
       }
-      this.saving = false; this._closeModal(); await this._loadUsers();
+      const isEdit = Boolean(this.editingUser);
+      this.saving = false; this._closeModal();
+      showToast(isEdit ? "用户信息已更新" : "用户已创建", "success");
+      await this._loadUsers();
     } catch (e: any) { this.saveError = `操作失败: ${e.message}`; }
     finally { this.saving = false; }
   }
 
   private _openPasswordModal(user: UserInfo) { this.passwordTarget = user; this.newPassword = ""; this.confirmPassword = ""; this.passwordErrors = []; this.saveError = null; this.showPasswordModal = true; }
-  private _closePasswordModal() { this.showPasswordModal = false; this.passwordTarget = null; this.passwordErrors = []; this.saveError = null; }
+  private _closePasswordModal() { if (this.saving) return; this.showPasswordModal = false; this.passwordTarget = null; this.passwordErrors = []; this.saveError = null; }
 
   private async _resetPassword() {
     this.passwordErrors = []; this.saveError = null;
@@ -189,15 +235,31 @@ export class UsersManagement extends LitElement {
     if (this.newPassword !== this.confirmPassword) this.passwordErrors.push("两次输入的密码不一致");
     if (this.passwordErrors.length) return;
     this.saving = true;
-    try { await apiClient.post(userPasswordPath(this.passwordTarget.id), { password: this.newPassword }); this._closePasswordModal(); }
+    try {
+      await apiClient.post(userPasswordPath(this.passwordTarget.id), { password: this.newPassword });
+      this.saving = false;
+      this._closePasswordModal();
+      showToast("用户密码已重置", "success");
+    }
     catch (e: any) { this.saveError = `重置失败: ${e.message}`; }
     finally { this.saving = false; }
   }
 
-  private async _deleteUser(id: number, username: string) {
-    if (!confirm(`确定删除用户 "${username}"？`)) return;
-    try { await apiClient.delete(`/users/${id}`); await this._loadUsers(); }
-    catch (e: any) { this.error = `删除失败: ${e.message}`; }
+  private _requestDeleteUser(user: UserInfo) { this.deleteTarget = user; }
+  private async _confirmDeleteUser() {
+    const user = this.deleteTarget;
+    if (!user || this.deleting) return;
+    this.deleting = true;
+    try {
+      await apiClient.delete(`/users/${user.id}`);
+      this.deleteTarget = null;
+      showToast(`用户 ${user.username} 已删除`, "success");
+      await this._loadUsers();
+    } catch (e: any) {
+      this.deleteTarget = null;
+      this.error = `删除失败: ${e.message}`;
+      showToast(`删除失败：${e.message}`, "error");
+    } finally { this.deleting = false; }
   }
 
   private _roleLabel(r: RoleInfo) { return ROLE_LABELS[r.name] || `${r.name}${r.description ? ` - ${r.description}` : ""}`; }
@@ -210,7 +272,9 @@ export class UsersManagement extends LitElement {
   override render() {
     if (!this.isAdmin) {
       return html`<div class="page">
-        <div class="page-header"><h1>用户管理</h1></div>
+        <div class="page-header ${this.embedded ? "page-header--embedded" : ""}">
+          <div class="page-header__copy">${this.embedded ? html`<h2>用户管理</h2>` : html`<h1>用户管理</h1>`}<p>管理平台登录账号、角色分配与账号状态。</p></div>
+        </div>
         <app-card variant="default"><div role="status" aria-busy=${this.checkingAdmin}>
           <app-empty-state icon="lock" title=${this.checkingAdmin ? "正在检查权限" : this.error || "无权限访问此页面，需要 admin 角色"} description=${this.checkingAdmin ? "确认权限后加载用户数据。" : this.error === "未登录" ? "请登录后重新检查权限。" : ""}></app-empty-state>
           ${this.checkingAdmin ? nothing : html`<div class="permission-actions"><button class="btn" type="button" @click=${() => void this._checkAdmin()}>重新检查权限</button></div>`}
@@ -220,56 +284,84 @@ export class UsersManagement extends LitElement {
     const editableRoles = this.editingUser
       ? [...new Map([...(this.userRoles.get(this.editingUser.id) || []).map((r) => [r.role_id, { id: r.role_id, name: r.role_name, description: null }] as const), ...this.allRoles.map((r) => [r.id, r] as const)]).values()]
       : [];
+    const columns = [
+      { key: "username", label: "用户名" },
+      { key: "email", label: "邮箱" },
+      { key: "roles", label: "角色", textAlign: "center" },
+      { key: "status", label: "状态", textAlign: "center" },
+      { key: "createdAt", label: "创建时间", textAlign: "center" },
+      { key: "actions", label: "操作", textAlign: "center" },
+    ];
+    const rows = this.users.map((u) => {
+      const roles = this.userRoles.get(u.id) || [];
+      return {
+        username: html`<strong>${u.username}</strong>`,
+        email: u.email || "-",
+        roles: html`<div class="role-badges">${roles.length ? roles.map((r) => html`<app-badge variant="muted">${ROLE_LABELS[r.role_name] || r.role_name}</app-badge>`) : html`<app-badge variant="muted">无角色</app-badge>`}</div>`,
+        status: html`<app-badge variant=${u.status === "active" ? "ok" : u.status === "inactive" ? "muted" : "warn"}>${STATUS_LABELS[u.status] || u.status}</app-badge>`,
+        createdAt: this._formatDate(u.created_at),
+        actions: html`<div class="actions">
+          <button type="button" class="btn-sm" @click=${() => this._openEditModal(u)}>编辑</button>
+          <button type="button" class="btn-sm" @click=${() => this._openPasswordModal(u)}>重置密码</button>
+          <button type="button" class="btn-sm danger" @click=${() => this._requestDeleteUser(u)}>删除</button>
+        </div>`,
+      };
+    });
     return html`<div class="page">
-      <div class="page-header"><h1>用户管理</h1><button class="btn-primary" type="button" @click=${this._openCreateModal}>新建用户</button></div>
-      <app-card variant="default">
-        ${this.error ? html`<div class="error-msg">${this.error}</div>` : nothing}
-        ${this.loading ? html`<div class="loading" style="flex-direction:column;gap:12px;padding:var(--space-xl);">${[0, 1, 2, 3, 4].map(() => html`<div class="skeleton-line skeleton-line--long"></div>`)}</div>`
-          : !this.users.length ? html`<app-empty-state title="暂无用户数据"></app-empty-state>`
-          : html`<div class="table-container"><table class="table">
-            <thead><tr><th>用户名</th><th>邮箱</th><th style="text-align:center">角色</th><th style="text-align:center">状态</th><th style="text-align:center">创建时间</th><th style="text-align:center">操作</th></tr></thead>
-            <tbody>${this.users.map((u) => {
-              const roles = this.userRoles.get(u.id) || [];
-              return html`<tr>
-                <td><strong>${u.username}</strong></td><td>${u.email || "-"}</td>
-                <td style="text-align:center">${roles.length ? roles.map((r) => html`<app-badge variant="muted">${ROLE_LABELS[r.role_name] || r.role_name}</app-badge>`) : html`<app-badge variant="muted">无角色</app-badge>`}</td>
-                <td style="text-align:center"><app-badge variant=${u.status === "active" ? "ok" : u.status === "inactive" ? "muted" : "warn"}>${STATUS_LABELS[u.status] || u.status}</app-badge></td>
-                <td style="text-align:center">${this._formatDate(u.created_at)}</td>
-                <td style="text-align:center"><div class="actions">
-                  <button class="btn-sm" @click=${() => this._openEditModal(u)}>编辑</button>
-                  <button class="btn-sm" @click=${() => this._openPasswordModal(u)}>重置密码</button>
-                  <button class="btn-sm danger" @click=${() => this._deleteUser(u.id, u.username)}>删除</button>
-                </div></td>
-              </tr>`;
-            })}</tbody>
-          </table></div>`}
+      <div class="page-header ${this.embedded ? "page-header--embedded" : ""}">
+        <div class="page-header__copy">
+          ${this.embedded ? html`<h2>用户管理</h2>` : html`<h1>用户管理</h1>`}
+          <p>管理平台登录账号、角色分配与账号状态。</p>
+        </div>
+        <div class="page-header__actions">
+          <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.loading} @click=${() => void this._loadUsers()}>刷新</button>
+          <button class="btn-primary" type="button" @click=${this._openCreateModal}>新建用户</button>
+        </div>
+      </div>
+      ${this.error ? html`<div class="notice-wrap" role="alert"><app-notice severity="error">${this.error}</app-notice></div>` : nothing}
+      <app-card .compact=${true}>
+        <div class="table-scroll">
+          <app-data-table .columns=${columns} .rows=${rows} .loading=${this.loading} .striped=${false} emptyMessage="暂无用户数据"></app-data-table>
+        </div>
       </app-card>
 
       ${this.showModal ? html`<app-dialog .open=${true} size="md" .closeOnOverlay=${false} .closable=${!this.saving} title="${this.editingUser ? "编辑用户" : "新建用户"}" @app-dialog-close=${this._closeModal}>
-        ${this.saveError ? html`<div class="save-error" style="margin-bottom:8px">${this.saveError}</div>` : nothing}
-        ${this.formErrors.length ? html`<div class="save-error" style="margin-bottom:8px">${this.formErrors.map((e) => html`<div>${e}</div>`)}</div>` : nothing}
-        <div class="form-group"><label>用户名</label><input type="text" aria-label="用户名" autocomplete="off" .value=${this.formUsername} @input=${(e: Event) => { this.formUsername = (e.target as HTMLInputElement).value; }} ?disabled=${Boolean(this.editingUser) || this.createdUserId !== null || this.saving} placeholder=${this.editingUser ? "" : "请输入用户名"} /></div>
-        <div class="form-group"><label>邮箱</label><input type="email" ?disabled=${this.createdUserId !== null || this.saving} aria-label="邮箱" autocomplete="off" .value=${this.formEmail} @input=${(e: Event) => { this.formEmail = (e.target as HTMLInputElement).value; }} placeholder="可选" /></div>
-        ${!this.editingUser && this.createdUserId === null ? html`<div class="form-group"><label>密码</label><input type="password" aria-label="密码" ?disabled=${this.saving} autocomplete="new-password" .value=${this.formPassword} @input=${(e: Event) => { this.formPassword = (e.target as HTMLInputElement).value; }} placeholder="至少 8 位" /></div>` : nothing}
-        ${this.editingUser ? html`
-          <fieldset class="form-group" ?disabled=${this.saving}><legend>角色（可多选）</legend>
-            ${editableRoles.map((r) => html`<label><input type="checkbox" .checked=${this.formRoleIds.includes(r.id)} @change=${(e: Event) => { this.formRoleIds = (e.target as HTMLInputElement).checked ? [...this.formRoleIds, r.id] : this.formRoleIds.filter((id) => id !== r.id); }} /> ${this._roleLabel(r)}</label>`)}
-            ${!this.formRoleIds.length ? html`<span>不分配角色</span>` : nothing}
-          </fieldset>
-          <div class="form-group"><label for="user-status">状态</label><select id="user-status" ?disabled=${this.saving} .value=${this.formStatus} @change=${(e: Event) => { this.formStatus = (e.target as HTMLSelectElement).value; }}><option value="active">活跃</option><option value="inactive">停用</option><option value="locked">锁定</option></select></div>
-        ` : html`<div class="form-group"><label>角色</label><select aria-label="角色" ?disabled=${this.saving} @change=${(e: Event) => { const v = (e.target as HTMLSelectElement).value; this.formRoleId = v ? Number(v) : null; }}>
-          <option value="" ?selected=${this.formRoleId === null}>不分配角色</option>
-          ${this.allRoles.map((r) => html`<option value=${r.id} ?selected=${this.formRoleId === r.id}>${this._roleLabel(r)}</option>`)}
-        </select></div>`}
-        <div slot="footer"><button class="btn" ?disabled=${this.saving} @click=${this._closeModal}>取消</button><button class="btn-primary" @click=${this._saveUser} ?disabled=${this.saving}>${this.saving ? "保存中..." : this.createdUserId !== null ? "重试绑定" : "保存"}</button></div>
+        <div class="form-stack">
+          ${this.saveError ? html`<div class="save-error" role="alert"><app-notice severity="error">${this.saveError}</app-notice></div>` : nothing}
+          ${this.formErrors.length ? html`<div role="alert"><app-notice severity="error">${this.formErrors.map((e) => html`<div>${e}</div>`)}</app-notice></div>` : nothing}
+          <div class="form-group"><label>用户名</label><input class="settings-input" type="text" aria-label="用户名" autocomplete="off" .value=${this.formUsername} @input=${(e: Event) => { this.formUsername = (e.target as HTMLInputElement).value; }} ?disabled=${Boolean(this.editingUser) || this.createdUserId !== null || this.saving} placeholder=${this.editingUser ? "" : "请输入用户名"} /></div>
+          <div class="form-group"><label>邮箱</label><input class="settings-input" type="email" ?disabled=${this.createdUserId !== null || this.saving} aria-label="邮箱" autocomplete="off" .value=${this.formEmail} @input=${(e: Event) => { this.formEmail = (e.target as HTMLInputElement).value; }} placeholder="可选" /></div>
+          ${!this.editingUser && this.createdUserId === null ? html`<div class="form-group"><label>密码</label><input class="settings-input" type="password" aria-label="密码" ?disabled=${this.saving} autocomplete="new-password" .value=${this.formPassword} @input=${(e: Event) => { this.formPassword = (e.target as HTMLInputElement).value; }} placeholder="至少 8 位" /></div>` : nothing}
+          ${this.editingUser ? html`
+            <fieldset class="role-fieldset" ?disabled=${this.saving}><legend>角色（可多选）</legend>
+              ${editableRoles.map((r) => html`<label class="role-option"><input type="checkbox" .checked=${this.formRoleIds.includes(r.id)} @change=${(e: Event) => { this.formRoleIds = (e.target as HTMLInputElement).checked ? [...this.formRoleIds, r.id] : this.formRoleIds.filter((id) => id !== r.id); }} /> ${this._roleLabel(r)}</label>`)}
+              ${!this.formRoleIds.length ? html`<span class="form-hint">不分配角色</span>` : nothing}
+            </fieldset>
+            <div class="form-group"><label for="user-status">状态</label><select class="settings-select" id="user-status" ?disabled=${this.saving} .value=${this.formStatus} @change=${(e: Event) => { this.formStatus = (e.target as HTMLSelectElement).value; }}><option value="active">活跃</option><option value="inactive">停用</option><option value="locked">锁定</option></select></div>
+          ` : html`<div class="form-group"><label>角色</label><select class="settings-select" aria-label="角色" ?disabled=${this.saving} @change=${(e: Event) => { const v = (e.target as HTMLSelectElement).value; this.formRoleId = v ? Number(v) : null; }}>
+            <option value="" ?selected=${this.formRoleId === null}>不分配角色</option>
+            ${this.allRoles.map((r) => html`<option value=${r.id} ?selected=${this.formRoleId === r.id}>${this._roleLabel(r)}</option>`)}
+          </select></div>`}
+        </div>
+        <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${this._closeModal}>取消</button><button type="button" class="btn-primary" @click=${this._saveUser} ?disabled=${this.saving}>${this.saving ? "保存中…" : this.createdUserId !== null ? "重试绑定" : "保存"}</button></div>
       </app-dialog>` : nothing}
 
-      ${this.showPasswordModal ? html`<app-dialog .open=${true} size="sm" title="重置密码 - ${this.passwordTarget?.username}" @app-dialog-close=${this._closePasswordModal}>
-        ${this.saveError ? html`<div class="save-error" style="margin-bottom:8px">${this.saveError}</div>` : nothing}
-        ${this.passwordErrors.length ? html`<div class="save-error" style="margin-bottom:8px">${this.passwordErrors.map((e) => html`<div>${e}</div>`)}</div>` : nothing}
-        <div class="form-group"><label>新密码</label><input type="password" .value=${this.newPassword} @input=${(e: Event) => { this.newPassword = (e.target as HTMLInputElement).value; }} placeholder="至少 8 位" /></div>
-        <div class="form-group"><label>确认密码</label><input type="password" .value=${this.confirmPassword} @input=${(e: Event) => { this.confirmPassword = (e.target as HTMLInputElement).value; }} placeholder="再次输入新密码" /></div>
-        <div slot="footer"><button class="btn" @click=${this._closePasswordModal}>取消</button><button class="btn-primary" @click=${this._resetPassword} ?disabled=${this.saving}>${this.saving ? "重置中..." : "确认重置"}</button></div>
+      ${this.showPasswordModal ? html`<app-dialog .open=${true} size="sm" .closable=${!this.saving} title="重置密码 - ${this.passwordTarget?.username}" @app-dialog-close=${this._closePasswordModal}>
+        <div class="form-stack">
+          ${this.saveError ? html`<div class="save-error" role="alert"><app-notice severity="error">${this.saveError}</app-notice></div>` : nothing}
+          ${this.passwordErrors.length ? html`<div role="alert"><app-notice severity="error">${this.passwordErrors.map((e) => html`<div>${e}</div>`)}</app-notice></div>` : nothing}
+          <div class="form-group"><label>新密码</label><input class="settings-input" type="password" .value=${this.newPassword} @input=${(e: Event) => { this.newPassword = (e.target as HTMLInputElement).value; }} placeholder="至少 8 位" /></div>
+          <div class="form-group"><label>确认密码</label><input class="settings-input" type="password" .value=${this.confirmPassword} @input=${(e: Event) => { this.confirmPassword = (e.target as HTMLInputElement).value; }} placeholder="再次输入新密码" /></div>
+        </div>
+        <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${this._closePasswordModal}>取消</button><button type="button" class="btn-primary" @click=${this._resetPassword} ?disabled=${this.saving}>${this.saving ? "重置中…" : "确认重置"}</button></div>
+      </app-dialog>` : nothing}
+
+      ${this.deleteTarget ? html`<app-dialog .open=${true} size="sm" .closable=${!this.deleting} title="删除用户" @app-dialog-close=${() => { if (!this.deleting) this.deleteTarget = null; }}>
+        <p class="dialog-copy">确定删除用户「${this.deleteTarget.username}」吗？删除后该账号无法再登录平台。</p>
+        <div slot="footer">
+          <button type="button" class="btn" ?disabled=${this.deleting} @click=${() => { this.deleteTarget = null; }}>取消</button>
+          <button type="button" class="btn-primary btn-danger" data-action="confirm-delete-user" ?disabled=${this.deleting} @click=${() => void this._confirmDeleteUser()}>${this.deleting ? "删除中…" : "确认删除"}</button>
+        </div>
       </app-dialog>` : nothing}
     </div>`;
   }

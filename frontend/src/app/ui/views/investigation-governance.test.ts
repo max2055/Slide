@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { authFetch } from '../../../api/index.ts';
 import { InvestigationGovernancePage } from './investigation-governance.ts';
-import { canAccessSettingsItem, settingsItemById } from '../settings-navigation.ts';
+import { canAccessSettingsView } from '../settings-navigation.ts';
 import { showToast } from '../components/app-toast-container.js';
 import { deferred, jsonResponse } from '../../../testing/test-harness.ts';
 
@@ -87,11 +87,10 @@ it('renders policy states (unconfigured, unwired, wired, non-completed terminals
   for (const s of ['尚未配置', '尚未接入', '尚未配置专用服务身份', '数据库', '服务器', '网络设备']) expect(t1).toContain(s);
   expect(p1.shadowRoot!.querySelectorAll('[data-blocker]')).toHaveLength(4);
   expect(p1.shadowRoot!.querySelector('app-data-table')).not.toBeNull();
+  expect(p1.shadowRoot!.querySelector('[data-remediation="analysis_settings"]')).toBeNull();
   const navigated = vi.fn(); window.addEventListener('popstate', navigated, { once: true });
-  p1.shadowRoot!.querySelector<HTMLButtonElement>('[data-remediation="analysis_settings"]')!.click();
-  expect([location.pathname, navigated.mock.calls.length]).toEqual(['/settings/ai/policies', 1]);
   p1.shadowRoot!.querySelector<HTMLButtonElement>('[data-remediation="budget_settings"]')!.click();
-  expect(location.pathname).toBe('/settings/ai/budget');
+  expect([location.pathname, location.search, navigated.mock.calls.length]).toEqual(['/settings/ai/investigation', '?view=budget', 1]);
   p1.remove();
 
   const p2 = await mountPolicies(unwired);
@@ -121,13 +120,13 @@ it('renders policy states (unconfigured, unwired, wired, non-completed terminals
 
 it.each(['budget', 'usage'] as const)('%s requires BOTH permissions for navigation and direct component access', async kind => {
   for (const codes of [[], ['ai:view'], ['config:manage']]) {
-    expect(canAccessSettingsItem(settingsItemById(kind)!, new Set(codes))).toBe(false);
+    expect(canAccessSettingsView('investigation', kind, new Set(codes))).toBe(false);
     const el = await mount(kind, codes); await el.updateComplete;
     expect(vi.mocked(authFetch)).not.toHaveBeenCalled(); el.remove();
   }
-  expect(canAccessSettingsItem(settingsItemById(kind)!, new Set(['ai:view', 'config:manage']))).toBe(true);
-  expect(canAccessSettingsItem(settingsItemById(kind)!, new Set(['admin:*']))).toBe(true);
-  expect(canAccessSettingsItem(settingsItemById(kind)!, null)).toBe(false);
+  expect(canAccessSettingsView('investigation', kind, new Set(['ai:view', 'config:manage']))).toBe(true);
+  expect(canAccessSettingsView('investigation', kind, new Set(['admin:*']))).toBe(true);
+  expect(canAccessSettingsView('investigation', kind, null)).toBe(false);
 });
 
 it.each([401, 403, 503])('HTTP %s clears old facts instead of showing fake current totals', async status => {

@@ -1,17 +1,21 @@
-import { LitElement, html, css, nothing } from "lit";
+import { LitElement, html, css, nothing, type PropertyValues } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { apiClient } from "../../../api/index.js";
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
-import { settingsManagementHeaderStyles } from "../../styles/shared-settings-page-styles.ts";
-import { sharedPageHostStyles, sharedResourceFormStyles, sharedTableStyles } from "../../styles/shared-view-styles.ts";
+import { sharedSkeletonStyles } from "../../styles/shared-skeleton-styles.ts";
+import { sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles } from "../../styles/shared-settings-page-styles.ts";
+import { sharedPageHostStyles, sharedResourceFormStyles } from "../../styles/shared-view-styles.ts";
+import { permissionMatches } from "../settings-navigation.ts";
 import { ListBrowser, renderListBrowser, listBrowserStyles } from "../components/list-browser.js";
 import { showToast } from "../components/app-toast-container.ts";
 import { retryReadWithFocus } from "../controllers/retry-read-focus.js";
 import "../components/app-dialog.js";
 import "../components/app-card.js";
 import "../components/app-badge.js";
+import "../components/app-data-table.js";
 import "../components/app-empty-state.js";
+import "../components/app-notice.js";
 
 interface Role { id: number; name: string; description: string | null; permission_count?: number; user_count?: number; }
 interface Permission { id: number; code: string; name: string; resource: string; action: string; description: string | null; }
@@ -69,37 +73,46 @@ class RolePermissionReadError extends Error {
   constructor(message: string, readonly retryable: boolean) { super(message); }
 }
 
+const rbacSharedStyles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsWidePageStyles, settingsControlStyles, settingsSkeletonStyles, sharedPageHostStyles, sharedResourceFormStyles, css`
+  .no-permission { display: flex; align-items: center; justify-content: center; min-height: 240px; color: var(--muted); font-size: var(--text-md); }
+  .sub-tabs { display: flex; border-bottom: 1px solid var(--border); margin-bottom: var(--space-lg); gap: var(--space-xs); }
+  .sub-tab { padding: var(--space-sm) var(--space-lg); border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font: inherit; font-size: var(--text-base); font-weight: 500; cursor: pointer; transition: color var(--duration-fast) ease, border-color var(--duration-fast) ease; }
+  .sub-tab:hover { color: var(--text-strong); }
+  .sub-tab--active { color: var(--accent-text); border-bottom-color: var(--accent); font-weight: 600; }
+  .table-scroll { overflow-x: auto; }
+  .actions { display: flex; gap: var(--space-xs); justify-content: center; flex-wrap: wrap; align-items: center; }
+  .form-stack { display: grid; gap: var(--space-md); }
+  .form-group label { text-transform: none; letter-spacing: normal; font-size: var(--text-sm); color: var(--text-strong); font-weight: 500; }
+  .perm-group { border: 1px solid var(--border); border-radius: var(--radius-sm); margin-bottom: var(--space-sm); overflow: hidden; }
+  .perm-group summary { padding: var(--space-md); cursor: pointer; font-weight: 600; font-size: var(--text-base); color: var(--text-strong); background: var(--panel-strong); }
+  .perm-group summary:hover { background: var(--bg-hover); }
+  .perm-group-content { padding: var(--space-sm) var(--space-md) var(--space-md); }
+  .perm-checkbox { display: flex; align-items: center; gap: var(--space-sm); padding: var(--space-xs) 0; font-size: var(--text-base); }
+  .perm-checkbox input { accent-color: var(--accent); }
+  .perm-checkbox label { cursor: pointer; flex: 1; }
+  .perm-code { font-size: var(--text-xs); color: var(--muted); font-family: var(--mono); }
+  .code-pill { font-size: var(--text-xs); font-family: var(--mono); background: var(--panel-strong); border: 1px solid var(--border); padding: 2px 6px; border-radius: var(--radius-sm); color: var(--text-strong); }
+  .muted-cell { color: var(--muted); }
+  .dialog-copy { margin: 0; color: var(--text); line-height: 1.6; }
+  .notice-wrap { margin-bottom: var(--space-md); }
+`];
+
 @customElement("rbac-admin-page")
 export class RbacAdminPage extends LitElement {
   @property({ attribute: "active-sub-tab" }) activeSubTab: RbacSubTab = "roles";
   @property({ type: Boolean }) embedded = false;
+  @property({ attribute: false }) permissions: Set<string> | null = null;
   @state() private loading = true;
   @state() private error: string | null = null;
   @state() private hasAccess = false;
 
-  static styles = [sharedFieldStyles, sharedBtnStyles, settingsManagementHeaderStyles, sharedPageHostStyles, sharedTableStyles, sharedResourceFormStyles, css`
-    .loading, .no-permission { min-height: 300px; }
-    .no-permission { display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: var(--text-md); }
-    .sub-tabs { display: flex; border-bottom: 1px solid var(--border); margin-bottom: var(--space-xl); background: var(--card); border-radius: var(--radius) var(--radius) 0 0; overflow: hidden; }
-    .sub-tab { padding: var(--space-md) var(--space-xl); border: none; background: transparent; color: var(--muted); font-size: var(--text-base); font-weight: 500; cursor: pointer; position: relative; transition: color var(--duration-fast) var(--ease-out); }
-    .sub-tab:hover { color: var(--text); background: var(--bg-hover); }
-    .sub-tab--active { color: var(--accent-text); font-weight: 600; }
-    .sub-tab--active::after { content: ""; position: absolute; bottom: 0; left: 0; right: 0; height: 2px; background: var(--accent); }
-    .table td { padding: 14px; }
-    .actions { justify-content: center; }
-    .empty { font-size: var(--text-base); padding: 40px 20px; text-align: center; }
-    .form-group { gap: var(--space-sm); }
-    .perm-group { border: 1px solid var(--border); border-radius: var(--radius-sm); margin-bottom: var(--space-sm); overflow: hidden; }
-    .perm-group summary { padding: var(--space-md); cursor: pointer; font-weight: 600; font-size: var(--text-base); color: var(--text); background: var(--bg-elevated); }
-    .perm-group summary:hover { background: var(--bg-hover); }
-    .perm-group-content { padding: var(--space-sm) var(--space-md) var(--space-md); }
-    .perm-checkbox { display: flex; align-items: center; gap: var(--space-sm); padding: var(--space-xs) 0; font-size: var(--text-base); }
-    .perm-checkbox input { accent-color: var(--accent); }
-    .perm-checkbox label { cursor: pointer; flex: 1; }
-    .perm-code { font-size: var(--text-xs); color: var(--muted); }
-  `];
+  static styles = rbacSharedStyles;
 
   override async firstUpdated() {
+    if (this.permissions !== null) {
+      this._applyShellPermissions(this.permissions);
+      return;
+    }
     this.loading = true;
     try {
       await apiClient.get("/v1/rbac/roles");
@@ -110,25 +123,40 @@ export class RbacAdminPage extends LitElement {
     } finally { this.loading = false; }
   }
 
+  protected override willUpdate(changed: PropertyValues<this>) {
+    if (changed.has("permissions") && this.permissions !== null) {
+      this._applyShellPermissions(this.permissions);
+    }
+  }
+
+  private _applyShellPermissions(perms: Set<string>) {
+    this.loading = false;
+    this.hasAccess = permissionMatches(perms, "admin:*");
+    this.error = this.hasAccess ? null : "无权限访问 RBAC 管理功能。需要 admin 角色。";
+  }
+
   override render() {
-    if (this.loading) return html`<div class="loading">加载中...</div>`;
-    if (!this.hasAccess) return html`<div class="no-permission">${this.error}</div>`;
+    if (this.loading) return html`<div class="settings-skeleton" role="status" aria-label="正在加载权限配置"><div class="skeleton settings-skeleton__title"></div><div class="skeleton settings-skeleton__block"></div></div>`;
+    if (!this.hasAccess) return html`<app-card><app-empty-state icon="lock" title="无权访问" description=${this.error ?? "需要 admin 角色。"}></app-empty-state></app-card>`;
     return html`<div class="page">
-      ${this.embedded ? nothing : html`<div class="sub-tabs">${([["roles", "角色管理"], ["permissions", "权限管理"]] as const).map(([key, label]) => html`
-        <button class="sub-tab ${key === this.activeSubTab ? "sub-tab--active" : ""}" @click=${() => { this.activeSubTab = key; }}>${label}</button>
+      ${this.embedded ? nothing : html`<div class="sub-tabs" role="tablist">${([["roles", "角色管理"], ["permissions", "权限管理"]] as const).map(([key, label]) => html`
+        <button type="button" role="tab" aria-selected=${key === this.activeSubTab} class="sub-tab ${key === this.activeSubTab ? "sub-tab--active" : ""}" @click=${() => { this.activeSubTab = key; }}>${label}</button>
       `)}</div>`}
-      ${this.activeSubTab === "roles" ? html`<role-management-tab></role-management-tab>` : html`<permission-management-tab></permission-management-tab>`}
+      ${this.activeSubTab === "roles" ? html`<role-management-tab .embedded=${this.embedded}></role-management-tab>` : html`<permission-management-tab .embedded=${this.embedded}></permission-management-tab>`}
     </div>`;
   }
 }
 
 @customElement("role-management-tab")
 export class RoleManagementTab extends LitElement {
+  @property({ type: Boolean }) embedded = false;
   @state() private roles: Role[] = [];
   @state() private loading = true;
   @state() private error: string | null = null;
   @state() private showFormModal = false;
   @state() private editingRole: Role | null = null;
+  @state() private deleteTarget: Role | null = null;
+  @state() private deleting = false;
   @state() private formName = "";
   @state() private formDescription = "";
   @state() private saving = false;
@@ -146,7 +174,7 @@ export class RoleManagementTab extends LitElement {
   @state() private permError: string | null = null;
   private permReadController?: AbortController;
 
-  static styles = [...RbacAdminPage.styles, css`[data-read-retry] { margin-top: var(--space-md); }`];
+  static styles = [...rbacSharedStyles, css`[data-read-retry] { margin-top: var(--space-md); }`];
 
   override async firstUpdated() { await this._loadRoles(); }
   override disconnectedCallback() { this.permReadController?.abort(); super.disconnectedCallback(); }
@@ -161,25 +189,37 @@ export class RoleManagementTab extends LitElement {
   private _openRoleModal(role: Role | null) {
     this.editingRole = role; this.formName = role?.name ?? ""; this.formDescription = role?.description || ""; this.saveError = null; this.showFormModal = true;
   }
-  private _closeFormModal() { this.showFormModal = false; this.editingRole = null; this.saveError = null; }
+  private _closeFormModal() { if (this.saving) return; this.showFormModal = false; this.editingRole = null; this.saveError = null; }
 
   private async _saveRole() {
     if (!this.formName.trim()) { this.saveError = "角色名称不能为空"; return; }
     this.saving = true; this.saveError = null;
     try {
       const body = { name: this.formName.trim(), description: this.formDescription.trim() };
+      const isEdit = Boolean(this.editingRole);
       if (this.editingRole) await apiClient.put(`/v1/rbac/roles/${this.editingRole.id}`, body);
       else await apiClient.post("/v1/rbac/roles", body);
+      this.saving = false;
       this._closeFormModal();
+      showToast(isEdit ? "角色已更新" : "角色已创建", "success");
       await this._loadRoles();
     } catch (e: any) { this.saveError = e.message; }
     finally { this.saving = false; }
   }
 
+  private _requestDeleteRole(role: Role) { this.deleteTarget = role; }
   private async _deleteRole(role: Role) {
-    if (!window.confirm(`确定删除角色「${role.name}」？删除后不可恢复。该角色的所有权限关联将被移除。`)) return;
-    try { await apiClient.delete(`/v1/rbac/roles/${role.id}`); await this._loadRoles(); }
-    catch (e: any) { showToast(`删除失败：${e.message}`, "error"); }
+    if (this.deleting) return;
+    this.deleting = true;
+    try {
+      await apiClient.delete(`/v1/rbac/roles/${role.id}`);
+      this.deleteTarget = null;
+      showToast(`角色「${role.name}」已删除`, "success");
+      await this._loadRoles();
+    } catch (e: any) {
+      this.deleteTarget = null;
+      showToast(`删除失败：${e.message}`, "error");
+    } finally { this.deleting = false; }
   }
 
   private async _openPermModal(role: Role) {
@@ -251,7 +291,12 @@ export class RoleManagementTab extends LitElement {
       reloadIds: async () => new Set((await apiClient.get<Permission[]>(`/v1/rbac/roles/${roleId}/permissions`)).map((p) => p.id)),
     });
     this.permSaving = false;
-    if (!("error" in result)) { this._closePermModal(); await this._loadRoles(); return; }
+    if (!("error" in result)) {
+      this._closePermModal();
+      showToast("角色权限已保存", "success");
+      await this._loadRoles();
+      return;
+    }
     this.permReady = Boolean(result.reconciled);
     if (result.reconciled) { this.checkedPermIds = new Set(result.reconciled); this.savedPermIds = new Set(result.reconciled); }
     this.permError = result.error;
@@ -262,10 +307,10 @@ export class RoleManagementTab extends LitElement {
     const grouped = new Map<string, PermissionOption[]>();
     for (const p of this.allPermissions) { const l = grouped.get(p.resource) ?? []; l.push(p); grouped.set(p.resource, l); }
     return html`<app-dialog .open=${true} size="lg" .closeOnOverlay=${false} .closable=${!this.permSaving} title="编辑权限 - ${this.permRoleName}" @app-dialog-close=${this._closePermModal}>
-      ${this.permError ? html`<div class="save-error">${this.permError}</div>` : nothing}
+      ${this.permError ? html`<div class="notice-wrap" role="alert"><app-notice severity="error">${this.permError}</app-notice></div>` : nothing}
       <div data-read-results aria-busy=${String(this.permLoading)} tabindex="-1">
         ${this.permLoading ? html`<app-empty-state role="status" title="正在读取角色权限…"></app-empty-state>`
-          : this.permReadError ? html`<div class="save-error" role="alert">${this.permReadError.message}</div>${this.permReadError.retryable ? html`<button type="button" class="btn btn-refresh" data-read-retry @click=${this._retryPermLoad}>重试读取</button>` : nothing}`
+          : this.permReadError ? html`<div role="alert"><app-notice severity="error">${this.permReadError.message}</app-notice></div>${this.permReadError.retryable ? html`<button type="button" class="btn btn-refresh" data-read-retry @click=${this._retryPermLoad}>重试读取</button>` : nothing}`
           : !this.allPermissions.length ? html`<app-empty-state title="暂无权限数据"></app-empty-state>`
           : [...grouped.entries()].map(([resource, perms]) => html`<details class="perm-group">
             <summary>${resource} <app-badge variant="muted">已选 ${perms.filter((p) => this.checkedPermIds.has(p.id)).length}/${perms.length}</app-badge></summary>
@@ -275,48 +320,76 @@ export class RoleManagementTab extends LitElement {
             </div>`)}</div>
           </details>`)}
       </div>
-      <div slot="footer"><button class="btn" ?disabled=${this.permSaving} @click=${this._closePermModal}>取消</button><button class="btn-primary" @click=${this._savePermissions} ?disabled=${this.permSaving || this.permLoading || !this.permReady}>${this.permSaving ? "保存中..." : "保存权限"}</button></div>
+      <div slot="footer"><button type="button" class="btn" ?disabled=${this.permSaving} @click=${this._closePermModal}>取消</button><button type="button" class="btn-primary" @click=${this._savePermissions} ?disabled=${this.permSaving || this.permLoading || !this.permReady}>${this.permSaving ? "保存中…" : "保存权限"}</button></div>
     </app-dialog>`;
   }
 
   override render() {
-    if (this.loading) return html`<div class="loading">加载中...</div>`;
-    if (this.error) return html`<div class="error-msg">${this.error}</div>`;
+    if (this.error) return html`<div class="error-msg" role="alert"><app-notice severity="error">${this.error}</app-notice></div>`;
+    const columns = [
+      { key: "name", label: "角色名称" },
+      { key: "description", label: "描述" },
+      { key: "permissionCount", label: "权限数" },
+      { key: "userCount", label: "用户数" },
+      { key: "actions", label: "操作", textAlign: "center" },
+    ];
+    const rows = this.roles.map((r) => ({
+      name: html`<strong>${r.name}</strong>`,
+      description: html`<span class="muted-cell">${r.description || "-"}</span>`,
+      permissionCount: r.permission_count ?? 0,
+      userCount: r.user_count ?? 0,
+      actions: html`<div class="actions">
+        <button type="button" class="btn-sm" @click=${() => this._openRoleModal(r)}>编辑</button>
+        <button type="button" class="btn-sm" @click=${() => this._openPermModal(r)}>编辑权限</button>
+        <button type="button" class="btn-sm danger" ?disabled=${this.deleting} @click=${() => this._requestDeleteRole(r)}>删除</button>
+      </div>`,
+    }));
     return html`
-      <div class="page-header"><h1>角色管理</h1><button class="btn-primary" type="button" @click=${() => this._openRoleModal(null)}>新建角色</button></div>
-      <app-card>
-        <span slot="header">角色列表</span>
-        ${this.showFormModal ? html`<app-dialog .open=${true} size="md" .closeOnOverlay=${false} title="${this.editingRole ? "编辑角色" : "新建角色"}" @app-dialog-close=${this._closeFormModal}>
-          ${this.saveError ? html`<div class="save-error" style="margin-bottom:8px">${this.saveError}</div>` : nothing}
-          <div class="form-group"><label for="role-name">角色名称</label><input id="role-name" .value=${this.formName} @input=${(e: any) => { this.formName = e.target.value; }} placeholder="如：高级 DBA" /></div>
-          <div class="form-group"><label for="role-description">描述</label><textarea id="role-description" .value=${this.formDescription} @input=${(e: any) => { this.formDescription = e.target.value; }} placeholder="可选角色说明"></textarea></div>
-          <div slot="footer"><button class="btn" @click=${this._closeFormModal}>取消</button><button class="btn-primary" @click=${this._saveRole} ?disabled=${this.saving}>${this.saving ? "保存中..." : "保存"}</button></div>
-        </app-dialog>` : nothing}
-        ${this._renderPermModal()}
-        ${!this.roles.length ? html`<app-empty-state title="暂无角色数据" description="点击「新建角色」创建第一个角色。"></app-empty-state>`
-          : html`<div class="table-container"><table class="table">
-            <thead><tr><th>角色名称</th><th>描述</th><th>权限数</th><th>用户数</th><th style="text-align:center">操作</th></tr></thead>
-            <tbody>${this.roles.map((r) => html`<tr>
-              <td style="font-weight:500">${r.name}</td><td style="color:var(--muted)">${r.description || "-"}</td><td>${r.permission_count ?? 0}</td><td>${r.user_count ?? 0}</td>
-              <td style="text-align:center"><div class="actions">
-                <button class="btn-sm" @click=${() => this._openRoleModal(r)}>编辑</button>
-                <button class="btn-sm" @click=${() => this._openPermModal(r)}>编辑权限</button>
-                <button class="btn-sm danger" @click=${() => this._deleteRole(r)}>删除</button>
-              </div></td>
-            </tr>`)}</tbody>
-          </table></div>`}
+      <div class="page-header ${this.embedded ? "page-header--embedded" : ""}">
+        <div class="page-header__copy">
+          ${this.embedded ? html`<h2>角色管理</h2>` : html`<h1>角色管理</h1>`}
+          <p>管理平台角色定义及各角色绑定的细粒度权限集合。</p>
+        </div>
+        <div class="page-header__actions">
+          <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.loading} @click=${() => void this._loadRoles()}>刷新</button>
+          <button class="btn-primary" type="button" @click=${() => this._openRoleModal(null)}>新建角色</button>
+        </div>
+      </div>
+      <app-card .compact=${true}>
+        <div class="table-scroll">
+          <app-data-table .columns=${columns} .rows=${rows} .loading=${this.loading} .striped=${false} emptyMessage="暂无角色数据"></app-data-table>
+        </div>
       </app-card>
+      ${this.showFormModal ? html`<app-dialog .open=${true} size="md" .closeOnOverlay=${false} .closable=${!this.saving} title="${this.editingRole ? "编辑角色" : "新建角色"}" @app-dialog-close=${this._closeFormModal}>
+        <div class="form-stack">
+          ${this.saveError ? html`<div role="alert"><app-notice severity="error">${this.saveError}</app-notice></div>` : nothing}
+          <div class="form-group"><label for="role-name">角色名称</label><input class="settings-input" id="role-name" .value=${this.formName} @input=${(e: any) => { this.formName = e.target.value; }} placeholder="如：高级 DBA" /></div>
+          <div class="form-group"><label for="role-description">描述</label><textarea class="settings-textarea" id="role-description" .value=${this.formDescription} @input=${(e: any) => { this.formDescription = e.target.value; }} placeholder="可选角色说明"></textarea></div>
+        </div>
+        <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${this._closeFormModal}>取消</button><button type="button" class="btn-primary" @click=${this._saveRole} ?disabled=${this.saving}>${this.saving ? "保存中…" : "保存"}</button></div>
+      </app-dialog>` : nothing}
+      ${this._renderPermModal()}
+      ${this.deleteTarget ? html`<app-dialog .open=${true} size="sm" .closable=${!this.deleting} title="删除角色" @app-dialog-close=${() => { if (!this.deleting) this.deleteTarget = null; }}>
+        <p class="dialog-copy">确定删除角色「${this.deleteTarget.name}」吗？删除后不可恢复，该角色的所有权限关联将被移除。</p>
+        <div slot="footer">
+          <button type="button" class="btn" ?disabled=${this.deleting} @click=${() => { this.deleteTarget = null; }}>取消</button>
+          <button type="button" class="btn-primary btn-danger" data-action="confirm-delete-role" ?disabled=${this.deleting} @click=${() => { const target = this.deleteTarget; if (target) void this._deleteRole(target); }}>${this.deleting ? "删除中…" : "确认删除"}</button>
+        </div>
+      </app-dialog>` : nothing}
     `;
   }
 }
 
 @customElement("permission-management-tab")
 export class PermissionManagementTab extends LitElement {
+  @property({ type: Boolean }) embedded = false;
   private browser = new ListBrowser();
   @state() private permissions: Permission[] = [];
   @state() private loading = true;
   @state() private error: string | null = null;
   @state() private showModal = false;
+  @state() private deleteTarget: Permission | null = null;
+  @state() private deleting = false;
   @state() private formCode = "";
   @state() private formName = "";
   @state() private formDescription = "";
@@ -324,7 +397,7 @@ export class PermissionManagementTab extends LitElement {
   @state() private saving = false;
   @state() private saveError: string | null = null;
 
-  static styles = [...RbacAdminPage.styles, listBrowserStyles];
+  static styles = [...rbacSharedStyles, listBrowserStyles];
 
   override async firstUpdated() { await this._loadPermissions(); }
 
@@ -338,7 +411,7 @@ export class PermissionManagementTab extends LitElement {
     finally { this.loading = false; }
   }
 
-  private _closeModal() { this.showModal = false; this.formCodeError = ""; this.saveError = null; }
+  private _closeModal() { if (this.saving) return; this.showModal = false; this.formCodeError = ""; this.saveError = null; }
   private _validateCode(code: string) { return /^[a-z_]+:[a-z_]+$/.test(code); }
 
   private async _savePermission() {
@@ -350,48 +423,85 @@ export class PermissionManagementTab extends LitElement {
     try {
       const [resource, action] = code.split(":");
       await apiClient.post("/v1/rbac/permissions", { code, name: this.formName.trim() || code, resource, action, description: this.formDescription.trim() || undefined });
+      this.saving = false;
       this._closeModal();
+      showToast("权限已创建", "success");
       await this._loadPermissions();
     } catch (e: any) { this.saveError = e.message; }
     finally { this.saving = false; }
   }
 
+  private _requestDeletePermission(perm: Permission) { this.deleteTarget = perm; }
   private async _deletePermission(perm: Permission) {
-    if (!window.confirm(`确定删除权限「${perm.code}」？删除后不可恢复。已分配此权限的角色将失去该权限。`)) return;
-    try { await apiClient.delete(`/v1/rbac/permissions/${perm.id}`); await this._loadPermissions(); }
-    catch (e: any) { showToast(`删除失败：${e.message}`, "error"); }
+    if (this.deleting) return;
+    this.deleting = true;
+    try {
+      await apiClient.delete(`/v1/rbac/permissions/${perm.id}`);
+      this.deleteTarget = null;
+      showToast(`权限「${perm.code}」已删除`, "success");
+      await this._loadPermissions();
+    } catch (e: any) {
+      this.deleteTarget = null;
+      showToast(`删除失败：${e.message}`, "error");
+    } finally { this.deleting = false; }
   }
 
   override render() {
-    if (this.loading) return html`<div class="loading">加载中...</div>`;
-    if (this.error) return html`<div role="alert" class="error-msg">${this.error}</div>`;
+    if (this.error) return html`<div role="alert" class="error-msg"><app-notice severity="error">${this.error}</app-notice></div>`;
     const page = this.browser.select(this.permissions, (r) => `${r.code} ${r.name} ${r.resource} ${r.action} ${r.description || ""}`, (r) => `${r.code} ${r.id}`);
+    const columns = [
+      { key: "code", label: "权限码" },
+      { key: "name", label: "名称" },
+      { key: "resource", label: "资源类型" },
+      { key: "action", label: "动作" },
+      { key: "description", label: "描述" },
+      { key: "actions", label: "操作", textAlign: "center" },
+    ];
+    const rows = page.rows.map((p) => ({
+      code: html`<code class="code-pill">${p.code}</code>`,
+      name: p.name,
+      resource: p.resource,
+      action: p.action,
+      description: html`<span class="muted-cell">${p.description || "-"}</span>`,
+      actions: html`<div class="actions"><button type="button" class="btn-sm danger" ?disabled=${this.deleting} @click=${() => this._requestDeletePermission(p)}>删除</button></div>`,
+    }));
     return html`
-      <div class="page-header"><h1>权限管理</h1><button class="btn-primary" type="button" @click=${() => { this.formCode = ""; this.formName = ""; this.formDescription = ""; this.formCodeError = ""; this.saveError = null; this.showModal = true; }}>新建权限</button></div>
-      <app-card>
-        <span slot="header">权限列表</span>
-        ${this.showModal ? html`<app-dialog .open=${true} size="md" .closeOnOverlay=${false} title="新建权限" @app-dialog-close=${this._closeModal}>
-          ${this.saveError ? html`<div class="save-error">${this.saveError}</div>` : nothing}
+      <div class="page-header ${this.embedded ? "page-header--embedded" : ""}">
+        <div class="page-header__copy">
+          ${this.embedded ? html`<h2>权限管理</h2>` : html`<h1>权限管理</h1>`}
+          <p>维护平台细粒度 <code>resource:action</code> 权限码目录。</p>
+        </div>
+        <div class="page-header__actions">
+          <button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.loading} @click=${() => void this._loadPermissions()}>刷新</button>
+          <button class="btn-primary" type="button" @click=${() => { this.formCode = ""; this.formName = ""; this.formDescription = ""; this.formCodeError = ""; this.saveError = null; this.showModal = true; }}>新建权限</button>
+        </div>
+      </div>
+      <app-card .compact=${true}>
+        ${this.loading ? nothing : renderListBrowser(this.browser, page.total, this.permissions.length, "权限", () => this.requestUpdate())}
+        <div class="table-scroll">
+          <app-data-table .columns=${columns} .rows=${rows} .loading=${this.loading} .striped=${false} emptyMessage="暂无权限数据"></app-data-table>
+        </div>
+      </app-card>
+      ${this.showModal ? html`<app-dialog .open=${true} size="md" .closeOnOverlay=${false} .closable=${!this.saving} title="新建权限" @app-dialog-close=${this._closeModal}>
+        <div class="form-stack">
+          ${this.saveError ? html`<div role="alert"><app-notice severity="error">${this.saveError}</app-notice></div>` : nothing}
           <div class="form-group">
             <label for="permission-create-code">权限码</label>
-            <input id="permission-create-code" .value=${this.formCode} @input=${(e: any) => { this.formCode = e.target.value; this.formCodeError = this.formCode.trim() && !this._validateCode(this.formCode.trim()) ? "权限码格式错误，需要遵循 resource:action 格式（如 instance:list）" : ""; }} placeholder="resource:action（如 instance:list）" />
+            <input class="settings-input" id="permission-create-code" .value=${this.formCode} @input=${(e: any) => { this.formCode = e.target.value; this.formCodeError = this.formCode.trim() && !this._validateCode(this.formCode.trim()) ? "权限码格式错误，需要遵循 resource:action 格式（如 instance:list）" : ""; }} placeholder="resource:action（如 instance:list）" />
             ${this.formCodeError ? html`<div class="form-error">${this.formCodeError}</div>` : nothing}
           </div>
-          <div class="form-group"><label for="permission-create-name">名称</label><input id="permission-create-name" .value=${this.formName} @input=${(e: any) => { this.formName = e.target.value; }} placeholder="如：查看实例列表" /></div>
-          <div class="form-group"><label for="permission-create-description">描述</label><textarea id="permission-create-description" .value=${this.formDescription} @input=${(e: any) => { this.formDescription = e.target.value; }} placeholder="可选描述"></textarea></div>
-          <div slot="footer" style="display:flex;justify-content:flex-end;gap:var(--space-md)"><button class="btn" @click=${this._closeModal}>取消</button><button class="btn-primary" @click=${this._savePermission} ?disabled=${this.saving}>${this.saving ? "保存中..." : "保存"}</button></div>
-        </app-dialog>` : nothing}
-        ${renderListBrowser(this.browser, page.total, this.permissions.length, "权限", () => this.requestUpdate())}
-        ${!this.permissions.length ? html`<app-empty-state title="暂无权限数据" description="点击「新建权限」创建第一个权限。"></app-empty-state>`
-          : html`<div class="table-container"><table class="table">
-            <thead><tr><th>权限码</th><th>名称</th><th>资源类型</th><th>操作</th><th>描述</th><th style="text-align:center">操作</th></tr></thead>
-            <tbody>${page.rows.map((p) => html`<tr>
-              <td><code style="font-size:12px;background:var(--bg-elevated);padding:2px 6px;border-radius:3px">${p.code}</code></td>
-              <td>${p.name}</td><td>${p.resource}</td><td>${p.action}</td><td style="color:var(--muted)">${p.description || "-"}</td>
-              <td style="text-align:center"><div class="actions"><button class="btn-sm danger" @click=${() => this._deletePermission(p)}>删除</button></div></td>
-            </tr>`)}</tbody>
-          </table></div>`}
-      </app-card>
+          <div class="form-group"><label for="permission-create-name">名称</label><input class="settings-input" id="permission-create-name" .value=${this.formName} @input=${(e: any) => { this.formName = e.target.value; }} placeholder="如：查看实例列表" /></div>
+          <div class="form-group"><label for="permission-create-description">描述</label><textarea class="settings-textarea" id="permission-create-description" .value=${this.formDescription} @input=${(e: any) => { this.formDescription = e.target.value; }} placeholder="可选描述"></textarea></div>
+        </div>
+        <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${this._closeModal}>取消</button><button type="button" class="btn-primary" @click=${this._savePermission} ?disabled=${this.saving}>${this.saving ? "保存中…" : "保存"}</button></div>
+      </app-dialog>` : nothing}
+      ${this.deleteTarget ? html`<app-dialog .open=${true} size="sm" .closable=${!this.deleting} title="删除权限" @app-dialog-close=${() => { if (!this.deleting) this.deleteTarget = null; }}>
+        <p class="dialog-copy">确定删除权限「${this.deleteTarget.code}」吗？删除后不可恢复，已分配此权限的角色将失去该权限。</p>
+        <div slot="footer">
+          <button type="button" class="btn" ?disabled=${this.deleting} @click=${() => { this.deleteTarget = null; }}>取消</button>
+          <button type="button" class="btn-primary btn-danger" data-action="confirm-delete-permission" ?disabled=${this.deleting} @click=${() => { const target = this.deleteTarget; if (target) void this._deletePermission(target); }}>${this.deleting ? "删除中…" : "确认删除"}</button>
+        </div>
+      </app-dialog>` : nothing}
     `;
   }
 }
@@ -414,9 +524,8 @@ export class InstancePermissionsTab extends LitElement {
   @state() private saveError: string | null = null;
   private instanceLoadSequence = 0;
 
-  static styles = [RbacAdminPage.styles, css`
-    .instance-search { width: 100%; padding: var(--space-sm) var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-base); color: var(--text); background: var(--card); outline: none; box-sizing: border-box; margin-bottom: var(--space-md); }
-    .instance-search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle); }
+  static styles = [...rbacSharedStyles, css`
+    .instance-search { margin-bottom: var(--space-md); }
     .instance-list { max-height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-xs) 0; }
     .instance-check-row { display: flex; align-items: center; gap: var(--space-sm); padding: var(--space-sm) var(--space-md); font-size: var(--text-base); }
     .instance-check-row:hover { background: var(--bg-hover); }
@@ -482,30 +591,37 @@ export class InstancePermissionsTab extends LitElement {
     if (!this.showModal) return nothing;
     const filtered = this.instanceFilter ? this.allInstances.filter((i) => i.name.toLowerCase().includes(this.instanceFilter.toLowerCase())) : this.allInstances;
     return html`<app-dialog .open=${true} size="lg" .closable=${!this.saving} title=${`实例权限 - ${this.modalUserName}`} @app-dialog-close=${this._closeModal}>
-      ${this.saveError ? html`<div class="save-error">${this.saveError}</div>` : nothing}
-      ${this.loadingInstances ? html`<app-empty-state title="加载中..."></app-empty-state>`
+      ${this.saveError ? html`<div class="notice-wrap" role="alert"><app-notice severity="error">${this.saveError}</app-notice></div>` : nothing}
+      ${this.loadingInstances ? html`<app-empty-state title="加载中…"></app-empty-state>`
         : !this.allInstances.length ? html`<app-empty-state title="暂无实例数据" description="请先在「实例管理」中添加数据库实例。"></app-empty-state>`
-        : html`<input class="instance-search" .value=${this.instanceFilter} @input=${(e: any) => { this.instanceFilter = e.target.value; }} placeholder="搜索实例名称..." />
+        : html`<input class="settings-input instance-search" .value=${this.instanceFilter} @input=${(e: any) => { this.instanceFilter = e.target.value; }} placeholder="搜索实例名称…" />
           ${!this.grantedInstanceIds.size ? html`<app-empty-state title="暂无实例访问权限" description="选择实例后点击「保存权限」。"></app-empty-state>` : nothing}
           <div class="instance-list">${!filtered.length ? html`<app-empty-state title="无匹配实例"></app-empty-state>` : filtered.map((inst) => html`<div class="instance-check-row">
             <input type="checkbox" .checked=${this.grantedInstanceIds.has(inst.id)} ?disabled=${this.saving || !this.instancesReady} @change=${() => this._toggleInstance(inst.id)} id="inst-${inst.id}" />
             <label for="inst-${inst.id}">${inst.name}</label>
           </div>`)}</div>`}
-      <div slot="footer" style="display:flex;justify-content:flex-end;gap:var(--space-md)"><button class="btn" ?disabled=${this.saving} @click=${this._closeModal}>取消</button><button class="btn-primary" @click=${this._saveInstancePerms} ?disabled=${this.saving || this.loadingInstances || !this.instancesReady}>${this.saving ? "保存中..." : "保存权限"}</button></div>
+      <div slot="footer"><button type="button" class="btn" ?disabled=${this.saving} @click=${this._closeModal}>取消</button><button type="button" class="btn-primary" @click=${this._saveInstancePerms} ?disabled=${this.saving || this.loadingInstances || !this.instancesReady}>${this.saving ? "保存中…" : "保存权限"}</button></div>
     </app-dialog>`;
   }
 
   override render() {
-    if (this.loading) return html`<div class="loading">加载中...</div>`;
-    if (this.error) return html`<div class="error-msg">${this.error}</div>`;
+    if (this.error) return html`<div class="error-msg" role="alert"><app-notice severity="error">${this.error}</app-notice></div>`;
+    const columns = [
+      { key: "username", label: "用户名" },
+      { key: "email", label: "邮箱" },
+      { key: "actions", label: "操作" },
+    ];
+    const rows = this.users.map((u) => ({
+      username: html`<strong>${u.username}</strong>`,
+      email: html`<span class="muted-cell">${u.email || "-"}</span>`,
+      actions: html`<button type="button" class="btn-sm" @click=${() => this._openModal(u)}>实例权限</button>`,
+    }));
     return html`<app-card>
       <span slot="header">用户实例权限</span>
       ${this._renderModal()}
-      ${!this.users.length ? html`<app-empty-state title="暂无用户数据"></app-empty-state>`
-        : html`<div class="table-container"><table class="table">
-          <thead><tr><th>用户名</th><th>邮箱</th><th>操作</th></tr></thead>
-          <tbody>${this.users.map((u) => html`<tr><td style="font-weight:500">${u.username}</td><td style="color:var(--muted)">${u.email || "-"}</td><td><button class="action-btn" @click=${() => this._openModal(u)}>实例权限</button></td></tr>`)}</tbody>
-        </table></div>`}
+      <div class="table-scroll">
+        <app-data-table .columns=${columns} .rows=${rows} .loading=${this.loading} .striped=${false} emptyMessage="暂无用户数据"></app-data-table>
+      </div>
     </app-card>`;
   }
 }

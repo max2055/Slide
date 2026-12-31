@@ -1,12 +1,16 @@
-import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
-import { LitElement, css, html } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import { LitElement, css, html, nothing, type PropertyValues } from 'lit';
+import { customElement, property, state } from 'lit/decorators.js';
 import { authFetch } from '../../../api/index.js';
+import { icons } from '../../../icons.js';
 import { showToast } from '../components/app-toast-container.js';
+import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
+import { sharedFieldStyles } from '../../styles/shared-field-styles.ts';
+import { sharedSkeletonStyles } from '../../styles/shared-skeleton-styles.ts';
+import { sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsSkeletonStyles } from '../../styles/shared-settings-page-styles.ts';
 import '../components/app-card.js';
 import '../components/app-badge.js';
 import '../components/app-form-field.js';
-import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
+import '../components/app-notice.js';
 
 type NotificationType = 'feishu' | 'email';
 type EmailAuth = 'password' | 'oauth2';
@@ -27,6 +31,8 @@ function feishuUrl(value: string): string | null {
 
 @customElement('feishu-notification-settings')
 export class FeishuNotificationSettings extends LitElement {
+  @property({ type: Boolean }) embedded = false;
+  @property() activeView = '';
   @state() selectedType: NotificationType = 'feishu';
   @state() channelId: number | null = null;
   @state() channels: Partial<Record<NotificationType, NotificationChannel>> = {};
@@ -52,53 +58,68 @@ export class FeishuNotificationSettings extends LitElement {
   @state() saving = false;
   @state() testing = false;
   @state() error = '';
+  private inFlightLoad: Promise<void> | null = null;
 
-  static styles = [sharedFieldStyles, sharedBtnStyles, css`
-    :host { display: block; max-width: 760px; }
-    h1 { margin: 0 0 var(--space-xs); color: var(--text-strong); font-size: var(--text-2xl); }
-    .intro { margin: 0 0 var(--space-xl); color: var(--muted); font-size: var(--text-base); }
-    .field-input { box-sizing: border-box; width: 100%; min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-sm) var(--space-md); color: var(--text); background: var(--card); font: inherit; }
-    .field-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-subtle); }
-    .channel-tabs { display: inline-flex; gap: 2px; padding: 3px; margin-bottom: var(--space-lg); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elevated); }
-    .channel-tab { border: 0; border-radius: var(--radius-sm); padding: 7px 16px; color: var(--muted); background: transparent; font: inherit; font-size: var(--text-sm); cursor: pointer; }
-    .channel-tab:hover { color: var(--text-strong); background: var(--bg-hover); }
-    .channel-tab.active { color: var(--text-strong); background: var(--card); box-shadow: 0 1px 3px rgba(0,0,0,.08); font-weight: 600; }
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedSettingsPageStyles, settingsFormPageStyles, settingsControlStyles, settingsSkeletonStyles, css`
+    .standalone-tabs { display: flex; gap: var(--space-xs); margin-bottom: var(--space-lg); border-bottom: 1px solid var(--border); }
+    .standalone-tab { padding: var(--space-sm) var(--space-lg); border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font: inherit; font-size: var(--text-base); font-weight: 500; cursor: pointer; }
+    .standalone-tab:hover { color: var(--text-strong); }
+    .standalone-tab.active { border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600; }
     .status { display: flex; flex-wrap: wrap; gap: var(--space-sm); align-items: center; margin-bottom: var(--space-lg); }
-    .switch { display: flex; gap: var(--space-sm); align-items: center; color: var(--text); font-size: var(--text-base); cursor: pointer; }
-    .switch input { accent-color: var(--accent); }
+    .switch { display: flex; gap: var(--space-sm); align-items: center; min-height: 2.25rem; color: var(--text-strong); font-size: var(--text-base); cursor: pointer; }
+    .switch input { width: 1rem; height: 1rem; accent-color: var(--accent); flex: 0 0 auto; }
     fieldset { min-inline-size: 0; padding: 0; margin: 0; border: 0; }
-    .hint { margin: var(--space-xs) 0 0; color: var(--muted); font-size: var(--text-xs); line-height: 1.5; }
-    .actions { display: flex; flex-wrap: wrap; gap: var(--space-lg); margin-top: var(--space-md); padding-top: var(--space-md); border-top: 1px solid var(--border); }
-    .action { flex: 1 1 200px; }
-    .error { margin: 0 0 var(--space-md); color: var(--danger); font-size: var(--text-sm); }
-    .loading { color: var(--muted); padding: var(--space-xl); }
+    .footer-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-md); width: 100%; }
+    .footer-hint { margin: 0; flex: 1 1 16rem; color: var(--muted); font-size: var(--text-sm); line-height: 1.5; }
+    .footer-actions { display: flex; flex-wrap: wrap; gap: var(--space-sm); align-items: center; }
+    .footer-actions svg { width: 1rem; height: 1rem; }
+    .notice-wrap { margin-bottom: var(--space-md); }
     .email-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--space-md); }
     .email-grid app-form-field { min-width: 0; }
     .full-width { grid-column: 1 / -1; }
-    @media (max-width: 640px) { .email-grid { grid-template-columns: minmax(0, 1fr); } .full-width { grid-column: auto; } .channel-tabs { display: flex; width: 100%; } .channel-tab { flex: 1; } }
+    @media (max-width: 640px) { .email-grid { grid-template-columns: minmax(0, 1fr); } .full-width { grid-column: auto; } }
   `];
 
-  override connectedCallback() { super.connectedCallback(); void this.load(); }
+  override connectedCallback() {
+    super.connectedCallback();
+    if (this.activeView === 'feishu' || this.activeView === 'email') this.selectedType = this.activeView;
+    void this.load();
+  }
+
+  protected override willUpdate(changed: PropertyValues<this>) {
+    if (changed.has('activeView') && (this.activeView === 'feishu' || this.activeView === 'email') && this.activeView !== this.selectedType) {
+      this.selectType(this.activeView);
+    }
+  }
 
   async load() {
-    this.loading = true; this.error = '';
-    try {
-      const response = await authFetch('/api/notification/channels');
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body?.error || `加载失败 (${response.status})`);
-      const loaded: Partial<Record<NotificationType, NotificationChannel>> = {};
-      for (const item of (Array.isArray(body) ? body : []) as NotificationChannel[]) {
-        if (item.type === 'feishu' || item.type === 'email') loaded[item.type] = item;
-      }
-      this.channels = loaded;
-      const preferred: NotificationType = loaded[this.selectedType] ? this.selectedType : loaded.feishu ? 'feishu' : loaded.email ? 'email' : this.selectedType;
-      this.selectType(preferred);
-    } catch (error: any) { this.error = error.message || '加载通知配置失败'; }
-    finally { this.loading = false; }
+    if (this.inFlightLoad) return this.inFlightLoad;
+    const task = (async () => {
+      this.loading = true; this.error = '';
+      try {
+        const response = await authFetch('/api/notification/channels');
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(body?.error || `加载失败 (${response.status})`);
+        const loaded: Partial<Record<NotificationType, NotificationChannel>> = {};
+        for (const item of (Array.isArray(body) ? body : []) as NotificationChannel[]) {
+          if (item.type === 'feishu' || item.type === 'email') loaded[item.type] = item;
+        }
+        this.channels = loaded;
+        const lockedView = this.activeView === 'feishu' || this.activeView === 'email' ? this.activeView : null;
+        const preferred: NotificationType = lockedView ?? (loaded[this.selectedType] ? this.selectedType : loaded.feishu ? 'feishu' : loaded.email ? 'email' : this.selectedType);
+        this.selectType(preferred);
+      } catch (error: any) { this.error = error.message || '加载通知配置失败'; }
+      finally { this.loading = false; }
+    })().finally(() => {
+      if (this.inFlightLoad === task) this.inFlightLoad = null;
+    });
+    this.inFlightLoad = task;
+    return task;
   }
 
   selectType(type: NotificationType) {
     this.selectedType = type;
+    this.error = '';
     const channel = this.channels[type];
     this.channelId = channel?.id ?? null;
     this.enabled = channel?.enabled ?? false;
@@ -213,29 +234,40 @@ export class FeishuNotificationSettings extends LitElement {
   private fieldError(terms: string[]) { return this.error && terms.some(t => this.error.includes(t)) ? this.error : ''; }
 
   override render() {
-    if (this.loading) return html`<div class="loading">加载通知配置…</div>`;
-    return html`<h1>通知配置</h1>
-      <p class="intro">配置告警通知渠道。Webhook 地址、SMTP 密码、OAuth2 刷新令牌和飞书签名密钥只会通过受保护接口提交，保存后不会回显。</p>
-      <div class="channel-tabs" role="tablist" aria-label="通知渠道">
-        ${(['feishu', 'email'] as const).map(type => html`<button class="channel-tab ${this.selectedType === type ? 'active' : ''}" role="tab" aria-selected=${this.selectedType === type} ?disabled=${this.saving || this.testing} @click=${() => this.selectType(type)}>${type === 'feishu' ? '飞书' : '邮件'}</button>`)}
+    const channelTitle = this.selectedType === 'email' ? '邮件 SMTP 配置' : '飞书机器人配置';
+    const testHint = this.channelId
+      ? `测试使用已保存的配置，${this.selectedType === 'email' ? '向已保存的收件人发送测试邮件' : '向机器人所在飞书群发送测试消息'}。`
+      : '先保存当前通道配置，再发送测试消息。';
+    return html`
+      ${this.embedded ? html`<div class="page-header page-header--embedded">
+        <div class="page-header__copy"><h2>${this.selectedType === 'email' ? '邮件通知' : '飞书通知'}</h2><p>${testHint}</p></div>
+        <div class="page-header__actions"><button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.loading || this.saving || this.testing} @click=${() => void this.load()}>刷新</button></div>
+      </div>` : html`<div class="page-header">
+        <div class="page-header__copy">
+          <h1>通知通道</h1>
+          <p>配置告警通知渠道。Webhook 地址、SMTP 密码、OAuth2 刷新令牌和飞书签名密钥加密保存，提交后不会回显。</p>
+        </div>
+        <div class="page-header__actions"><button type="button" class="btn btn-refresh" aria-busy=${String(this.loading)} ?disabled=${this.loading || this.saving || this.testing} @click=${() => void this.load()}>刷新</button></div>
       </div>
-      <app-card>
-        ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : ''}
+      <div class="standalone-tabs" role="tablist" aria-label="通知渠道">
+        ${(['feishu', 'email'] as const).map(type => html`<button type="button" class="standalone-tab ${this.selectedType === type ? 'active' : ''}" role="tab" aria-selected=${this.selectedType === type} ?disabled=${this.saving || this.testing} @click=${() => this.selectType(type)}>${type === 'feishu' ? '飞书' : '邮件'}</button>`)}
+      </div>`}
+      ${this.loading ? html`<div class="settings-skeleton" role="status" aria-label="正在加载通知配置"><div class="skeleton settings-skeleton__title"></div><div class="skeleton settings-skeleton__block"></div></div>` : html`<app-card>
+        <span slot="header">${channelTitle}</span>
+        ${this.error ? html`<div class="notice-wrap" role="alert"><app-notice severity="error">${this.error}</app-notice></div>` : nothing}
         <fieldset aria-label="通道配置" ?disabled=${this.saving}>
           ${this.selectedType === 'email' ? this.renderEmailForm() : this.renderFeishuForm()}
           <label class="switch"><input type="checkbox" .checked=${this.enabled} @change=${(e: Event) => { this.enabled = (e.target as HTMLInputElement).checked; }}> 启用告警通知</label>
         </fieldset>
-        <div class="actions">
-          <div class="action">
-            <button type="button" class="btn" aria-describedby="notification-test-hint" aria-busy=${this.testing} ?disabled=${!this.channelId || this.saving || this.testing} @click=${this.test}>${this.testing ? '发送中…' : '发送测试消息'}</button>
-            <p class="hint" id="notification-test-hint">${this.channelId ? `测试使用已保存的配置，${this.selectedType === 'email' ? '向已保存的收件人发送测试邮件' : '向机器人所在飞书群发送测试消息'}。关闭告警通知时也可测试。` : '先保存当前通道配置，再发送测试消息。'}</p>
-          </div>
-          <div class="action">
-            <button type="button" class="btn-primary" aria-describedby="notification-save-hint" aria-busy=${this.saving} ?disabled=${this.saving || this.testing} @click=${this.save}>${this.saving ? '保存中…' : '保存配置'}</button>
-            <p class="hint" id="notification-save-hint">保存当前通道的配置和告警启用状态。测试消息需单独发送。</p>
+        <div slot="footer" class="footer-bar">
+          <p class="footer-hint" id="notification-save-hint">保存当前通道的配置和告警启用状态；测试消息使用已保存配置单独发送。</p>
+          <div class="footer-actions">
+            <button type="button" class="btn" aria-busy=${String(this.testing)} ?disabled=${!this.channelId || this.saving || this.testing} @click=${this.test}>${this.testing ? '发送中…' : '发送测试消息'}</button>
+            <button type="button" class="btn-primary" aria-describedby="notification-save-hint" aria-busy=${String(this.saving)} ?disabled=${this.saving || this.testing} @click=${this.save}>${icons.save} ${this.saving ? '保存中…' : '保存配置'}</button>
           </div>
         </div>
-      </app-card>`;
+      </app-card>`}
+    `;
   }
 
   private renderFeishuForm() {
@@ -245,17 +277,17 @@ export class FeishuNotificationSettings extends LitElement {
         <app-badge variant=${this.enabled ? 'ok' : 'warn'}>${this.enabled ? '告警通知已启用' : '告警通知未启用'}</app-badge>
       </div>
       <app-form-field label=${this.channelId ? '替换飞书 Webhook' : '飞书 Webhook'} hint="仅接受 open.feishu.cn 的 HTTPS 自定义机器人地址。留空表示保留已保存地址。" .error=${this.fieldError(['Webhook'])}>
-        <input class="field-input" type="url" autocomplete="off" placeholder=${this.endpoint ? '已保存，留空不变' : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'} .value=${this.webhookUrl} @input=${(e: Event) => { this.webhookUrl = (e.target as HTMLInputElement).value; }}>
+        <input class="settings-input" type="url" autocomplete="off" placeholder=${this.endpoint ? '已保存，留空不变' : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'} .value=${this.webhookUrl} @input=${(e: Event) => { this.webhookUrl = (e.target as HTMLInputElement).value; }}>
       </app-form-field>
       <app-form-field label=${this.channelId ? '更新签名密钥' : '签名密钥'} hint="启用飞书机器人签名校验时填写。保存后该密钥会被加密且无法在页面中查看；留空表示保留已保存密钥。" .error=${this.fieldError(['签名密钥'])}>
-        <input class="field-input" type="password" autocomplete="new-password" placeholder=${this.hasStoredCredential ? '已安全保存，留空不变' : '飞书机器人签名密钥'} .value=${this.secret} @input=${(e: Event) => { this.secret = (e.target as HTMLInputElement).value; }}>
+        <input class="settings-input" type="password" autocomplete="new-password" placeholder=${this.hasStoredCredential ? '已安全保存，留空不变' : '飞书机器人签名密钥'} .value=${this.secret} @input=${(e: Event) => { this.secret = (e.target as HTMLInputElement).value; }}>
       </app-form-field>`;
   }
 
   private renderEmailForm() {
     const input = (label: string, value: string, set: (v: string) => void, opts: { type?: string; placeholder?: string; autocomplete?: string; required?: boolean; full?: boolean; hint?: string; err?: string[]; min?: string; max?: string; step?: string; inputmode?: string } = {}) => html`
       <app-form-field class=${opts.full ? 'full-width' : ''} label=${label} ?required=${opts.required} hint=${opts.hint ?? ''} .error=${opts.err ? this.fieldError(opts.err) : ''}>
-        <input class="field-input" type=${opts.type ?? 'text'} autocomplete=${opts.autocomplete ?? 'off'} placeholder=${opts.placeholder ?? ''} min=${opts.min ?? ''} max=${opts.max ?? ''} step=${opts.step ?? ''} inputmode=${opts.inputmode ?? ''} .value=${value} @input=${(e: Event) => set((e.target as HTMLInputElement).value)}>
+        <input class="settings-input" type=${opts.type ?? 'text'} autocomplete=${opts.autocomplete ?? 'off'} placeholder=${opts.placeholder ?? ''} min=${opts.min ?? ''} max=${opts.max ?? ''} step=${opts.step ?? ''} inputmode=${opts.inputmode ?? ''} .value=${value} @input=${(e: Event) => set((e.target as HTMLInputElement).value)}>
       </app-form-field>`;
     return html`<div class="status" aria-label="邮件通知配置状态">
         <app-badge variant=${this.emailHost ? 'ok' : 'muted'}>${this.emailHost ? 'SMTP 已配置' : 'SMTP 未配置'}</app-badge>
@@ -267,7 +299,7 @@ export class FeishuNotificationSettings extends LitElement {
         ${input('SMTP 端口', this.emailPort, v => { this.emailPort = v; }, { type: 'number', required: true, min: '1', max: '65535', step: '1', inputmode: 'numeric', err: ['SMTP 端口'] })}
         ${input('SMTP 用户名', this.emailUsername, v => { this.emailUsername = v; }, { placeholder: 'alerts@example.com', autocomplete: 'username', required: true, err: ['SMTP 用户名'] })}
         <app-form-field label="认证方式">
-          <select class="field-input" .value=${this.emailAuth} @change=${(e: Event) => { this.emailAuth = (e.target as HTMLSelectElement).value === 'oauth2' ? 'oauth2' : 'password'; }}>
+          <select class="settings-select" .value=${this.emailAuth} @change=${(e: Event) => { this.emailAuth = (e.target as HTMLSelectElement).value === 'oauth2' ? 'oauth2' : 'password'; }}>
             <option value="password">SMTP 密码</option><option value="oauth2">OAuth2</option>
           </select>
         </app-form-field>

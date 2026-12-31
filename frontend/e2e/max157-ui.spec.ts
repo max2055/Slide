@@ -134,7 +134,7 @@ for (const mode of ['empty', 'loading', 'failed', 'forbidden']) test(`all four g
     await page.goto(`/settings/ai/${kind}`);
     const view = page.locator(kind === 'profiles' ? 'investigation-profiles-page' : 'investigation-governance-page');
     if (mode === 'loading') await expect(view.getByRole('status')).toContainText('正在加载');
-    else if (mode === 'empty') await expect(view).toContainText({ profiles: '尚未配置 Profiles', policies: '尚未配置专用服务身份', budget: '尚未初始化冻结预算', usage: '暂无持久用量' }[kind]!);
+    else if (mode === 'empty') await expect(view).toContainText({ profiles: '尚未配置调查预置', policies: '尚未配置专用服务身份', budget: '尚未初始化冻结预算', usage: '暂无持久用量' }[kind]!);
     else { await expect(view.getByRole('alert')).toBeVisible(); await expect(view.locator('app-data-table')).toHaveCount(0); }
     await capture(page, `${kind}-${mode}-1440-light-controlled`);
   }

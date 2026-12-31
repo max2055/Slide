@@ -709,7 +709,7 @@ export function renderInvestigationDetail(controller: InvestigationsController, 
         ${reconciliation ? html` requestId: <code>${reconciliation.requestId}</code>` : nothing}
         ${reconciliation?.pendingOperationId ? html` · 待决操作: <code>${reconciliation.pendingOperationId}</code>` : nothing}
         ${reconciliation?.knownUsage ? html` · 已知小计（输入 ${reconciliation.knownUsage.inputTokens} / 输出 ${reconciliation.knownUsage.outputTokens}）` : nothing}
-      </span>${reconciliation && canViewGovernanceUsage ? html`<a class="inv-banner-link" href=${`/settings/ai/usage?requestId=${encodeURIComponent(reconciliation.requestId)}`}>前往用量对账 →</a>` : nothing}</div>` : nothing}
+      </span>${reconciliation && canViewGovernanceUsage ? html`<a class="inv-banner-link" href=${`/settings/ai/investigation?view=usage&requestId=${encodeURIComponent(reconciliation.requestId)}`}>前往用量对账 →</a>` : nothing}</div>` : nothing}
       ${active ? html`<div class="inv-banner inv-banner--info" role="status" aria-label="运行中进度">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
           <span class="inv-pulse-dot" aria-hidden="true"></span>

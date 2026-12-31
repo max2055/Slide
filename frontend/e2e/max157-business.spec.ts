@@ -153,7 +153,7 @@ test('live reader permissions filter resources and revoke Profile detail', async
   await env.pool.query("DELETE rp FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=103 AND p.code='ai:view'");
   try {
     const rejected = page.waitForResponse(r => r.url().endsWith('/api/investigation-profiles') && r.status() === 403);
-    await profiles.getByRole('button', { name: '刷新 Profiles' }).click(); await rejected;
+    await profiles.getByRole('button', { name: '刷新调查预置' }).click(); await rejected;
     await expect(profiles.getByRole('alert')).toContainText('无权访问'); await expect(profiles.locator('app-data-table')).toHaveCount(0);
   } finally { await env.pool.query("INSERT INTO role_permissions (role_id,permission_id) SELECT 103,id FROM permissions WHERE code='ai:view'"); }
 });
