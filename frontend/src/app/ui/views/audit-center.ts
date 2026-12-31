@@ -2,6 +2,7 @@ import { LitElement, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.ts';
 import { sharedCenterListStyles, sharedPageTabStyles } from '../../styles/shared-view-styles.ts';
+import { renderAppTabs } from '../components/app-tabs.js';
 import './agent-tool-audit.js';
 import './system-audit.js';
 
@@ -66,18 +67,17 @@ export class AuditCenterPage extends LitElement {
     const activeView = scoped ? 'system' : this.activeView;
     return html`
       <div class="center-tabs-row">
-        <div class="tabs" role="tablist" aria-label="审计中心">
-          ${AUDIT_VIEWS.map(view => html`
-            <button
-              type="button"
-              role="tab"
-              class="tab ${activeView === view.id ? 'active' : ''}"
-              aria-selected=${activeView === view.id}
-              ?disabled=${scoped && view.id === 'agent'} title=${scoped && view.id === 'agent' ? 'Agent审计暂不支持同资源窗口筛选' : view.label}
-              @click=${() => this.selectView(view.id)}
-            >${view.label}</button>
-          `)}
-        </div>
+        ${renderAppTabs({
+          tabs: AUDIT_VIEWS.map((view) => ({
+            id: view.id,
+            label: view.label,
+            disabled: scoped && view.id === 'agent',
+            title: scoped && view.id === 'agent' ? 'Agent审计暂不支持同资源窗口筛选' : view.label,
+          })),
+          active: activeView,
+          ariaLabel: '审计中心',
+          onSelect: (id) => this.selectView(id as AuditView),
+        })}
         <button
           type="button"
           class="btn btn-refresh"

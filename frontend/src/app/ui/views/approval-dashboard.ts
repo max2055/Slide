@@ -9,6 +9,7 @@ import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedSkeletonStyles } from "../../styles/shared-skeleton-styles.js";
 import { sharedCenterListStyles, sharedPageTabStyles } from "../../styles/shared-view-styles.ts";
+import { renderAppTabs } from "../components/app-tabs.js";
 import { retryReadWithFocus } from "../controllers/retry-read-focus.js";
 import { hasListPermission } from "../components/resource-list-access.js";
 import { formatDate } from "../format-config.js";
@@ -817,11 +818,12 @@ export class ApprovalDashboard extends LitElement {
     const eligibleSelectedCount = selectedIdList.filter((id) => isSqlExecutionEligible(this.requests.find((i) => i.id === id))).length;
     return html`
       <div class="center-tabs-row">
-        <div class="tabs" role="tablist" aria-label="审批分类">
-          ${([["pending", "待审批"], ["processed", "审批历史"]] as const).map(([key, label]) => html`
-            <button type="button" role="tab" class="tab ${this.filter === key ? "active" : ""}" aria-selected=${this.filter === key} @click=${() => this.switchFilter(key)}>${label}</button>
-          `)}
-        </div>
+        ${renderAppTabs({
+          tabs: [{ id: "pending", label: "待审批" }, { id: "processed", label: "审批历史" }],
+          active: this.filter,
+          ariaLabel: "审批分类",
+          onSelect: (id) => this.switchFilter(id as "pending" | "processed"),
+        })}
         <button type="button" aria-busy=${String(this.loading)} class="btn btn-refresh" title="刷新" aria-label="刷新" ?disabled=${this.loading} @click=${this.loadRequests}>刷新</button>
       </div>
       <div class="center-caption-bar">

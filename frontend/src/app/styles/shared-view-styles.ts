@@ -137,14 +137,27 @@ export const sharedDetailViewStyles = css`
   .tab.active { color: var(--accent-text); border-bottom-color: var(--accent); }
 `;
 
-/** Shared top-level page tab strip used by approval-dashboard, audit-center, event-center, and platform-status. */
+/** Shared top-level page tab strip used by settings, RBAC, approval, audit, event, and platform status views. */
 export const sharedPageTabStyles = css`
   :host { display: block; min-width: 0; }
   .tabs { display: flex; gap: var(--space-xs); margin-bottom: var(--space-xl); overflow-x: auto; border-bottom: 1px solid var(--border); }
-  .tab { flex: 0 0 auto; padding: var(--space-sm) var(--space-lg); border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font: inherit; cursor: pointer; white-space: nowrap; }
-  .tab:hover { color: var(--text); }
+  .tabs--compact { margin-bottom: var(--space-lg); }
+  .tab {
+    flex: 0 0 auto; padding: var(--space-sm) var(--space-lg); border: 0; border-bottom: 2px solid transparent;
+    background: transparent; color: var(--muted); font: inherit; font-size: var(--text-base); font-weight: 500;
+    cursor: pointer; white-space: nowrap;
+    transition: color var(--duration-fast, 100ms) ease, border-color var(--duration-fast, 100ms) ease;
+  }
+  .tab:hover:not(:disabled) { color: var(--text-strong, var(--text)); }
   .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .tab.active { border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+  .tab:disabled { opacity: var(--disabled-opacity, 0.45); cursor: not-allowed; }
+  .tab-badge {
+    display: inline-flex; align-items: center; justify-content: center; margin-left: 6px; padding: 1px 6px;
+    border-radius: var(--radius-full, 9999px); background: var(--bg-muted, #f1f5f9);
+    color: var(--muted-strong, #475569); font-size: 11px; font-weight: 500; line-height: 1.4;
+  }
+  .tab.active .tab-badge { background: var(--accent-subtle); color: var(--accent-text); }
 `;
 
 /** Shared 3-section center list layout (tab header + compact caption + filters/table/pagination card) for approval and audit centers. */

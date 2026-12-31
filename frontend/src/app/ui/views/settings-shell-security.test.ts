@@ -124,10 +124,10 @@ describe('settings navigation and routing', () => {
     e6c.remove();
 
     const e7 = await renderAt('/settings/ai/capabilities?view=skills', ['ai:view']);
-    [...e7.shadowRoot!.querySelectorAll<HTMLButtonElement>('.content-tab')].find(b => b.textContent?.trim() === '工具')!.click(); await e7.updateComplete;
+    [...e7.shadowRoot!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.trim() === '工具')!.click(); await e7.updateComplete;
     expect(new URL(location.href).searchParams.get('view')).toBe('tools');
     history.replaceState({}, '', '/settings/ai/capabilities?view=skills');
     window.dispatchEvent(new PopStateEvent('popstate')); await e7.updateComplete;
-    expect(e7.shadowRoot!.querySelector('.content-tab.active')?.textContent?.trim()).toBe('技能');
+    expect(e7.shadowRoot!.querySelector('.tab.active')?.textContent?.trim()).toBe('技能');
   });
 });

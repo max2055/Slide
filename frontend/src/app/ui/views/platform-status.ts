@@ -1,5 +1,6 @@
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.js";
 import { sharedPageTabStyles } from "../../styles/shared-view-styles.ts";
+import { renderAppTabs } from "../components/app-tabs.js";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { keyed } from 'lit/directives/keyed.js';
@@ -145,19 +146,12 @@ export class PlatformStatusPage extends LitElement {
       ></app-empty-state>`;
     }
     return html`
-      ${this.visibleViews.length > 1 ? html`
-        <div class="tabs" role="tablist" aria-label="平台状态">
-          ${this.visibleViews.map((view) => html`
-            <button
-              type="button"
-              role="tab"
-              class="tab ${this.activeView === view.id ? "active" : ""}"
-              aria-selected=${this.activeView === view.id}
-              @click=${() => this.selectView(view.id)}
-            >${view.label}</button>
-          `)}
-        </div>
-      ` : nothing}
+      ${this.visibleViews.length > 1 ? renderAppTabs({
+        tabs: this.visibleViews.map((view) => ({ id: view.id, label: view.label })),
+        active: this.activeView ?? "",
+        ariaLabel: "平台状态",
+        onSelect: (id) => this.selectView(id as StatusView),
+      }) : nothing}
       ${this.activeView === "sandbox"
         ? html`<agent-sandbox-status-page status-only></agent-sandbox-status-page>`
         : this.renderHealth()}
