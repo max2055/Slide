@@ -63,7 +63,7 @@ test('approval retries the current tab and shows empty results only after a vali
   await retry.press('Enter'); await expect(view.getByText('SELECT 1', { exact: true })).toBeVisible(); await expect(alert).toHaveCount(0);
   pending = { status: 200, json: { items: [] } };
   await view.getByRole('button', { name: '刷新', exact: true }).click(); await expect(pendingEmpty).toBeVisible();
-  await view.getByRole('button', { name: '审批历史', exact: true }).click();
+  await view.getByRole('tab', { name: '审批历史', exact: true }).click();
   await expect(view.getByRole('cell', { name: /^SELECT 1/ })).toBeVisible();
   await view.getByRole('searchbox', { name: '查找摘要或目标' }).fill('无匹配');
   await expect(view.getByText('没有符合条件的审批记录', { exact: true })).toBeVisible();
@@ -99,7 +99,7 @@ for (const routeCase of retryPages) {
 
     const openFailure = async () => {
       response = Promise.resolve(failed); await page.goto(routeCase.path);
-      if (routeCase.history) await view.getByRole('button', { name: '审批历史', exact: true }).click();
+      if (routeCase.history) await view.getByRole('tab', { name: '审批历史', exact: true }).click();
       await expect(retry).toBeVisible();
     };
     const runRetry = async (succeeds: boolean, moveFocus = false) => {

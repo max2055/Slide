@@ -1,8 +1,10 @@
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
+import { sharedCenterListStyles } from '../../styles/shared-view-styles.ts';
 import { LitElement, css, html, nothing } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import { customElement, property, state } from 'lit/decorators.js';
 import { apiClient } from '../../../api/index.js';
 import { icons } from '../../../icons.js';
+import { formatDate } from '../format-config.js';
 import { sharedBtnStyles } from '../../styles/shared-btn-styles.js';
 import { showToast } from '../components/app-toast-container.js';
 import '../components/app-badge.js';
@@ -11,6 +13,7 @@ import '../components/app-data-table.js';
 import '../components/app-dialog.js';
 import '../components/app-empty-state.js';
 import '../components/app-form-field.js';
+import '../components/app-notice.js';
 
 interface AuditRecord {
   id: number; phase: 'decision' | 'result' | 'discovery'; actorId: number; actorUsername: string | null;
@@ -26,6 +29,7 @@ const formatJson = (v: unknown) => (v == null ? '未提供' : JSON.stringify(v, 
 
 @customElement('agent-tool-audit-page')
 export class AgentToolAuditPage extends LitElement {
+  @property({ type: Boolean }) embedded = false;
   @state() private records: AuditRecord[] = [];
   @state() private loading = true;
   @state() private loadError = '';
@@ -44,50 +48,57 @@ export class AgentToolAuditPage extends LitElement {
   private listGeneration = 0;
   private detailGeneration = 0;
 
+  private notifyLoading(loading: boolean): void {
+    this.loading = loading;
+    this.dispatchEvent(new CustomEvent('audit-loading-change', { detail: { loading }, bubbles: true, composed: true }));
+  }
+
   private accessChanged = () => {
     this.listGeneration++; this.records = []; this.nextCursor = null; this.cursor = undefined; this.cursorStack = [];
-    this.loading = false; this.loadError = '权限已变更，请刷新 Agent 审计。'; this.closeDetail();
+    this.notifyLoading(false); this.loadError = '权限已变更，请刷新 Agent 审计。'; this.closeDetail();
   };
+  private readonly settingsApplied = () => { this.requestUpdate(); };
 
-  static styles = [sharedFieldStyles, sharedBtnStyles, css`
-    :host { display: block; color: var(--text); }
-    .page-header, .filters, .pagination, .dialog-grid { display: flex; }
-    .page-header { align-items: center; justify-content: space-between; gap: var(--space-lg); margin-bottom: var(--space-xl); }
-    .page-header h1 { margin: 0 0 var(--space-xs); font-size: var(--text-xl); color: var(--text-strong); }
-    .page-header p { margin: 0; color: var(--muted); font-size: var(--text-sm); }
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedCenterListStyles, css`
     button svg { width: 1rem; height: 1rem; }
-    .filters { align-items: end; flex-wrap: wrap; gap: var(--space-md); }
-    .filters app-form-field { flex: 1 1 9rem; margin-bottom: 0; }
-    input, select { box-sizing: border-box; width: 100%; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); color: var(--text); padding: var(--space-sm) var(--space-md); font: inherit; }
-    input:focus, select:focus { outline: 2px solid var(--accent-subtle); border-color: var(--accent); }
-    .table-wrap { overflow-x: auto; margin-top: var(--space-lg); }
+    .center-table-scroll app-data-table { min-width: 58rem; }
     .tool-name, .mono { font-family: var(--font-mono); font-size: var(--text-xs); overflow-wrap: anywhere; }
-    .pagination { justify-content: flex-end; gap: var(--space-sm); margin-top: var(--space-md); }
-    .dialog-grid { flex-direction: column; gap: var(--space-lg); }
+    .dialog-grid { display: flex; flex-direction: column; gap: var(--space-lg); }
     .detail-row { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: var(--space-md); font-size: var(--text-sm); }
     .detail-row > span:first-child { color: var(--muted); }
     pre { box-sizing: border-box; max-height: 18rem; overflow: auto; margin: var(--space-xs) 0 0; padding: var(--space-md); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elevated); color: var(--text); font-family: var(--font-mono); font-size: var(--text-xs); white-space: pre-wrap; overflow-wrap: anywhere; }
-    @media (max-width: 760px) { .filters { align-items: stretch; flex-direction: column; } .filters app-form-field { flex: 0 0 auto; width: 100%; } .detail-row { grid-template-columns: 1fr; gap: var(--space-xs); } }
+    @media (max-width: 760px) { .detail-row { grid-template-columns: 1fr; gap: var(--space-xs); } }
   `];
 
   override connectedCallback(): void {
     super.connectedCallback();
+    window.addEventListener('slide-settings-applied', this.settingsApplied);
     window.addEventListener('slide-permissions-loaded', this.accessChanged);
     window.addEventListener('slide-session-expired', this.accessChanged);
     void this.load(true);
   }
   override disconnectedCallback(): void {
     this.accessChanged();
+    window.removeEventListener('slide-settings-applied', this.settingsApplied);
     window.removeEventListener('slide-permissions-loaded', this.accessChanged);
     window.removeEventListener('slide-session-expired', this.accessChanged);
     super.disconnectedCallback();
+  }
+
+  public refresh(): Promise<void> {
+    return this.load();
+  }
+
+  private resetFilters(): void {
+    this.toolName = this.actorId = this.phase = this.allowed = this.from = this.to = '';
+    void this.load(true);
   }
 
   private async load(reset = false): Promise<void> {
     const generation = ++this.listGeneration;
     this.records = []; this.nextCursor = null; this.loadError = ''; this.closeDetail();
     if (reset) { this.cursor = undefined; this.cursorStack = []; }
-    this.loading = true;
+    this.notifyLoading(true);
     try {
       const params = {
         limit: 25, cursor: this.cursor, toolName: this.toolName.trim() || undefined, actorId: this.actorId.trim() || undefined,
@@ -102,7 +113,7 @@ export class AgentToolAuditPage extends LitElement {
       if (generation !== this.listGeneration) return;
       this.loadError = error instanceof Error && /^HTTP (401|403):/.test(error.message) ? '当前会话无权查看 Agent 审计。' : 'Agent 审计读取失败，请刷新重试。';
       showToast(this.loadError, 'error');
-    } finally { if (generation === this.listGeneration) this.loading = false; }
+    } finally { if (generation === this.listGeneration) this.notifyLoading(false); }
   }
 
   private async openDetail(id: number): Promise<void> {
@@ -128,6 +139,11 @@ export class AgentToolAuditPage extends LitElement {
     const stack = [...this.cursorStack]; this.cursor = stack.pop(); this.cursorStack = stack; void this.load();
   }
 
+  private renderTime(iso?: string) {
+    const d = iso ? new Date(iso) : null;
+    return !d || Number.isNaN(d.getTime()) ? '-' : html`<time class="center-time" datetime=${d.toISOString()} title=${d.toISOString()}>${formatDate(d)}</time>`;
+  }
+
   private async openRelatedDetail(id: number): Promise<void> {
     this.renderRoot.querySelector<HTMLButtonElement>('[slot="footer"]')?.focus({ preventScroll: true });
     await this.openDetail(id);
@@ -148,35 +164,55 @@ export class AgentToolAuditPage extends LitElement {
 
   override render() {
     const rows = this.records.map((r) => ({
-      createdAt: new Date(r.createdAt).toLocaleString(), toolName: html`<span class="tool-name">${toolLabel(r)}</span>`,
-      phase: phaseLabels[r.phase], actor: r.actorUsername || `用户 #${r.actorId}`,
+      createdAt: this.renderTime(r.createdAt),
+      toolName: html`<span class="tool-name">${toolLabel(r)}</span>`,
+      phase: phaseLabels[r.phase],
+      actor: r.actorUsername || `用户 #${r.actorId}`,
       allowed: html`<app-badge variant=${r.allowed ? 'ok' : 'danger'}>${accessLabel(r)}</app-badge>`,
       reasonCode: html`<span class="mono">${r.reasonCode}</span>`,
-      actions: html`<button class="btn-icon" title="查看详情" aria-label="查看详情" @click=${() => this.openDetail(r.id)}>${icons.eye}</button>`,
+      actions: html`<button type="button" class="btn-ghost center-detail-btn" title="查看详情" aria-label="查看详情" @click=${() => this.openDetail(r.id)}>查看详情</button>`,
     }));
     const s = this.selected;
+    const onEnter = (e: KeyboardEvent) => { if (e.key === 'Enter') void this.load(true); };
     return html`
-      <div class="page-header"><div><h1>Agent 审计</h1><p>查看模型工具发现、执行决策和脱敏后的结果记录</p></div><button aria-busy=${String(this.loading)} class="btn btn-refresh" title="刷新" aria-label="刷新" @click=${() => this.load()} .disabled=${this.loading}>刷新</button></div>
-      <app-card>
-        <span slot="header">筛选</span>
-        <div class="filters">
-          <app-form-field label="Tool"><input type="text" .value=${this.toolName} @input=${(e: Event) => { this.toolName = (e.target as HTMLInputElement).value; }}></app-form-field>
-          <app-form-field label="操作者 ID"><input type="text" inputmode="numeric" .value=${this.actorId} @input=${(e: Event) => { this.actorId = (e.target as HTMLInputElement).value; }}></app-form-field>
-          <app-form-field label="阶段"><select .value=${this.phase} @change=${(e: Event) => { this.phase = (e.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="discovery">工具发现</option><option value="decision">权限决策</option><option value="result">执行结果</option></select></app-form-field>
-          <app-form-field label="授权判定"><select .value=${this.allowed} @change=${(e: Event) => { this.allowed = (e.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="true">允许</option><option value="false">拒绝</option></select></app-form-field>
-          <app-form-field label="开始时间"><input type="datetime-local" .value=${this.from} @input=${(e: Event) => { this.from = (e.target as HTMLInputElement).value; }}></app-form-field>
-          <app-form-field label="结束时间"><input type="datetime-local" .value=${this.to} @input=${(e: Event) => { this.to = (e.target as HTMLInputElement).value; }}></app-form-field>
-          <button class="btn-primary" @click=${() => this.load(true)}>查询</button>
-        </div>
-        ${this.loadError ? html`<p role="alert">${this.loadError}</p>` : html`
-          ${this.loading ? html`<p role="status">正在读取 Agent 审计…</p>` : nothing}
-          <div class="table-wrap" aria-busy=${this.loading}><app-data-table .columns=${[{ key: 'createdAt', label: '时间' }, { key: 'toolName', label: 'Tool' }, { key: 'phase', label: '阶段' }, { key: 'actor', label: '操作者' }, { key: 'allowed', label: '授权判定' }, { key: 'reasonCode', label: '原因码' }, { key: 'actions', label: '' }]} .rows=${rows} .loading=${this.loading} .dense=${true} emptyMessage="当前条件下暂无 Agent 审计记录"></app-data-table></div>
-          <div class="pagination"><button class="btn" @click=${this.previousPage} .disabled=${this.cursorStack.length === 0 || this.loading}>上一页</button><button class="btn" @click=${this.nextPage} .disabled=${this.nextCursor === null || this.loading}>下一页</button></div>
+      <div class="center-caption-bar">
+        <p class="center-caption">查看模型工具发现、授权决策与脱敏后的执行回执记录。</p>
+        ${this.embedded ? nothing : html`<button aria-busy=${String(this.loading)} class="btn btn-refresh" title="刷新" aria-label="刷新" @click=${() => this.load()} .disabled=${this.loading}>刷新</button>`}
+      </div>
+      <app-card class="center-card" .compact=${true}>
+        <div class="center-filters"><div class="center-filter-grid">
+          <app-form-field class="filter-field--search" label="Tool"><input type="text" placeholder="按 Tool 名称检索" .value=${this.toolName} @input=${(e: Event) => { this.toolName = (e.target as HTMLInputElement).value; }} @keydown=${onEnter}></app-form-field>
+          <app-form-field class="filter-field--select" label="操作者 ID"><input type="text" inputmode="numeric" placeholder="输入用户 ID" .value=${this.actorId} @input=${(e: Event) => { this.actorId = (e.target as HTMLInputElement).value; }} @keydown=${onEnter}></app-form-field>
+          <app-form-field class="filter-field--select" label="阶段"><select .value=${this.phase} @change=${(e: Event) => { this.phase = (e.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="discovery">工具发现</option><option value="decision">权限决策</option><option value="result">执行结果</option></select></app-form-field>
+          <app-form-field class="filter-field--select" label="授权判定"><select .value=${this.allowed} @change=${(e: Event) => { this.allowed = (e.target as HTMLSelectElement).value; }}><option value="">不限</option><option value="true">允许</option><option value="false">拒绝</option></select></app-form-field>
+          <div class="filter-date-pair">
+            <app-form-field class="filter-field--date" label="开始时间"><input type="datetime-local" .value=${this.from} @input=${(e: Event) => { this.from = (e.target as HTMLInputElement).value; }}></app-form-field>
+            <app-form-field class="filter-field--date" label="结束时间"><input type="datetime-local" .value=${this.to} @input=${(e: Event) => { this.to = (e.target as HTMLInputElement).value; }}></app-form-field>
+          </div>
+          <div class="center-filter-actions">
+            <button class="btn" type="button" @click=${this.resetFilters}>重置</button>
+            <button class="btn-primary" type="button" @click=${() => this.load(true)}>${icons.search} 查询</button>
+          </div>
+        </div></div>
+        ${this.loadError ? html`<div class="center-error-wrap"><app-notice severity="error"><div class="center-error-row"><div role="alert">${this.loadError}</div><button type="button" class="btn btn-sm btn-refresh" @click=${() => this.load()}>重试</button></div></app-notice></div>` : html`
+          <div class="center-table-scroll" aria-busy=${this.loading}><app-data-table .columns=${[
+            { key: 'createdAt', label: '时间', width: '164px' }, { key: 'toolName', label: 'Tool' }, { key: 'phase', label: '阶段', width: '108px' },
+            { key: 'actor', label: '操作者', width: '116px' }, { key: 'allowed', label: '授权判定', width: '104px' },
+            { key: 'reasonCode', label: '原因码', width: '176px' }, { key: 'actions', label: '详情', width: '96px', textAlign: 'right' },
+          ]} .rows=${rows} .loading=${this.loading} .dense=${true} .striped=${true} emptyMessage="当前条件下暂无 Agent 审计记录"></app-data-table></div>
+          <div class="center-pagination pagination">
+            <span class="center-pagination-info" role="status">${this.loading ? '正在读取 Agent 审计…' : `第 ${this.cursorStack.length + 1} 页 · 本页 ${this.records.length} 条（游标分页）`}</span>
+            <div class="center-pagination-controls">
+              <button class="btn btn-sm" type="button" @click=${this.previousPage} .disabled=${this.cursorStack.length === 0 || this.loading}>上一页</button>
+              <button class="btn btn-sm" type="button" @click=${this.nextPage} .disabled=${this.nextCursor === null || this.loading}>下一页</button>
+            </div>
+          </div>
         `}
       </app-card>
       <app-dialog size="xl" title="Tool 审计详情" .open=${this.detailId !== null} @app-dialog-close=${this.closeDetail}>
         ${s ? html`<div class="dialog-grid">
           <div class="detail-row"><span>记录</span><strong id="audit-detail-record" tabindex="-1">#${s.id} · ${toolLabel(s)}</strong></div>
+          <div class="detail-row"><span>时间</span>${this.renderTime(s.createdAt)}</div>
           <div class="detail-row"><span>请求 ID</span><span class="mono">${s.requestId}</span></div>
           <div class="detail-row"><span>Agent</span><span>${s.agentId}</span></div>
           <div class="detail-row"><span>阶段</span><strong>${phaseLabels[s.phase]}</strong></div>
@@ -189,7 +225,7 @@ export class AgentToolAuditPage extends LitElement {
           ${s.phase === 'result' ? html`<div><strong>执行回执（已脱敏）</strong><pre>${this.detailLoading ? '加载中' : formatJson(s.result)}</pre></div>` : nothing}
           ${s.phase === 'discovery' ? html`<div><strong>模型可用工具</strong><pre>${this.detailLoading ? '加载中' : formatJson(s.result)}</pre></div>` : nothing}
         </div>` : this.detailLoading ? html`<p role="status">正在读取审计记录 #${this.detailId}…</p>` : nothing}
-        <button slot="footer" type="button" class="btn" @click=${this.closeDetail}>返回列表</button>
+        <button slot="footer" type="button" class="btn" @click=${this.closeDetail}>关闭</button>
       </app-dialog>
     `;
   }

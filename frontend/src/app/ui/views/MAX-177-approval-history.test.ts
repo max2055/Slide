@@ -22,7 +22,7 @@ async function history(items: unknown[]) {
   return subject;
 }
 
-beforeEach(() => { document.body.replaceChildren(); sessionStorage.clear(); authFetch.mockReset(); });
+beforeEach(() => { document.body.replaceChildren(); sessionStorage.clear(); vi.stubGlobal('localStorage', window.localStorage); localStorage.clear(); authFetch.mockReset(); });
 
 describe('MAX-177 result evidence', () => {
   it.each([reconciliation, JSON.stringify(reconciliation)])('preserves formal unknown receipt %j through filtering and complete evidence', async receipt => {
@@ -57,8 +57,10 @@ describe('MAX-177 result evidence', () => {
   });
 
   it('filters decisions/execution independently, persists across remount, preserves complete originals, rejects stale tabs, and shows 403 error', async () => {
+    localStorage.setItem('slide.control.settings.v1:default', JSON.stringify({ defaultPageSize: 6 }));
     const s = await history([...Array.from({ length: 8 }, (_, i) => row(i + 1)), row(9, 'execution_failed', { error: 'LONG_ERROR'.repeat(1000) }), row(10, 'rejected')]);
     expect(s.shadowRoot!.querySelectorAll('tbody tr')).toHaveLength(6);
+    expect(s.shadowRoot!.querySelector('tbody')!.textContent).toContain('高');
     (s as any).historyPage = 1; await flush(s);
     await (s as any).loadRequests(); await flush(s); expect((s as any).historyPage).toBe(1);
     (s as any).changeHistoryFilter('decisionFilter', 'approved');
@@ -75,7 +77,14 @@ describe('MAX-177 result evidence', () => {
     expect([...restored.shadowRoot!.querySelectorAll<HTMLSelectElement>('.history-toolbar select')].map(f => f.value)).toEqual(['approved', 'failed']);
     expect(restored.shadowRoot!.querySelectorAll('tbody tr')).toHaveLength(1);
     expect(restored.shadowRoot!.querySelector('tbody')!.textContent).toContain('执行失败');
-    restored.remove(); sessionStorage.clear();
+    const resetBtn = [...restored.shadowRoot!.querySelectorAll<HTMLButtonElement>('.history-toolbar button')].find(b => b.textContent?.trim() === '重置')!;
+    expect(resetBtn.disabled).toBe(false);
+    resetBtn.click(); await flush(restored);
+    expect(restored.shadowRoot!.querySelectorAll('tbody tr')).toHaveLength(6);
+    localStorage.setItem('slide.control.settings.v1:default', JSON.stringify({ defaultPageSize: 10 }));
+    window.dispatchEvent(new Event('slide-settings-applied')); await flush(restored);
+    expect(restored.shadowRoot!.querySelectorAll('tbody tr')).toHaveLength(10);
+    restored.remove(); sessionStorage.clear(); localStorage.clear();
 
     // Complete SQL/analysis/error originals + partial events
     const big = { ...row(1, 'execution_failed', 'raw-error'.repeat(1000)), sql_text: 'SELECT 1;\n'.repeat(1000), ai_recommendation: '{"reasoning":"full-reason"}' };

@@ -51,4 +51,25 @@ describe('audit center & navigation regressions', () => {
     tabs[0].click(); tabs[1].click(); tabs[1].click();
     expect(push).toHaveBeenCalledTimes(1);
   });
+
+  it('hosts a single refresh button in the tab bar that refreshes the active embedded audit view', async () => {
+    const page = await renderAt('/audit');
+    const refreshBtn = page.shadowRoot!.querySelector<HTMLButtonElement>('.center-tabs-row .btn-refresh')!;
+    const sysView = page.shadowRoot!.querySelector('system-audit-page')!;
+    expect(refreshBtn).not.toBeNull();
+    expect(sysView.shadowRoot!.querySelector('.btn-refresh')).toBeNull();
+    mocks.get.mockClear();
+    refreshBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mocks.get).toHaveBeenCalledWith('/audit/logs', expect.anything());
+
+    page.shadowRoot!.querySelectorAll<HTMLButtonElement>('[role="tab"]')[1].click();
+    await page.updateComplete; await new Promise((r) => setTimeout(r, 0));
+    const agentView = page.shadowRoot!.querySelector('agent-tool-audit-page')!;
+    expect(agentView.shadowRoot!.querySelector('.btn-refresh')).toBeNull();
+    mocks.get.mockClear();
+    refreshBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mocks.get).toHaveBeenCalledWith('/agent/security/audit', expect.anything());
+  });
 });

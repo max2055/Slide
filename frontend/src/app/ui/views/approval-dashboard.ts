@@ -8,13 +8,17 @@ import { authFetch } from "../../../api/index.js";
 import { sharedFieldStyles } from "../../styles/shared-field-styles.ts";
 import { sharedBtnStyles } from "../../styles/shared-btn-styles.ts";
 import { sharedSkeletonStyles } from "../../styles/shared-skeleton-styles.js";
+import { sharedCenterListStyles, sharedPageTabStyles } from "../../styles/shared-view-styles.ts";
 import { retryReadWithFocus } from "../controllers/retry-read-focus.js";
 import { hasListPermission } from "../components/resource-list-access.js";
+import { formatDate } from "../format-config.js";
+import { loadSettings } from "../storage.js";
 import "../components/app-dialog.js";
 import "../components/app-card.js";
 import "../components/app-data-table.js";
 import "../components/app-badge.js";
 import "../components/app-empty-state.js";
+import "../components/app-form-field.js";
 import "../components/app-notice.js";
 
 interface ApprovalRequest {
@@ -68,6 +72,12 @@ const EXEC_VARIANTS: Record<ExecutionState, string> = {
   none: "muted", success: "ok", failed: "danger", running: "warn", unconfirmed: "warn", unknown: "warn", conflict: "danger",
 };
 const RISK_VARIANTS: Record<string, string> = { high: "danger", critical: "danger", medium: "warn", low: "info" };
+const RISK_LABELS: Record<string, string> = { critical: "严重", high: "高", medium: "中", low: "低", unknown: "未知" };
+const DECISION_VARIANTS: Record<string, string> = { approved: "info", rejected: "danger", cancelled: "muted", expired: "muted" };
+const preferencePageSize = () => {
+  const { defaultPageSize } = loadSettings();
+  return Number.isSafeInteger(defaultPageSize) && defaultPageSize >= 1 && defaultPageSize <= 200 ? defaultPageSize : 25;
+};
 
 const readableText = (v: unknown) => typeof v === "string" ? v.trim() : "";
 const shortText = (v: string, len = 90) => { const t = v.replace(/\s+/g, " ").trim(); return t.length > len ? `${t.slice(0, len)}…` : t; };
@@ -135,51 +145,36 @@ export function agentApprovalsLoadError(status: number): string {
 
 @customElement("approval-dashboard")
 export class ApprovalDashboard extends LitElement {
-  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, css`
-    :host { display: block; padding: var(--space-xl); min-width: 0; color: var(--text); }
+  static styles = [sharedFieldStyles, sharedBtnStyles, sharedSkeletonStyles, sharedPageTabStyles, sharedCenterListStyles, css`
     * { box-sizing: border-box; }
-    .page-head { display: flex; justify-content: space-between; align-items: start; gap: var(--space-md); margin-bottom: var(--space-xl); }
-    h1 { font-size: 24px; margin: 0 0 var(--space-sm); color: var(--text-strong); }
-    .caption { color: var(--muted); font-size: 12px; margin: 0; line-height: 1.6; }
-    .history-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-md); margin-bottom: var(--space-lg); }
-    .history-toolbar label { display: grid; gap: var(--space-xs); font-size: 12px; color: var(--muted); }
-    .history-toolbar .search { flex: 1; min-width: 180px; max-width: 380px; }
-    .history-toolbar input, .history-toolbar select { width: 100%; min-height: 38px; font: inherit; font-size: 14px; color: var(--text); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-sm) var(--space-md); }
-    .history-notice { padding: var(--space-md) var(--space-lg); background: var(--bg-elevated); border-left: 3px solid var(--border-strong); border-radius: var(--radius-sm); font-size: 12px; line-height: 1.7; margin-bottom: var(--space-lg); }
-    .history-notice strong { display: block; font-size: 14px; }
-    .history-card::part(header), .history-card::part(footer), .approval-card::part(header), .approval-card::part(footer), .detail-split app-card::part(footer) { display: none; }
-    .table-scroll { overflow-x: auto; }
-    app-data-table { min-width: 860px; }
-    .history-detail { color: var(--accent-text); }
-    .history-summary { display: block; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; line-height: 1.5; font-weight: 500; }
-    .history-target { display: block; max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .pagination { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-md); padding: var(--space-md) var(--space-lg); border-top: 1px solid var(--border); font-size: 12px; }
-    .pagination > div { display: flex; gap: var(--space-sm); align-items: center; }
+    .caption { color: var(--muted); font-size: var(--text-sm); margin: 0; line-height: 1.6; }
+    .history-notice { padding: var(--space-md) var(--space-lg); background: var(--bg-elevated); border-left: 3px solid var(--border-strong); border-radius: var(--radius-sm); font-size: var(--text-sm); line-height: 1.7; margin-bottom: var(--space-lg); }
+    .history-notice strong { display: block; font-size: var(--text-md); }
+    .approval-card::part(header), .approval-card::part(footer), .detail-split app-card::part(footer) { display: none; }
+    .center-table-scroll app-data-table { min-width: 56rem; }
+    .history-summary-cell { display: flex; align-items: center; gap: var(--space-sm); min-width: 0; }
+    .history-summary { display: block; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-base); line-height: 1.5; font-weight: 500; color: var(--text-strong); }
+    .history-summary.mono { font-family: var(--font-mono); font-size: var(--text-xs); }
+    .kind-tag { flex-shrink: 0; display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; font-size: var(--text-xs); font-weight: 600; font-family: var(--font-mono); background: var(--bg-muted); color: var(--muted-strong); border: 1px solid var(--border); }
+    .history-target { display: block; max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted-strong); }
     .evidence-section { margin: var(--space-lg) 0; min-width: 0; }
-    .evidence-section h3 { font-size: 16px; margin: 0 0 var(--space-sm); }
-    .evidence-section pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; background: var(--bg-elevated); padding: var(--space-md); border-radius: var(--radius-sm); max-height: 400px; overflow: auto; }
+    .evidence-section h3 { font-size: var(--text-lg); margin: 0 0 var(--space-sm); }
+    .evidence-section pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: var(--text-sm); background: var(--bg-elevated); padding: var(--space-md); border-radius: var(--radius-sm); max-height: 400px; overflow: auto; }
     .evidence-meta { display: flex; gap: var(--space-sm); flex-wrap: wrap; align-items: center; margin-bottom: var(--space-md); }
     .evidence-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-sm) var(--space-lg); margin: var(--space-lg) 0; }
     .evidence-facts dt { color: var(--muted); }
     .evidence-facts dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     .pending-preview { max-height: none !important; overflow-wrap: anywhere; }
-    .pending-detail { margin-top: var(--space-sm); }
+    .pending-detail { margin-top: var(--space-sm); color: var(--accent-text); }
     .meta-value, .timeline-detail { overflow-wrap: anywhere; min-width: 0; }
     .detail-split > * { min-width: 0; }
     button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     @media (max-width: 850px) { .detail-split { grid-template-columns: minmax(0, 1fr) !important; gap: var(--space-lg) !important; } }
     @media (max-width: 600px) {
-      :host { padding: var(--space-md); }
-      h1 { font-size: 22px; }
-      .history-toolbar label { flex: 1; min-width: 130px; }
-      .history-toolbar .search { flex-basis: 100%; max-width: none; }
       .actions, .batch-bar, .card-header { flex-wrap: wrap; }
       .batch-bar { height: auto !important; padding: var(--space-sm) !important; }
       .card-checkbox { min-width: 24px !important; }
     }
-    .tabs { display: flex; gap: var(--space-xs); margin-bottom: var(--space-lg); border-bottom: 1px solid var(--border); }
-    .tab { padding: var(--space-sm) var(--space-xl); font-size: var(--text-md); cursor: pointer; border: none; background: none; color: var(--muted); border-bottom: 2px solid transparent; }
-    .tab.active { color: var(--accent-text); border-bottom-color: var(--accent); }
     .approval-card { margin-bottom: var(--space-md); }
     .approval-card:hover::part(root) { border-color: var(--border-strong); }
     .approval-card.selected::part(root) { background: var(--accent-subtle); border-color: var(--accent); }
@@ -280,6 +275,7 @@ export class ApprovalDashboard extends LitElement {
 
   private listGeneration = 0;
   private detailGeneration = 0;
+  private historyPageSize = preferencePageSize();
   private batchRequest: AbortController | null = null;
   private detailTrigger: HTMLElement | null = null;
   private _codeMirrorView: EditorView | null = null;
@@ -287,6 +283,27 @@ export class ApprovalDashboard extends LitElement {
   private restoredActionPosition = false;
   private restoredLinkedApproval = false;
   private accessChanged = () => this.clearApprovalReads("权限已变更，请重新读取审批列表。");
+  private readonly settingsApplied = () => {
+    const next = preferencePageSize();
+    if (this.historyPageSize !== next) {
+      this.historyPageSize = next;
+      this.historyPage = Math.min(this.historyPage, Math.max(0, Math.ceil(this.historyItems().length / this.historyPageSize) - 1));
+    }
+    this.requestUpdate();
+  };
+  private readonly popStateHandler = () => {
+    if (!location.pathname.endsWith("/approval")) return;
+    const requested = new URL(location.href).searchParams.get("view");
+    const next: "pending" | "processed" = requested === "processed" ? "processed" : "pending";
+    if (next !== this.filter) {
+      this.resetBatchDialog();
+      this.resetAgentBatchDialog();
+      this.filter = next;
+      this.selectedIds = new Set();
+      this.saveHistoryContext();
+      void this.loadRequests();
+    }
+  };
 
   private get historyContextKey() {
     try { return `slide.approval-history.v1:${JSON.parse(localStorage.getItem("user") ?? "null")?.id ?? "default"}`; }
@@ -309,8 +326,11 @@ export class ApprovalDashboard extends LitElement {
 
   override connectedCallback() {
     super.connectedCallback();
+    this.historyPageSize = preferencePageSize();
+    window.addEventListener("slide-settings-applied", this.settingsApplied);
     window.addEventListener("slide-permissions-loaded", this.accessChanged);
     window.addEventListener("slide-session-expired", this.accessChanged);
+    window.addEventListener("popstate", this.popStateHandler);
     try {
       const ctx = JSON.parse(sessionStorage.getItem(this.historyContextKey) ?? "null");
       if (ctx) {
@@ -321,13 +341,17 @@ export class ApprovalDashboard extends LitElement {
         this.historyPage = Number.isSafeInteger(ctx.page) && ctx.page > 0 ? ctx.page : 0;
       }
     } catch { /* Unavailable storage does not block approval reads. */ }
+    const requestedView = new URL(location.href).searchParams.get("view");
+    if (requestedView === "pending" || requestedView === "processed") this.filter = requestedView;
     this.loadRequests();
   }
 
   override disconnectedCallback() {
     super.disconnectedCallback();
+    window.removeEventListener("slide-settings-applied", this.settingsApplied);
     window.removeEventListener("slide-permissions-loaded", this.accessChanged);
     window.removeEventListener("slide-session-expired", this.accessChanged);
+    window.removeEventListener("popstate", this.popStateHandler);
     this.listGeneration++;
     this.detailGeneration++;
     this._destroyCodeMirror();
@@ -363,7 +387,7 @@ export class ApprovalDashboard extends LitElement {
       this.listError = "审批列表加载失败，请重试";
     }
     this.loading = false;
-    if (!this.listError) this.historyPage = Math.min(this.historyPage, Math.max(0, Math.ceil(this.historyItems().length / 6) - 1));
+    if (!this.listError) this.historyPage = Math.min(this.historyPage, Math.max(0, Math.ceil(this.historyItems().length / this.historyPageSize) - 1));
     this.saveHistoryContext();
   }
 
@@ -372,11 +396,17 @@ export class ApprovalDashboard extends LitElement {
   }
 
   private switchFilter(filter: "pending" | "processed") {
+    const changed = filter !== this.filter;
     this.resetBatchDialog();
     this.resetAgentBatchDialog();
     this.filter = filter;
     this.selectedIds = new Set();
     this.saveHistoryContext();
+    if (changed && location.pathname.endsWith("/approval")) {
+      const url = new URL(location.href);
+      url.searchParams.set("view", filter);
+      history.pushState({}, "", url);
+    }
     this.loadRequests();
   }
 
@@ -757,7 +787,19 @@ export class ApprovalDashboard extends LitElement {
     return html`<div class="exec-result ${state === "success" ? "success" : "fail"}">${executionLabels[state]}</div>`;
   }
   private _riskBadge(level: string) {
-    return html`<app-badge variant=${RISK_VARIANTS[level] || "muted"}>${level?.toUpperCase()}</app-badge>`;
+    const key = level?.trim().toLowerCase() || "unknown";
+    return html`<app-badge variant=${RISK_VARIANTS[key] || "muted"}>${RISK_LABELS[key] || level?.toUpperCase() || "未知"}</app-badge>`;
+  }
+  private renderTime(value?: string) {
+    const d = value ? new Date(value) : null;
+    return !d || Number.isNaN(d.getTime()) ? "-" : html`<time class="center-time" datetime=${d.toISOString()} title=${d.toISOString()}>${formatDate(d)}</time>`;
+  }
+  private resetHistoryFilters() {
+    this.historyQuery = "";
+    this.decisionFilter = "all";
+    this.executionFilter = "all";
+    this.historyPage = 0;
+    this.saveHistoryContext();
   }
 
   override render() {
@@ -775,20 +817,19 @@ export class ApprovalDashboard extends LitElement {
     const selectedIdList = [...this.selectedIds];
     const eligibleSelectedCount = selectedIdList.filter((id) => isSqlExecutionEligible(this.requests.find((i) => i.id === id))).length;
     return html`
-      <div class="page-head">
-        <div>
-          <h1>${this.filter === "processed" ? "审批历史" : "待审批"}</h1>
-          <p class="caption">${this.filter === "processed" ? "先看目标、风险与结果，完整 SQL、分析和错误按需查看。" : "核对 SQL、目标资源与风险后，再决定是否批准及执行。"}</p>
+      <div class="center-tabs-row">
+        <div class="tabs" role="tablist" aria-label="审批分类">
+          ${([["pending", "待审批"], ["processed", "审批历史"]] as const).map(([key, label]) => html`
+            <button type="button" role="tab" class="tab ${this.filter === key ? "active" : ""}" aria-selected=${this.filter === key} @click=${() => this.switchFilter(key)}>${label}</button>
+          `)}
         </div>
-        <button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading} @click=${this.loadRequests}>刷新</button>
+        <button type="button" aria-busy=${String(this.loading)} class="btn btn-refresh" title="刷新" aria-label="刷新" ?disabled=${this.loading} @click=${this.loadRequests}>刷新</button>
       </div>
-      <div class="tabs" aria-label="审批分类">
-        ${([["pending", "待审批"], ["processed", "审批历史"]] as const).map(([key, label]) => html`
-          <button class="tab ${this.filter === key ? "active" : ""}" aria-pressed=${this.filter === key} @click=${() => this.switchFilter(key)}>${label}</button>
-        `)}
+      <div class="center-caption-bar">
+        <p class="center-caption">${this.filter === "processed" ? "先看目标、风险与结果，完整 SQL、分析和错误按需查看。" : "核对 SQL、目标资源与风险后，再决定是否批准及执行。"}</p>
       </div>
       <section data-read-results aria-label=${this.filter === "processed" ? "审批历史结果" : "待审批结果"} aria-busy=${String(this.loading)} tabindex="-1">
-        ${this.listError ? html`<app-notice severity="error"><div role="alert">${this.listError}</div><button type="button" class="btn btn-refresh" data-read-retry @click=${(e: Event) => retryReadWithFocus(this, e, () => this.loadRequests())}>重试</button></app-notice>` : nothing}
+        ${this.filter === "pending" && this.listError ? html`<app-notice severity="error"><div class="center-error-row"><div role="alert">${this.listError}</div><button type="button" class="btn btn-sm btn-refresh" data-read-retry @click=${(e: Event) => retryReadWithFocus(this, e, () => this.loadRequests())}>重试</button></div></app-notice>` : nothing}
         ${this.agentApprovalsError ? html`<app-notice severity="error" role="alert">${this.agentApprovalsError}</app-notice>` : nothing}
         ${this.filter === "processed" ? this.renderHistory()
           : this.loading ? html`<div class="skeleton skeleton-block" role="status" aria-label="正在加载待审批请求"></div>`
@@ -803,7 +844,7 @@ export class ApprovalDashboard extends LitElement {
                   : html`<div class="sql-preview pending-preview">${evidenceText(approvalValue(a.args_redacted))}</div>`}
                 <div style="margin-top:var(--space-sm);font-size:var(--text-sm);color:var(--muted)">状态：${this._statusLabel(a.status)}</div>
                 ${a.status === "pending" ? html`<div class="actions">
-                  <span class="ai-badge">风险：${a.risk_level || "未提供"} / ${a.scope || "未提供范围"}</span>
+                  <span class="ai-badge">风险：${a.risk_level ? (RISK_LABELS[a.risk_level.toLowerCase()] || a.risk_level) : "未提供"} / ${a.scope || "未提供范围"}</span>
                   <button class="btn-primary btn-success" @click=${() => this.reviewAgentApproval(a.id, "approve", a.risk_level === "high" ? "once" : a.scope || "window")}>通过</button>
                   ${a.risk_level !== "high" ? html`<button class="btn" @click=${() => this.reviewAgentApproval(a.id, "approve", "window")}>允许 5 分钟</button>` : nothing}
                   ${(pendingToolCounts.get(a.tool_name) ?? 0) > 1 && firstPendingAgent.get(a.tool_name) === String(a.id) ? html`
@@ -832,7 +873,7 @@ export class ApprovalDashboard extends LitElement {
                       <div class="card-header">
                         <div>
                           <app-badge variant="info">SQL</app-badge> ${this._riskBadge(r.risk_level)}
-                          <span style="margin-left:var(--space-sm);font-size:var(--text-sm);color:var(--muted)">#${r.id} · ${new Date(r.created_at).toLocaleString("zh-CN")}</span>
+                          <span style="margin-left:var(--space-sm);font-size:var(--text-sm);color:var(--muted)">#${r.id} · ${this.renderTime(r.created_at)}</span>
                           <span class="caption">目标：${this.historyTarget({ kind: "sql", record: r })}</span>
                         </div>
                         ${r.ai_recommendation ? html`<span class="ai-badge">AI: ${aiRecLabel(r.ai_recommendation)}</span>` : nothing}
@@ -949,44 +990,56 @@ export class ApprovalDashboard extends LitElement {
 
   private renderHistory() {
     const items = this.historyItems();
-    const pages = Math.max(1, Math.ceil(items.length / 6));
-    const rows = items.slice(this.historyPage * 6, this.historyPage * 6 + 6).map((item) => ({
-      summary: html`<span class="history-summary">${this.historySummary(item)}</span><span class="caption">${item.kind === "sql" ? "SQL" : "Agent"} · ${new Date(item.record.created_at).toLocaleString("zh-CN")}</span>`,
-      target: html`<span class="history-target" title=${this.historyTarget(item)}>${this.historyTarget(item)}</span>`,
-      risk: this._riskBadge(item.record.risk_level || "unknown"),
-      decision: html`<app-badge variant="muted">${this._statusLabel(approvalDecision(item.record.status))}</app-badge>`,
-      execution: this.executionBadge(item),
-      detail: html`<button class="btn-ghost history-detail" data-sql-approval-id=${item.kind === "sql" ? String(item.record.id) : nothing} aria-label=${`查看证据：${this.historySummary(item)}`} @click=${(e: Event) => {
-        if (item.kind === "sql") this.openDetail(item.record, e.currentTarget as HTMLElement);
-        else { this.detailTrigger = e.currentTarget as HTMLElement; this.selectedAgent = item.record; }
-      }}>查看证据</button>`,
-    }));
+    const pageSize = this.historyPageSize;
+    const pages = Math.max(1, Math.ceil(items.length / pageSize));
+    const hasFilter = Boolean(this.historyQuery.trim() || this.decisionFilter !== "all" || this.executionFilter !== "all");
+    const rows = items.slice(this.historyPage * pageSize, this.historyPage * pageSize + pageSize).map((item) => {
+      const decision = approvalDecision(item.record.status);
+      return {
+        createdAt: this.renderTime(item.record.created_at),
+        summary: html`<div class="history-summary-cell"><span class="history-summary ${item.kind === "sql" ? "mono" : ""}" title=${this.historySummary(item)}>${this.historySummary(item)}</span><span class="kind-tag">${item.kind === "sql" ? "SQL" : "Agent"}</span></div>`,
+        target: html`<span class="history-target" title=${this.historyTarget(item)}>${this.historyTarget(item)}</span>`,
+        risk: this._riskBadge(item.record.risk_level || "unknown"),
+        decision: html`<app-badge variant=${DECISION_VARIANTS[decision] || "muted"}>${this._statusLabel(decision)}</app-badge>`,
+        execution: this.executionBadge(item),
+        detail: html`<button type="button" class="btn-ghost center-detail-btn history-detail" data-sql-approval-id=${item.kind === "sql" ? String(item.record.id) : nothing} aria-label=${`查看证据：${this.historySummary(item)}`} @click=${(e: Event) => {
+          if (item.kind === "sql") this.openDetail(item.record, e.currentTarget as HTMLElement);
+          else { this.detailTrigger = e.currentTarget as HTMLElement; this.selectedAgent = item.record; }
+        }}>查看证据</button>`,
+      };
+    });
     return html`
-      <div class="history-toolbar">
-        <label class="search">查找摘要或目标<input type="search" placeholder="查找 SQL、工具或资源" .value=${this.historyQuery} @input=${(e: Event) => this.changeHistoryFilter("historyQuery", (e.target as HTMLInputElement).value)}></label>
-        <label>审批结果<select .value=${this.decisionFilter} @change=${(e: Event) => this.changeHistoryFilter("decisionFilter", (e.target as HTMLSelectElement).value)}>
-          <option value="all">不限</option><option value="approved">已通过</option><option value="rejected">已驳回</option><option value="cancelled">已取消</option><option value="expired">已过期</option>
-        </select></label>
-        <label>执行结果<select @change=${(e: Event) => this.changeHistoryFilter("executionFilter", (e.target as HTMLSelectElement).value)}>
-          <option value="all" .selected=${this.executionFilter === "all"}>不限</option>${Object.entries(executionLabels).map(([v, l]) => html`<option value=${v} .selected=${this.executionFilter === v}>${l}</option>`)}
-        </select></label>
-      </div>
-      <p class="history-notice">仅筛选本次已读取记录：SQL 与 Agent 各最多 100 条，不代表全部历史。</p>
-      ${this.listError ? nothing : html`<app-card class="history-card" .compact=${true}>
-        <div class="table-scroll" role="region" aria-label="审批历史，可横向滚动" tabindex="0"><app-data-table .columns=${[
-          { key: "summary", label: "建议摘要" }, { key: "target", label: "目标资源" }, { key: "risk", label: "风险" },
-          { key: "decision", label: "审批" }, { key: "execution", label: "执行" }, { key: "detail", label: "详情" },
-        ]} .rows=${rows} .loading=${this.loading} .dense=${true} .striped=${false}
-          emptyMessage=${this.requests.length || this.agentApprovals.length ? "没有符合条件的审批记录" : "暂无已审批记录"}></app-data-table></div>
-        <div class="pagination" aria-live="polite">
-          <span>${this.loading ? "正在读取历史…" : `已读取 ${this.requests.length + this.agentApprovals.length} 条 · 筛选后 ${items.length} 条 · 每页 6 条`}</span>
-          <div>
-            <button class="btn" ?disabled=${this.loading || this.historyPage === 0} @click=${() => { this.historyPage--; this.saveHistoryContext(); }}>上一页</button>
-            <span>第 ${this.historyPage + 1} / ${pages} 页</span>
-            <button class="btn" ?disabled=${this.loading || this.historyPage + 1 >= pages} @click=${() => { this.historyPage++; this.saveHistoryContext(); }}>下一页</button>
+      <app-card class="center-card history-card" .compact=${true}>
+        <div class="center-filters history-toolbar"><div class="center-filter-grid">
+          <app-form-field class="filter-field--search" label="查找摘要或目标"><input type="search" placeholder="查找 SQL、工具或资源" .value=${this.historyQuery} @input=${(e: Event) => this.changeHistoryFilter("historyQuery", (e.target as HTMLInputElement).value)}></app-form-field>
+          <app-form-field class="filter-field--select" label="审批结果"><select .value=${this.decisionFilter} @change=${(e: Event) => this.changeHistoryFilter("decisionFilter", (e.target as HTMLSelectElement).value)}>
+            <option value="all">不限</option><option value="approved">已通过</option><option value="rejected">已驳回</option><option value="cancelled">已取消</option><option value="expired">已过期</option>
+          </select></app-form-field>
+          <app-form-field class="filter-field--select" label="执行结果"><select .value=${this.executionFilter} @change=${(e: Event) => this.changeHistoryFilter("executionFilter", (e.target as HTMLSelectElement).value)}>
+            <option value="all" .selected=${this.executionFilter === "all"}>不限</option>${Object.entries(executionLabels).map(([v, l]) => html`<option value=${v} .selected=${this.executionFilter === v}>${l}</option>`)}
+          </select></app-form-field>
+          <div class="center-filter-actions">
+            <button type="button" class="btn" ?disabled=${!hasFilter} @click=${this.resetHistoryFilters}>重置</button>
           </div>
-        </div>
-      </app-card>`}
+        </div></div>
+        <p class="center-notice-strip">仅筛选本次已读取记录：SQL 与 Agent 各最多 100 条，不代表全部历史。</p>
+        ${this.listError ? html`<div class="center-error-wrap"><app-notice severity="error"><div class="center-error-row"><div role="alert">${this.listError}</div><button type="button" class="btn btn-sm btn-refresh" data-read-retry @click=${(e: Event) => retryReadWithFocus(this, e, () => this.loadRequests())}>重试</button></div></app-notice></div>` : html`
+          <div class="center-table-scroll" role="region" aria-label="审批历史，可横向滚动" tabindex="0"><app-data-table .columns=${[
+            { key: "createdAt", label: "提交时间", width: "164px" }, { key: "summary", label: "建议摘要" }, { key: "target", label: "目标资源", width: "180px" },
+            { key: "risk", label: "风险", width: "84px" }, { key: "decision", label: "审批", width: "96px" },
+            { key: "execution", label: "执行", width: "112px" }, { key: "detail", label: "详情", width: "96px", textAlign: "right" },
+          ]} .rows=${rows} .loading=${this.loading} .dense=${true} .striped=${true}
+            emptyMessage=${this.requests.length || this.agentApprovals.length ? "没有符合条件的审批记录" : "暂无已审批记录"}></app-data-table></div>
+          <div class="center-pagination pagination" aria-live="polite">
+            <span class="center-pagination-info" role="status">${this.loading ? "正在读取历史…" : `已读取 ${this.requests.length + this.agentApprovals.length} 条 · 筛选后 ${items.length} 条 · 每页 ${pageSize} 条`}</span>
+            <div class="center-pagination-controls">
+              <button class="btn btn-sm" type="button" ?disabled=${this.loading || this.historyPage === 0} @click=${() => { this.historyPage--; this.saveHistoryContext(); }}>上一页</button>
+              <span class="center-pagination-page">第 ${this.historyPage + 1} / ${pages} 页</span>
+              <button class="btn btn-sm" type="button" ?disabled=${this.loading || this.historyPage + 1 >= pages} @click=${() => { this.historyPage++; this.saveHistoryContext(); }}>下一页</button>
+            </div>
+          </div>
+        `}
+      </app-card>
     `;
   }
 
@@ -1006,8 +1059,8 @@ export class ApprovalDashboard extends LitElement {
     const execError = readableText(execVal?.error);
     return html`<app-dialog .open=${true} size="xl" title="审批与执行详情" @app-dialog-close=${this.backToList}>
       ${this.detailLoading ? html`<p role="status">正在读取完整证据…</p>` : this.detailError ? html`<div role="alert" class="error-box">${this.detailError}</div><button class="btn" @click=${() => approvalId !== null && this._loadDetail(approvalId)}>重试</button>` : record && item ? html`
-        <p><strong>${this.historyTarget(item)}</strong> <span class="caption">· ${new Date(record.created_at).toLocaleString("zh-CN")}</span></p>
-        <div class="evidence-meta"><span>审批</span><app-badge variant="muted">${this._statusLabel(approvalDecision(record.status))}</app-badge><span>执行</span>${this.executionBadge(item, state)}${this._riskBadge(record.risk_level || "unknown")}</div>
+        <p><strong>${this.historyTarget(item)}</strong> <span class="caption">· ${this.renderTime(record.created_at)}</span></p>
+        <div class="evidence-meta"><span>审批</span><app-badge variant=${DECISION_VARIANTS[approvalDecision(record.status)] || "muted"}>${this._statusLabel(approvalDecision(record.status))}</app-badge><span>执行</span>${this.executionBadge(item, state)}${this._riskBadge(record.risk_level || "unknown")}</div>
         ${item.kind === "sql" && execVal?.executionState === "unknown" ? html`<p class="history-notice" role="status">后端执行结果未知：SQL 可能已提交。请勿重试；先核对持久化执行意图与目标数据库，完成对账。</p>` : nothing}
         ${item.kind === "sql" && execVal?.executionState !== "unknown" && (execVal?.auditStatus === "failed" || execVal?.reconciliationRequired)
           ? html`<p class="history-notice" role="status">审计写入或状态回写异常：已提交的结果已保留，请勿重复执行；请核对审批事件与审计记录完成对账。${readableText(execVal?.auditError) ? `（${readableText(execVal?.auditError)}）` : ""}</p>` : nothing}

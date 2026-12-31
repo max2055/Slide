@@ -233,7 +233,7 @@ test('approval cancellation and retry respect retired SQL execution boundary and
     await page.goto('/approval');
     const dashboard = page.locator('approval-dashboard');
     await expect(dashboard).toBeVisible({ timeout: 15_000 });
-    await dashboard.getByRole('button', { name: '审批历史', exact: true }).click();
+    await dashboard.getByRole('tab', { name: '审批历史', exact: true }).click();
     await expect(dashboard).toBeVisible();
     expect(pageErrors).toEqual([]);
   });
