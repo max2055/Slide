@@ -7,11 +7,12 @@ import { t } from "../i18n/index.ts";
 import { getSafeLocalStorage } from "./local-storage.ts";
 import { ACCESS_EXPIRED_MESSAGE } from "./direct-gateway.ts";
 import { shouldRenderLoginGate } from "./auth-gate.ts";
-import { renderChatComposerSelectors, renderChatControls, renderChatMobileToggle, renderChatSessionSelect, renderTab, resolveActiveChatModelSupportsVision } from "./app-render.helpers.ts";
+import { renderChatComposerSelectors, renderChatControls, renderChatHeaderTitle, renderChatMobileToggle, renderTab, resolveActiveChatModelSupportsVision, switchChatSession } from "./app-render.helpers.ts";
 import { removeQueuedMessage } from "./app-chat.ts";
 import { hasSlidePermission, hasTier2MonitorPermission, sqlConsoleAccess } from "./app-settings.ts";
 import type { AppViewState } from "./app-view-state.ts";
 import { dismissUnconfirmedChat, loadChatHistory, retryUnconfirmedChat, updateChatDraft } from "./controllers/chat.ts";
+import { loadSessions, type SessionsState } from "./controllers/sessions.ts";
 import "./components/dashboard-header.ts";
 import "./components/app-toggle.ts";
 import "./components/app-select-field.ts";
@@ -20,10 +21,11 @@ import "./components/app-empty-state.ts";
 import "./components/app-notice.ts";
 import "./components/app-toast-container.ts";
 import "./components/chat-investigation-convert.ts";
+import "./chat/session-sidebar.ts";
 import { icons } from "../../icons.js";
 import { normalizeBasePath, TAB_GROUPS, TAB_REQUIRED_PERMISSIONS, UTILITY_TABS, type Tab } from "./navigation.ts";
 import { agentLogoUrl } from "./views/agents-utils.ts";
-import { chatSessionHost } from "./chat-session-state.ts";
+import { chatSessionHost, chatSessionHosts } from "./chat-session-state.ts";
 import { renderChat } from "./views/chat.ts";
 import { renderLoginGate } from "./views/login-gate.ts";
 
@@ -231,7 +233,6 @@ export function renderApp(state: AppViewState) {
         ${renderPermissionsError(state)}
         ${canAccessTab(state.tab) ? html`
           ${heavyView && heavyModule === null ? lazyStatus(heavyView) : nothing}
-          ${isChat ? html`<section class="content-header"><div>${renderChatSessionSelect(state)}</div><div class="page-meta">${renderChatControls(state)}<chat-investigation-convert .client=${state.client} .sessionId=${state.sessionKey} .active=${Boolean(state.chatRunId) || state.chatSending} .permissions=${legacyPermissions}></chat-investigation-convert></div></section>` : nothing}
           ${SIMPLE_TAB_VIEWS[state.tab]?.() ?? nothing}
           ${state.tab === "health-center" ? html`<platform-status-page></platform-status-page>` : nothing}
           ${state.tab === 'operations-knowledge' ? html`<operations-knowledge .permissions=${legacyPermissions}></operations-knowledge>` : nothing}
@@ -240,55 +241,117 @@ export function renderApp(state: AppViewState) {
           ${state.tab === "network-device-detail" ? html`<network-device-detail .deviceId=${state.networkDeviceId}></network-device-detail>` : nothing}
           ${state.tab === "sql-console" ? html`<sql-console-page .canQuery=${sqlAccess.canQuery} .canViewInvestigations=${hasSlidePermission(legacyPermissions, 'chat:view')} .canViewIndexes=${hasSlidePermission(legacyPermissions, 'index:view')}></sql-console-page>` : nothing}
           ${state.tab === "events" || state.tab === "alerts" ? html`<event-center-page .permissions=${legacyPermissions}></event-center-page>` : nothing}
-          ${isChat ? renderChat({
-            connected: state.connected, loading: state.chatLoading, sending: state.chatSending, canAbort: Boolean(state.chatRunId),
-            draft: state.chatMessage, attachments: state.chatAttachments, messages: state.chatMessages,
-            stream: state.chatStream, streamStartedAt: state.chatStreamStartedAt,
-            runId: state.chatRunId, runtimePhase: state.chatRuntimePhase, cancelRequested: state.chatCancelRequested,
-            messageProjection: state.chatMessageProjection,
-            sideResult: state.chatSideResult, sideResultTerminalRuns: state.chatSideResultTerminalRuns, thinkingLevel: state.chatThinkingLevel,
-            modelCatalog: state.chatModelCatalog, modelsLoading: state.chatModelsLoading, modelOverrides: state.chatModelOverrides,
-            supportsVision: resolveActiveChatModelSupportsVision(state),
-            composerSelectors: renderChatComposerSelectors(state), queue: state.chatQueue, manualRefreshInFlight: state.chatManualRefreshInFlight,
-            newMessagesBelow: state.chatNewMessagesBelow, showNewMessages: state.chatNewMessagesBelow,
-            onChatScroll: e => state.handleChatScroll(e), onScrollToBottom: () => state.scrollToBottom(),
-            assistantAvatarUrl: chatAvatarUrl, disabledReason: state.connectionError ?? null,
-            showThinking: state.onboarding ? false : state.settings.chatShowThinking,
-            showToolCalls: state.onboarding ? true : state.settings.chatShowToolCalls,
-            settings: state.settings, sessionKey: state.sessionKey, hello: state.hello, canSend: state.connected,
-            error: state.lastError, lastError: null, receiptNotice: state.chatReceiptNotice, recoveryNotice: state.chatRecoveryNotice,
-            onRetryReceiptNotice: () => { void retryUnconfirmedChat(state); },
-            onDismissReceiptNotice: () => dismissUnconfirmedChat(state),
-            onDismissRecoveryNotice: () => dismissChatRecoveryNotice(state), sessions: (state.sessionsResult as any) ?? null,
-            focusMode: state.settings.chatFocusMode || false, sidebarOpen: state.sidebarOpen, sidebarContent: state.sidebarContent, sidebarError: state.sidebarError,
-            onOpenSidebar: content => state.handleOpenSidebar(content), onCloseSidebar: () => state.handleCloseSidebar(),
-            splitRatio: state.splitRatio, assistantName: state.assistantName, assistantAvatar: state.assistantAvatar,
-            agentsList: state.agentsList ?? null, currentAgentId: state.agentsSelectedId ?? state.agentsList?.defaultId ?? state.agentsList?.agents?.[0]?.id ?? "",
-            onSessionKeyChange: next => { state.sessionKey = next; state.applySettings({ ...state.settings, sessionKey: next, lastActiveSessionKey: next }); },
-            readAttachments: () => chatReceiver.chatAttachments,
-            onAttachmentsChange: attachments => updateChatDraft(chatReceiver, chatReceiver.chatMessage, attachments),
-            onDraftChange: next => updateChatDraft(chatReceiver, next),
-            getDraft: () => chatReceiver.chatMessage,
-            onRequestUpdate: requestHostUpdate,
-            onSend: () => state.handleSendChat(),
-            onSendMessage: (message, opts) => state.handleSendChat(message, opts),
-            onAbort: () => state.handleAbortChat(),
-            permissions: legacyPermissions,
-            onNewSession: () => state.handleSendChat("/new", { restoreDraft: true }),
-            onCompact: () => { void state.handleSendChat("/compact", { restoreDraft: true }); },
-            onReconnect: () => state.client?.reconnect(),
-            onRefresh: () => {
-              if (!state.connected && (state.connectionError === '连接失败，请点击重试' || state.connectionError === ACCESS_EXPIRED_MESSAGE)) {
-                state.client?.reconnect(); return;
-              }
-              state.chatManualRefreshInFlight = true;
-              try { (state.client as any)?.watchSession?.(state.sessionKey); } catch { /* best-effort */ }
-              void loadChatHistory(state, { clearNotices: true }).finally(() => { state.chatManualRefreshInFlight = false; });
-            },
-            onToggleFocusMode: () => state.applySettings({ ...state.settings, chatFocusMode: !state.settings.chatFocusMode }),
-            onQueueRemove: id => removeQueuedMessage(state as unknown as Parameters<typeof removeQueuedMessage>[0], id),
-            onAgentChange: agentId => { state.agentsSelectedId = agentId; },
-          }) : nothing}
+          ${isChat ? (() => {
+            const activeRow = state.sessionKey ? state.sessionsResult?.sessions?.find((row) => row.key === state.sessionKey) : undefined;
+            const activeSessionTitle = (chatReceiver.chatSessionTitle as string | null | undefined)
+              ?? activeRow?.label
+              ?? null;
+            const activeLinkedInvestigationId = (chatReceiver.chatLinkedInvestigationId as string | null | undefined)
+              ?? activeRow?.linkedInvestigationId
+              ?? null;
+            const activeLinkedInvestigationSource = (chatReceiver.chatLinkedInvestigationSource as "alert" | "manual" | null | undefined)
+              ?? activeRow?.linkedInvestigationSource
+              ?? null;
+            const runningSessionKeys = new Set<string>(
+              chatSessionHosts(state)
+                .filter((scope) => scope.sessionKey && (scope.chatRunId || scope.chatSending))
+                .map((scope) => String(scope.sessionKey)),
+            );
+            const openInvestigation = (investigationId: string) => {
+              window.dispatchEvent(new CustomEvent("slide-navigate", {
+                detail: { tab: "investigations", investigationId, returnTo: "/chat" },
+              }));
+            };
+            return html`
+              <div class="chat-workspace-shell">
+                <chat-session-sidebar
+                  .connected=${state.connected}
+                  .sessionKey=${state.sessionKey}
+                  .sessionsResult=${state.sessionsResult}
+                  .sessionsHideCron=${state.sessionsHideCron}
+                  .showInvestigations=${Boolean(state.sessionsShowInvestigations)}
+                  .collapsed=${Boolean(state.chatSessionPaneCollapsed)}
+                  .runningSessionKeys=${runningSessionKeys}
+                  .activeSessionTitle=${activeSessionTitle}
+                  .activeLinkedInvestigationId=${activeLinkedInvestigationId}
+                  .activeLinkedInvestigationSource=${activeLinkedInvestigationSource}
+                  .onSelectSession=${(nextKey: string) => switchChatSession(state, nextKey)}
+                  .onNewSession=${() => { void state.handleSendChat("/new", { restoreDraft: true }); }}
+                  .onToggleCollapse=${() => { state.chatSessionPaneCollapsed = !state.chatSessionPaneCollapsed; }}
+                  .onToggleShowInvestigations=${(next: boolean) => {
+                    state.sessionsShowInvestigations = next;
+                    void loadSessions(state as unknown as SessionsState, { activeMinutes: 0, includeInvestigations: next });
+                  }}
+                  .onOpenInvestigationsPage=${() => {
+                    window.dispatchEvent(new CustomEvent("slide-navigate", { detail: { tab: "investigations" } }));
+                  }}
+                ></chat-session-sidebar>
+                <div class="chat-workspace-stage">
+                  <section class="content-header">
+                    <div>${renderChatHeaderTitle(state, activeLinkedInvestigationId, activeLinkedInvestigationSource, activeSessionTitle)}</div>
+                    <div class="page-meta">
+                      ${renderChatControls(state, { showNewButton: Boolean(state.chatSessionPaneCollapsed) })}
+                      ${!activeLinkedInvestigationId
+                        ? html`<chat-investigation-convert .client=${state.client} .sessionId=${state.sessionKey} .active=${Boolean(state.chatRunId) || state.chatSending} .permissions=${legacyPermissions}></chat-investigation-convert>`
+                        : nothing}
+                    </div>
+                  </section>
+                  ${renderChat({
+                    connected: state.connected, loading: state.chatLoading, sending: state.chatSending, canAbort: Boolean(state.chatRunId),
+                    draft: state.chatMessage, attachments: state.chatAttachments, messages: state.chatMessages,
+                    stream: state.chatStream, streamStartedAt: state.chatStreamStartedAt,
+                    runId: state.chatRunId, runtimePhase: state.chatRuntimePhase, cancelRequested: state.chatCancelRequested,
+                    messageProjection: state.chatMessageProjection,
+                    sideResult: state.chatSideResult, sideResultTerminalRuns: state.chatSideResultTerminalRuns, thinkingLevel: state.chatThinkingLevel,
+                    modelCatalog: state.chatModelCatalog, modelsLoading: state.chatModelsLoading, modelOverrides: state.chatModelOverrides,
+                    supportsVision: resolveActiveChatModelSupportsVision(state),
+                    composerSelectors: renderChatComposerSelectors(state), queue: state.chatQueue, manualRefreshInFlight: state.chatManualRefreshInFlight,
+                    newMessagesBelow: state.chatNewMessagesBelow, showNewMessages: state.chatNewMessagesBelow,
+                    onChatScroll: e => state.handleChatScroll(e), onScrollToBottom: () => state.scrollToBottom(),
+                    assistantAvatarUrl: chatAvatarUrl, disabledReason: state.connectionError ?? null,
+                    showThinking: state.onboarding ? false : state.settings.chatShowThinking,
+                    showToolCalls: state.onboarding ? true : state.settings.chatShowToolCalls,
+                    settings: state.settings, sessionKey: state.sessionKey, hello: state.hello, canSend: state.connected,
+                    error: state.lastError, lastError: null, receiptNotice: state.chatReceiptNotice, recoveryNotice: state.chatRecoveryNotice,
+                    linkedInvestigationId: activeLinkedInvestigationId,
+                    linkedInvestigationSource: activeLinkedInvestigationSource,
+                    onOpenInvestigation: openInvestigation,
+                    onRetryReceiptNotice: () => { void retryUnconfirmedChat(state); },
+                    onDismissReceiptNotice: () => dismissUnconfirmedChat(state),
+                    onDismissRecoveryNotice: () => dismissChatRecoveryNotice(state), sessions: (state.sessionsResult as any) ?? null,
+                    focusMode: state.settings.chatFocusMode || false, sidebarOpen: state.sidebarOpen, sidebarContent: state.sidebarContent, sidebarError: state.sidebarError,
+                    onOpenSidebar: content => state.handleOpenSidebar(content), onCloseSidebar: () => state.handleCloseSidebar(),
+                    splitRatio: state.splitRatio, assistantName: state.assistantName, assistantAvatar: state.assistantAvatar,
+                    agentsList: state.agentsList ?? null, currentAgentId: state.agentsSelectedId ?? state.agentsList?.defaultId ?? state.agentsList?.agents?.[0]?.id ?? "",
+                    onSessionKeyChange: next => { state.sessionKey = next; state.applySettings({ ...state.settings, sessionKey: next, lastActiveSessionKey: next }); },
+                    readAttachments: () => chatReceiver.chatAttachments,
+                    onAttachmentsChange: attachments => updateChatDraft(chatReceiver, chatReceiver.chatMessage, attachments),
+                    onDraftChange: next => updateChatDraft(chatReceiver, next),
+                    getDraft: () => chatReceiver.chatMessage,
+                    onRequestUpdate: requestHostUpdate,
+                    onSend: () => state.handleSendChat(),
+                    onSendMessage: (message, opts) => state.handleSendChat(message, opts),
+                    onAbort: () => state.handleAbortChat(),
+                    permissions: legacyPermissions,
+                    onNewSession: () => state.handleSendChat("/new", { restoreDraft: true }),
+                    onCompact: () => { void state.handleSendChat("/compact", { restoreDraft: true }); },
+                    onReconnect: () => state.client?.reconnect(),
+                    onRefresh: () => {
+                      if (!state.connected && (state.connectionError === '连接失败，请点击重试' || state.connectionError === ACCESS_EXPIRED_MESSAGE)) {
+                        state.client?.reconnect(); return;
+                      }
+                      state.chatManualRefreshInFlight = true;
+                      try { (state.client as any)?.watchSession?.(state.sessionKey); } catch { /* best-effort */ }
+                      void loadChatHistory(state, { clearNotices: true }).finally(() => { state.chatManualRefreshInFlight = false; });
+                    },
+                    onToggleFocusMode: () => state.applySettings({ ...state.settings, chatFocusMode: !state.settings.chatFocusMode }),
+                    onQueueRemove: id => removeQueuedMessage(state as unknown as Parameters<typeof removeQueuedMessage>[0], id),
+                    onAgentChange: agentId => { state.agentsSelectedId = agentId; },
+                  })}
+                </div>
+              </div>
+            `;
+          })() : nothing}
         ` : html`<app-empty-state icon="info" title=${legacyPermissions ? "当前账号无权访问此页面" : "正在确认页面访问权限"}></app-empty-state>`}
       </main>
       <app-toast-container></app-toast-container>

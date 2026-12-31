@@ -149,7 +149,11 @@ export function renderMessageGroup(
     : normalizedRole === "tool" ? "Tool"
     : normalizedRole;
   const roleClass = normalizedRole === "user" || normalizedRole === "assistant" || normalizedRole === "tool" ? normalizedRole : "other";
-  const timestamp = new Date(group.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  const tsDate = new Date(group.timestamp);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const timestamp = Number.isNaN(tsDate.getTime())
+    ? ""
+    : `${tsDate.getFullYear()}-${pad2(tsDate.getMonth() + 1)}-${pad2(tsDate.getDate())} ${pad2(tsDate.getHours())}:${pad2(tsDate.getMinutes())}:${pad2(tsDate.getSeconds())}`;
   const meta = extractGroupMeta(group, opts.contextWindow ?? null);
   const userCopyText = normalizedRole === "user"
     ? group.messages.map(({ message }) => joinMessageText(normalizeMessage(message).content).trim()).filter(Boolean).join("\n\n")

@@ -174,7 +174,11 @@ describe.skipIf(!port)('T03-B real MySQL/JWT authorization and atomic Session br
     expect(converted.investigation.sessionId).toBe(original.session_id);
     expect((await all('chat_messages')).map(r => r.message_id)).toEqual(['original-id']);
     await expect(chat.getMessages(member, original.session_id)).rejects.toThrow('Chat session not found');
-    await expect(chat.addMessage(owner, original.session_id, { messageId: 'bypass', role: 'user', content: 'no' })).rejects.toThrow('Chat session not found');
+    // Authorized owner attempting direct chat append receives explicit readonly error (no bypass, no false not-found)
+    await expect(chat.addMessage(owner, original.session_id, { messageId: 'bypass', role: 'user', content: 'no' })).rejects.toMatchObject({
+      code: 'CHAT_SESSION_INVESTIGATION_READONLY',
+      investigationId: converted.investigation.id,
+    });
   });
 
   it('MAX-471 chat and investigation history preserve persisted statuses and never rewrite metadata', async () => {

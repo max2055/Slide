@@ -13,6 +13,7 @@ export type SessionsState = {
   sessionsFilterLimit: string;
   sessionsIncludeGlobal: boolean;
   sessionsIncludeUnknown: boolean;
+  sessionsShowInvestigations?: boolean;
 };
 
 export async function loadSessions(
@@ -22,6 +23,7 @@ export async function loadSessions(
     limit?: number;
     includeGlobal?: boolean;
     includeUnknown?: boolean;
+    includeInvestigations?: boolean;
   },
 ) {
   if (!state.client || !state.connected) return;
@@ -32,6 +34,8 @@ export async function loadSessions(
     const params = new URLSearchParams();
     const activeMinutes = overrides?.activeMinutes ?? toNumber(state.sessionsFilterActive, 0);
     if (activeMinutes > 0) params.set('activeMinutes', String(activeMinutes));
+    const includeInvestigations = overrides?.includeInvestigations ?? state.sessionsShowInvestigations;
+    if (includeInvestigations !== undefined) params.set('includeInvestigations', String(includeInvestigations));
     const url = `/api/sessions?${params.toString()}`;
     const res = await authFetch(url, {
       headers: token ? { 'Authorization': `Bearer ${token}` } : {},

@@ -82,6 +82,25 @@ describe('MAX-176 full-list lifecycle (tools, sessions, skills)', () => {
     await e3.viewMessages(session('priv')); await flush(e3); expect(e3.shadowRoot!.textContent).toContain('private body');
     await e3.loadMessages(); await flush(e3);
     expect([e3.shadowRoot!.textContent!.includes('private body'), e3.shadowRoot!.textContent!.includes('当前没有查看权限')]).toEqual([false, true]);
+    e3.remove(); vi.restoreAllMocks();
+
+    // Investigation-linked sessions display badge, jump button, and disable independent delete
+    const invSession = { ...session('inv-s1'), label: 'HertzBeat 告警调查 #849', linkedInvestigationId: 'inv-849', linkedInvestigationSource: 'alert' as const };
+    const plainSession = { ...session('plain-s1'), label: '普通对话' };
+    vi.spyOn(apiClient, 'fetchResponseWithAuth').mockResolvedValueOnce(jsonResponse({ sessions: [invSession, plainSession] }));
+    const e4 = new AgentSessionsPage(); document.body.append(e4); await flush(e4);
+    const invRow = Array.from(e4.shadowRoot!.querySelectorAll('tbody tr')).find(tr => tr.textContent?.includes('HertzBeat 告警调查 #849'))!;
+    const plainRow = Array.from(e4.shadowRoot!.querySelectorAll('tbody tr')).find(tr => tr.textContent?.includes('普通对话'))!;
+    expect(invRow.textContent).toContain('调查关联 · 告警触发');
+    expect(invRow.querySelector<HTMLButtonElement>('button[aria-label="删除 HertzBeat 告警调查 #849"]')?.disabled).toBe(true);
+    expect(plainRow.querySelector<HTMLButtonElement>('button[aria-label="删除 普通对话"]')?.disabled).toBe(false);
+    const navigated = vi.fn();
+    window.addEventListener('slide-navigate', navigated);
+    try {
+      invRow.querySelector<HTMLButtonElement>('button[aria-label="打开调查 HertzBeat 告警调查 #849"]')?.click();
+      expect(navigated).toHaveBeenCalledOnce();
+      expect((navigated.mock.calls[0][0] as CustomEvent).detail).toEqual({ tab: 'investigations', investigationId: 'inv-849' });
+    } finally { window.removeEventListener('slide-navigate', navigated); }
   });
 
   it('guards skill toggles (encoding, double submit, confirmation, session expiry) and permission matrices', async () => {

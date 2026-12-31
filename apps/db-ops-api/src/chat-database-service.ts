@@ -11,10 +11,18 @@ import { assertSessionRetentionDays } from './session-retention.js';
 
 export type ChatAction = 'read' | 'history' | 'watch' | 'append' | 'patch' | 'delete' | 'cap' | 'share';
 export type ChatSharePermission = 'read';
+export type ChatInvestigationSource = 'alert' | 'manual';
 
 export class ChatSessionNotFoundError extends Error {
   readonly code = 'CHAT_SESSION_NOT_FOUND';
   constructor() { super('Chat session not found'); this.name = 'ChatSessionNotFoundError'; }
+}
+export class ChatSessionInvestigationReadonlyError extends Error {
+  readonly code = 'CHAT_SESSION_INVESTIGATION_READONLY';
+  constructor(readonly investigationId: string) {
+    super('Chat session is bound to an investigation and is read-only');
+    this.name = 'ChatSessionInvestigationReadonlyError';
+  }
 }
 export class ChatRetentionDeniedError extends Error {
   constructor(readonly code: 'UNSETTLED_INTENT_RETENTION_DENIED' | 'RETENTION_AUDIT_CAPACITY_EXCEEDED' | 'INVESTIGATION_RETENTION_DENIED') {
@@ -74,6 +82,8 @@ export interface ChatSessionRecord {
   id: number; session_id: string; user_id: number; title: string; instance_id: number | null;
   message_count: number; last_message_at: Date | null; metadata: string | Record<string, unknown> | null;
   created_at: Date; updated_at: Date;
+  linked_investigation_id?: string | null;
+  linked_investigation_source?: ChatInvestigationSource | null;
 }
 export interface ChatMessageRecord {
   messageParts?: import('@slide/agent-core').MessageParts;
@@ -119,6 +129,8 @@ export function parseSessionMetadata(raw: unknown, sessionId: string, logger?: S
 
 const READ_ACTIONS = new Set<ChatAction>(['read', 'history', 'watch']);
 const toAuthExec = (ex: QueryExecutor): AuthorityExecutor => ({ execute: (sql, values) => ex.query(sql, values) });
+const investigationSourceOf = (loaded: { externalSource?: string | null } | null | undefined): ChatInvestigationSource =>
+  loaded?.externalSource ? 'alert' : 'manual';
 
 export class ChatDatabaseService {
   private pool: ChatPool | null = null;
@@ -159,23 +171,47 @@ export class ChatDatabaseService {
         `SELECT cs.* FROM chat_sessions cs WHERE cs.session_id = ? AND ${this.accessPredicate(action)} ${lock ? 'FOR UPDATE' : ''}`,
         [sessionId, ...this.accessValues(actor, action)],
       );
-      if (!rows[0]) throw new ChatSessionNotFoundError();
+      if (!rows[0]) {
+        if (!READ_ACTIONS.has(action)) await this.throwReadonlyIfReadableInvestigation(actor, sessionId, executor);
+        throw new ChatSessionNotFoundError();
+      }
       if (Number(rows[0].user_id) !== actor.userId && !(await this.chatAccess.ownerReadable(Number(rows[0].user_id), authExec))) throw new ChatSessionNotFoundError();
-      await this.authorizeLinkedInvestigation(actor, sessionId, action, executor);
-      return this.mapSessionRow(rows[0]);
+      const linked = await this.authorizeLinkedInvestigation(actor, sessionId, action, executor);
+      return this.mapSessionRow(rows[0], linked);
     } catch (error) { rethrowAuthorityReadError(error); }
   }
 
-  private async authorizeLinkedInvestigation(actor: ActorContext, sessionId: string, action: ChatAction, executor: QueryExecutor): Promise<void> {
+  private async throwReadonlyIfReadableInvestigation(actor: ActorContext, sessionId: string, executor: QueryExecutor): Promise<void> {
+    const authExec = toAuthExec(executor);
+    await this.chatAccess.require(actor, authExec);
+    const [rows] = await executor.query<RowDataPacket[]>(
+      `SELECT cs.* FROM chat_sessions cs WHERE cs.session_id = ? AND ${this.accessPredicate('read')}`,
+      [sessionId, ...this.accessValues(actor, 'read')],
+    );
+    if (!rows[0]) return;
+    if (Number(rows[0].user_id) !== actor.userId && !(await this.chatAccess.ownerReadable(Number(rows[0].user_id), authExec))) return;
+    await this.authorizeLinkedInvestigation(actor, sessionId, 'append', executor);
+  }
+
+  private async authorizeLinkedInvestigation(
+    actor: ActorContext,
+    sessionId: string,
+    action: ChatAction,
+    executor: QueryExecutor,
+  ): Promise<{ id: string; source: ChatInvestigationSource } | null> {
     const [bindings] = await executor.query<RowDataPacket[]>('SELECT id FROM investigations WHERE session_id = ?', [sessionId]);
-    if (!bindings.length) return;
-    if (!READ_ACTIONS.has(action)) throw new ChatSessionNotFoundError();
+    if (!bindings.length) return null;
     const conn = toAuthExec(executor);
-    try { await this.investigations.authorize(conn, actor, await this.investigations.load(conn, bindings[0].id), 'read'); }
-    catch (error) {
+    let loaded: Awaited<ReturnType<InvestigationAuthorization['load']>>;
+    try {
+      loaded = await this.investigations.load(conn, bindings[0].id);
+      await this.investigations.authorize(conn, actor, loaded, 'read');
+    } catch (error) {
       if (error instanceof InvestigationStoreError && error.code === 'INVESTIGATION_NOT_FOUND') throw new ChatSessionNotFoundError();
       throw error;
     }
+    if (!READ_ACTIONS.has(action)) throw new ChatSessionInvestigationReadonlyError(String(bindings[0].id));
+    return { id: String(bindings[0].id), source: investigationSourceOf(loaded) };
   }
 
   async authorizeCancellation(actor: ActorContext, sessionId: string): Promise<void> {
@@ -212,8 +248,9 @@ export class ChatDatabaseService {
     return { id: result.insertId, session_id: sessionId, user_id: actor.userId, title, instance_id: instanceId, message_count: 0, last_message_at: now, metadata: metaJson, created_at: now, updated_at: now };
   }
 
-  async getSessions(actor: ActorContext, limit = 50): Promise<ChatSessionRecord[]> {
+  async getSessions(actor: ActorContext, limit = 50, opts?: { includeInvestigations?: boolean }): Promise<ChatSessionRecord[]> {
     const normalizedLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 200) : 50;
+    const includeInvestigations = opts?.includeInvestigations !== false;
     const pool = this.getPool(), executor = toAuthExec(pool);
     await this.requireChatAccess(actor, executor);
 
@@ -225,7 +262,7 @@ export class ChatDatabaseService {
       const ownerReadableCache = new Map<number, boolean>();
       const [idRows] = await this.authorityRead<RowDataPacket[]>(
         pool,
-        `SELECT cs.session_id FROM chat_sessions cs WHERE ${this.accessPredicate('read')} ORDER BY cs.last_message_at DESC, cs.created_at DESC, cs.id DESC LIMIT ? OFFSET ?`,
+        `SELECT cs.session_id FROM chat_sessions cs WHERE ${this.accessPredicate('read')}${includeInvestigations ? '' : ' AND NOT EXISTS (SELECT 1 FROM investigations i WHERE i.session_id = cs.session_id)'} ORDER BY cs.last_message_at DESC, cs.created_at DESC, cs.id DESC LIMIT ? OFFSET ?`,
         [...this.accessValues(actor, 'read'), batchSize, offset],
       );
       fetchedBatches += 1;
@@ -255,14 +292,19 @@ export class ChatDatabaseService {
             }
             if (!readable) continue;
           }
+          let linked: { id: string; source: ChatInvestigationSource } | null = null;
           if (detail.linked_investigation_id != null) {
-            try { await this.investigations.authorize(executor, actor, await this.investigations.load(executor, String(detail.linked_investigation_id)), 'read'); }
-            catch (error) {
+            if (!includeInvestigations) continue;
+            try {
+              const loaded = await this.investigations.load(executor, String(detail.linked_investigation_id));
+              await this.investigations.authorize(executor, actor, loaded, 'read');
+              linked = { id: String(detail.linked_investigation_id), source: investigationSourceOf(loaded) };
+            } catch (error) {
               if ((error instanceof InvestigationStoreError && error.code === 'INVESTIGATION_NOT_FOUND') || error instanceof ChatSessionNotFoundError) continue;
               rethrowAuthorityReadError(error);
             }
           }
-          visible.push(this.mapSessionRow(detail));
+          visible.push(this.mapSessionRow(detail, linked));
           if (visible.length >= normalizedLimit) break;
         }
       }
@@ -403,7 +445,10 @@ export class ChatDatabaseService {
        WHERE cs.session_id = ? AND ${this.accessPredicate('patch')}`,
       [...params, sessionId, ...this.accessValues(actor, 'patch')],
     );
-    if (result.affectedRows !== 1) throw new ChatSessionNotFoundError();
+    if (result.affectedRows !== 1) {
+      await this.throwReadonlyIfReadableInvestigation(actor, sessionId, this.getPool());
+      throw new ChatSessionNotFoundError();
+    }
     return true;
   }
 
@@ -447,7 +492,10 @@ export class ChatDatabaseService {
       ) WHERE cs.session_id = ? AND ${this.accessPredicate('append')}`,
       [JSON.stringify(validated), sessionId, ...this.accessValues(actor, 'append')],
     );
-    if (result.affectedRows !== 1) throw new ChatSessionNotFoundError();
+    if (result.affectedRows !== 1) {
+      await this.throwReadonlyIfReadableInvestigation(actor, sessionId, this.getPool());
+      throw new ChatSessionNotFoundError();
+    }
   }
 
   async grantSessionShare(actor: ActorContext, sessionId: string, recipientUserId: number, permission: ChatSharePermission): Promise<void> {
@@ -457,7 +505,10 @@ export class ChatDatabaseService {
        ON DUPLICATE KEY UPDATE granted_by = VALUES(granted_by), permission = VALUES(permission)`,
       [sessionId, actor.userId, recipientUserId, permission, sessionId, ...this.accessValues(actor, 'share')],
     );
-    if (result.affectedRows < 1) throw new ChatSessionNotFoundError();
+    if (result.affectedRows < 1) {
+      await this.throwReadonlyIfReadableInvestigation(actor, sessionId, this.getPool());
+      throw new ChatSessionNotFoundError();
+    }
   }
 
   async deleteSession(actor: ActorContext, sessionId: string): Promise<boolean> {
@@ -570,10 +621,11 @@ export class ChatDatabaseService {
     return result.affectedRows || 0;
   }
 
-  private mapSessionRow(r: RowDataPacket): ChatSessionRecord {
+  private mapSessionRow(r: RowDataPacket, linked?: { id: string; source: ChatInvestigationSource } | null): ChatSessionRecord {
     return {
       id: r.id, session_id: r.session_id, user_id: r.user_id, title: r.title, instance_id: r.instance_id,
       message_count: r.message_count, last_message_at: r.last_message_at, metadata: r.metadata, created_at: r.created_at, updated_at: r.updated_at,
+      ...(linked ? { linked_investigation_id: linked.id, linked_investigation_source: linked.source } : {}),
     };
   }
 

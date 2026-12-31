@@ -160,6 +160,9 @@ export type ChatProps = {
   onDismissReceiptNotice?: () => void;
   recoveryNotice?: string | null;
   onDismissRecoveryNotice?: () => void;
+  linkedInvestigationId?: string | null;
+  linkedInvestigationSource?: "alert" | "manual" | null;
+  onOpenInvestigation?: (investigationId: string) => void;
   sessions: SessionsListResult | null;
   focusMode: boolean;
   sidebarOpen?: boolean;
@@ -1757,15 +1760,15 @@ export function renderChat(props: ChatProps) {
               <div class="chat-queue__title">消息队列（${props.queue.length}）</div>
               <div class="chat-queue__list">
                 ${props.queue.map(
-                  (item) => html`
-                    <div class="chat-queue__item">
-                      <div class="chat-queue__text">
-                        ${item.unconfirmedMessageId ? "待核对回执 · " : nothing}
-                        ${item.text || (item.attachments?.length ? `图片（${item.attachments.length}）` : "")}
+                  (item) => {
+                    const queueText = `${item.unconfirmedMessageId ? "待核对回执 · " : ""}${item.text || (item.attachments?.length ? `图片（${item.attachments.length}）` : "")}`;
+                    return html`
+                      <div class="chat-queue__item">
+                        <div class="chat-queue__text">${queueText}</div>
+                        <button class="btn chat-queue__remove" type="button" aria-label="移除队列消息" @click=${() => props.onQueueRemove(item.id)}>${icons["x"]}</button>
                       </div>
-                      <button class="btn chat-queue__remove" type="button" aria-label="移除队列消息" @click=${() => props.onQueueRemove(item.id)}>${icons["x"]}</button>
-                    </div>
-                  `,
+                    `;
+                  },
                 )}
               </div>
             </div>
@@ -1778,6 +1781,35 @@ export function renderChat(props: ChatProps) {
         onNewSession: props.onNewSession,
       })}
 
+      ${props.linkedInvestigationId
+        ? html`
+            <div class="agent-chat__input agent-chat__input--locked" data-chat-composer-locked role="region" aria-label="调查会话已锁定为只读">
+              <div class="agent-chat__locked-info" title="调查会话不允许在对话页输入发送">
+                <span class="agent-chat__locked-emblem" aria-hidden="true">${icons["lock"]}</span>
+                <div class="agent-chat__locked-copy">
+                  <span class="agent-chat__locked-title">会话已锁定（只读）· ${props.linkedInvestigationSource === "alert" ? "告警触发调查" : "已关联调查"}</span>
+                  <span class="agent-chat__locked-desc">当前为调查产生的只读记录，无法在此进入输入状态；如需追问进度或补充线索，请前往调查详情页。</span>
+                </div>
+              </div>
+              <div class="agent-chat__locked-actions">
+                <button
+                  class="btn btn-sm"
+                  type="button"
+                  @click=${() => exportChatMarkdown(props.messages, props.assistantName)}
+                  title="导出对话"
+                  aria-label="导出对话"
+                  ?disabled=${props.messages.length === 0}
+                >${icons["download"]} 导出</button>
+                <button
+                  class="btn-primary btn-sm"
+                  type="button"
+                  data-chat-goto-investigation
+                  @click=${() => props.onOpenInvestigation?.(props.linkedInvestigationId!)}
+                >前往调查继续排查 →</button>
+              </div>
+            </div>
+          `
+        : html`
       <div class="agent-chat__input">
         ${canCompose ? renderSlashMenu(requestUpdate, props) : nothing} ${renderAttachmentPreview(props)}
         <input
@@ -1904,6 +1936,7 @@ export function renderChat(props: ChatProps) {
           </div>
         </div>
       </div>
+        `}
 
       ${renderConnectionStatus(props, connectionLabel)}
 

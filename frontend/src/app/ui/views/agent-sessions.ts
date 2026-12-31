@@ -6,6 +6,8 @@ import { AgentListPage, AgentListError, agentListRequest, listError } from './ag
 interface Session {
   key: string; kind: string; label: string; updatedAt: number | null;
   message_count: number; status: string; instance_id: number | null;
+  linkedInvestigationId?: string | null;
+  linkedInvestigationSource?: 'alert' | 'manual' | null;
 }
 interface Message { id?: string; role: string; content: unknown; timestamp: number; messageParts?: unknown; }
 interface MessagePage { messages: Message[]; nextBefore: number | null; }
@@ -40,6 +42,8 @@ export class AgentSessionsPage extends AgentListPage<Session> {
   @state() private deleting: string | null = null;
   private messageGeneration = 0;
   static styles = [...AgentListPage.styles, css`
+    .name-row { display:flex; align-items:center; gap:var(--space-xs); min-width:0; }
+    .name-row .entity { min-width:0; }
     .message { padding:var(--space-md) 0; border-top:1px solid var(--border); }
     .message-header { display:flex; flex-wrap:wrap; justify-content:space-between; gap:var(--space-sm); }
     .message-content { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65; }
@@ -74,6 +78,7 @@ export class AgentSessionsPage extends AgentListPage<Session> {
     }
   }
   async deleteSession(session: Session, trigger: HTMLButtonElement) {
+    if (session.linkedInvestigationId) return;
     if (this.deleting || !confirm(`确定删除会话“${title(session)}”及其消息历史？此操作无法撤销。`)) return;
     const generation = this.generation;
     this.deleting = session.key;
@@ -103,13 +108,16 @@ export class AgentSessionsPage extends AgentListPage<Session> {
     return html`
       <header class="page-header"><div><h1>Agent 会话</h1><p class="caption">按名称、状态与最近活跃查找对话，完整消息在详情中查看。</p></div><button aria-busy=${String(this.loading)} class="btn btn-refresh" ?disabled=${this.loading || !!this.deleting} @click=${this.load}>刷新</button></header>
       ${this.list({ entries, recent: true, placeholder: '查找会话名称、资源标识或状态', empty: '暂无会话', filters: [...Object.entries(statuses), ['unknown', '未知状态']],
-        columns: [{ key: 'name', label: '会话与摘要', width: '43%' }, { key: 'status', label: '状态', width: '16%' }, { key: 'updated', label: '最近活跃', width: '22%' }, { key: 'actions', label: '操作', width: '19%' }],
-        row: s => ({ name: html`<span class="entity" title=${title(s)}>${title(s)}</span><div class="sub summary">${s.message_count ?? 0} 条消息 · ${s.instance_id == null ? '未关联资源' : `资源 #${s.instance_id}`}</div>`,
+        columns: [{ key: 'name', label: '会话与摘要', width: '38%' }, { key: 'status', label: '状态', width: '13%' }, { key: 'updated', label: '最近活跃', width: '21%' }, { key: 'actions', label: '操作', width: '28%' }],
+        row: s => ({
+          name: html`<div class="name-row"><span class="entity" title=${title(s)}>${title(s)}</span>${s.linkedInvestigationId ? html`<app-badge variant="info">${s.linkedInvestigationSource === 'alert' ? '调查关联 · 告警触发' : '调查关联'}</app-badge>` : nothing}</div><div class="sub summary">${s.message_count ?? 0} 条消息 · ${s.instance_id == null ? '未关联资源' : `资源 #${s.instance_id}`}</div>`,
           status: html`<app-badge variant=${s.status === 'active' ? 'ok' : s.status === 'failed' ? 'warn' : 'muted'}>${status(s)}</app-badge>`, updated: time(s.updatedAt),
           actions: html`<div class="actions">
             <button type="button" class="btn-ghost btn-sm" aria-label=${`查看 ${title(s)} 详情`} @click=${() => this.viewMessages(s)}>查看详情</button>
-            <button type="button" class="btn-sm danger" ?disabled=${!!this.deleting} aria-label=${`删除 ${title(s)}`} @click=${(event: Event) => this.deleteSession(s, event.currentTarget as HTMLButtonElement)}>${this.deleting === s.key ? '删除中…' : '删除'}</button>
-          </div>` }) })}
+            ${s.linkedInvestigationId ? html`<button type="button" class="btn-ghost btn-sm" aria-label=${`打开调查 ${title(s)}`} @click=${() => window.dispatchEvent(new CustomEvent('slide-navigate', { detail: { tab: 'investigations', investigationId: s.linkedInvestigationId } }))}>打开调查</button>` : nothing}
+            <button type="button" class="btn-sm danger" ?disabled=${!!this.deleting || Boolean(s.linkedInvestigationId)} title=${s.linkedInvestigationId ? '已关联调查的会话受保护，禁止独立硬删，请在调查管理中归档' : ''} aria-label=${`删除 ${title(s)}`} @click=${(event: Event) => this.deleteSession(s, event.currentTarget as HTMLButtonElement)}>${this.deleting === s.key ? '删除中…' : '删除'}</button>
+          </div>`,
+        }) })}
       <app-dialog .open=${!!selected} size="xl" title="会话详情" @app-dialog-close=${this.clearDetails}>
         ${selected ? html`<div class="detail"><h2>${title(selected)}</h2><dl><dt>状态</dt><dd>${status(selected)}</dd><dt>最近活跃</dt><dd>${time(selected.updatedAt)}</dd><dt>完整会话标识</dt><dd>${selected.key}</dd><dt>资源标识</dt><dd>${selected.instance_id ?? '未关联'}</dd></dl><details><summary>完整技术信息</summary><pre>${JSON.stringify(selected, null, 2)}</pre></details>
           <h3>消息历史</h3><p class="caption">已加载 ${this.messages.length} 条${this.nextBefore !== null ? '，还有更早消息' : this.messagesLoading || this.messagesError ? '' : ' · 已加载全部消息'}。</p>

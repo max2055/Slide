@@ -38,8 +38,7 @@ for (const [width, height] of [[1440, 900], [1366, 768], [1920, 1080]]) {
     await expect(agentSelect).toHaveAccessibleName(/Agent|助手|智能体/i);
     await agentSelect.focus();
     await expect(agentSelect).toBeFocused();
-    await page.keyboard.press('Tab');
-    await expect(page.locator('.content-header .chat-controls__session-row > .chat-controls__session:not(.chat-controls__agent) select').first()).toBeFocused();
+    await expect(page.locator('chat-session-sidebar [data-session-key="agent:main:main"]')).toBeVisible();
     await agentSelect.selectOption('ops');
     await expect(agentSelect).toHaveValue('ops');
     await expect(avatar).toHaveAttribute('src', 'https://avatars.test/ops.svg');

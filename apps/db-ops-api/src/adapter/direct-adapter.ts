@@ -13,7 +13,7 @@ import {
 import { boundedToolValue, buildToolPreview } from '@slide/agent-core/tool-stream';
 import { projectionDocuments, reduceMessageProjection, type ProjectionFrame, type ProjectionOperation } from '@slide/agent-core/message-projection';
 import { PARTS_STREAM_CAPABILITY, type DisplayCursor } from '@slide/agent-core/display-stream';
-import { ChatSessionNotFoundError, chatDatabaseService, validateSessionCompaction, type SessionCompactionV1 } from '../chat-database-service.js';
+import { ChatSessionInvestigationReadonlyError, ChatSessionNotFoundError, chatDatabaseService, validateSessionCompaction, type SessionCompactionV1 } from '../chat-database-service.js';
 import type { SessionCompactionResult } from '../chat-routes.js';
 import { ChatExecution, checkChatExecution, currentChatExecution, withChatExecution, withoutChatExecution, guardedChatProvider, guardedChatTools } from '../auth/chat-execution.js';
 import { assertChatCredential, assertChatPermission, ChatForbiddenError } from '../auth/chat-authorization.js';
@@ -65,10 +65,13 @@ const isHotDisplayDelta = (event: { type?: string; projection?: { operations?: A
 
 const chatAuthErrorCode = (err: unknown): Record<string, string> =>
   err instanceof ChatForbiddenError ? { code: 'CHAT_FORBIDDEN' }
-    : err instanceof ChatSessionNotFoundError ? { code: 'CHAT_SESSION_NOT_FOUND' } : {};
+    : err instanceof ChatSessionInvestigationReadonlyError ? { code: 'CHAT_SESSION_INVESTIGATION_READONLY', investigationId: err.investigationId }
+      : err instanceof ChatSessionNotFoundError ? { code: 'CHAT_SESSION_NOT_FOUND' } : {};
 
 const chatAuthErrorText = (err: unknown, fallback: string): string =>
-  err instanceof ChatForbiddenError ? '权限不足' : err instanceof ChatSessionNotFoundError ? 'Session not found' : fallback;
+  err instanceof ChatForbiddenError ? '权限不足'
+    : err instanceof ChatSessionInvestigationReadonlyError ? '该会话已关联调查，当前为只读记录，请前往调查详情页继续排查'
+      : err instanceof ChatSessionNotFoundError ? 'Session not found' : fallback;
 
 export function deriveSessionTitle(message: string, hasAttachments = false): string {
   const inlineRedacted = redactSensitiveText(message).replace(
@@ -885,7 +888,7 @@ export class DirectAdapter implements IAgentEngine {
             } catch (err) {
               if (closeIfTransportAuthError(err)) return;
               revokeSubscriptionOnAuthError(err, sessionKey);
-              this.sendSocketEvent(ws, { type: 'error', error: err instanceof Error ? err.message : String(err), sessionKey, messageId, runId: replayRunId, ...chatAuthErrorCode(err) });
+              this.sendSocketEvent(ws, { type: 'error', error: chatAuthErrorText(err, err instanceof Error ? err.message : String(err)), sessionKey, messageId, runId: replayRunId, ...chatAuthErrorCode(err) });
               return;
             }
           }
@@ -1046,7 +1049,7 @@ export class DirectAdapter implements IAgentEngine {
             revokeSubscriptionOnAuthError(err, sessionKey);
             const failure = {
               type: 'error', sessionKey, messageId, ...chatAuthErrorCode(err),
-              error: completionAttempted ? COMPLETION_UNCONFIRMED_MSG : errorMsg,
+              error: completionAttempted ? COMPLETION_UNCONFIRMED_MSG : chatAuthErrorText(err, errorMsg),
               ...(completionAttempted ? { code: 'COMPLETION_STORAGE_FAILED', retryable: true } : {}),
               ...(persistentRun ? { runId: persistentRun.run.id, sessionKey } : {}),
             };

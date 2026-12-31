@@ -15,7 +15,7 @@ import { loadAgents, type AgentsState } from "./controllers/agents.ts";
 import { loadChatHistory, clearDeniedChatAccess, confirmChatSend, handleChatEvent, type ChatEventPayload, type ChatState } from "./controllers/chat.ts";
 import { loadSessions, type SessionsState } from "./controllers/sessions.ts";
 
-export type AdapterErrorEvent = { type: "error"; error: string; code?: string; messageId?: string };
+export type AdapterErrorEvent = { type: "error"; error: string; code?: string; messageId?: string; investigationId?: string };
 export type AdapterSessionCreatedEvent = { type: "session.created"; sessionKey: string; messageId?: string };
 export type AdapterRunStartedEvent = { type: "run.started"; runId: string; sessionKey: string; messageId?: string };
 export type AdapterRunSnapshotEvent = {
@@ -488,7 +488,16 @@ export class DirectGatewayClient {
       if (p?.paged === true) query.set("paged", "true");
       if (p?.before !== undefined) query.set("before", String(p.before));
       const data = await this._fetchJson<any>(`/api/chat/history?${query.toString()}`);
-      return { messages: Array.isArray(data) ? data : (data?.messages ?? []), nextBefore: data?.nextBefore, thinkingLevel: data?.thinkingLevel } as unknown as T;
+      return {
+        messages: Array.isArray(data) ? data : (data?.messages ?? []),
+        nextBefore: data?.nextBefore,
+        thinkingLevel: data?.thinkingLevel,
+        ...(typeof data?.sessionTitle === "string" ? { sessionTitle: data.sessionTitle } : {}),
+        ...(typeof data?.linkedInvestigationId === "string" ? { linkedInvestigationId: data.linkedInvestigationId } : {}),
+        ...(data?.linkedInvestigationSource === "alert" || data?.linkedInvestigationSource === "manual"
+          ? { linkedInvestigationSource: data.linkedInvestigationSource }
+          : {}),
+      } as unknown as T;
     }
     if (method === "agents.list") return this._fetchJson<T>("/api/agents");
     if (method === "sessions.list") return this._fetchJson<T>("/api/sessions");
@@ -825,7 +834,10 @@ export class DirectGatewayClient {
       if (msg.messageId || msg.sessionKey) {
         for (const [id, pending] of this.pendingChatAcknowledgements) {
           if (msg.messageId ? id === msg.messageId : pending.frame.sessionKey === msg.sessionKey) {
-            this.rejectChatAcknowledgement(id, Object.assign(new Error(message), { code: msg.code }));
+            this.rejectChatAcknowledgement(id, Object.assign(new Error(message), {
+              code: msg.code,
+              ...(typeof msg.investigationId === "string" ? { investigationId: msg.investigationId } : {}),
+            }));
           }
         }
       } else this.rejectPendingChatAcknowledgements(new Error(message));
@@ -1118,6 +1130,15 @@ export function handleDirectAdapterEvent(host: Record<string, unknown>, event: A
     case "error": {
       flushDirectStreamUpdates(host);
       host.chatCancelRequested = false;
+      if (event.type === "error" && event.code === "CHAT_SESSION_INVESTIGATION_READONLY") {
+        if (typeof event.investigationId === "string" && event.investigationId) {
+          host.chatLinkedInvestigationId = event.investigationId;
+        }
+        Object.assign(host, {
+          chatSending: false, chatRunId: null, chatStream: null, chatStreamStartedAt: null, chatRuntimePhase: null,
+        });
+        break;
+      }
       handleChatGatewayEvent(host, {
         runId: event.runId ?? runId ?? "", sessionKey, state: "error",
         errorMessage: event.type === "protocol.error" ? event.code : event.error,

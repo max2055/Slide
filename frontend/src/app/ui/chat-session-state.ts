@@ -7,6 +7,7 @@ const defaults = () => ({
   chatSideResult: null, chatSideResultTerminalRuns: new Set(), chatRecoveryNotice: null, lastError: null, chatAvatarUrl: null,
   sidebarOpen: false, sidebarContent: null, sidebarError: null,
   chatAccessDenied: false, chatRunStatus: null, chatRunStatusClearTimer: null,
+  chatSessionTitle: null, chatLinkedInvestigationId: null, chatLinkedInvestigationSource: null,
 });
 
 type Scope = { values: Host; host: Host; valid: boolean };

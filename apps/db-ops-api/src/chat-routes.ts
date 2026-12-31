@@ -2,7 +2,7 @@ import type { FastifyInstance, preHandlerHookHandler } from 'fastify';
 import { chatAuthorization, ChatForbiddenError, assertChatCredential } from './auth/chat-authorization.js';
 import { ActorAuthenticationError, type ActorContext } from './auth/actor-context.js';
 import { PlatformUnavailableError, platformUnavailableResponse } from './lifecycle/platform-unavailable.js';
-import { ChatSessionNotFoundError, parseSessionMetadata, validateSessionCompaction, type ChatDatabaseService } from './chat-database-service.js';
+import { ChatSessionInvestigationReadonlyError, ChatSessionNotFoundError, parseSessionMetadata, validateSessionCompaction, type ChatDatabaseService } from './chat-database-service.js';
 import { ChatAttachmentError, chatAttachmentStore } from './chat-attachments.js';
 import { toolOutputSpillStore } from './tools/tool-output-spill.js';
 import type { ChatResult } from './adapter/types.js';
@@ -49,7 +49,22 @@ function mapChatAuthError(error: unknown): { code: number; body: unknown } | nul
   if (error instanceof ChatForbiddenError) return { code: 403, body: { error: '权限不足', code: 'CHAT_FORBIDDEN' } };
   if (error instanceof ActorAuthenticationError) return { code: 401, body: { error: '无效的认证令牌' } };
   if (error instanceof PlatformUnavailableError) return { code: 503, body: platformUnavailableResponse };
+  if (error instanceof ChatSessionInvestigationReadonlyError) {
+    return {
+      code: 409,
+      body: { error: '该会话已关联调查，当前为只读记录，请前往调查详情页继续排查', code: 'CHAT_SESSION_INVESTIGATION_READONLY', investigationId: error.investigationId },
+    };
+  }
   if (error instanceof ChatSessionNotFoundError) return { code: 404, body: { error: 'Session not found', code: 'CHAT_SESSION_NOT_FOUND' } };
+  return null;
+}
+
+function parseOptionalBooleanQuery(value: unknown): boolean | undefined | null {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
   return null;
 }
 
@@ -181,7 +196,10 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
       const actor = authenticatedActor(req as any);
       const page = paged === 'true' ? await deps.service.getMessagePage(actor, sessionKey, limit, before) : null;
       const messages = page?.messages ?? (await deps.service.getMessages(actor, sessionKey, limit));
-      const rawMeta = typeof deps.service.getSessionMetadata === 'function' ? await deps.service.getSessionMetadata(actor, sessionKey, 'read', req.log) : null;
+      const sessionRecord = typeof deps.service.getSession === 'function' ? await deps.service.getSession(actor, sessionKey) : null;
+      const rawMeta = sessionRecord && sessionRecord.metadata !== undefined
+        ? sessionRecord.metadata
+        : (typeof deps.service.getSessionMetadata === 'function' ? await deps.service.getSessionMetadata(actor, sessionKey, 'read', req.log) : null);
       const metadata = parseSessionMetadata(rawMeta, sessionKey, req.log);
       const formatted = messages.map(m => {
         const msgMeta = typeof m.metadata === 'string' ? (() => { try { return JSON.parse(m.metadata) as Record<string, unknown>; } catch { return null; } })() : (m.metadata as Record<string, unknown> | null);
@@ -197,6 +215,9 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
         messages: formatted, ...(page ? { nextBefore: page.nextBefore } : {}),
         model: typeof metadata?.model === 'string' ? metadata.model : null,
         thinkingLevel: typeof metadata?.thinkingLevel === 'string' ? metadata.thinkingLevel : null,
+        ...(sessionRecord?.title ? { sessionTitle: sessionRecord.title } : {}),
+        ...(sessionRecord?.linked_investigation_id ? { linkedInvestigationId: sessionRecord.linked_investigation_id } : {}),
+        ...(sessionRecord?.linked_investigation_source ? { linkedInvestigationSource: sessionRecord.linked_investigation_source } : {}),
       });
     } catch (err) {
       return reject(err, reply) ? reply : reply.code(500).send({ error: `获取聊天历史失败：${String((err as Error).message)}` });
@@ -205,13 +226,17 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
 
   fastify.get('/api/sessions', { preHandler }, async (req, reply) => {
     try {
-      const { activeMinutes: amText, limit: limitText } = req.query as { activeMinutes?: string; limit?: string };
+      const { activeMinutes: amText, limit: limitText, includeInvestigations: incText } = req.query as { activeMinutes?: string; limit?: string; includeInvestigations?: string };
       const activeMinutes = amText === undefined ? undefined : parseBoundedPositiveInteger(amText, MAX_ACTIVE_MINUTES);
       if (activeMinutes === null) return reply.code(400).send({ error: `activeMinutes must be a positive integer up to ${MAX_ACTIVE_MINUTES}` });
       const limit = limitText === undefined ? undefined : parseBoundedPositiveInteger(limitText, MAX_SESSIONS_LIMIT);
       if (limit === null) return reply.code(400).send({ error: `limit must be a positive integer up to ${MAX_SESSIONS_LIMIT}` });
+      const includeInvestigations = parseOptionalBooleanQuery(incText);
+      if (includeInvestigations === null) return reply.code(400).send({ error: 'includeInvestigations must be true or false' });
       const actor = authenticatedActor(req as any);
-      const sessions = limit !== undefined ? await deps.service.getSessions(actor, limit) : await deps.service.getSessions(actor);
+      const sessions = includeInvestigations === false
+        ? await deps.service.getSessions(actor, limit, { includeInvestigations: false })
+        : (limit !== undefined ? await deps.service.getSessions(actor, limit) : await deps.service.getSessions(actor));
       const now = Date.now();
       const filtered = activeMinutes !== undefined ? sessions.filter(s => now - (s.last_message_at ? new Date(s.last_message_at).getTime() : 0) < activeMinutes * 60_000) : sessions;
       let defaults: ChatModelDefaults = {};
@@ -230,6 +255,8 @@ export async function registerChatRoutes(fastify: FastifyInstance, deps: ChatRou
             thinkingLevel: typeof m?.thinkingLevel === 'string' ? m.thinkingLevel : null,
             thinkingDefault: typeof m?.thinkingDefault === 'string' ? m.thinkingDefault : null,
             thinkingLevels: Array.isArray(m?.thinkingLevels) ? m.thinkingLevels : undefined,
+            ...(s.linked_investigation_id ? { linkedInvestigationId: s.linked_investigation_id } : {}),
+            ...(s.linked_investigation_source ? { linkedInvestigationSource: s.linked_investigation_source } : {}),
             ...(finiteNum(m?.inputTokens) !== undefined ? { inputTokens: finiteNum(m?.inputTokens) } : {}),
             ...(finiteNum(m?.outputTokens) !== undefined ? { outputTokens: finiteNum(m?.outputTokens) } : {}),
             ...(finiteNum(m?.cachedTokens) !== undefined ? { cachedTokens: finiteNum(m?.cachedTokens) } : {}),
