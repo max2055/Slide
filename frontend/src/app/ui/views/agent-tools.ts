@@ -49,13 +49,17 @@ const agentListStyles = css`
   .toolbar input:focus-visible, .toolbar select:focus-visible, summary:focus-visible { outline: none; border-color: var(--ring, var(--accent)); box-shadow: var(--focus-ring); }
   app-card::part(footer) { display: none; }
   .table-scroll { overflow-x: auto; min-width: 0; }
-  app-data-table { min-width: 680px; }
+  app-data-table { min-width: 760px; }
   .data-table { table-layout: fixed; }
   .table-scroll .data-table td { font-size: var(--text-base); vertical-align: middle; overflow-wrap: anywhere; }
   .entity { display: block; font-weight: 600; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin-top: var(--space-xs); }
   .boundary { display: grid; gap: var(--space-xs); }
   .pagination, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); }
+  @media (min-width: 769px) {
+    .data-table td .actions { flex-wrap: nowrap; white-space: nowrap; gap: var(--space-xs); }
+    .data-table td .actions > button { white-space: nowrap; flex-shrink: 0; }
+  }
   .pagination { justify-content: space-between; padding: var(--space-md) var(--space-lg); border-top: 1px solid var(--border); font-size: var(--text-sm); color: var(--muted); font-variant-numeric: tabular-nums; }
   .pagination select { min-height: var(--control-height-sm, 28px); padding: 3px 30px 3px 8px; font-size: var(--text-sm); border: 1px solid var(--input, var(--border)); border-radius: var(--radius-sm); background-color: var(--card); color: var(--text-strong); }
   .state { padding: var(--space-xl); text-align: center; }

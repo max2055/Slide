@@ -29,6 +29,10 @@ export const sharedTableStyles = css`
   .table tbody tr:hover { background: var(--bg-hover); }
   .table tbody tr:last-child td { border-bottom: none; }
   .actions { display: flex; gap: var(--space-sm); flex-wrap: wrap; align-items: center; }
+  @media (min-width: 769px) {
+    .table td .actions { flex-wrap: nowrap; white-space: nowrap; }
+    .table td .actions > button, .table td .actions > a { white-space: nowrap; flex-shrink: 0; }
+  }
 `;
 
 /** Shared form inputs, dialog footers, connection test results, and HertzBeat monitor override controls. */
