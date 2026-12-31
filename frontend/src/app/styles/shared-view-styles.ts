@@ -149,7 +149,7 @@ export const sharedPageTabStyles = css`
     transition: color var(--duration-fast, 100ms) ease, border-color var(--duration-fast, 100ms) ease;
   }
   .tab:hover:not(:disabled) { color: var(--text-strong, var(--text)); }
-  .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
   .tab.active { border-bottom-color: var(--accent); color: var(--accent-text); font-weight: 600; }
   .tab:disabled { opacity: var(--disabled-opacity, 0.45); cursor: not-allowed; }
   .tab-badge {
