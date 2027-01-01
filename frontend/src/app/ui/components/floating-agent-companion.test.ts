@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "./floating-agent-companion.ts";
 import type { FloatingAgentCompanion } from "./floating-agent-companion.ts";
+import { migrateMessageParts } from "../../../../../packages/agent-core/src/message-parts.ts";
 import { syncUrlWithSessionKey } from "../app-settings.ts";
 import type { AppViewState } from "../app-view-state.ts";
 import { defaultFloatingPosition } from "../floating-assistant/layout.ts";
@@ -272,5 +273,64 @@ describe("floating-agent-companion", () => {
     const def = defaultFloatingPosition({ width: window.innerWidth || 1440, height: window.innerHeight || 900 });
     expect(btn.style.left).toBe(`${def.x}px`);
     expect(btn.style.top).toBe(`${def.y}px`);
+  });
+
+  it("renders assistant replies containing tool calls from both messageParts and legacy mixed content", async () => {
+    const partsMsg = migrateMessageParts({ id: "msg-parts-1", role: "assistant", runId: "run-1", content: "rollback" });
+    partsMsg.messageParts.projectionMessageId = "proj-1";
+    partsMsg.messageParts.parts = [
+      {
+        id: "msg-parts-1/part/0",
+        source: "fact",
+        type: "tool_call",
+        status: "partial",
+        call: { id: "call-1", type: "function", function: { name: "list_instances", arguments: "{}" } },
+        tool: {
+          toolCallId: "call-1",
+          name: "list_instances",
+          phase: "settled",
+          outcome: "ok",
+          occurredAt: 1,
+          preview: { kind: "text", text: "e2e-orders-mysql", truncated: false },
+        },
+      },
+      {
+        id: "msg-parts-1/part/1",
+        source: "fact",
+        type: "text",
+        status: "partial",
+        text: "已查到实例 e2e-orders-mysql（MySQL）。",
+      },
+    ];
+    const state = createMockAppState({
+      tab: "instance-detail",
+      chatMessages: [
+        { role: "user", content: "列出实例" },
+        partsMsg,
+        {
+          id: "msg-legacy-1",
+          role: "assistant",
+          content: [
+            { type: "toolcall", id: "call-2", name: "list_instances", arguments: "{}" },
+            { type: "text", text: "历史混合格式回复仍然可见。" },
+          ],
+        },
+      ],
+    });
+    const el = document.createElement("floating-agent-companion") as FloatingAgentCompanion;
+    el.appState = state;
+    el.permissions = new Set(["chat:view"]);
+    document.body.append(el);
+    await el.updateComplete;
+
+    el.shadowRoot!.querySelector<HTMLButtonElement>(".fa-trigger")!.click();
+    await el.updateComplete;
+
+    const assistantMsgs = [...el.shadowRoot!.querySelectorAll(".fa-msg--assistant")].map((n) => n.textContent ?? "");
+    expect(assistantMsgs.length).toBe(2);
+    expect(assistantMsgs[0]).toContain("已执行 1 项工具调用");
+    expect(assistantMsgs[0]).toContain("已查到实例 e2e-orders-mysql");
+    expect(assistantMsgs[1]).toContain("已执行 1 项工具调用");
+    expect(assistantMsgs[1]).toContain("历史混合格式回复仍然可见");
   });
 });

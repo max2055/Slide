@@ -8,7 +8,7 @@ import { switchChatSession } from "../app-render.helpers.ts";
 import { hasSlidePermission } from "../app-settings.ts";
 import type { AppViewState } from "../app-view-state.ts";
 import { chatSessionHost, chatSessionHosts } from "../chat-session-state.ts";
-import { isToolResultMessage, joinMessageText, normalizeMessage } from "../chat/message-normalizer.ts";
+import { isToolResultMessage, joinMessageText, messagePartsRenderRows, messagePartsToolOutputs, normalizeMessage } from "../chat/message-normalizer.ts";
 import { collectVerifiedResources, matchReferencedResources, renderResourceLinks } from "../chat/resource-links.ts";
 import {
   buildApprovalContinuePrompt,
@@ -1194,6 +1194,7 @@ export class FloatingAgentCompanion extends LitElement {
   private _buildTranscriptEntries(state: AppViewState): { entries: TranscriptEntry[]; totalCount: number } {
     const raw = Array.isArray(state.chatMessages) ? state.chatMessages : [];
     const catalog = collectVerifiedResources([], raw);
+    const toolOutputs = messagePartsToolOutputs(raw);
     const entries: TranscriptEntry[] = [];
     let pendingTools = 0;
 
@@ -1204,33 +1205,46 @@ export class FloatingAgentCompanion extends LitElement {
         pendingTools += Math.max(1, extractToolCards(msg).length);
         continue;
       }
-      const normalized = normalizeMessage(msg);
-      const role = normalized.role.toLowerCase();
-      if (role === "user") {
-        const text = joinMessageText(normalized.content).trim();
-        if (!text) continue;
-        pendingTools = 0;
-        entries.push({ key: `u:${normalized.id ?? i}`, role: "user", text, toolCount: 0, links: [] });
-      } else if (role === "assistant") {
-        const text = joinMessageText(normalized.content).trim();
-        const cardCount = extractToolCards(msg).length;
-        if (!text) {
+      const rows = messagePartsRenderRows(msg, toolOutputs) ?? [{ partId: null, message: msg as Record<string, unknown> }];
+      for (const row of rows) {
+        const rowMsg = row.message;
+        const rawRole = typeof rowMsg.role === "string" ? rowMsg.role.toLowerCase() : "";
+        const normalized = normalizeMessage(rowMsg);
+        const role = normalized.role.toLowerCase();
+        const entryKey = row.partId ? `a:${row.partId}` : `a:${normalized.id ?? i}`;
+
+        if (role === "user") {
+          const text = joinMessageText(normalized.content).trim();
+          if (!text) continue;
+          pendingTools = 0;
+          entries.push({ key: row.partId ? `u:${row.partId}` : `u:${normalized.id ?? i}`, role: "user", text, toolCount: 0, links: [] });
+        } else if (role === "toolresult" && rawRole === "assistant") {
+          const cardCount = extractToolCards(rowMsg).length;
           pendingTools += cardCount;
-          continue;
+          const text = joinMessageText(normalized.content).trim();
+          if (!text) continue;
+          const totalTools = pendingTools;
+          pendingTools = 0;
+          const links = matchReferencedResources(
+            { kind: "group", key: `g:${row.partId ?? i}`, role: "assistant", messages: [{ message: rowMsg, key: `m:${row.partId ?? i}` }], timestamp: normalized.timestamp, isStreaming: false },
+            catalog,
+          );
+          entries.push({ key: entryKey, role: "assistant", text, toolCount: totalTools, links });
+        } else if (role === "assistant") {
+          const text = joinMessageText(normalized.content).trim();
+          const cardCount = extractToolCards(rowMsg).length;
+          if (!text) {
+            pendingTools += cardCount;
+            continue;
+          }
+          const totalTools = pendingTools + cardCount;
+          pendingTools = 0;
+          const links = matchReferencedResources(
+            { kind: "group", key: `g:${row.partId ?? i}`, role: "assistant", messages: [{ message: rowMsg, key: `m:${row.partId ?? i}` }], timestamp: normalized.timestamp, isStreaming: false },
+            catalog,
+          );
+          entries.push({ key: entryKey, role: "assistant", text, toolCount: totalTools, links });
         }
-        const totalTools = pendingTools + cardCount;
-        pendingTools = 0;
-        const links = matchReferencedResources(
-          { kind: "group", key: `g:${i}`, role: "assistant", messages: [{ message: msg, key: `m:${i}` }], timestamp: normalized.timestamp, isStreaming: false },
-          catalog,
-        );
-        entries.push({
-          key: `a:${normalized.id ?? i}`,
-          role: "assistant",
-          text,
-          toolCount: totalTools,
-          links,
-        });
       }
     }
 
