@@ -36,6 +36,7 @@ export type SettingsPageId =
   | "runtime"
   | "capabilities"
   | "security"
+  | "floating-assistant"
   | "users"
   | "login";
 
@@ -118,6 +119,15 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
           { id: "policy", label: "Agent 策略", requiredPermission: "ai:view" },
           { id: "sandbox", label: "沙箱配置", requiredPermission: "audit:view" },
         ],
+      },
+      {
+        id: "floating-assistant",
+        label: "悬浮助手",
+        description: "选择全站悬浮智能助手的图标样式，并管理悬浮坐标与状态图例。",
+        path: "/settings/ai/floating-assistant",
+        icon: "pin",
+        requiredPermission: "chat:view",
+        layout: "form",
       },
     ],
   },

@@ -8,6 +8,8 @@ export interface UserPreferences {
   autoRefreshEnabled: boolean; autoRefreshInterval: number; notificationEnabled: boolean; notifySeverity: string[];
   defaultModel: string; chatFocusMode: boolean; chatShowThinking: boolean; chatShowToolCalls: boolean;
   theme: string; themeMode: string; locale: string; btnPalette?: Record<string, string>;
+  floatingAssistantSkin?: string;
+  floatingAssistantPosition?: { x: number; y: number } | null;
 }
 
 export const DEFAULT_PREFERENCES: UserPreferences = {
@@ -15,6 +17,7 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   defaultTab: 'dashboard', visibleTabs: [], navWidth: 220, defaultPageSize: 50, dateFormat: 'absolute', timezone: '',
   autoRefreshEnabled: true, autoRefreshInterval: 30, notificationEnabled: true, notifySeverity: ['critical', 'warning'], defaultModel: '',
   chatFocusMode: false, chatShowThinking: true, chatShowToolCalls: true, theme: 'claw', themeMode: 'system', locale: '',
+  floatingAssistantSkin: 'squircle5', floatingAssistantPosition: null,
 };
 
 class UserPreferenceService {

@@ -48,6 +48,8 @@ export type UiSettings = {
   notifySeverity: string[];
   defaultModel: string;
   btnPalette?: Record<string, string>;
+  floatingAssistantSkin: string;
+  floatingAssistantPosition: { x: number; y: number } | null;
 };
 
 const snapBorderRadius = (value: number): BorderRadiusStop =>
@@ -118,7 +120,23 @@ function mergeSharedPrefs(raw: Record<string, unknown>, base: UiSettings, strict
     notifySeverity: Array.isArray(raw.notifySeverity) ? raw.notifySeverity as string[] : base.notifySeverity,
     defaultModel: strOr(raw.defaultModel, base.defaultModel),
     btnPalette: typeof raw.btnPalette === "object" && raw.btnPalette !== null ? raw.btnPalette as Record<string, string> : (strictLocal ? undefined : base.btnPalette),
+    floatingAssistantSkin: nonEmptyStrOr(raw.floatingAssistantSkin, base.floatingAssistantSkin),
+    floatingAssistantPosition: parseFloatingPosition(raw.floatingAssistantPosition, base.floatingAssistantPosition),
   };
+}
+
+function parseFloatingPosition(
+  raw: unknown,
+  fallback: { x: number; y: number } | null,
+): { x: number; y: number } | null {
+  if (raw === null) return null;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const pos = raw as Record<string, unknown>;
+    if (typeof pos.x === "number" && Number.isFinite(pos.x) && typeof pos.y === "number" && Number.isFinite(pos.y)) {
+      return { x: pos.x, y: pos.y };
+    }
+  }
+  return fallback;
 }
 
 export function loadSettings(): UiSettings {
@@ -130,6 +148,7 @@ export function loadSettings(): UiSettings {
     fontDensity: "standard", sidebarPosition: "left", reduceAnimations: false, accentColor: DEFAULT_ACCENT_COLOR,
     defaultTab: "dashboard", visibleTabs: [], defaultPageSize: 50, dateFormat: "absolute", timezone: "",
     autoRefreshEnabled: true, autoRefreshInterval: 30, notificationEnabled: true, notifySeverity: ["critical", "warning"], defaultModel: "",
+    floatingAssistantSkin: "squircle5", floatingAssistantPosition: null,
   };
   try {
     const raw = storage?.getItem(UI_SETTINGS_STORAGE_KEY) ?? storage?.getItem(LEGACY_SETTINGS_KEY);
@@ -152,7 +171,7 @@ const SERVER_PREF_KEYS = [
   "theme", "themeMode", "chatFocusMode", "chatShowThinking", "chatShowToolCalls", "borderRadius",
   "fontDensity", "sidebarPosition", "reduceAnimations", "accentColor", "defaultTab", "visibleTabs",
   "navWidth", "defaultPageSize", "dateFormat", "timezone", "autoRefreshEnabled", "autoRefreshInterval",
-  "notificationEnabled", "notifySeverity", "defaultModel",
+  "notificationEnabled", "notifySeverity", "defaultModel", "floatingAssistantSkin", "floatingAssistantPosition",
 ] as const;
 
 function buildServerPrefsPayload(s: UiSettings): Record<string, unknown> {
@@ -177,12 +196,23 @@ export function saveSettings(next: UiSettings) {
   void syncPreferencesToServer(next);
 }
 
-async function syncPreferencesToServer(settings: UiSettings) {
-  try {
-    if (!getSafeLocalStorage()?.getItem('token')) return;
-    const { preferencesAPI } = await import('../../api/preferences.ts');
-    await preferencesAPI.savePreferences(buildServerPrefsPayload(settings));
-  } catch { /* local storage is authoritative for immediate use */ }
+let pendingPrefSync: Promise<void> = Promise.resolve();
+let prefSyncVersion = 0;
+
+function syncPreferencesToServer(settings: UiSettings) {
+  const version = ++prefSyncVersion;
+  const payload = buildServerPrefsPayload(settings);
+  pendingPrefSync = pendingPrefSync
+    .catch(() => {})
+    .then(async () => {
+      // Skip superseded snapshots so rapid edits never overwrite newer state on the server.
+      if (version !== prefSyncVersion) return;
+      try {
+        if (!getSafeLocalStorage()?.getItem('token')) return;
+        const { preferencesAPI } = await import('../../api/preferences.ts');
+        await preferencesAPI.savePreferences(payload);
+      } catch { /* local storage is authoritative for immediate use */ }
+    });
 }
 
 export async function syncPreferencesFromServer(currentSettings: UiSettings): Promise<UiSettings> {

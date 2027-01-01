@@ -79,4 +79,44 @@ describe('MAX-656 / #419 Toast lifecycle', () => {
     showToast('会话错误', 'error'); showToast('仍可提示', 'info'); await c.updateComplete;
     expect(msgs(c)).toEqual(['仍可提示']);
   });
+
+  it('does not leave exiting toasts stuck on hover/focus and keeps container clear of floating icon', async () => {
+    const c = await mount();
+    const cssText = c.shadowRoot!.querySelector('style')?.textContent ?? '';
+    expect(cssText).toMatch(/\.toast-container\s*\{[^}]*bottom:\s*82px/);
+    expect(cssText).toMatch(/\.toast--exit\s*\{[^}]*pointer-events:\s*none/);
+
+    showToast('样式已切换', 'success');
+    await c.updateComplete;
+    await vi.advanceTimersByTimeAsync(3000);
+    await c.updateComplete;
+
+    const exiting = c.shadowRoot!.querySelector('.toast--exit')!;
+    expect(exiting).not.toBeNull();
+    exiting.dispatchEvent(new Event('mouseenter'));
+    exiting.dispatchEvent(new Event('focusin', { bubbles: true }));
+    exiting.dispatchEvent(new Event('mouseleave'));
+    exiting.dispatchEvent(new Event('focusout', { bubbles: true }));
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(200);
+    await c.updateComplete;
+    expect(msgs(c)).toEqual([]);
+    expect(c.shadowRoot!.querySelectorAll('.toast').length).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Also guard manual close followed by pointer enter/leave during exit
+    showToast('手动退出提示', 'info');
+    await c.updateComplete;
+    c.shadowRoot!.querySelector('button')!.click();
+    await c.updateComplete;
+    const manualExit = c.shadowRoot!.querySelector('.toast--exit')!;
+    expect(manualExit).not.toBeNull();
+    manualExit.dispatchEvent(new Event('mouseenter'));
+    manualExit.dispatchEvent(new Event('mouseleave'));
+    await vi.advanceTimersByTimeAsync(200);
+    await c.updateComplete;
+    expect(c.shadowRoot!.querySelectorAll('.toast').length).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

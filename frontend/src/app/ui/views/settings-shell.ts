@@ -24,6 +24,7 @@ import "./agent-security-policy.ts";
 import "./agent-sandbox-status.ts";
 import "./session-settings.ts";
 import "./branding-settings.ts";
+import "./floating-assistant-settings.ts";
 import "./users-management.ts";
 import "./rbac-page.ts";
 
@@ -274,6 +275,8 @@ export class SettingsShell extends LitElement {
         return this.activeView === "sandbox"
           ? html`<agent-sandbox-status-page .embedded=${embedded} .shellPermissions=${this.permissions}></agent-sandbox-status-page>`
           : html`<agent-security-policy-page .embedded=${embedded} .permissions=${this.permissions}></agent-security-policy-page>`;
+      case "floating-assistant":
+        return html`<floating-assistant-settings></floating-assistant-settings>`;
       case "users":
         return this.activeView === "accounts"
           ? html`<users-management .embedded=${embedded} .permissions=${this.permissions}></users-management>`
