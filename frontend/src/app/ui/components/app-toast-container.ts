@@ -41,7 +41,12 @@ export class ToastContainer extends LitElement {
     clearTimeout(this._timers.get(id));
     this._timers.set(id, setTimeout(() => this._dismiss(id), delay));
   }
-  private _pause(id: number): void { clearTimeout(this._timers.get(id)); this._timers.delete(id); }
+  private _pause(id: number): void {
+    const toast = this._toasts.find((t) => t.id === id);
+    if (!toast || toast.exiting) return;
+    clearTimeout(this._timers.get(id));
+    this._timers.delete(id);
+  }
   private _resume(toast: Toast): void { if (!toast.exiting && this.isConnected) this._startTimer(toast.id, TOAST_DURATIONS[toast.type]); }
 
   private _dismiss(id: number): void {
@@ -58,9 +63,9 @@ export class ToastContainer extends LitElement {
   render() {
     return html`
       <style>
-        .toast-container { position: fixed; bottom: 20px; right: 20px; z-index: var(--z-toast, 1100); display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+        .toast-container { position: fixed; bottom: 82px; right: 20px; z-index: var(--z-toast, 1100); display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
         .toast { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: var(--radius-md); background: var(--card); border: 1px solid var(--border); box-shadow: var(--shadow-lg); min-width: 280px; max-width: 420px; pointer-events: auto; animation: toast-enter var(--duration-normal, 180ms) var(--ease-out) both; }
-        .toast--exit { animation: toast-exit var(--duration-normal, 180ms) var(--ease-out) both; }
+        .toast--exit { pointer-events: none; animation: toast-exit var(--duration-normal, 180ms) var(--ease-out) both; }
         .toast--success { border-left: 3px solid var(--ok); }
         .toast--error { border-left: 3px solid var(--danger); }
         .toast--warning { border-left: 3px solid var(--warn); }
