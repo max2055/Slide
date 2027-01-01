@@ -1165,7 +1165,7 @@ function applyDirectSessionKey(host: Record<string, unknown>, rawSessionKey: str
   const settings = host.settings as Record<string, unknown> | undefined;
   const applySettings = host.applySettings as ((next: Record<string, unknown>) => void) | undefined;
   if (settings && applySettings) applySettings.call(host, { ...settings, sessionKey, lastActiveSessionKey: sessionKey });
-  if (typeof window !== "undefined") {
+  if (typeof window !== "undefined" && (host.tab === undefined || host.tab === "chat")) {
     const url = new URL(window.location.href);
     url.searchParams.set("session", sessionKey);
     window.history.replaceState({}, "", url);

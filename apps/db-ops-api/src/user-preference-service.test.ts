@@ -42,6 +42,21 @@ describe('user preference persistence (#626/#627)', () => {
     expect(saved()).toMatchObject({ themeMode: 'dark', visibleTabs: [], visibleTabsConfigured: true, navWidth: 300, accentColor: '#14b8a6', btnPalette: { primaryBg: '#14b8a6' } });
   });
 
+  it('persists floating assistant skin and position preferences with defaults', async () => {
+    expect(DEFAULT_PREFERENCES.floatingAssistantSkin).toBe('squircle5');
+    expect(DEFAULT_PREFERENCES.floatingAssistantPosition).toBeNull();
+    await expect(
+      userPreferenceService.savePreferences(7, {
+        floatingAssistantSkin: 'dial',
+        floatingAssistantPosition: { x: 1200, y: 740 },
+      }),
+    ).resolves.toEqual({ success: true });
+    expect(saved()).toMatchObject({
+      floatingAssistantSkin: 'dial',
+      floatingAssistantPosition: { x: 1200, y: 740 },
+    });
+  });
+
   it('#626 fails closed on read failure, missing locked row, and update failure', async () => {
     m.txExec.mockResolvedValueOnce([{}, []]).mockRejectedValueOnce(new Error('SELECT unavailable'));
     await expect(userPreferenceService.savePreferences(7, { locale: 'zh-CN' })).resolves.toEqual({ success: false, error: 'SELECT unavailable' });

@@ -263,6 +263,7 @@ export function syncUrlWithTab(host: SettingsHost, tab: Tab, replace: boolean) {
 
 export function syncUrlWithSessionKey(host: SettingsHost, sessionKey: string, replace: boolean) {
   if (typeof window === "undefined") return;
+  if (host.tab && host.tab !== "chat") return;
   const url = new URL(window.location.href);
   url.searchParams.set("session", sessionKey);
   updateBrowserHistory(url, replace);

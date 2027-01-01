@@ -21,6 +21,7 @@ import "./components/app-empty-state.ts";
 import "./components/app-notice.ts";
 import "./components/app-toast-container.ts";
 import "./components/chat-investigation-convert.ts";
+import "./components/floating-agent-companion.ts";
 import "./chat/session-sidebar.ts";
 import { icons } from "../../icons.js";
 import { normalizeBasePath, TAB_GROUPS, TAB_REQUIRED_PERMISSIONS, UTILITY_TABS, type Tab } from "./navigation.ts";
@@ -354,6 +355,9 @@ export function renderApp(state: AppViewState) {
           })() : nothing}
         ` : html`<app-empty-state icon="info" title=${legacyPermissions ? "当前账号无权访问此页面" : "正在确认页面访问权限"}></app-empty-state>`}
       </main>
+      ${!state.onboarding && hasSlidePermission(legacyPermissions, "chat:view")
+        ? html`<floating-agent-companion .appState=${state} .permissions=${legacyPermissions}></floating-agent-companion>`
+        : nothing}
       <app-toast-container></app-toast-container>
     </div>`;
 }
